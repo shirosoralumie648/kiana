@@ -359,6 +359,14 @@ impl Dialog {
         self.guard.draft_preview = text.replace('\n', " ");
     }
 
+    pub(super) fn card_rows(&self, rows: usize) -> usize {
+        if self.action.is_some() && self.preview.is_none() {
+            rows.min(12)
+        } else {
+            rows
+        }
+    }
+
     pub(super) fn finish_frame(
         &self,
         mut context: Vec<String>,

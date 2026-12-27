@@ -111,15 +111,20 @@ class SessionGrants(mouse.Mouse):
         self.key("\x1b", "描述任务")
         self.server.command = "cargo test --help"
         self.send("再次测试", "请求运行命令")
-        self.key("\x1b", "完成第4次请求")
+        view = self.key("\x1b", "本轮已停止")
+        self.assertIn("This turn has stopped at step 1", view)
+        self.assertIn("描述任务", view)
+        self.assertEqual(len(self.requests), 7)
         self.quit()
 
     def test_dangerous_command_defaults_to_reject_without_prefix(self):
         self.server.command = "rm --help"
         view = self.send("检查", "高风险")
         self.assertNotIn("本会话允许同类命令", view)
-        self.confirm("完成第1次请求")
-        self.assertIn("denied", str(self.requests[-1]["messages"][-1]).lower())
+        view = self.confirm("本轮已停止")
+        self.assertIn("This turn has stopped at step 1", view)
+        self.assertIn("描述任务", view)
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
 
@@ -166,7 +171,10 @@ class ApprovalHistory(mouse.Mouse):
         self.assertIn("本会话允许这条命令", view)
         self.assertNotIn("高风险", view)
         self.assertNotIn("命令可能有危险", view)
-        self.key("\x1b", "已收到决定")
+        view = self.key("\x1b", "本轮已停止")
+        self.assertIn("This turn has stopped at step 1", view)
+        self.assertIn("描述任务", view)
+        self.assertEqual(len(self.requests), 3)
         self.quit()
 
 

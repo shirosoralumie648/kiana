@@ -226,7 +226,12 @@ class CatalogCli(unittest.TestCase):
         self.assertEqual(model_line.split()[2:], ["~8.2K", "~4.1K", "?", "?"])
         self.assertNotIn("not-chat", listing)
         self.assertNotIn("fresh-a", listing)
-        info = self.invoke("--app", "agent", "-p", "/status --runtime --json")
+        missing = self.invoke("--app", "agent", "-p", "/status --runtime --json", ok=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('找不到模型 "fresh-a"（provider "fixture"）', missing.stderr)
+        self.assertIn("可用的有：qwen3-sparse-account-only", missing.stderr)
+        info = self.invoke("--app", "agent", "--model", "fixture/qwen3-sparse-account-only",
+                           "-p", "/status --runtime --json")
         model = json.loads(info.stdout)["model"]
         self.assertEqual(model["id"], "qwen3-sparse-account-only")
         self.assertIsNone(model["reasoning"])

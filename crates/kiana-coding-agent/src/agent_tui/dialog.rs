@@ -490,6 +490,7 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
+        let rows = self.card_rows(rows);
         let top = total_rows - rows;
         self.visible = cols >= 24 && rows >= 9;
         if self.visible && self.action.is_some() {

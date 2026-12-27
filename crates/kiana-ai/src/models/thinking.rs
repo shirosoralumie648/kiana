@@ -174,7 +174,8 @@ pub struct ThinkingClampInfo {
 
 /// Selects the closest supported level at or below the request.
 ///
-/// 模型能关闭思考且请求 `Off` 时保持 `Off`；模型不能关闭思考（`off: None`）时，
+/// 模型能关闭思考时，请求 `Off` 保持 `Off`，低于最低推理档的请求收窄到 `Off` 并返回
+/// [`ThinkingClampReason::UnsupportedLevel`]；模型不能关闭思考（`off: None`）时，
 /// 显式 `Off` 和低于最低档的请求都改用最低支持档，并返回
 /// [`ThinkingClampReason::MinimumSupportedReasoning`]，不会省略思考参数。
 pub fn clamp_thinking_level_with_info(
@@ -191,7 +192,11 @@ pub fn clamp_thinking_level_with_info(
         (Off, None)
     } else if let Some(lowest) = reasoning_levels.next() {
         if requested == Off || lowest > requested {
-            (lowest, Some(MinimumSupportedReasoning))
+            if can_disable {
+                (Off, Some(UnsupportedLevel))
+            } else {
+                (lowest, Some(MinimumSupportedReasoning))
+            }
         } else {
             let effective = reasoning_levels
                 .take_while(|level| *level <= requested)

@@ -647,12 +647,21 @@ class ImageInputTest(unittest.TestCase):
         self.server.http_message = "invalid api key sk-LIVESECRET123 (image model)"
         r401 = self.cli("-p", "hello")
         self.assertEqual(r401.returncode, 1, f"stdout={r401.stdout!r} stderr={r401.stderr!r}")
+        warning = (
+            'Warning: 没能核对这个型号：未能从模型列表确认 "local-chat"，'
+            '将按你写的型号发送；这个型号没有按你选的强度发。'
+        )
         err = r401.stderr.strip()
+        self.assertTrue(
+            err.startswith(warning + "\n"),
+            f"期望先提示未核对模型，实际 stderr={r401.stderr!r}",
+        )
+        err = err[len(warning) + 1:]
         self.assertIn("密钥", err)
         self.assertIn("重试", err)
         self.assertEqual(err.count("\n"), 0, f"期望单行错误，实际 stderr={r401.stderr!r}")
         for forbidden in ("LIVESECRET", "sk-", "检查上游", "不支持图片", "/login", "/model"):
-            self.assertNotIn(forbidden, err)
+            self.assertNotIn(forbidden, r401.stderr)
 
         self.server.http_status = 429
         self.server.http_message = "rate limit exceeded sk-LIVESECRET123 quota"

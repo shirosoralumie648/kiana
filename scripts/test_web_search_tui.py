@@ -95,8 +95,10 @@ class Search(agent.Terminal):
 
     def test_declined(self):
         self.begin()
-        self.confirm("检索检查完毕")
+        view = self.confirm("本轮已停止")
+        self.assertIn("描述任务", view)
         self.assertFalse(self.server.searches)
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
     def test_offline(self):

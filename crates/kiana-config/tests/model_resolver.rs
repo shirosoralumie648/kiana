@@ -1298,6 +1298,20 @@ async fn configured_default_is_never_silently_replaced_when_catalog_missing() {
         &candidates,
     );
     assert_eq!(template.map(|m| m.id.as_str()), Some(newer.id.as_str()));
+
+    // (5) provider 未配置认证 + 列表没取到：忽略未认证的已存默认，不伪造自定义模型。
+    let runtime = guard_runtime(Vec::new(), &[], &[]);
+    assert!(
+        resolve_configured_default_model(
+            "fixture",
+            "local-test",
+            Some(ModelThinkingLevel::High),
+            None,
+            &runtime,
+            None,
+        )
+        .is_none()
+    );
 }
 
 #[tokio::test]

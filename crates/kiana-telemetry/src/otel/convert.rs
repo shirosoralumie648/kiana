@@ -189,18 +189,14 @@ pub fn resource(
         let hostname = std::env::var("HOSTNAME")
             .or_else(|_| std::env::var("COMPUTERNAME"))
             .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                #[cfg(unix)]
-                {
-                    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
-                        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-                        .ok()?;
-                    (!hostname.trim().is_empty()).then(|| hostname.trim().to_owned())
-                }
-                #[cfg(not(unix))]
-                None
-            });
+            .filter(|value| !value.trim().is_empty());
+        #[cfg(unix)]
+        let hostname = hostname.or_else(|| {
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+                .ok()?;
+            (!hostname.trim().is_empty()).then(|| hostname.trim().to_owned())
+        });
         if let Some(hostname) = hostname {
             attributes.push(string_key_value("host.name", hostname));
         }

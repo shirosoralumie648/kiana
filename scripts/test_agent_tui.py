@@ -337,7 +337,8 @@ class Decisions(Terminal):
 
     def test_write_cancel_leaves_project_untouched(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        self.confirm("已收到工具结果")
+        self.confirm("本轮已停止")
+        self.assertEqual(len(self.requests), 1)
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
@@ -358,7 +359,8 @@ class Decisions(Terminal):
         self.assertEqual(len(self.requests), 1)
         self.size(29, 100)
         self.expect("APPROVAL_SENTINEL")
-        self.confirm("已收到工具结果")
+        self.confirm("本轮已停止")
+        self.assertEqual(len(self.requests), 1)
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
@@ -367,7 +369,8 @@ class Decisions(Terminal):
         self.assertIn("运行命令前确认".encode(), self.output)
         self.assertIn(b"COMMAND_SENTINEL", self.output)
         self.assertIn(str(self.project).encode(), self.output)
-        self.key("\x1b", "已收到工具结果")
+        self.key("\x1b", "本轮已停止")
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
 
@@ -377,18 +380,24 @@ class EditReview(Terminal):
 
     def test_cjk_edit_preview_is_complete_and_denied_by_default(self):
         path = self.project / "dialog.txt"
-        path.write_text("请输入密码继续\n")
+        content = "上一行\n请输入密码继续\n下一行\n"
+        path.write_text(content)
         view = self.send("CHECK_EDIT", "请输入账号继续")
         self.assertIn("请求修改文件", view)
-        self.assertIn("-请输入密码继续", view)
-        self.assertIn("+请输入账号继续", view)
+        self.assertIn("› 3 拒绝并说明原因", view)
+        self.assertIn("│ 1 1   上一行", view)
+        self.assertIn("│ 2   - 请输入密码继续", view)
+        self.assertIn("│   2 + 请输入账号继续", view)
+        self.assertIn("│ 3 3   下一行", view)
         if self.env_changes.get("NO_COLOR"):
             self.assertNotIn(b"\x1b[7m", self.output)
+            for word in ["密码", "账号"]:
+                self.assertIn(f"请输入\x1b[4m{word}\x1b[24m继续".encode(), self.output)
         else:
             for word in ["密码", "账号"]:
                 self.assertIn(f"请输入\x1b[7m{word}\x1b[27m继续".encode(), self.output)
-        self.confirm("已收到工具结果")
-        self.assertEqual(path.read_text(), "请输入密码继续\n")
+        self.confirm("本轮已停止")
+        self.assertEqual(path.read_text(), content)
         self.quit()
 
 

@@ -287,8 +287,10 @@ class ApprovalMouse(Mouse):
         self.key(wheel + confirm, "仅允许这一次")
         self.assertFalse((self.project / "approval.txt").exists())
         self.point("拒绝", "仅允许这一次", index=0)
-        self.point("Enter 确认", "已收到工具结果", index=-1)
+        view = self.point("Enter 确认", "本轮已停止", index=-1)
+        self.assertIn("描述任务", view)
         self.assertFalse((self.project / "approval.txt").exists())
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
     def test_resize_cancels_held_press_and_hides_confirmation(self):
@@ -300,8 +302,10 @@ class ApprovalMouse(Mouse):
         self.expect("放大终端")
         self.press(f"\x1b[<0;{x};{y}m")
         self.press(self.report(x, y))
-        self.point("取消", "已收到工具结果")
+        view = self.point("取消", "本轮已停止")
+        self.assertIn("描述任务", view)
         self.assertFalse((self.project / "approval.txt").exists())
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
 
