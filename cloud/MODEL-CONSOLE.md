@@ -6,6 +6,10 @@ Catalog entries can explicitly declare `structuredOutput`. Existing Chat Complet
 
 The optional `pricing` field accepts `published`, `unlisted`, or `free`. Published zero is formatted as a measured zero rate. Free requires all rates to be zero. Unlisted costs remain unknown in metering and cost-based admission fails closed. Trials use the existing metered protocol routes. A sentence and its output live only in the page during the trial; upstream processing follows the configured provider policy. Kiana retains request metadata, including timing and recognized token counts, without saving the trial text or adding it to the Assistant conversation.
 
+## Price snapshots and request details
+
+A metered request locks the catalog `cost` (and optional `searchCostPer1000`) as its price snapshot; the snapshot's digest is its `priceVersion`, so later price changes do not affect in-flight or past requests. `/api/requests/{id}` returns `priceSnapshot`, `priceVersion`, `costMicros`, `costEstimated`, and the cache write buckets `cacheWrite5mTokens` / `cacheWrite1hTokens`. The request detail page shows the per-item calculation (uncached input, cache read, cache write 5m/1h tiers, output, search) plus the price version; the model list shows `cacheRead`, `cacheWrite`, `cacheWrite5m` and `cacheWrite1h` unit prices only when the catalog entry defines them.
+
 For local verification after rebuilding the Worker, run:
 
 ```sh
