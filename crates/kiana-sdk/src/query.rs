@@ -1,5 +1,6 @@
 //! Query event streams, completion results, and cancellation.
 
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -200,7 +201,8 @@ impl TryFrom<ProtocolEvent> for TypedProtocolEvent {
 /// 在结果到达前丢弃查询会请求中断。若子进程未在宽限时间内结束该轮，SDK 会终止会话。
 #[derive(Debug)]
 pub struct Query {
-    events: Option<mpsc::UnboundedReceiver<Result<ProtocolEvent, SdkError>>>,
+    events: Option<mpsc::Receiver<Result<ProtocolEvent, SdkError>>>,
+    pending: VecDeque<Result<ProtocolEvent, SdkError>>,
     result: Option<ResultObject>,
     registration: Option<crate::process::QueryRegistration>,
     cancel: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
@@ -208,12 +210,14 @@ pub struct Query {
 
 impl Query {
     pub(crate) fn new(
-        events: mpsc::UnboundedReceiver<Result<ProtocolEvent, SdkError>>,
+        events: mpsc::Receiver<Result<ProtocolEvent, SdkError>>,
         registration: crate::process::QueryRegistration,
         cancel: Option<CancellationToken>,
+        startup: Vec<Result<ProtocolEvent, SdkError>>,
     ) -> Self {
         Self {
             events: Some(events),
+            pending: startup.into(),
             result: None,
             registration: Some(registration),
             cancel: cancel.map(|token| Box::pin(token.cancelled_owned())),
@@ -334,6 +338,7 @@ impl Query {
     fn finish(&mut self) {
         self.registration.take();
         self.events.take();
+        self.pending.clear();
         self.cancel.take();
     }
 
@@ -350,7 +355,10 @@ impl Query {
             self.finish();
             return Poll::Ready(Some(Err(SdkError::Cancelled)));
         }
-        let event = ready!(events.poll_recv(cx));
+        let event = match self.pending.pop_front() {
+            Some(event) => Some(event),
+            None => ready!(events.poll_recv(cx)),
+        };
         match &event {
             Some(Ok(ProtocolEvent::Result(result))) => {
                 self.result = Some(result.clone());

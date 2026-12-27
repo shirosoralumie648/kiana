@@ -400,6 +400,10 @@ pub fn spawn_worker_thread(
 /// `block_on(run_worker)`。整个入口包在 `catch_unwind` 里：panic 先按 `kind: "sandbox"`、
 /// `name: "Error"`（panic 载荷没有名字）上报 `WorkerObserver::error`，随后照常上报 `exit`——
 /// `terminate()` 被调用过时退出码是 `1`，否则 `0`。正常关闭时，先释放内置 VM，再发出 `exit`。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "无界通道扮演 Node 的 parentPort：post 可在任意线程同步调用且不能阻塞，有界 try_send 满时丢消息会破坏 worker 协议；worker 线程在 run_worker 中逐条串行消费，队列只承载宿主发起的消息/调用，不随 worker 输出增长（输出走 WorkerObserver 回调），故不会无限堆积"
+)]
 pub fn spawn_worker_thread_with(
     start_vm: Option<StartVm>,
     data: VmStartData,

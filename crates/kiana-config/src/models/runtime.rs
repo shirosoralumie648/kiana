@@ -1182,7 +1182,7 @@ impl ModelRuntime {
         signal: AbortScope,
     ) -> Result<Vec<(String, Option<AuthCheck>)>, AuthError> {
         let count = providers.len();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(count.max(1));
         for (index, provider) in providers.into_iter().enumerate() {
             let models = Arc::clone(&models);
             let signal = signal.clone();
@@ -1197,7 +1197,7 @@ impl ModelRuntime {
                         },
                     )
                     .await;
-                let _ = sender.send((index, provider_id, result));
+                let _ = sender.send((index, provider_id, result)).await;
             });
         }
         drop(sender);

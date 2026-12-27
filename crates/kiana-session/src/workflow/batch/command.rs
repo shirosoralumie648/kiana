@@ -252,7 +252,11 @@ pub fn export_to_path(
             {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(path, &csv)?;
+            kiana_core::atomic_file::write_atomic(
+                path,
+                csv.as_bytes(),
+                kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+            )?;
             Ok(format!(
                 "已按输入顺序导出 {} 项到 {}",
                 spec.rows.len(),

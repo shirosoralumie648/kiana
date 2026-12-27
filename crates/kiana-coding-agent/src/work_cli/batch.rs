@@ -161,6 +161,10 @@ async fn run_reviewed(
     Ok(results)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "批量项目子进程需保留工作目录、环境透传与信号/退出码语义"
+)]
 fn project_process(
     path: &Path,
     exe: &Path,

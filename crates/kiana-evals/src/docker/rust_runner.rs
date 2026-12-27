@@ -167,6 +167,10 @@ fn rust_workspace(cwd: &Path) -> Option<&Path> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "调用 cargo metadata 定位 workspace 二进制，需保留固定参数与输出解析"
+)]
 fn workspace_binary(cwd: &Path) -> Result<PathBuf, DockerError> {
     let workspace = rust_workspace(cwd).ok_or_else(|| {
         DockerError::message(
@@ -206,6 +210,10 @@ impl Drop for BuildContext {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "写 Docker build context 临时目录中的 runtime 文件，随后由 docker build 消费，不需要崩溃一致性"
+)]
 fn stage_runtime(binary: &Path) -> Result<(BuildContext, String), DockerError> {
     if !binary.is_file() {
         return Err(DockerError::message(format!(

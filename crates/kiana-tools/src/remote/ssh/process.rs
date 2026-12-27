@@ -125,6 +125,10 @@ pub(super) async fn run_ssh(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ssh 子进程需保留参数、stdio 与取消语义"
+)]
 fn spawn_ssh(
     target: &SshTarget,
     command: &str,

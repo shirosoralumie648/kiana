@@ -144,6 +144,17 @@ case "$1" in
         acknowledge
         failed_result
         ;;
+    flood)
+        expect_user '"flood"'
+        flood_line='{"type":"text_delta","delta":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'
+        i=0
+        while [ "$i" -lt 4000 ]; do
+            printf '%s\n' "$flood_line"
+            i=$((i + 1))
+        done
+        : >"${KIANA_SDK_FLOOD_MARKER:?}"
+        result 'flooded'
+        ;;
     delta_stream|prompt_stderr)
         expect_user '"stream text"'
         printf '%s\n' \

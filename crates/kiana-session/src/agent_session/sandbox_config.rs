@@ -121,6 +121,10 @@ impl SandboxProbe {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Linux bwrap 探针保留参数与输出判断语义"
+)]
 fn probe_bwrap(path: &Path) -> bool {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};

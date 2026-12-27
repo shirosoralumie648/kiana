@@ -2590,7 +2590,8 @@ mod fs {
         let sender = call.completion_sender();
         let id = call.id();
         let token = call.shutdown_token().child_token();
-        let (event_tx, mut rx) = mpsc::unbounded_channel();
+        // 有界事件队列：JS 回调慢时丢新事件（watch 本身可合并变化），队列不会无界增长。
+        let (event_tx, mut rx) = mpsc::channel(64);
         let error_tx = event_tx.clone();
         let original = Path::new(&path);
         let watcher = access.with_existing(original, |entry| {
@@ -2612,14 +2613,14 @@ mod fs {
                     } else {
                         filename
                     };
-                    let _ = event_tx.send(serde_json::json!({
+                    let _ = event_tx.try_send(serde_json::json!({
                         "type": "change",
                         "eventType": event_type.as_str(),
                         "filename": filename,
                     }));
                 },
                 move || {
-                    let _ = error_tx.send(serde_json::json!({
+                    let _ = error_tx.try_send(serde_json::json!({
                         "type": "error",
                         "message": "ENOENT: no such file or directory, watch",
                         "code": "ENOENT",
@@ -2739,10 +2740,11 @@ mod child {
         EndStdin,
     }
 
-    /// 子进程句柄表：handle → 命令发送端（kill 与 stdin 写端共用一条通道）。
+    /// 子进程句柄表：handle → 命令发送端（kill 与 stdin 写端共用一条有界通道）。
     ///
-    /// id 从 1 开始单调递增；任务结束时由任务自己 `remove`。发送端被移除后，
-    /// `kill_child`/`write_child`/`end_child_stdin` 返回 `false`。
+    /// id 从 1 开始单调递增；任务结束时由任务自己 `remove`。发送端被移除或队列已满时，
+    /// `write_child`/`end_child_stdin` 返回 `false`（不静默丢数据）；`kill_child` 满时直接
+    /// 发信号兜底。
     #[derive(Default)]
     pub struct ChildState {
         senders: RefCell<HashMap<u64, ChildRegistration>>,
@@ -2752,16 +2754,11 @@ mod child {
     struct ChildRegistration {
         pid: u32,
         principal: String,
-        sender: mpsc::UnboundedSender<ChildCommand>,
+        sender: mpsc::Sender<ChildCommand>,
     }
 
     impl ChildState {
-        fn allocate(
-            &self,
-            pid: u32,
-            principal: String,
-            sender: mpsc::UnboundedSender<ChildCommand>,
-        ) -> u64 {
+        fn allocate(&self, pid: u32, principal: String, sender: mpsc::Sender<ChildCommand>) -> u64 {
             let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
             self.senders.borrow_mut().insert(
                 id,
@@ -2809,6 +2806,10 @@ mod child {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "JS 宿主子进程需保留 stdio、环境与生命周期管理语义"
+    )]
     fn spawn_managed(
         program: &str,
         args: &[String],
@@ -3021,7 +3022,7 @@ mod child {
         match spawn_managed(&program, &args, &spawn_options) {
             Ok(mut task) => {
                 let pid = task.group_pid.unwrap_or(0);
-                let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+                let (command_tx, mut command_rx) = mpsc::channel(64);
                 let handle = state.borrow().allocate(pid, principal, command_tx);
                 sender.resolve(
                     id,
@@ -3321,10 +3322,25 @@ mod child {
             .values()
             .find(|child| child.pid == pid as u32 && child.principal == principal)
             .ok_or((-3, "ESRCH"))?;
-        child
+        match child
             .sender
-            .send(ChildCommand::Signal(signal.to_owned()))
-            .map_err(|_| (-3, "ESRCH"))
+            .try_send(ChildCommand::Signal(signal.to_owned()))
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                #[cfg(unix)]
+                {
+                    send_signal(pid, signal);
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = pid;
+                    Err((-3, "ESRCH"))
+                }
+            }
+            Err(_) => Err((-3, "ESRCH")),
+        }
     }
 
     fn send_child_command(
@@ -3333,13 +3349,30 @@ mod child {
         handle: u64,
         command: ChildCommand,
     ) -> bool {
-        state
-            .borrow()
-            .senders
-            .borrow()
+        let state = state.borrow();
+        let senders = state.senders.borrow();
+        let Some(child) = senders
             .get(&handle)
             .filter(|child| child.principal == principal)
-            .is_some_and(|child| child.sender.send(command).is_ok())
+        else {
+            return false;
+        };
+        match child.sender.try_send(command) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(ChildCommand::Signal(signal))) => {
+                #[cfg(unix)]
+                {
+                    send_signal(child.pid as i32, &signal);
+                    true
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = signal;
+                    false
+                }
+            }
+            Err(_) => false,
+        }
     }
 
     /// A child handle is valid only for the extension that started the child.
@@ -3525,7 +3558,7 @@ mod net {
     /// socket id 与 server handle 是两套独立计数器（都从 1 开始），不能混用。
     #[derive(Default)]
     pub struct NetState {
-        writers: RefCell<HashMap<u64, mpsc::UnboundedSender<SocketCommand>>>,
+        writers: RefCell<HashMap<u64, mpsc::Sender<SocketCommand>>>,
         servers: RefCell<HashMap<u64, CancellationToken>>,
         sockets: RefCell<HashMap<u64, CancellationToken>>,
         next_socket: AtomicU64,
@@ -3681,7 +3714,7 @@ mod net {
                             Ok((stream, peer)) => {
                                 let socket_id = state.borrow().new_socket_id();
                                 let local = stream.local_addr().ok();
-                                let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+                                let (writer_tx, writer_rx) = mpsc::channel(64);
                                 state.borrow().writers.borrow_mut().insert(socket_id, writer_tx);
                                 let socket_token = shutdown.child_token();
                                 state.borrow().sockets.borrow_mut().insert(socket_id, socket_token.clone());
@@ -3760,7 +3793,7 @@ mod net {
         let callback = Rc::new(call.completion_sender().capture(on_event));
         let sender = call.completion_sender();
         let id = call.id();
-        let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+        let (writer_tx, writer_rx) = mpsc::channel(64);
         let socket_id = state.borrow().new_socket_id();
         let token = call.shutdown_token().child_token();
         state
@@ -3849,7 +3882,7 @@ mod net {
         callback: Rc<crate::engine::HostCallback>,
         state: Rc<RefCell<NetState>>,
         token: CancellationToken,
-        mut writer_rx: Option<mpsc::UnboundedReceiver<SocketCommand>>,
+        mut writer_rx: Option<mpsc::Receiver<SocketCommand>>,
     ) {
         let (mut reader, mut writer) = stream.into_split();
         let mut buffer = vec![0u8; 65536];
@@ -3932,20 +3965,29 @@ mod net {
     /// `netWrite`：把字节投给 socket 任务，返回是否入队成功。
     ///
     /// 真正的 `write_all` 在任务里执行；写失败不会返回到这里，只体现在随后 `close` 事件的
-    /// `hadError` 上。未知 id 或通道关闭返回 `false`。
+    /// `hadError` 上。未知 id、通道关闭或队列已满返回 `false`。
     pub fn write_socket(state: &Rc<RefCell<NetState>>, socket_id: u64, bytes: Vec<u8>) -> bool {
         let sender = state.borrow().writers.borrow().get(&socket_id).cloned();
         match sender {
-            Some(sender) => sender.send(SocketCommand::Write(bytes)).is_ok(),
+            Some(sender) => sender.try_send(SocketCommand::Write(bytes)).is_ok(),
             None => false,
         }
     }
 
     /// `netEnd`：投递 `Shutdown`（关闭写半）。未知 id 静默忽略，无返回值。
+    /// 队列满时不能丢 `Shutdown`，改为取消 socket 令牌关闭连接。
     pub fn end_socket(state: &Rc<RefCell<NetState>>, socket_id: u64) {
         let sender = state.borrow().writers.borrow().get(&socket_id).cloned();
-        if let Some(sender) = sender {
-            let _ = sender.send(SocketCommand::Shutdown);
+        if let Some(sender) = sender
+            && matches!(
+                sender.try_send(SocketCommand::Shutdown),
+                Err(mpsc::error::TrySendError::Full(_))
+            )
+        {
+            let token = state.borrow().sockets.borrow().get(&socket_id).cloned();
+            if let Some(token) = token {
+                token.cancel();
+            }
         }
     }
 

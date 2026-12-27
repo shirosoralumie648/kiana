@@ -85,6 +85,10 @@ pub enum TaskControl {
 pub struct ChannelWorkEventSink(mpsc::UnboundedSender<WorkEvent>);
 
 impl ChannelWorkEventSink {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "WorkEvent 只在任务状态迁移时产生（创建、开始、验收、终态，每个 run 至多 4 条），不随输出或工具调用增长；sink 是同步 best-effort 回调无法 await，且 TaskDelegator::subscribe_work_events 公开返回 UnboundedReceiver<WorkEvent>，改为有界通道会破坏公开接口并在满时丢失终态事件"
+    )]
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<WorkEvent>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         (Self(sender), receiver)

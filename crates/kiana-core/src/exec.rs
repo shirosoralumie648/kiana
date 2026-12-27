@@ -130,9 +130,9 @@ const SIGKILL_GRACE: Duration = Duration::from_secs(5);
 /// （`kiana-extensions/src/loader/mod.rs` 的 `exec` 与 `handle_exec` 都是这样调用的），
 /// 否则会占住执行器线程直到命令结束。
 ///
-/// 失败路径全部映射成 `ExecResult`：空命令名/启动失败 → `code = 1`、`stderr` 为 Node 风格
-/// 的错误文本；`wait` 出错 → `stderr` 为空时填入错误文本、`code = 1`。调用方不能通过
-/// `Result` 区分“命令退出非零”和“命令根本没启动”，只能看 `stderr`/`killed`。
+/// 失败路径全部映射成 `ExecResult`：空命令名/启动失败 → `code = 1`、`stderr` 为 Node 风格错误文本；
+/// `wait` 出错 → `stderr` 为空时填入错误文本、`code = 1`。调用方不能靠 `Result` 区分，只能看 `stderr`/`killed`。
+#[expect(clippy::disallowed_methods, reason = "exec 入口自身实现")]
 pub fn exec_command(
     command: &str,
     args: &[String],

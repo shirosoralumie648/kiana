@@ -2138,6 +2138,10 @@ fn make_command_context_actions(
 /// 清理闭包只做两件事：还原注册前的 `sigaction`、唤醒等待任务让它退出；如果信号分支
 /// 已经胜出（处理器正在 dispose），清理不会影响它——与 `process.off` 相同。
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Node process.exit 语义：信号处理器 dispose 后必须终止整个进程，不能返回退出码"
+)]
 fn register_signal_handlers(
     host: Arc<dyn PrintRuntimeHost>,
     io: Arc<dyn RawStdout>,

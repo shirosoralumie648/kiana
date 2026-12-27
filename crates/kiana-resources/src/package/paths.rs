@@ -1458,6 +1458,10 @@ impl super::DefaultPackageManager {
     ///
     /// 失败来自 mkdir、写 `.gitignore` 与写 `package.json`，错误文本均用
     /// [`format_fs_error`] 生成，`syscall` 为 `mkdir` / `open`。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "package.json 错误文本需按 Node format_fs_error 的 open 形态生成"
+    )]
     pub(crate) fn ensure_npm_project(&self, install_root: &str) -> Result<(), PackageManagerError> {
         if !path_exists(install_root) {
             std::fs::create_dir_all(install_root)
@@ -1480,6 +1484,10 @@ impl super::DefaultPackageManager {
     /// 目录不存在时先 `create_dir_all`；`.gitignore` 不存在时写入逐字内容
     /// `"*\n!.gitignore\n"`（忽略目录内一切，但保留该文件本身），已存在则不改动。写入失败
     /// 的错误文本由 [`format_fs_error`] 生成，`syscall` 为 `open`。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = ".gitignore 错误文本需按 Node format_fs_error 的 open 形态生成"
+    )]
     pub(crate) fn ensure_git_ignore(&self, dir: &str) -> Result<(), PackageManagerError> {
         if !path_exists(dir) {
             std::fs::create_dir_all(dir)

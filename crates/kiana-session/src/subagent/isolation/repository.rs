@@ -40,6 +40,10 @@ pub(super) fn git_head(root: &Path) -> Result<Option<String>, IsolationError> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git 子进程需保留参数、工作目录与输出解析语义"
+)]
 pub(super) fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")

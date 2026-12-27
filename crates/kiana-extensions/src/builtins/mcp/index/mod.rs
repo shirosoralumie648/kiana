@@ -395,8 +395,12 @@ struct LocalOnly {
     kiana: std::sync::Weak<dyn ExtensionApi>,
     lifetime: CancellationToken,
     /// 连接回调（可能在其它线程或任务上，不保证是扩展的 `LocalSet` 线程）向本地桥任务
-    /// 发送的事件队列。
-    sender: mpsc::UnboundedSender<ConnectionEvent>,
+    /// 发送的事件队列；有界，满时 `Change` 合并丢弃、`Tools` 落到 `queued_tools`。
+    sender: mpsc::Sender<ConnectionEvent>,
+    /// 通道满时按服务器保存的最新 `Tools` 事件，由桥任务在下一轮先取走。
+    queued_tools: Arc<Mutex<HashMap<String, ConnectionEvent>>>,
+    /// 通道满时唤醒桥任务去取 `queued_tools`。
+    wake: Arc<tokio::sync::Notify>,
     /// `subscribe` 的监听器；`emit_change` 按插入顺序调用它们（管理器菜单据此重建）。
     listeners: RefCell<Vec<Listener>>,
     /// `session_start` 的启动 future；非 TUI 的 `/mcp` 状态展示与带子命令的 `/mcp` 分派
@@ -404,6 +408,30 @@ struct LocalOnly {
     pending: RefCell<Option<SharedLocal<()>>>,
     /// `track` 登记的后台动作；`session_shutdown` 会等它们全部完成再清空。
     background_actions: RefCell<Vec<SharedLocal<()>>>,
+}
+
+/// 向本地桥任务投递连接事件：`Change` 满时直接丢弃（只触发重绘，可合并）；
+/// `Tools` 满时按服务器合并到 `queued_tools` 并唤醒桥任务，避免丢工具列表更新。
+fn send_connection_event(
+    sender: &mpsc::Sender<ConnectionEvent>,
+    queued_tools: &Arc<Mutex<HashMap<String, ConnectionEvent>>>,
+    wake: &Arc<tokio::sync::Notify>,
+    event: ConnectionEvent,
+) {
+    match sender.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(ConnectionEvent::Change)) => {}
+        Err(mpsc::error::TrySendError::Full(event @ ConnectionEvent::Tools { .. })) => {
+            if let ConnectionEvent::Tools { server, .. } = &event {
+                queued_tools
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(server.clone(), event);
+            }
+            wake.notify_one();
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
 }
 
 impl LocalOnly {

@@ -91,6 +91,10 @@ impl CommandInvocation {
 
     /// Execute argv in a directory already authorized and resolved by the host,
     /// terminating the child process when `cancel` fires or `timeout_ms` elapses.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "workflow 子进程需保留 program、参数、取消与输出语义"
+    )]
     pub async fn run_at_with_cancel(
         &self,
         cwd: &Path,

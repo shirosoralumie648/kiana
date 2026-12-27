@@ -209,6 +209,10 @@ impl RgMatch {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "rg 搜索子进程需保留参数与流式输出/取消语义"
+)]
 fn run_rg(
     root: &Path,
     query: &SearchQuery,

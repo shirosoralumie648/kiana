@@ -139,6 +139,10 @@ fn ssh_cancelled(message: String) -> RemoteError {
     RemoteError::new(fields)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "远程连接子进程需保留 program、参数与 stdio 语义"
+)]
 fn spawn_child(
     program: &str,
     args: &[String],

@@ -115,16 +115,25 @@ pub(super) fn prepare(
     });
     let log = (*server_log_for(state)).clone();
     let sender_tools = local.sender.clone();
+    let queued_tools = Arc::clone(&local.queued_tools);
+    let wake_tools = Arc::clone(&local.wake);
     let server_tools = server_name.to_string();
     let on_tools: crate::builtins::mcp::runtime::McpConnectionCallback =
         Arc::new(move |connection: &McpServerConnection| {
-            let _ = sender_tools.send(ConnectionEvent::Tools {
-                connection: Box::new(connection.clone()),
-                attempt,
-                server: server_tools.clone(),
-            });
+            super::send_connection_event(
+                &sender_tools,
+                &queued_tools,
+                &wake_tools,
+                ConnectionEvent::Tools {
+                    connection: Box::new(connection.clone()),
+                    attempt,
+                    server: server_tools.clone(),
+                },
+            );
         });
     let sender_change = local.sender.clone();
+    let queued_change = Arc::clone(&local.queued_tools);
+    let wake_change = Arc::clone(&local.wake);
     let server_change = server_name.to_string();
     let state_for_change = Arc::downgrade(state);
     let on_change: crate::builtins::mcp::runtime::McpConnectionCallback =
@@ -135,7 +144,12 @@ pub(super) fn prepare(
             // 与 TS 的 `isCurrent()` 一样：仅当前连接写入快照并重绘，迟到的变化只清理快照。
             if start_is_current(&state_for_change, &server_change, attempt) {
                 apply_connection_change(&state_for_change, connection, attempt);
-                let _ = sender_change.send(ConnectionEvent::Change);
+                super::send_connection_event(
+                    &sender_change,
+                    &queued_change,
+                    &wake_change,
+                    ConnectionEvent::Change,
+                );
             } else {
                 drop_tokens_at_sign_in(&state_for_change, attempt);
             }

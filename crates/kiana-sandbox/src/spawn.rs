@@ -124,6 +124,10 @@ pub(crate) fn spawn_with_attachments(
     command.spawn().map_err(SandboxError::Spawn)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-sandbox 不依赖 kiana-core；沙箱子进程需保留参数、环境与 stdio 配置"
+)]
 pub(crate) fn configured_command(
     program: &str,
     args: &[String],

@@ -176,6 +176,10 @@ pub fn extract_archive(archive: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "解包已签名归档需保留 tar 子进程参数、退出码与输出/错误语义"
+)]
 fn tar(mode: &str, archive: &Path, destination: Option<&Path>) -> io::Result<Vec<u8>> {
     let mut command = Command::new("tar");
     command.env_remove("TAR_OPTIONS").arg(mode).arg(archive);
@@ -262,6 +266,10 @@ pub(super) fn stage_release(
 
 /// The client never writes to the main extraction directory. Copy only its
 /// four allowed files, even if the signed archive contains other metadata.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "在 staging 临时目录写下载 archive 与 .optional-client-sha256 marker，随后解压/校验，保留路径与错误文本语义"
+)]
 pub(super) fn stage_optional_client(
     staging: &Path,
     name: &str,

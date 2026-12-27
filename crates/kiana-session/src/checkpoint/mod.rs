@@ -789,6 +789,7 @@ impl CheckpointManager {
         Ok(report)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "快照落盘与 git 子进程")]
     fn take(
         &self,
         workdir: &Path,
@@ -1233,6 +1234,7 @@ impl GitRunner<'_> {
         })
     }
 
+    #[expect(clippy::disallowed_methods, reason = "git 子进程保留参数与输出语义")]
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         command

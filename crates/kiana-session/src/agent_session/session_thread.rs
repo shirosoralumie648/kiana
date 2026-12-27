@@ -96,7 +96,7 @@ type LocalTask = Box<dyn FnOnce() -> futures::future::LocalBoxFuture<'static, ()
 
 struct LocalDriver {
     local: Rc<tokio::task::LocalSet>,
-    sender: tokio::sync::mpsc::UnboundedSender<LocalTask>,
+    sender: tokio::sync::mpsc::Sender<LocalTask>,
     heartbeat: Rc<std::cell::Cell<Option<Instant>>>,
 }
 
@@ -122,6 +122,8 @@ pub(crate) enum BridgeError {
     Cancelled,
     #[error("session thread dispatch timed out")]
     TimedOut,
+    #[error("session thread dispatch queue is full")]
+    QueueFull,
 }
 
 pub(super) fn log_bridge_error(operation: &str, error: BridgeError) {
@@ -152,7 +154,7 @@ pub(super) fn bridge_local() -> Option<Rc<tokio::task::LocalSet>> {
         }
         let local = Rc::new(tokio::task::LocalSet::new());
         let heartbeat = Rc::new(std::cell::Cell::new(None));
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::mpsc::channel(64);
         let guard = BridgeGuard(Rc::as_ptr(&local) as usize);
         // Tokio has no fallible spawn_local API. A host without a LocalSet can still run
         // immediate local callbacks through the bounded synchronous fallback.
@@ -175,7 +177,7 @@ pub(super) fn bridge_local() -> Option<Rc<tokio::task::LocalSet>> {
 }
 
 async fn drive_local(
-    mut receiver: tokio::sync::mpsc::UnboundedReceiver<LocalTask>,
+    mut receiver: tokio::sync::mpsc::Receiver<LocalTask>,
     heartbeat: Rc<std::cell::Cell<Option<Instant>>>,
 ) {
     let mut ticker = tokio::time::interval(BRIDGE_HEARTBEAT_INTERVAL);
@@ -224,7 +226,7 @@ pub(crate) async fn session_local_driver_is_live() -> bool {
 #[derive(Clone)]
 pub(crate) struct SessionThreadBridge {
     owner: std::thread::ThreadId,
-    sender: Option<tokio::sync::mpsc::UnboundedSender<LocalTask>>,
+    sender: Option<tokio::sync::mpsc::Sender<LocalTask>>,
 }
 
 impl SessionThreadBridge {
@@ -239,7 +241,7 @@ impl SessionThreadBridge {
         self.owner == std::thread::current().id()
     }
 
-    fn sender(&self) -> Option<tokio::sync::mpsc::UnboundedSender<LocalTask>> {
+    fn sender(&self) -> Option<tokio::sync::mpsc::Sender<LocalTask>> {
         self.sender
             .clone()
             .or_else(|| self.is_owner().then(current_sender).flatten())
@@ -304,20 +306,26 @@ impl SessionThreadBridge {
             let _guard = abort_on_drop.then(|| stop.clone().drop_guard());
             let (start, started) = tokio::sync::oneshot::channel();
             let (reply, result) = tokio::sync::oneshot::channel();
-            queue
-                .send(Box::new(move || {
-                    Box::pin(async move {
-                        if start.send(()).is_ok() {
-                            let result = tokio::select! {
-                                biased;
-                                () = stop.cancelled() => Err(BridgeError::Cancelled),
-                                result = catch_task_panic(async move { factory().await }) => result,
-                            };
-                            let _ = reply.send(result);
-                        }
-                    })
-                }))
-                .map_err(|_| BridgeError::DriverStopped)?;
+            let task = Box::new(move || {
+                Box::pin(async move {
+                    if start.send(()).is_ok() {
+                        let result = tokio::select! {
+                            biased;
+                            () = stop.cancelled() => Err(BridgeError::Cancelled),
+                            result = catch_task_panic(async move { factory().await }) => result,
+                        };
+                        let _ = reply.send(result);
+                    }
+                })
+            });
+            tokio::select! {
+                biased;
+                () = signal.cancelled() => return Err(BridgeError::Cancelled),
+                sent = tokio::time::timeout(BRIDGE_QUEUE_TIMEOUT, queue.send(task)) => {
+                    sent.map_err(|_| BridgeError::TimedOut)?
+                        .map_err(|_| BridgeError::DriverStopped)?;
+                }
+            }
             tokio::select! {
                 biased;
                 () = signal.cancelled() => return Err(BridgeError::Cancelled),
@@ -342,9 +350,13 @@ impl SessionThreadBridge {
         let Some(queue) = self.sender() else {
             return self.run_blocking(factory);
         };
-        queue
-            .send(Box::new(move || Box::pin(async move { factory().await })))
-            .map_err(|_| BridgeError::DriverStopped)
+        match queue.try_send(Box::new(move || Box::pin(async move { factory().await }))) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(BridgeError::QueueFull),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(BridgeError::DriverStopped)
+            }
+        }
     }
 
     pub(crate) fn run_blocking<F, Fut, T>(&self, factory: F) -> Result<T, BridgeError>
@@ -363,7 +375,7 @@ impl SessionThreadBridge {
     }
 }
 
-fn current_sender() -> Option<tokio::sync::mpsc::UnboundedSender<LocalTask>> {
+fn current_sender() -> Option<tokio::sync::mpsc::Sender<LocalTask>> {
     bridge_local()?;
     LOCAL_DRIVER.with(|slot| slot.borrow().as_ref().map(|driver| driver.sender.clone()))
 }

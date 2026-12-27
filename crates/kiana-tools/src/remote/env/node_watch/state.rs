@@ -15,12 +15,14 @@ pub(super) struct Installed {
 /// - `mode`：让 `NodeFileWatcher::mode()` 不触碰 driver 就能读到当前模式（driver 内另有
 ///   同名的普通字段，切换时必须同时更新两处）；
 /// - `closed`：回调、扫描与 driver 循环的快速退出标志；
+/// - `overflow`：事件队列满时由 notify 回调置位，driver 据此补一次去抖重扫；
 /// - `shutdown`：`close` 用它唤醒阻塞在 `select!` 里的 driver。
 ///
-/// `mode`/`closed` 用 `SeqCst` 读写；`shutdown` 是 `CancellationToken`（`cancel`/`cancelled`）。
+/// `mode`/`closed`/`overflow` 用 `SeqCst` 读写；`shutdown` 是 `CancellationToken`（`cancel`/`cancelled`）。
 pub(super) struct Shared {
     pub(super) mode: AtomicU8,
     pub(super) closed: AtomicBool,
+    pub(super) overflow: AtomicBool,
     pub(super) shutdown: CancellationToken,
 }
 

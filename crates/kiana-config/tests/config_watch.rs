@@ -21,7 +21,7 @@ use kiana_config::settings::{
 use kiana_json::{parse, stringify};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::mpsc::{self, Receiver};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, advance, interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -71,7 +71,7 @@ impl TestPaths {
     fn start(&self) -> RunningWatcher {
         let watcher = SettingsWatcher::start(&self.cwd, &self.agent, &self.config);
         let cancel = CancellationToken::new();
-        let (sink, changes) = mpsc::unbounded_channel();
+        let (sink, changes) = mpsc::channel(64);
         let task = tokio::spawn(watcher.run(sink, cancel.clone()));
         RunningWatcher {
             cancel,
@@ -83,7 +83,7 @@ impl TestPaths {
 
 struct RunningWatcher {
     cancel: CancellationToken,
-    changes: UnboundedReceiver<ConfigChange>,
+    changes: Receiver<ConfigChange>,
     task: JoinHandle<()>,
 }
 

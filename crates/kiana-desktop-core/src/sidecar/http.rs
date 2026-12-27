@@ -261,6 +261,10 @@ async fn run_host(
     failure
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sidecar 宿主进程需继承 stdio、注入 token 环境并保留进程生命周期语义"
+)]
 fn spawn_host(config: &SidecarConfig, token: &str) -> std::io::Result<Child> {
     let mut command = Command::new(&config.binary);
     command.args([

@@ -264,6 +264,10 @@ fn windows_command_path(command: &str) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "跨平台命令启动需保留 Windows .cmd shim 路径处理与 stdio 语义"
+)]
 fn spawn_command(
     command: &str,
     args: &[String],

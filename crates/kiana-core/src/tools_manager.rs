@@ -316,6 +316,10 @@ fn host_arch() -> String {
 /// 输出）。`.status()` 同步等待子进程退出且没有超时。`kiana-tools` 中的
 /// `find` 和 `grep` 通过 [`ensure_tool_without_status`] 探测工具路径，
 /// 因此不要在每次终端重绘时调用此函数。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PATH 命令探测保留跨平台可执行文件解析语义"
+)]
 fn default_command_exists(command: &str) -> bool {
     Command::new(command)
         .arg("--version")
@@ -791,6 +795,10 @@ fn format_spawn_sync_error(command: &str, error: &std::io::Error) -> String {
 /// 同步执行（`std::process`）并等待子进程退出，会阻塞当前运行时线程；stdout/stderr 被捕获
 /// 而不是转发到当前进程的终端，失败时用于拼文案。成功判定只看退出码 0，不看输出内容。命令名
 /// 在错误文案里经 `to_string_lossy` 转换（Windows 路径可能非 UTF-8）。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "解压工具执行保留固定参数与输出解析语义"
+)]
 fn run_extraction_command(command: &OsStr, args: &[&OsStr]) -> Option<String> {
     let display = command.to_string_lossy();
     match Command::new(command)

@@ -65,16 +65,21 @@ pub(super) async fn supervise(
         }
     };
 
-    let mut routes = crate::lock_unpoisoned(&routes);
-    let outcome = child_outcome(status, stdout, stderr, &readers.stderr_tail, &routes);
-    routes.finish(
-        outcome
-            .as_ref()
-            .err()
-            .map_or(SdkError::Closed, SdkError::duplicate),
-    );
-    drop(routes);
+    let (outcome, pending) = {
+        let mut routes = crate::lock_unpoisoned(&routes);
+        let outcome = child_outcome(status, stdout, stderr, &readers.stderr_tail, &routes);
+        let pending = routes.finish(
+            outcome
+                .as_ref()
+                .err()
+                .map_or(SdkError::Closed, SdkError::duplicate),
+        );
+        (outcome, pending)
+    };
     exit.send_replace(Some(outcome));
+    if let Some(pending) = pending {
+        pending.deliver().await;
+    }
 }
 
 pub(super) async fn reap(
@@ -164,8 +169,11 @@ async fn wait_for_child(
             }
         }
     };
-    crate::lock_unpoisoned(routes).finish(error);
+    let pending = crate::lock_unpoisoned(routes).finish(error);
     kill.cancel();
+    if let Some(pending) = pending {
+        pending.deliver().await;
+    }
     (reaper.await, Some(output))
 }
 

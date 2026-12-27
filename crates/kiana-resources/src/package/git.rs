@@ -295,6 +295,10 @@ impl DefaultPackageManager {
     /// 错误来源包括：fetch/rev-parse 子进程失败、marker 写入失败（错误文本按
     /// `format_fs_error` 的 `open` 形态生成）、reset 失败。reset 失败时 marker 已经落盘，
     /// 下一次调用会走恢复分支。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "marker 错误文本需按 Node format_fs_error 的 open 形态生成，保留写入时机与错误语义"
+    )]
     pub(crate) async fn ensure_git_ref(
         &self,
         target_dir: &str,

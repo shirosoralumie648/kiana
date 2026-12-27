@@ -26,6 +26,10 @@ struct SavedMemory {
     sha: String,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "在 Scratch 临时目录写评测夹具的 before/memory/after 文件，失败即丢弃，不需要崩溃一致性"
+)]
 pub(super) async fn run_trial(case: MomentoCase<'static>) -> Result<MomentoTrial<'static>, String> {
     let root = Scratch::create().map_err(|error| error.to_string())?;
     let path = root.0.join(case.path);

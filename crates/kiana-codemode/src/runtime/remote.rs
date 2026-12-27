@@ -406,6 +406,10 @@ pub async fn serve_codemode_remote_with_lifecycle(
     serve_remote(request, exchange, options, Some(lifecycle), inline_launcher).await;
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "dispatch 由同步 VmEvents::message 调用无法 await；输出按 FLUSH_ITEMS/FLUSH_CHARS 分批入队、call/idle/terminal 立即入队，分发器按 FIFO 逐批启动 exchange 且含 call 的批次等宿主回答后 VM 才继续；有界 try_send 满时丢批次会破坏终态与顺序语义，故保留无界队列，剩余风险是宿主 exchange 长时间挂起时后续输出批次会在队列排队，已列入遗留项"
+)]
 async fn serve_remote(
     request: CodemodeRemoteRequest,
     exchange: CodemodeRemoteExchange,

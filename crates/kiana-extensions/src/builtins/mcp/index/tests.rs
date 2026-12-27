@@ -2,6 +2,7 @@
 //! 包含等待登录时使用的凭据摘要回归测试。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -731,7 +732,7 @@ use kiana_config::auth::storage::{AuthStorageBackend, FileAuthStorageBackend};
 
 #[allow(clippy::arc_with_non_send_sync)]
 fn test_local() -> (Rc<LocalOnly>, Arc<dyn ExtensionApi>) {
-    let (sender, _receiver) = mpsc::unbounded_channel();
+    let (sender, _receiver) = mpsc::channel(8);
     let api: Arc<dyn ExtensionApi> = Arc::new(FakeExtensionApi::new());
     let local = Rc::new(LocalOnly {
         panel: RefCell::default(),
@@ -741,6 +742,8 @@ fn test_local() -> (Rc<LocalOnly>, Arc<dyn ExtensionApi>) {
         kiana: Arc::downgrade(&api),
         lifetime: tokio_util::sync::CancellationToken::new(),
         sender,
+        queued_tools: Arc::new(Mutex::new(HashMap::new())),
+        wake: Arc::new(tokio::sync::Notify::new()),
         listeners: RefCell::new(Vec::new()),
         pending: RefCell::new(None),
         background_actions: RefCell::new(Vec::new()),

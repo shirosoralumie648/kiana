@@ -504,8 +504,9 @@ fn tool_update_callback<'js>(
         return Ok(None);
     };
     let callback = call.completion_sender().capture(on_update);
-    // AgentTool requires a Send + Sync callback. Forward updates on the JS thread.
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<JsonValue>();
+    // AgentTool requires a Send + Sync callback. Forward updates on the JS thread through a
+    // bounded queue; when the JS thread falls behind, new partial updates are dropped.
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<JsonValue>(32);
     tokio::task::spawn_local(async move {
         while let Some(json) = receiver.recv().await {
             callback.invoke(vec![HostValue::Json(json)]);
@@ -513,6 +514,6 @@ fn tool_update_callback<'js>(
     });
     Ok(Some(Arc::new(move |result: AgentToolResult<JsonValue>| {
         let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
-        let _ = sender.send(json);
+        let _ = sender.try_send(json);
     })))
 }

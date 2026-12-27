@@ -4,6 +4,10 @@ use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
 /// Run Bash's parser with the script on stdin, without running startup scripts.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-env 不依赖 kiana-core；bash -n 语法检查需保留参数与输出语义"
+)]
 pub fn check_syntax(bash: &str, script: &str) -> Result<(), BashSessionError> {
     reject_nul(script)?;
     let mut child = Command::new(bash)

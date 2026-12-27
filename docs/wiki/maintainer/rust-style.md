@@ -8,6 +8,18 @@
 - 错误来源：底层 `io::Error`、解析错误用 `#[source]` 挂在错误变体上并附带路径、字段等定位信息，不用 `map_err(|e| e.to_string())` 抹平错误类型，调用方也无法按错误种类决定重试还是报错（靠人看，R20）。
 - 忽略错误：失败确需忽略或降级时要留下痕迹——记一条带上下文的 `tracing::debug!`/`warn!`、发降级事件，或像召回扫描的 `Manifest` 那样把错误收进返回值的 `errors` 字段；不值得记日志的收尾清理写明原因注释，不用裸 `let _ =`、`.ok()` 或 `Err(_) =>` 悄悄吞掉（靠人看，R21）。
 
+## 容易出事的调用（`clippy.toml`）
+
+根目录 `clippy.toml` 的 `disallowed-methods` 禁用下面五类写法，CI 的 Clippy 带 `-D warnings` 直接报错。`precheck.py --fast` 不跑 Clippy，本地以 `scripts/check_*` 和 CI 为准；需要按 crate 分批开关时等 #514 的 workspace lints，当前配置全局生效。
+
+- 写文件：用 `kiana_core::atomic_file::write_atomic`（及 `write_atomic_with`/`replace_atomic_with`），不用 `std::fs::write`；需要保留非原子语义或入口依赖不满足时写函数级 `#[expect(clippy::disallowed_methods, reason = "...")]`。
+- 起进程：用 `kiana_core::child_process::spawn_process`/`spawn_process_sync`/`spawn_process_sync_bytes` 或 `kiana_core::exec::exec_command`，不用 `std::process::Command::new` 与 `tokio::process::Command::new`；不依赖 `kiana-core` 的 crate 保留 `Command` 并逐函数写 `expect`，reason 说明环境清理、stdio 或进程组语义为何不能换入口。
+- 通道：用有界 `tokio::sync::mpsc::channel(N)`，不用 `unbounded_channel`；同步回调（notify、JS 回调、宿主更新等）用 `try_send`，满了按语义合并、丢弃或置溢出标志，异步上下文用 `send(...).await` 传递背压。确实不能丢也不能阻塞时保留无界队列，并在构造点写 `expect`，reason 写清队列为什么不会随数据流堆积以及剩余风险。
+- 进程环境：不在运行中调 `std::env::set_var`/`remove_var`；只在任何线程和 runtime 启动前由现有 `configure_*`、pre-main 钩子设置，其余位置写 `expect` 说明边界。
+- 退出进程：库和普通函数返回退出码或 `ExitCode`、通过 `CancellationToken` 收尾，不用 `std::process::exit`；只有独立 CLI `main`、Node `process.exit` 兼容边界或 `shutdown_process` 这类返回 `!` 的强制退出保留并写 `expect`，reason 说明为何不能等待。
+
+`#[expect(clippy::disallowed_methods, reason = "...")]` 用中文写清替代入口为什么不适用、保留了什么语义、如何避免堆积或剩余风险，不只写“历史原因/迁移遗留”；不要用 crate 级 `#![allow]` 或 `#![expect]` 兜底，同一函数多个命中合并成一个函数级 `expect`，并放在实际编译出调用的 cfg 作用域内。改动有界通道或慢接收方行为时，补一个“快发送方 + 慢/暂停接收方”的集成测试，断言完成、队列上限生效且消费恢复后结果正确。
+
 ## 后台任务与异步
 
 - 后台任务收尾：起 `tokio::spawn` 就保存它的 `JoinHandle`（多个同类任务放进 `JoinSet`），提供 `finish()` 先取消 `CancellationToken` 再 `await` 句柄、并在 `Drop` 里取消兜底，不让任务变成没人等的孤儿、在调用方结束后还覆写状态（靠人看，R22）。

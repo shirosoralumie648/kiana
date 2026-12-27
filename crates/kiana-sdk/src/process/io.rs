@@ -52,8 +52,11 @@ pub(crate) async fn write_stdin(
         {
             return;
         }
-        crate::lock_unpoisoned(&routes).finish(SdkError::Io(error));
+        let pending = crate::lock_unpoisoned(&routes).finish(SdkError::Io(error));
         force_kill.cancel();
+        if let Some(pending) = pending {
+            pending.deliver().await;
+        }
     }
 }
 
@@ -94,6 +97,7 @@ pub(crate) async fn read_stdout(
             let line =
                 line.map_err(|error| StdoutFailure::Fatal(SdkError::Protocol(error.to_string())))?;
             handle_line(&line, &transport, &mut permissions, &mut tools)
+                .await
                 .map_err(StdoutFailure::Fatal)?;
         }
     }
@@ -102,12 +106,13 @@ pub(crate) async fn read_stdout(
         let line =
             line.map_err(|error| StdoutFailure::Fatal(SdkError::Protocol(error.to_string())))?;
         handle_line(&line, &transport, &mut permissions, &mut tools)
+            .await
             .map_err(StdoutFailure::Tail)?;
     }
     Ok(())
 }
 
-fn handle_line(
+async fn handle_line(
     line: &str,
     transport: &Transport,
     permissions: &mut PermissionCallbacks,
@@ -188,12 +193,14 @@ fn handle_line(
             return Ok(());
         }
         Some("control_response") => {
-            transport.respond(ControlResponseFrame::from_json_value(&value)?);
+            transport
+                .respond(ControlResponseFrame::from_json_value(&value)?)
+                .await;
             return Ok(());
         }
         Some(_) => ProtocolEvent::Event(value),
         None => return Err(SdkError::Protocol("Missing or invalid message type".into())),
     };
-    transport.publish(Ok(event));
+    transport.publish(Ok(event)).await;
     Ok(())
 }

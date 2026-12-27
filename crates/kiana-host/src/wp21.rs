@@ -141,6 +141,10 @@ enum WriteRecord {
 }
 
 impl ProtocolOutput {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "输出队列在入队前按字节向 output_budget 信号量申请配额（每条 line.len()+64），超预算直接取消连接，队列字节数有界；有界通道的 try_send 满时无法无损退回已分配的 permit，故保留无界队列"
+    )]
     fn new(
         mut pipe: File,
         cancel: CancellationToken,

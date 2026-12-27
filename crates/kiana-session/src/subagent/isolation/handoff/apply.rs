@@ -179,6 +179,10 @@ fn baseline_for(
 }
 
 /// 用 `git apply --check` 预检，只读不落盘。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "临时 patch 文件交给 git apply --check 读取；git 子进程保留现有参数与错误语义"
+)]
 fn check_patch(repo: &Path, patch: &[u8]) -> Result<(), String> {
     if patch.is_empty() {
         return Ok(());
@@ -244,6 +248,10 @@ pub(crate) fn apply_all_to_target(
 }
 
 /// 用户仓库当前状态指纹（HEAD + porcelain + 未提交 diff），用于合并验证期间检测外部改动。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git 子进程需保留参数与输出解析语义"
+)]
 pub(crate) fn workspace_fingerprint(git_root: &Path) -> String {
     let mut acc = Vec::new();
     for args in [
