@@ -396,7 +396,7 @@ impl Core {
     ) -> Result<bool, SessionManagerError> {
         let applied = self.with_session_mut(|manager| {
             if only_if_unnamed && manager.get_session_name().is_some() {
-                return Ok(false);
+                return Ok::<bool, SessionManagerError>(false);
             }
             manager.append_session_info(name)?;
             Ok(true)

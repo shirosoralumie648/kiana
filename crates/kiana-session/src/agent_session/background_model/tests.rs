@@ -478,7 +478,7 @@ fn auto_pick_isolates_vendor_families_on_gateways() {
             .unwrap_or_else(|| panic!("{provider}: no candidate"));
         assert_eq!(picked.id, haiku_id, "{provider}");
         assert!(
-            select::pick_auto_candidate(&main, &[gpt]).is_none(),
+            select::pick_auto_candidate(&main, &[gpt.clone()]).is_none(),
             "{provider}: Claude main must not pick a GPT model"
         );
         let gpt_main = gateway_model(provider, api, "gpt-6-astra", 10.0, 50.0);
