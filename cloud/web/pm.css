@@ -57,6 +57,26 @@ select,#criteria { display:block; width:100%; font-size:16px; margin-top:6px; te
 #preferences .actions,#decision .actions { border-top:1px solid var(--line); padding-top:14px }
 #logout { color:var(--rust) }
 #close { min-width:0 }
+.negative { color:var(--rust); border-color:var(--rust); background:#fff8f5; font-weight:600 }
+.negative:hover { background:#fdeee7 }
+#delivery { display:flex; align-items:center; gap:9px; padding:7px 15px; background:#eef5ee; margin:0; text-align:center; justify-content:center; flex-wrap:wrap; font-size:14px }
+#delivery[hidden] { display:none }
+.approval-queue { border:1px solid #d8dfd2; border-radius:14px; padding:12px 14px; margin-bottom:14px; background:#fffefa }
+.queue-head { display:block; font-size:15px }
+.risk { margin:6px 0; font-weight:600 }
+.risk-high { color:var(--rust) }
+.risk-medium { color:#8a5a00 }
+.risk-low { color:#2a6b50 }
+.countdown { font-variant-numeric:tabular-nums; font-weight:600 }
+.deny-panel { margin-top:12px; border-top:1px solid var(--line); padding-top:12px }
+.reason-chips { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 }
+.reason-chip { border:1px solid #ccd7cc; background:#fffefa; border-radius:999px; padding:8px 12px; font:inherit; font-size:14px; min-height:44px }
+.deny-reason { width:100%; box-sizing:border-box; font:inherit; padding:10px 12px; border:1px solid #b1c7bb; border-radius:12px; margin-top:6px; resize:vertical }
+.diff-summary { margin:8px 0 }
+.diff-full summary { min-height:44px; cursor:pointer }
+.tech { margin-top:10px }
+.tech summary { min-height:44px; cursor:pointer; color:#53635a; font-size:14px }
+.tech .fact { font-size:13px }
 @media(max-width:825px){
   #chat { padding-bottom:6px }
   aside { padding:20px 16px 2px }
@@ -76,7 +96,10 @@ select,#criteria { display:block; width:100%; font-size:16px; margin-top:6px; te
   nav [aria-pressed=true] { font-weight:600 }
   #decision { margin:auto auto 0; width:100%; max-width:none; max-height:94dvh; border-radius:22px 22px 0 0; padding:20px 18px max(20px,env(safe-area-inset-bottom)) }
   #decision .action { min-height:50px; font-size:16px }
-  #decision .positive { flex:2 0 auto }
+  #decision .actions { flex-direction:column; position:sticky; bottom:0; background:var(--paper); padding-bottom:max(14px,env(safe-area-inset-bottom)) }
+  #decision .actions .action { width:100%; flex:1 1 auto }
+  .approval-actions { flex-direction:column }
+  .approval-actions .action { width:100%; flex:1 1 auto }
 }
 @media(max-height:450px) {
   header { height:46px }

@@ -1,6 +1,277 @@
 // Render server-owned snapshots as text. The review sheet holds a copy of
 // an exact action. Reordering, revocation or a new Ask cannot retarget it.
 'use strict';
+
+function approvalSummary(card) {
+  const raw = String(card?.summary ?? '');
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch {}
+  if (!parsed || typeof parsed !== 'object') parsed = null;
+  const hidden = card?.allowOnce === false || /^参数已隐藏或过长/u.test(raw);
+  return {raw, parsed, hidden};
+}
+function approvalImpact(card, task) {
+  const parsed = approvalSummary(card).parsed;
+  const args = parsed && !Array.isArray(parsed) ? parsed : {};
+  const files = [];
+  for (const key of ['file_path', 'path', 'filePath']) {
+    const value = args[key];
+    if (typeof value === 'string' && value && !files.includes(value)) files.push(value);
+  }
+  const urls = [];
+  for (const key of ['url', 'urls']) {
+    const value = args[key];
+    if (typeof value === 'string' && value) urls.push(value);
+    else if (Array.isArray(value)) for (const item of value) if (typeof item === 'string' && item) urls.push(item);
+  }
+  const command = typeof args.command === 'string' ? args.command : '';
+  const kind = files.length ? 'write' : command ? 'command' : urls.length ? 'network' : 'other';
+  const host = value => {
+    const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/iu.exec(value);
+    return match ? match[1] : value.split('/')[0];
+  };
+  const whatItDoes = files.length ? pmText("修改 ","Modify ")+files[0] :
+    command ? pmText("运行命令","Run a command") :
+    urls.length ? pmText("访问 ","Visit ")+host(urls[0]) : (card.tool || '');
+  const why = (card.reason && String(card.reason).trim()) ? card.reason :
+    (task?.objective && String(task.objective).trim()) ? task.objective :
+    pmText("执行设备请求这项权限","The executor requests this permission");
+  return {files, urls, command, kind, whatItDoes, why};
+}
+const riskRank = {low: 0, medium: 1, high: 2};
+function approvalRisk(card, task) {
+  const reasons = [];
+  let level = 'low';
+  const add = (next, text) => {
+    reasons.push(text);
+    if (riskRank[next] > riskRank[level]) level = next;
+  };
+  if (card?.allowOnce === false) add('high', pmText("参数已隐藏或过长，只能拒绝","Parameters hidden or too long — deny only"));
+  if (card?.allowTicket === false) add('high', pmText("危险操作，只能允许一次","Dangerous action — allow once only"));
+  if (task?.network || task?.access === 'execute') add('high', pmText("联网/执行","Network or commands"));
+  else if (task?.access === 'write') add('medium', pmText("写入文件","Writes a file"));
+  if (!reasons.length) reasons.push(pmText("只读","Read-only"));
+  return {level, text: reasons[0], reasons};
+}
+function highRisk(card, task) { return approvalRisk(card, task).level === 'high'; }
+function firstText(...values) {
+  for (const value of values) if (typeof value === 'string') return value;
+  return null;
+}
+function diffSummary(card) {
+  const summary = approvalSummary(card);
+  const args = summary.parsed && !Array.isArray(summary.parsed) ? summary.parsed : {};
+  const path = firstText(args.file_path, args.path, args.filePath) || '';
+  const nextText = firstText(args.content, args.new_string, args.newText);
+  const prevText = firstText(args.old_string, args.oldText);
+  if (summary.hidden || (nextText === null && prevText === null)) {
+    return {path, added: 0, removed: 0, addedChars: 0, removedChars: 0, preview: [], full: '', available: false,
+      note: pmText("设备只发送了参数摘要，无法生成完整 diff","The device sent only a parameter summary; no full diff is available.")};
+  }
+  const next = nextText ?? '';
+  const prev = prevText ?? '';
+  const nextLines = next ? next.replace(/\n$/u, '').split('\n') : [];
+  const prevLines = prev ? prev.replace(/\n$/u, '').split('\n') : [];
+  const preview = [...prevLines.slice(0, 5).map(line => '-' + line), ...nextLines.slice(0, 5).map(line => '+' + line)].slice(0, 5);
+  const full = [...prevLines.map(line => '-' + line), ...nextLines.map(line => '+' + line)].join('\n');
+  return {path, added: nextLines.length, removed: prevLines.length,
+    addedChars: next.length, removedChars: prev.length, preview, full, available: true, note: ''};
+}
+function denyReasons() {
+  return [
+    pmText("不需要这个权限","This permission is not needed"),
+    pmText("操作范围太大","The scope is too broad"),
+    pmText("先别改这个文件","Do not change this file yet"),
+    pmText("等我在电脑上看看","I will check on the computer first"),
+    pmText("不是我要做的事","This is not what I asked for"),
+  ];
+}
+function approvalQueue(view) {
+  const items = [];
+  for (const task of view?.tickets || []) for (const card of task.approvals || []) items.push({task, card});
+  const at = item => new Date(item.card.expiresAt).getTime() || 0;
+  items.sort((a, b) => at(a) - at(b)
+    || String(a.task.taskId || '').localeCompare(String(b.task.taskId || ''))
+    || String(a.card.requestId || '').localeCompare(String(b.card.requestId || '')));
+  return items;
+}
+function approvalState(card, view, now = Date.now()) {
+  if (!card) return 'gone';
+  const found = (view?.tickets || []).some(task => (task.approvals || []).some(item => item.requestId === card.requestId));
+  if (!found) return 'gone';
+  return Number(card.expiresAt) <= now ? 'expired' : 'active';
+}
+function activeApproval(view, now = Date.now()) {
+  return approvalQueue(view).find(item => approvalState(item.card, view, now) === 'active') || null;
+}
+function byteLength(text) {
+  const value = String(text ?? '');
+  if (typeof TextEncoder === 'function') return new TextEncoder().encode(value).length;
+  let size = 0;
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    size += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return size;
+}
+function reasonOk(text) {
+  const value = String(text ?? '');
+  if (!value.trim()) return false;
+  if (byteLength(value) > 512) return false;
+  return !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value);
+}
+function decideAction(task, card, decision, reason) {
+  const action = {type: 'decide', taskId: task.taskId, requestId: card.requestId, decision, confirmed: true};
+  if (decision === 'deny') action.reason = String(reason ?? '');
+  return action;
+}
+function actionKey(action) { return JSON.stringify(action); }
+function nextRequestId(prev, action, makeId) {
+  const key = actionKey(action);
+  return prev && prev.key === key ? prev.id : makeId();
+}
+
+// Local confirmation gate only. It is not server-side identity binding;
+// real WebAuthn verification on the server is a leftover (needs new deps/migration).
+const PASSKEY_STORE = 'kiana.pm.passkey.';
+const GRACE_STORE = 'kiana.pm.grace.';
+const GRACE_SETTING = 'kiana.pm.graceMinutes';
+function pmStorage() { try { return typeof localStorage === 'undefined' ? null : localStorage; } catch { return null; } }
+function loadPasskey(account) {
+  try { return pmStorage()?.getItem(PASSKEY_STORE + account) || ''; } catch { return ''; }
+}
+function savePasskey(account, id) {
+  try { if (id) pmStorage()?.setItem(PASSKEY_STORE + account, String(id)); } catch {}
+}
+function graceMinutes() {
+  try {
+    const value = Number(pmStorage()?.getItem(GRACE_SETTING) || 0);
+    return [0, 5, 15, 60].includes(value) ? value : 0;
+  } catch { return 0; }
+}
+function setGraceMinutes(minutes) {
+  const value = [0, 5, 15, 60].includes(Number(minutes)) ? Number(minutes) : 0;
+  try { pmStorage()?.setItem(GRACE_SETTING, String(value)); } catch {}
+  return value;
+}
+function withinGrace(account) {
+  if (!account) return false;
+  try { return Number(pmStorage()?.getItem(GRACE_STORE + account) || 0) > Date.now(); } catch { return false; }
+}
+function markVerified(account) {
+  try {
+    const store = pmStorage();
+    if (!store || !account) return;
+    const minutes = graceMinutes();
+    if (minutes > 0) store.setItem(GRACE_STORE + account, String(Date.now() + minutes * 60000));
+    else store.removeItem(GRACE_STORE + account);
+  } catch {}
+}
+function clearGrace(account) {
+  try { if (account) pmStorage()?.removeItem(GRACE_STORE + account); } catch {}
+}
+function passkeyAvailable() {
+  const api = typeof globalThis === 'undefined' ? undefined : globalThis.PublicKeyCredential;
+  if (!api || typeof api.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return Promise.resolve(false);
+  try { return Promise.resolve(api.isUserVerifyingPlatformAuthenticatorAvailable()).then(value => !!value, () => false); }
+  catch { return Promise.resolve(false); }
+}
+function passkeyBytes(text) {
+  if (typeof TextEncoder === 'function') return new TextEncoder().encode(text);
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
+  return bytes;
+}
+function base64url(bytes) {
+  const table = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i], b = bytes[i + 1], c = bytes[i + 2];
+    out += table[a >> 2] + table[((a & 3) << 4) | (b >> 4)];
+    if (b !== undefined) out += table[((b & 15) << 2) | (c >> 6)];
+    if (c !== undefined) out += table[c & 63];
+  }
+  return out;
+}
+function fromBase64url(text) {
+  const table = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const out = [];
+  let buffer = 0, bits = 0;
+  for (const ch of String(text).replace(/=+$/u, '')) {
+    const value = table.indexOf(ch);
+    if (value < 0) continue;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) { bits -= 8; out.push((buffer >> bits) & 0xff); }
+  }
+  return new Uint8Array(out);
+}
+function randomChallenge() {
+  const bytes = new Uint8Array(32);
+  const source = typeof crypto === 'undefined' ? null : crypto;
+  if (source && typeof source.getRandomValues === 'function') source.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return base64url(bytes);
+}
+async function verifyApproval(account) {
+  if (!(await passkeyAvailable())) return {ok: false, reason: 'unavailable'};
+  try {
+    const credentials = typeof navigator === 'undefined' ? null : navigator.credentials;
+    if (!credentials) return {ok: false, reason: 'unavailable'};
+    const challenge = fromBase64url(randomChallenge());
+    const saved = loadPasskey(account);
+    if (saved) {
+      const options = {publicKey: {challenge, allowCredentials: [{type: 'public-key', id: fromBase64url(saved)}],
+        userVerification: 'required', timeout: 60000}};
+      if (typeof location !== 'undefined' && location.hostname) options.publicKey.rpId = location.hostname;
+      const result = await credentials.get(options);
+      if (!result) return {ok: false, reason: 'cancelled'};
+      markVerified(account);
+      return {ok: true};
+    }
+    const result = await credentials.create({publicKey: {
+      challenge,
+      rp: {name: 'Kiana'},
+      user: {id: passkeyBytes(account), name: account, displayName: account},
+      pubKeyCredParams: [{type: 'public-key', alg: -7}, {type: 'public-key', alg: -257}],
+      authenticatorSelection: {authenticatorAttachment: 'platform', userVerification: 'required'},
+      timeout: 60000
+    }});
+    if (!result) return {ok: false, reason: 'cancelled'};
+    if (result.id) savePasskey(account, result.id);
+    markVerified(account);
+    return {ok: true};
+  } catch (error) {
+    if (error && error.name === 'NotAllowedError') return {ok: false, reason: 'cancelled'};
+    return {ok: false, reason: 'unavailable'};
+  }
+}
+function needsBiometric(task, card) {
+  return !!card?.allowOnce && (!!task?.network || task?.access === 'write' || task?.access === 'execute');
+}
+function remainingText(expiresAt, now = Date.now()) {
+  const left = Number(expiresAt) - now;
+  if (!(left > 0)) return pmText("已过期","Expired");
+  const seconds = Math.ceil(left / 1000);
+  const minutes = Math.floor(seconds / 60), rest = seconds % 60;
+  return pmText(`${minutes} 分 ${rest} 秒`, `${minutes}m ${rest}s`);
+}
+let approvalTicker = 0;
+function tickCountdowns() {
+  for (const el of document.querySelectorAll('[data-expires]')) {
+    const expires = Number(el.dataset.expires);
+    el.textContent = remainingText(expires);
+    if (expires <= Date.now()) {
+      const card = el.closest('[data-approval]');
+      if (card) for (const item of card.querySelectorAll('button')) item.disabled = true;
+    }
+  }
+}
+function startApprovalTicker() {
+  if (approvalTicker || typeof setInterval !== 'function') return;
+  approvalTicker = setInterval(tickCountdowns, 1000);
+}
+
 const live = t => ['queued','running'].includes(t.state);
 const waiting = t => !!t.attention || t.approvals.length > 0;
 const rights = t => t.network ? pmText("写入、执行和联网","Writes, commands and network") :
@@ -45,25 +316,139 @@ function contract(task) {
   content.push(node('strong',pmText("验收条件","Acceptance criteria")),list);
   return content;
 }
-function approval(task,card) {
-  const box=node('div',undefined,'ask-box');
-  const expires=new Date(card.expiresAt).toLocaleString(document.documentElement.lang,{hour12:false});
-  box.append(node('strong',pmText("审批 · ","Approval · ")+card.tool),fact(card.reason),fact(card.summary,true),
-    node('p',expires+pmText(" 前有效"," expiry"),'muted'));
-  function decide(decision,label){
-    const action={type:'decide',taskId:task.taskId,requestId:card.requestId,decision,confirmed:true};
-    review(task,action,label,[...contract(task),node('strong',pmText("请求使用 ","Request to use ")+card.tool),
-      fact(card.reason),fact(card.summary,true),fact(pmText("请求编号 ","Request ID ")+card.requestId,true),
-      fact(pmText("有效期至 ","Expires ")+expires),fact(decision==='ticket'?pmText("该工单中匹配本次规则的操作将获得许可。","Matching actions will be allowed for this ticket."):
-        decision==='deny'?pmText("本次请求将被拒绝。","This request will be denied."):pmText("仅本次操作有效。","Allows only this action."))]);
+function approvalDeviceName(task) {
+  const device = view.devices.find(d => d.id === task.device);
+  return device?.name || task.device || pmText("待选设备","Select a device");
+}
+function impactLines(impact) {
+  const lines = [];
+  for (const file of impact.files) lines.push(file);
+  for (const url of impact.urls) lines.push(url);
+  if (impact.command) lines.push(pmText("命令 ","Command ")+impact.command);
+  return lines;
+}
+function approvalBrief(task, card) {
+  const impact = approvalImpact(card, task);
+  const risk = approvalRisk(card, task);
+  const lines = [];
+  lines.push(node('strong', pmText("要做什么","What it does")));
+  lines.push(fact(impact.whatItDoes));
+  lines.push(node('p', (task.project || pmText("待选项目","Select a project")) + ' · ' +
+    approvalDeviceName(task) + ' · ' + rights(task), 'muted'));
+  lines.push(node('strong', pmText("为什么","Why")));
+  lines.push(fact(impact.why));
+  lines.push(node('strong', pmText("影响","Impact")));
+  const all = impactLines(impact);
+  if (!all.length) lines.push(fact(pmText("只确认权限，没有文件或网址","Permission only; no files or URLs")));
+  for (const line of all.slice(0, 2)) lines.push(fact(line, true));
+  if (all.length > 2) {
+    const more = node('details', undefined, 'impact-more');
+    more.append(node('summary', pmText("还有 ", "More ") + (all.length - 2) + pmText(" 项"," items")));
+    for (const line of all.slice(2)) more.append(fact(line, true));
+    lines.push(more);
   }
-  const actions=node('div',undefined,'actions');
-  actions.append(button(pmText("拒绝","Deny"),()=>decide('deny',pmText("拒绝","Deny"))));
-  if(card.allowOnce) actions.append(button(pmText("允许一次","Allow once"),()=>decide('once',pmText("允许一次","Allow once")),true));
+  lines.push(node('strong', pmText("风险程度","Risk")));
+  const label = {high: pmText("高风险","High risk"), medium: pmText("中等风险","Medium risk"), low: pmText("低风险","Low risk")}[risk.level];
+  lines.push(node('p', label + ' · ' + risk.text, 'risk risk-' + risk.level));
+  const time = node('p', undefined, 'muted');
+  const countdown = node('span', remainingText(card.expiresAt), 'countdown');
+  countdown.dataset.expires = String(card.expiresAt);
+  time.append(pmText("剩余时间 ","Time left "), countdown);
+  lines.push(time);
+  return lines;
+}
+function approvalTech(task, card) {
+  const expires = new Date(card.expiresAt).toLocaleString(document.documentElement.lang, {hour12:false});
+  const detail = node('details', undefined, 'tech');
+  detail.append(node('summary', pmText("技术细节","Technical details")));
+  detail.append(fact(pmText("请求编号 ","Request ID ")+card.requestId, true));
+  detail.append(fact(pmText("工单编号 ","Ticket ID ")+(card.ticketId||task.taskId), true));
+  if (task.device) detail.append(fact(pmText("设备编号 ","Device ID ")+task.device, true));
+  if (card.workId !== undefined) detail.append(fact(pmText("工作编号 ","Work ID ")+card.workId, true));
+  if (card.runId) detail.append(fact(pmText("运行编号 ","Run ID ")+card.runId, true));
+  detail.append(fact(pmText("工具 ","Tool ")+card.tool, true));
+  detail.append(fact(pmText("原始摘要 ","Raw summary ")+String(card.summary ?? ''), true));
+  detail.append(fact(pmText("有效期至 ","Expires ")+expires, true));
+  detail.append(fact(pmText("决定提交后等待执行设备回报。","After a decision is submitted, wait for the executor to report.")));
+  return detail;
+}
+function diffView(card) {
+  const diff = diffSummary(card);
+  const wrap = node('div', undefined, 'diff-summary');
+  if (!diff.available) { wrap.append(fact(diff.note)); return wrap; }
+  wrap.append(node('strong', pmText("差异摘要","Diff summary")));
+  wrap.append(fact((diff.path ? diff.path + ' · ' : '') +
+    pmText("新增 ", "added ") + diff.added + pmText(" 行", " lines") +
+    pmText("，删除 ", ", removed ") + diff.removed + pmText(" 行", " lines"), true));
+  if (diff.preview.length) wrap.append(fact(diff.preview.join('\n'), true));
+  if (diff.full) {
+    const full = node('details', undefined, 'diff-full');
+    full.append(node('summary', pmText("展开完整内容","Show full content")));
+    full.append(fact(diff.full, true));
+    wrap.append(full);
+  }
+  return wrap;
+}
+function approvalDetails(task, card, decision) {
+  const impact = approvalImpact(card, task);
+  const expires = new Date(card.expiresAt).toLocaleString(document.documentElement.lang, {hour12:false});
+  const rows = [...approvalBrief(task, card)];
+  rows.push(node('strong', pmText("完整内容","Full details")));
+  rows.push(fact(pmText("请求使用 ","Request to use ")+card.tool));
+  if (card.reason) rows.push(fact(card.reason));
+  if (card.summary) rows.push(fact(card.summary, true));
+  for (const file of impact.files) rows.push(fact(file, true));
+  for (const url of impact.urls) rows.push(fact(url, true));
+  if (impact.command) rows.push(fact(pmText("完整命令 ","Full command ")+impact.command, true));
+  rows.push(diffView(card));
+  rows.push(fact(pmText("有效期至 ","Expires ")+expires));
+  rows.push(fact(decision === 'ticket' ? pmText("该工单中匹配本次规则的操作将获得许可。","Matching actions will be allowed for this ticket.") :
+    decision === 'deny' ? pmText("本次请求将被拒绝。","This request will be denied.") :
+    pmText("仅本次操作有效。","Allows only this action.")));
+  rows.push(approvalTech(task, card));
+  return rows;
+}
+function approval(task,card) {
+  const box=node('div',undefined,'ask-box approval-card');
+  box.dataset.approval=card.requestId;
+  box.dataset.expires=String(card.expiresAt);
+  box.append(...approvalBrief(task,card));
+  const actions=node('div',undefined,'actions approval-actions');
+  const deny=node('button',pmText("拒绝并说明","Deny with a reason"),'action negative');
+  deny.type='button';
+  deny.onclick=()=>review(task,decideAction(task,card,'deny',''),pmText("拒绝并说明","Deny with a reason"),
+    approvalDetails(task,card,'deny'),{deny:true,approvalCard:card});
+  actions.append(deny);
+  if(card.allowTicket){
+    const ticketButton=node('button',pmText("本次派工允许","Allow for this ticket"),'action');
+    ticketButton.type='button';
+    ticketButton.onclick=()=>review(task,decideAction(task,card,'ticket'),pmText("本次派工允许","Allow for this ticket"),
+      approvalDetails(task,card,'ticket'),{approve:true,approvalCard:card,highRisk:highRisk(card,task)});
+    actions.append(ticketButton);
+  }
+  if(card.allowOnce){
+    const allow=node('button',pmText("允许一次","Allow once"),'action positive');
+    allow.type='button';
+    allow.onclick=()=>review(task,decideAction(task,card,'once'),pmText("允许一次","Allow once"),
+      approvalDetails(task,card,'once'),{approve:true,approvalCard:card,highRisk:highRisk(card,task)});
+    actions.append(allow);
+  }
   box.append(actions);
-  if(card.allowTicket) box.append(button(pmText("本次派工允许","Allow for this ticket"),()=>decide('ticket',pmText("本次派工允许","Allow for this ticket"))));
-  if(!card.allowOnce&&!card.allowTicket) box.append(fact('信息不完整，请在执行设备上核对。'));
+  if(!card.allowOnce&&!card.allowTicket) box.append(fact(pmText("信息不完整，请在执行设备上核对。","Incomplete details — check on the executor device.")));
+  box.append(approvalTech(task,card));
+  if(Number(card.expiresAt)<=Date.now()) for(const item of box.querySelectorAll('button')) item.disabled=true;
   return box;
+}
+function approvalQueueBlock() {
+  const queue=approvalQueue(view).filter(item=>approvalState(item.card,view)==='active');
+  if(!queue.length) return null;
+  const current=queue[0];
+  const block=node('section',undefined,'approval-queue');
+  block.id='approval-queue';
+  block.append(node('strong',pmText("待审批 ","Waiting for approval ")+'1/'+queue.length,'queue-head'));
+  block.append(node('p',pmText("处理完自动到下一个。","The next one follows automatically."),'muted'));
+  block.append(approval(current.task,current.card));
+  return block;
 }
 function ticket(task,opened) {
   const item=node('details'), summary=node('summary'), top=node('div',undefined,'item-head');
@@ -102,7 +487,7 @@ function ticket(task,opened) {
       {type:'choose',taskId:task.taskId,device:option.device,project:option.project,confirmed:true},
       pmText("派工","Dispatch"),[fact(title),...contract({...task,...option})]),true));
   }
-  for(const c of task.approvals)detail.append(approval(task,c));
+  if(task.approvals.length)detail.append(fact(pmText(task.approvals.length+" 项待审批，见上方。",task.approvals.length+" approval(s) waiting above.")));
   detail.append(...contract(task).slice(1));
   if(task.state==='cancelled'){
     const late=task.lateResult;
@@ -129,7 +514,7 @@ function ticket(task,opened) {
   item.append(summary,detail);return item;
 }
 function renderCards(){
-  const list=$('#briefs'), opened=new Map([...list.querySelectorAll('details')].map(el=>[el.dataset.task,el.open]));
+  const list=$('#briefs'), opened=new Map([...list.querySelectorAll('details[data-task]')].map(el=>[el.dataset.task,el.open]));
   const pending=new Set(view.tickets.filter(t=>t.attention==='needs_criteria').map(t=>t.taskId));
   for(const id of criteriaDrafts.keys())if(!pending.has(id))criteriaDrafts.delete(id);
   const rows=view.tickets.filter(t=>tab==='needs'?waiting(t):tab==='active'?live(t):!live(t));
@@ -150,8 +535,9 @@ function renderCards(){
   const focusedIndex=focusedCard
     ? [...focusedCard.querySelectorAll('summary,button,a,input,select,textarea')].indexOf(focused)
     : -1;
-  list.replaceChildren(...rows.map(t=>ticket(t,opened.get(t.taskId)??waiting(t))));
-  if(!rows.length){
+  const queueBlock=approvalQueueBlock();
+  list.replaceChildren(...(queueBlock?[queueBlock]:[]),...rows.map(t=>ticket(t,opened.get(t.taskId)??waiting(t))));
+  if(!rows.length&&!queueBlock){
     const empty=node('div',undefined,'empty');
     empty.append(node('strong',blank[tab][0]),node('span',blank[tab][1]));
     list.append(empty);
@@ -168,6 +554,7 @@ function renderCards(){
         try{target.setSelectionRange(selection[0],selection[1]);}catch{}
     }
   }
+  startApprovalTicker();
   list.scrollTop=offset;
 }
 function renderChat() {

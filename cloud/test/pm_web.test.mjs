@@ -52,6 +52,11 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
     page.on('pageerror',e=>errors.push(e.message));
   }
   const cdp=await phone.newCDPSession(p);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{
+    protocol:'ctap2',transport:'internal',hasResidentKey:true,hasUserVerification:true,
+    isUserVerified:true,automaticPresenceSimulation:true,
+  }});
   let registrationId;
   cdp.on('ServiceWorker.workerRegistrationUpdated',({registrations})=>{
     for(const r of registrations)if(r.scopeURL===server.origin+'/pm'&&!r.isDeleted)registrationId=r.registrationId;
