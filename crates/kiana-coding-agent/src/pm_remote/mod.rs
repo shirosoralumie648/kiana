@@ -1,7 +1,9 @@
 //! Thin account desk. Resolve the user's PM before entering project startup
 //! so a remote conversation cannot implicitly open an execution workspace.
 use crate::cli::setup::Output;
+use crate::cloud_error;
 use crate::terminal_ui::clean;
+use kiana_config::cloud::CloudError;
 use kiana_config::cloud::pm::{PmClient, location};
 use kiana_json::js_object::stringify;
 use kiana_pm_core::{Action, Request, ReviewDecision};
@@ -74,7 +76,10 @@ pub(crate) async fn dispatch(args: &[String], blocked: bool, output: &Output) ->
     Some(match result {
         Ok(()) => 0,
         Err(e) => {
-            output.write_line_stderr(&format!("Error: {e}"));
+            output.write_line_stderr(&format!(
+                "Error: {}",
+                cloud_error::describe(cloud_error::locale_from_env(), &e)
+            ));
             2
         }
     })
@@ -195,7 +200,12 @@ fn done(view: &Value, selector: &str) -> bool {
     })
 }
 
-async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> Result<(), String> {
+async fn run(
+    origin: &str,
+    args: &[String],
+    explicit: bool,
+    output: &Output,
+) -> Result<(), CloudError> {
     let words: Vec<_> = args
         .iter()
         .map(String::as_str)

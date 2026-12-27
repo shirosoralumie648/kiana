@@ -4,7 +4,7 @@ use super::*;
 fn origin_precedence_never_falls_back_on_invalid_configuration() {
     let packaged = Some("https://packaged.invalid/");
     let legacy = Some("https://legacy.invalid");
-    assert_eq!(resolve_origin(None, None, None), Ok(None));
+    assert!(resolve_origin(None, None, None).unwrap().is_none());
     assert_eq!(
         resolve_origin(None, Some(""), legacy).unwrap().as_deref(),
         legacy
@@ -70,10 +70,14 @@ fn credential_file_is_private_and_symlinks_are_rejected() {
         0o600
     );
     symlink(&path, &link).unwrap();
-    assert!(load_from(&link, 0).is_err());
+    let error = load_from(&link, 0).err().unwrap();
+    assert_eq!(error.kind(), "io");
+    assert!(error.to_string().contains("无法读取设备凭据文件"));
     assert!(s.save_to(&link).is_err());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(load_from(&path, 0).is_err());
+    let error = load_from(&path, 0).err().unwrap();
+    assert_eq!(error.kind(), "corrupt_credentials");
+    assert!(error.to_string().contains("设备凭据文件已损坏"));
 }
 
 #[test]
@@ -96,4 +100,209 @@ fn remote_requires_https_and_identity_is_not_substitutable() {
     let mut s = session();
     s.device_id = uuid::Uuid::new_v4().to_string();
     assert!(s.validate().is_err());
+}
+
+async fn mock_session(server: &wiremock::MockServer) -> DeviceSession {
+    let id = uuid::Uuid::new_v4().to_string();
+    DeviceSession::new(
+        &server.uri(),
+        uuid::Uuid::new_v4().to_string(),
+        id.clone(),
+        now_ms() + 120_000,
+        format!("kds1.{id}.{}", "A".repeat(43)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn account_request_keeps_http_failure_classes_apart() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for (status, kind) in [
+        (401u16, "session_expired"),
+        (403, "forbidden"),
+        (429, "rate_limited"),
+        (500, "server"),
+        (404, "http_status"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let session = mock_session(&server).await;
+        let error = session.devices().await.unwrap_err();
+        assert_eq!(error.kind(), kind, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn account_request_204_is_empty_and_bad_json_is_invalid_response() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    assert!(
+        mock_session(&server)
+            .await
+            .devices()
+            .await
+            .unwrap()
+            .is_null()
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&server)
+        .await;
+    let error = mock_session(&server).await.devices().await.unwrap_err();
+    assert_eq!(error.kind(), "invalid_response");
+}
+
+#[tokio::test]
+async fn a_slow_response_is_a_timeout() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+        .mount(&server)
+        .await;
+    let request = mock_session(&server)
+        .await
+        .request(Method::GET, "/api/devices")
+        .unwrap()
+        .timeout(Duration::from_millis(50));
+    let error = account_request(request).await.unwrap_err();
+    assert!(matches!(error, CloudError::Timeout(_)));
+    assert_eq!(error.kind(), "timeout");
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_response_too_large() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(2 * 1024 * 1024 + 1)))
+        .mount(&server)
+        .await;
+    let error = mock_session(&server).await.devices().await.unwrap_err();
+    assert!(matches!(
+        error,
+        CloudError::ResponseTooLarge { limit } if limit == 2 * 1024 * 1024
+    ));
+}
+
+#[tokio::test]
+async fn a_cut_off_body_is_response_interrupted() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = DeviceSession::new(
+        &origin,
+        uuid::Uuid::new_v4().to_string(),
+        id.clone(),
+        now_ms() + 120_000,
+        format!("kds1.{id}.{}", "A".repeat(43)),
+    )
+    .unwrap();
+    assert!(matches!(
+        session.devices().await.unwrap_err(),
+        CloudError::ResponseInterrupted(_)
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_failure_is_a_network_error_not_a_status() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(stream);
+    });
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = DeviceSession::new(
+        &origin,
+        uuid::Uuid::new_v4().to_string(),
+        id.clone(),
+        now_ms() + 120_000,
+        format!("kds1.{id}.{}", "A".repeat(43)),
+    )
+    .unwrap();
+    assert_eq!(session.devices().await.unwrap_err().kind(), "network");
+    server.await.unwrap();
+}
+
+#[test]
+fn offline_mode_blocks_a_request_before_any_network() {
+    let _offline = kiana_core::config::OfflineOverride::enable();
+    assert!(matches!(
+        session().request(Method::GET, "/api/devices"),
+        Err(CloudError::Offline)
+    ));
+}
+
+#[test]
+fn io_display_is_chinese_and_keeps_the_path() {
+    let error = CloudError::Io {
+        context: "read",
+        path: "/tmp/device-session.json".into(),
+        source: std::io::Error::other("boom"),
+    };
+    assert_eq!(
+        error.to_string(),
+        "无法读取设备凭据文件：/tmp/device-session.json"
+    );
+}
+
+#[test]
+fn expired_session_is_rejected_before_any_request() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = DeviceSession::new(
+        "https://service.invalid",
+        uuid::Uuid::new_v4().to_string(),
+        id.clone(),
+        0,
+        format!("kds1.{id}.{}", "A".repeat(43)),
+    )
+    .unwrap();
+    assert!(matches!(
+        session.request(Method::GET, "/api/devices"),
+        Err(CloudError::SessionExpired)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_credentials_are_a_typed_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device-session.json");
+    fs::write(&path, b"{not json").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = load_from(&path, 0).err().unwrap();
+    assert_eq!(error.kind(), "corrupt_credentials");
+    assert!(error.to_string().contains("设备凭据文件已损坏"));
+    assert!(error.to_string().contains(&path.display().to_string()));
+    assert!(std::error::Error::source(&error).is_some());
 }

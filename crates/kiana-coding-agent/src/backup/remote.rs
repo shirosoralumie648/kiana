@@ -67,7 +67,12 @@ impl Remote {
         let mut last = String::new();
         loop {
             let url = format!("/api/backups?after={last}");
-            let r = send(session.request(Method::GET, &url)?).await?;
+            let r = send(
+                session
+                    .request(Method::GET, &url)
+                    .map_err(|e| e.to_string())?,
+            )
+            .await?;
             let data = bounded(r, 1024 * 1024).await?;
             let page: Listing = serde_json::from_slice(&data).map_err(|_| INVALID)?;
             if page.more && page.items.is_empty() {
@@ -100,12 +105,15 @@ impl Remote {
     }
 
     fn still_enrolled(&self) -> Result<()> {
-        if load_device_session()?.is_some_and(|s| {
-            s.origin == self.session.origin
-                && s.account_id == self.session.account_id
-                && s.device_id == self.session.device_id
-                && s.access_token() == self.session.access_token()
-        }) {
+        if load_device_session()
+            .map_err(|e| e.to_string())?
+            .is_some_and(|s| {
+                s.origin == self.session.origin
+                    && s.account_id == self.session.account_id
+                    && s.device_id == self.session.device_id
+                    && s.access_token() == self.session.access_token()
+            })
+        {
             return Ok(());
         }
         Err("设备凭据已变更，已停止备份。".into())
@@ -179,7 +187,8 @@ impl Remote {
             self.still_enrolled()?;
             let mut request = self
                 .session
-                .request(Method::PUT, &part.path())?
+                .request(Method::PUT, &part.path())
+                .map_err(|e| e.to_string())?
                 .header("content-type", "application/octet-stream")
                 .header("x-kiana-backup-family", &family)
                 .body(bytes);
@@ -215,7 +224,12 @@ impl Remote {
     ) -> Result<(Part, Vec<u8>)> {
         self.still_enrolled()?;
         let path = format!("/api/backups/{}/{index}", head.stream);
-        let res = send(self.session.request(Method::GET, &path)?).await?;
+        let res = send(
+            self.session
+                .request(Method::GET, &path)
+                .map_err(|e| e.to_string())?,
+        )
+        .await?;
         let part = Part::from_headers(&head.stream, index, |h| {
             res.headers().get(h)?.to_str().ok().map(str::to_string)
         })

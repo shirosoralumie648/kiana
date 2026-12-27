@@ -11,6 +11,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("check_architecture.py")
 BASELINE_PATH = ".config/arch-ratchet.json"
+RESULT_STRING_BASELINE_PATH = ".config/result-string-ratchet.json"
 METADATA_DOCS = (
     "AGENTS.md",
     "CLAUDE.md",
@@ -58,6 +59,11 @@ class CheckArchitectureTests(unittest.TestCase):
 
     def baseline(self):
         return json.loads((self.root / BASELINE_PATH).read_text(encoding="utf-8"))
+
+    def result_string_baseline(self):
+        return json.loads(
+            (self.root / RESULT_STRING_BASELINE_PATH).read_text(encoding="utf-8")
+        )
 
     def write_workspace(self, *members, extra=""):
         paths = ",\n".join(f'    "crates/{member}"' for member in members)
@@ -293,6 +299,157 @@ class CheckArchitectureTests(unittest.TestCase):
         )
 
         self.check("ratchet")
+
+    def test_result_string_ratchet_flags_new_public_result_string_function(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "pub fn new_api() -> Result<(), String> { Ok(()) }\n")
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("Result<_, String>", errors)
+
+    def test_result_string_ratchet_counts_only_public_production_functions(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "fn private() -> Result<(), String> { Ok(()) }\n"
+            "pub(crate) fn limited() -> Result<(), String> { Ok(()) }\n"
+            "pub fn other() -> Result<(), Other> { todo!() }\n"
+            "pub fn counted() -> Result<(), String> { Ok(()) }\n"
+            "pub async fn counted_async() -> Result<u32, String> { Ok(1) }\n"
+            "#[cfg(test)]\nmod tests {\n"
+            "    pub fn helper() -> Result<(), String> { Ok(()) }\n"
+            "}\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        self.assertEqual(self.result_string_baseline(), {"example": 2})
+        self.check("ratchet")
+
+    def test_result_string_ratchet_init_sorts_crates(self):
+        self.write(
+            "crates/z-example/src/lib.rs", "pub fn z() -> Result<(), String> { Ok(()) }\n"
+        )
+        self.write(
+            "crates/a-example/src/lib.rs", "pub fn a() -> Result<(), String> { Ok(()) }\n"
+        )
+
+        self.run_guard("--init-ratchet")
+
+        baseline = self.result_string_baseline()
+        self.assertEqual(list(baseline), ["a-example", "z-example"])
+        self.assertEqual(baseline, {"a-example": 1, "z-example": 1})
+
+    def test_result_string_ratchet_update_tightens_and_rejects_growth(self):
+        path = "crates/example/src/lib.rs"
+        baseline_path = self.root / RESULT_STRING_BASELINE_PATH
+        self.write(
+            path,
+            "pub fn a() -> Result<(), String> { Ok(()) }\n"
+            "pub fn b() -> Result<(), String> { Ok(()) }\n",
+        )
+        self.run_guard("--init-ratchet")
+        self.assertEqual(self.result_string_baseline(), {"example": 2})
+
+        self.write(path, "pub fn a() -> Result<(), String> { Ok(()) }\n")
+        self.check("ratchet")
+        self.run_guard("--update-ratchet")
+        self.assertEqual(self.result_string_baseline(), {"example": 1})
+
+        self.write(
+            path,
+            "pub fn a() -> Result<(), String> { Ok(()) }\n"
+            "pub fn b() -> Result<(), String> { Ok(()) }\n",
+        )
+        self.assertIn("example", self.check("ratchet", violations=True))
+        contents = baseline_path.read_text(encoding="utf-8")
+        self.run_guard("--update-ratchet", expected_status=1)
+        self.assertEqual(baseline_path.read_text(encoding="utf-8"), contents)
+
+    def test_result_string_ratchet_error_names_location_count_and_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "pub fn allowed() -> Result<(), String> { Ok(()) }\n")
+        self.run_guard("--init-ratchet")
+        self.write(
+            path,
+            "pub fn allowed() -> Result<(), String> { Ok(()) }\n"
+            "pub fn added() -> Result<(), String> { Ok(()) }\n",
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(f"{path}:2 added", errors)
+        self.assertIn("2 public Result<_, String> functions exceeds limit 1", errors)
+
+    def test_result_string_ratchet_json_reports_counts_and_limits(self):
+        self.write(
+            "crates/example/src/lib.rs", "pub fn a() -> Result<(), String> { Ok(()) }\n"
+        )
+        self.run_guard("--init-ratchet")
+
+        report = json.loads(self.run_guard("--check-ratchet", "--json").stdout)
+
+        self.assertEqual(report["checks"]["ratchet"]["result_string_counts"], {"example": 1})
+        self.assertEqual(report["checks"]["ratchet"]["result_string_limits"], {"example": 1})
+
+    def test_result_string_ratchet_parses_multiline_and_modified_signatures(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "// pub fn commented() -> Result<(), String> { Ok(()) }\n"
+            "pub fn multi_line(\n"
+            "    value: u32,\n"
+            ") -> Result<u32, String> {\n"
+            "    Ok(value)\n"
+            "}\n"
+            'pub extern "C" fn foreign() -> Result<(), String> { Ok(()) }\n'
+            "pub fn mapped() -> Result<String, CloudError> { todo!() }\n"
+            "pub fn callback() -> Result<Box<dyn Fn() -> ()>, String> { todo!() }\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        self.assertEqual(self.result_string_baseline(), {"example": 3})
+
+    def test_result_string_ratchet_ignores_nested_test_modules_and_macro_bodies(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "pub fn counted() -> Result<(), String> { Ok(()) }\n"
+            "mod inner {\n"
+            "    #[cfg(test)]\n"
+            "    mod tests {\n"
+            "        pub fn helper() -> Result<(), String> { Ok(()) }\n"
+            "    }\n"
+            "}\n"
+            "macro_rules! generate {\n"
+            "    () => { pub fn generated() -> Result<(), String> { Ok(()) } };\n"
+            "}\n"
+            "pub type R = Result<(), String>;\n"
+            "pub fn via_alias() -> R { Ok(()) }\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        self.assertEqual(self.result_string_baseline(), {"example": 1})
+
+    def test_update_ratchet_writes_nothing_when_either_check_fails(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "pub fn a() -> Result<(), String> { Ok(()) }\n" + "const _: u32 = 0;\n" * 600)
+        self.run_guard("--init-ratchet")
+        arch_before = (self.root / BASELINE_PATH).read_text(encoding="utf-8")
+        result_before = (self.root / RESULT_STRING_BASELINE_PATH).read_text(encoding="utf-8")
+
+        self.write(
+            path,
+            "pub fn a() -> Result<(), String> { Ok(()) }\n"
+            "pub fn b() -> Result<(), String> { Ok(()) }\n",
+        )
+        self.run_guard("--update-ratchet", expected_status=1)
+
+        self.assertEqual((self.root / BASELINE_PATH).read_text(encoding="utf-8"), arch_before)
+        self.assertEqual(
+            (self.root / RESULT_STRING_BASELINE_PATH).read_text(encoding="utf-8"), result_before
+        )
 
     def test_dag_detects_cycle_through_workspace_dependency_alias(self):
         self.write_workspace(

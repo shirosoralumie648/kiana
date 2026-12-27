@@ -28,8 +28,9 @@ pub async fn serve(
     if !address.ip().is_loopback() || kiana_core::config::is_offline_mode_enabled() {
         return Err("自托管 PM 需要本机回环地址和在线账号。".into());
     }
-    let session =
-        load_device_session()?.ok_or("请先为 PM 服务器执行 kiana login --device-code。")?;
+    let session = load_device_session()
+        .map_err(|e| e.to_string())?
+        .ok_or("请先为 PM 服务器执行 kiana login --device-code。")?;
     let store = AccountDesk::open(
         &kiana_core::config::get_agent_dir(),
         &session.origin,
@@ -80,7 +81,7 @@ impl Desk {
                     });
                 }
                 _=alarm.tick()=>{
-                    if !load_device_session()?.is_some_and(|active|
+                    if !load_device_session().map_err(|e| e.to_string())?.is_some_and(|active|
                         active.origin==self.user.origin&&active.device_id==self.user.device_id
                         &&active.access_token()==self.user.access_token()){
                         return Err("登录状态已变更，PM 已停止。".into());

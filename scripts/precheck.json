@@ -25,7 +25,7 @@
      "run": ["python3", "-B", "scripts/check_terminal_shortcuts.py"]},
     {"name": "CLI 命令与选项对照", "tier": "快", "paths": ["docs/wiki/user/cli.md", "crates/kiana-coding-agent/src/cli/args.rs", "crates/kiana-coding-agent/src/cli/args/remote.rs", "crates/kiana-coding-agent/src/cli/args/help_reference.txt", "crates/kiana-coding-agent/src/app/subcommands.rs", "crates/kiana-coding-agent/src/main.rs", "crates/kiana-coding-agent/src/entrypoint.rs", "crates/kiana-coding-agent/src/package_manager_cli.rs", "crates/kiana-coding-agent/src/product/mod.rs", "crates/kiana-coding-agent/src/doctor/command.rs", "scripts/check_cli_reference.py"],
      "run": ["python3", "-B", "scripts/check_cli_reference.py"]},
-    {"name": "文件和函数规模", "tier": "快", "paths": ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs", "crates/*/src/**/tests.rs", ".config/arch-ratchet.json", ".config/test-length-ratchet.json", "docs/**"],
+    {"name": "文件和函数规模", "tier": "快", "paths": ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs", "crates/*/src/**/tests.rs", ".config/arch-ratchet.json", ".config/test-length-ratchet.json", ".config/result-string-ratchet.json", "docs/**"],
      "run": ["python3", "-B", "scripts/check_architecture.py", "--check-ratchet", "--check-hygiene", "--check-test-length"]},
     {"name": "依赖方向", "tier": "快", "paths": ["crates/**/*.rs", "**/Cargo.toml"],
      "run": ["python3", "-B", "scripts/check_architecture.py", "--check-dag"]},

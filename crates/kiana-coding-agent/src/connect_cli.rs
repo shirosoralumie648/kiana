@@ -111,7 +111,7 @@ async fn run_command(args: &[String], ephemeral: bool, output: &Output) -> Resul
         && options.device_id.is_none()
         && env::var_os(DEVICE_ID_ENV).is_none()
     {
-        kiana_config::cloud::load_device_session()?
+        kiana_config::cloud::load_device_session().map_err(|e| e.to_string())?
     } else {
         None
     };
