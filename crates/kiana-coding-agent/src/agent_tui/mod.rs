@@ -458,6 +458,7 @@ impl Ui {
         let screen = screen.unwrap_or_else(|| Screen::open(inline));
         ui.nav.link = screen.configure_input(&ui.session);
         ui.locale = screen.locale();
+        ui.feed.set_locale(ui.locale);
         if initial && ui.interruption.is_none() && !ui.restart_draft {
             ui.submit_initial(rpc, screen.size().1).await;
         }

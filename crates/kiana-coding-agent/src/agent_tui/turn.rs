@@ -183,7 +183,11 @@ impl Ui {
             label.push_str(&format!("   [图片 × {}]", images.len()));
             self.images.clear();
         }
-        self.feed.user(label);
+        if busy {
+            self.feed.steer(label);
+        } else {
+            self.feed.user(label);
+        }
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_owned());
         }

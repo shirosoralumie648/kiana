@@ -54,18 +54,18 @@ fn failed_and_pending_calls_split_out_of_order_successes() {
         feed.end_tool(&read(id, "completed"));
     }
     let s = view(&mut feed);
-    assert_eq!(s.matches("读了 2 个文件").count(), 2, "{s}");
+    assert_eq!(s.matches("等 2 个文件").count(), 2, "{s}");
     assert!(s.contains("进行中"));
     feed.end_tool(&read(2, "failed"));
     let s = view(&mut feed);
-    assert_eq!(s.matches("读了 2 个文件").count(), 2);
+    assert_eq!(s.matches("等 2 个文件").count(), 2);
     assert!(
         s.contains("value2")
-            && s.find("value2") > s.find("读了")
-            && s.rfind("读了") > s.find("value2")
+            && s.find("value2") > s.find("读取")
+            && s.rfind("读取") > s.find("value2")
     );
     feed.set_tools(ToolDisplay::Grouped);
-    assert!(view(&mut feed).contains("读了 4 个文件"));
+    assert!(view(&mut feed).contains("等 4 个文件"));
     feed.set_tools(ToolDisplay::Detailed);
     let s = view(&mut feed);
     assert!(s.contains("value0") && s.contains("value4"));
@@ -99,15 +99,15 @@ fn compact_mode_keeps_the_first_patch_lines_and_the_shell_tail() {
     );
     let s = strip_ansi(&view(&mut feed));
     for part in [
-        "读了 5 个文件",
+        "等 5 个文件",
         "main.py",
         "+9 −1",
         "- old",
         "+ new",
         "还有 8 行",
-        "读了 2 行",
+        "2 行",
         "退出码 0",
-        "10 ms",
+        "不到 1 秒",
         "row4",
         "row6",
     ] {
@@ -117,7 +117,7 @@ fn compact_mode_keeps_the_first_patch_lines_and_the_shell_tail() {
     assert!(!s.contains("Command took"), "{s}");
     feed.toggle_tool(0, 0);
     let s = view(&mut feed);
-    assert_eq!(s.matches(".txt").count(), 6);
+    assert_eq!(s.matches(".txt").count(), 9);
     feed.toggle_all();
     let s = strip_ansi(&view(&mut feed));
     assert!(s.contains("row1") && s.contains("+ 8"), "{s}");
@@ -274,10 +274,18 @@ fn preview_failure_is_explained_instead_of_showing_a_fragment() {
 fn tool_title_prefixes_nested_script_steps() {
     let step = json!({"type":"dynamicToolCall","tool":"read",
         "arguments":{"path":"a.txt"},"scriptStep":3});
-    assert_eq!(tool_title(&step), "脚本第 3 步 · read  a.txt");
+    assert_eq!(
+        tool_title(&step, Locale::Chinese),
+        "脚本第 3 步 · 读取 a.txt"
+    );
     let plain = json!({"type":"dynamicToolCall","tool":"read",
         "arguments":{"path":"a.txt"}});
-    assert_eq!(tool_title(&plain), "read  a.txt");
+    assert_eq!(tool_title(&plain, Locale::Chinese), "读取 a.txt");
+    assert_eq!(
+        tool_title(&step, Locale::English),
+        "Script step 3 · Read a.txt"
+    );
+    assert_eq!(tool_title(&plain, Locale::English), "Read a.txt");
 }
 
 async fn history_session(root: &std::path::Path) -> AgentSession {

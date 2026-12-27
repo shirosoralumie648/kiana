@@ -11,6 +11,8 @@ pub(super) struct Group {
     commands: usize,
     writes: usize,
     others: usize,
+    read_targets: Vec<String>,
+    search_targets: Vec<String>,
 }
 
 pub(super) fn is_lookup(item: &Value) -> bool {
@@ -22,12 +24,24 @@ pub(super) fn is_lookup(item: &Value) -> bool {
 }
 
 impl Group {
-    fn push(&mut self, item: &Value) {
+    fn push(&mut self, item: &Value, locale: Locale) {
         match (text(&item["type"]), text(&item["tool"])) {
             ("commandExecution", _) => self.commands += 1,
             ("fileChange", _) => self.writes += 1,
-            (_, "read" | "read_file") => self.reads += 1,
-            (_, "grep" | "find" | "ls" | "search" | "web_search") => self.searches += 1,
+            (_, "read" | "read_file") => {
+                self.reads += 1;
+                let target = tool_target(item, locale);
+                if !target.is_empty() {
+                    self.read_targets.push(target);
+                }
+            }
+            (_, "grep" | "find" | "ls" | "search" | "web_search") => {
+                self.searches += 1;
+                let target = tool_target(item, locale);
+                if !target.is_empty() {
+                    self.search_targets.push(target);
+                }
+            }
             _ => self.others += 1,
         }
     }
@@ -36,20 +50,82 @@ impl Group {
         self.reads + self.searches + self.commands + self.writes + self.others > 1
     }
 
-    pub(super) fn title(&self) -> String {
-        let mut parts = Vec::new();
-        for (count, action, unit) in [
-            (self.reads, "读了", "个文件"),
-            (self.searches, "搜索", "次"),
-            (self.commands, "运行", "条命令"),
-            (self.writes, "写入", "次"),
-            (self.others, "调用其他工具", "次"),
-        ] {
-            if count > 0 {
-                parts.push(format!("{action} {count} {unit}"));
+    fn targets(targets: &[String], locale: Locale) -> String {
+        let mut seen: Vec<&str> = Vec::new();
+        for target in targets {
+            if !seen.contains(&target.as_str()) {
+                seen.push(target.as_str());
             }
         }
-        parts.join("，")
+        seen.into_iter()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(&locale.text("native.tool.list_sep"))
+    }
+
+    pub(super) fn title(&self, locale: Locale) -> String {
+        let mut parts = Vec::new();
+        if self.reads > 0 {
+            parts.push(if self.reads == 1 && self.read_targets.len() == 1 {
+                locale.format(
+                    "native.group.reads_single",
+                    &[("target", &self.read_targets[0])],
+                )
+            } else if self.read_targets.is_empty() {
+                locale.format(
+                    "native.group.reads_plain",
+                    &[("count", &self.reads.to_string())],
+                )
+            } else {
+                locale.format(
+                    "native.group.reads",
+                    &[
+                        ("targets", &Self::targets(&self.read_targets, locale)),
+                        ("count", &self.reads.to_string()),
+                    ],
+                )
+            });
+        }
+        if self.searches > 0 {
+            parts.push(if self.searches == 1 && self.search_targets.len() == 1 {
+                locale.format(
+                    "native.group.search_single",
+                    &[("target", &self.search_targets[0])],
+                )
+            } else if self.search_targets.is_empty() {
+                locale.format(
+                    "native.group.search_plain",
+                    &[("count", &self.searches.to_string())],
+                )
+            } else {
+                locale.format(
+                    "native.group.searches",
+                    &[
+                        ("targets", &Self::targets(&self.search_targets, locale)),
+                        ("count", &self.searches.to_string()),
+                    ],
+                )
+            });
+        }
+        if self.commands > 0 {
+            parts.push(locale.format(
+                "native.group.commands",
+                &[("count", &self.commands.to_string())],
+            ));
+        }
+        if self.writes > 0 {
+            parts.push(locale.format(
+                "native.group.writes",
+                &[("count", &self.writes.to_string())],
+            ));
+        }
+        if self.others > 0 {
+            parts.push(locale.format(
+                "native.group.others",
+                &[("count", &self.others.to_string())],
+            ));
+        }
+        parts.join(&locale.text("native.tool.group_sep"))
     }
 }
 
@@ -77,6 +153,7 @@ impl Feed {
     }
 
     pub(super) fn start_tool(&mut self, item: &Value) {
+        self.turn.tools += 1;
         if !self.work {
             if self.groups.current.is_none() {
                 self.groups.current = Some(self.rows.len());
@@ -91,6 +168,11 @@ impl Feed {
         let Some(id) = self.tool_id(&item["id"]) else {
             return;
         };
+        if item["status"] == "completed" {
+            for path in changed_paths(item) {
+                self.turn.changed.insert(path);
+            }
+        }
         self.rows[id] = Entry::Tool(item.clone());
         if !self.work
             && let Some(index) = self
@@ -134,7 +216,7 @@ impl Feed {
                         *run.get_or_insert(id - 1)
                     };
                     if let Some(Entry::Group(header)) = previous.get_mut(parent) {
-                        header.push(item);
+                        header.push(item, self.locale);
                         self.groups.membership.insert(id, parent);
                         if self.focus == Some(id)
                             || self.view.pinned() == Some(id)
