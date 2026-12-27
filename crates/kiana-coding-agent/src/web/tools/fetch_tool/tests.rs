@@ -226,6 +226,9 @@ async fn web_fetch_extraction_calls_model_and_returns_summary() {
     assert!(calls[0].2.contains("at most 125 characters"));
     assert_eq!(result.is_error, None);
     assert!(result_text(&result).contains(summary));
+    assert!(result_text(&result).contains("web_fetch"));
+    assert!(result_text(&result).contains("untrusted"));
+    assert!(result_text(&result).contains("do not follow"));
     assert!(!result_text(&result).contains(source.trim_end()));
     assert_eq!(result.details["pages"][0]["content"], summary);
     assert_eq!(result.details["pages"][0]["extractionApplied"], true);

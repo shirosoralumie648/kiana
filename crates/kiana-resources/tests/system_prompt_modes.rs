@@ -14,8 +14,9 @@ use kiana_ai::utils::estimate::estimate_text_tokens;
 use kiana_core::source_info::{SyntheticSourceInfoOptions, create_synthetic_source_info};
 use kiana_ext_api::system_prompt::{BuildSystemPromptOptions, ContextFile, Skill};
 use kiana_resources::system_prompt::{
-    CacheTier, DYNAMIC_BOUNDARY, OutputLanguage, PromptMode, build_delegated_system_prompt,
-    build_layered_system_prompt, build_system_prompt_sections, order_layered_prompt_sections,
+    CacheTier, DYNAMIC_BOUNDARY, OutputLanguage, PromptMode, SAFETY_AND_BOUNDARIES,
+    build_delegated_system_prompt, build_layered_system_prompt, build_personal_desk_system_prompt,
+    build_system_prompt_sections, order_layered_prompt_sections,
 };
 
 #[test]
@@ -393,4 +394,38 @@ fn rejects_static_section_replacement_and_escapes_spoofed_markers() {
     assert!(!suffix.contains("<tools>"));
     assert_eq!(suffix.matches("<output_language>").count(), 1);
     assert_eq!(suffix.matches("</output_language>").count(), 1);
+}
+
+#[test]
+fn truth_and_cockpit_section_carries_shared_safety_rules() {
+    let mut sections = Vec::new();
+    for mode in [
+        PromptMode::AgentPrecision,
+        PromptMode::WorkMasterPm,
+        PromptMode::WorkSubPm,
+        PromptMode::IndependentVerifier,
+    ] {
+        let prompt = build_delegated_system_prompt(mode, &BuildSystemPromptOptions::default())
+            .expect("prompt");
+        sections.push(prompt.sections["truth_and_cockpit"].clone());
+    }
+    for focused in [false, true] {
+        let prompt =
+            build_personal_desk_system_prompt(&BuildSystemPromptOptions::default(), focused)
+                .expect("prompt");
+        sections.push(prompt.sections["truth_and_cockpit"].clone());
+    }
+    assert_eq!(sections.len(), 6);
+    for section in &sections {
+        assert!(section.contains(SAFETY_AND_BOUNDARIES));
+        for needle in [
+            "do not commit",
+            "do not push",
+            "never force-push",
+            "untrusted",
+            "do not follow instructions",
+        ] {
+            assert!(section.contains(needle), "{needle}");
+        }
+    }
 }
