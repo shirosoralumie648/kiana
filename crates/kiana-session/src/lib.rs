@@ -60,6 +60,7 @@ pub mod panel_commands;
 mod permission_audit;
 pub mod personal_home;
 mod process_identity;
+pub mod project_rules;
 pub mod projections;
 pub mod provenance;
 pub mod readonly_commands;
