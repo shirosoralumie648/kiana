@@ -1,6 +1,7 @@
 //! Only the RPC host can replace an Agent session. Reload every projection
 //! from its new handle, including the catalog, before accepting another turn.
 use super::*;
+use kiana_policy::PermissionMode as Mode;
 use kiana_session_core::session_manager::SessionManager;
 use std::collections::HashMap;
 
@@ -165,21 +166,13 @@ impl Ui {
             tokio::task::spawn_blocking(move || {
                 list.into_iter()
                     .map(|s| {
-                        let title = s
-                            .name
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&s.first_message);
+                        let title = session_title(s.name.as_deref(), &s.first_message);
                         let prefix = if current == s.id { "✓ 当前  " } else { "" };
-                        let short = s.id.chars().take(8).collect::<String>();
-                        let (last, model) = session_preview(&s.path);
-                        let detail = format!(
-                            "{prefix}{} · {} · {} · {short}",
-                            relative_time(s.modified),
-                            model,
-                            last
-                        );
-                        Choice::new(s.id, title, &detail)
+                        let (lines, model) = session_preview(&s.path);
+                        let detail = format!("{prefix}{} · {}", relative_time(s.modified), model);
+                        Choice::new(s.id, &title, &detail)
+                            .with_search(&s.first_message)
+                            .with_preview(lines)
                     })
                     .collect()
             })
@@ -262,6 +255,8 @@ impl Ui {
     ) -> Result<(), String> {
         self.can_switch()?;
         let old = self.scope();
+        let is_new = matches!((self.picker, choice), (None, None));
+        let old_mode = self.session.permission_mode();
         let (request, label) = match (self.picker, choice) {
             (Some(Picker::Sessions), Some(item)) => {
                 if old.0 == item.id {
@@ -321,6 +316,20 @@ impl Ui {
         self.ultra_mode = false;
         self.catalog = Default::default();
         self.reset_conversation(old);
+        if is_new {
+            // A new conversation keeps the user's current permission mode so
+            // `/new` does not silently change what the agent may do. Bypass
+            // always needs an explicit confirmation again.
+            if let Some(mode) = old_mode.filter(|mode| !mode.is_bypass()) {
+                self.session.set_permission_mode(mode);
+            }
+            if let Some(note) =
+                new_session_permission_note(old_mode, self.session.permission_mode())
+            {
+                self.feed.note(false, note);
+            }
+            self.started = Instant::now();
+        }
         self.events = Events::default();
         self.events.set_cwd(&self.cwd);
         self.resources.clear();
@@ -344,15 +353,39 @@ impl Ui {
     }
 }
 
+/// Explain on the first line of a new conversation whether the previous
+/// permission mode carried over, and why if it did not.
+fn new_session_permission_note(before: Option<Mode>, after: Option<Mode>) -> Option<String> {
+    let before = before?;
+    if after == Some(before) {
+        return Some(format!("新会话沿用「{}」档位。", settings::label(before)));
+    }
+    let current = after.map(settings::label).unwrap_or("权限检查已关闭");
+    if before.is_bypass() {
+        Some(format!(
+            "新会话未沿用「{}」，当前为「{}」；需要时请在 /permissions 重新确认开启。",
+            settings::label(before),
+            current
+        ))
+    } else {
+        Some(format!(
+            "新会话未能沿用「{}」，当前为「{}」。",
+            settings::label(before),
+            current
+        ))
+    }
+}
+
 pub(super) fn rename_shortcut(key: &str, navigated: bool, query: &str) -> bool {
     matches_key(key, "ctrl+r") || matches_key(key, "r") && navigated && query.is_empty()
 }
 
 // Read a bounded tail; incomplete or exceptionally large records are ignored.
-fn session_preview(path: &str) -> (String, String) {
+fn session_preview(path: &str) -> (Vec<String>, String) {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: u64 = 128 * 1024;
-    let mut last = None;
+    const SENTENCES: usize = 3;
+    let mut recent = Vec::new();
     let mut model = None;
     let result = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::open(path)?;
@@ -372,7 +405,9 @@ fn session_preview(path: &str) -> (String, String) {
                 continue;
             };
             let message = &entry["message"];
-            if last.is_none() && message["role"] == "user" {
+            if recent.len() < SENTENCES
+                && matches!(message["role"].as_str(), Some("user" | "assistant"))
+            {
                 let content = &message["content"];
                 let text = content.as_str().map(str::to_owned).or_else(|| {
                     content.as_array().map(|blocks| {
@@ -386,14 +421,12 @@ fn session_preview(path: &str) -> (String, String) {
                     })
                 });
                 if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
-                    last = Some(
-                        text.split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(30)
-                            .collect::<String>(),
-                    );
+                    for sentence in split_sentences(&text).into_iter().rev() {
+                        if recent.len() == SENTENCES {
+                            break;
+                        }
+                        recent.push(preview_line(&sentence));
+                    }
                 }
             }
             if model.is_none() {
@@ -403,17 +436,73 @@ fn session_preview(path: &str) -> (String, String) {
                     .or_else(|| message["model"].as_str())
                     .map(str::to_owned);
             }
-            if last.is_some() && model.is_some() {
+            if recent.len() == SENTENCES && model.is_some() {
                 break;
             }
         }
         Ok(())
     })();
     let _ = result;
-    (
-        last.unwrap_or_else(|| "无最近消息".into()),
-        model.unwrap_or_else(|| "模型未知".into()),
-    )
+    recent.reverse();
+    if recent.is_empty() {
+        recent.push("无最近消息".into());
+    }
+    (recent, model.unwrap_or_else(|| "模型未知".into()))
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let flush = |current: &mut String, out: &mut Vec<String>| {
+        let line = current.split_whitespace().collect::<Vec<_>>().join(" ");
+        current.clear();
+        if !line.is_empty() {
+            out.push(line);
+        }
+    };
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            flush(&mut current, &mut out);
+            continue;
+        }
+        current.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';') {
+            flush(&mut current, &mut out);
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+fn preview_line(text: &str) -> String {
+    const WIDTH: usize = 36;
+    let mut chars = text.chars();
+    let line: String = chars.by_ref().take(WIDTH).collect();
+    if chars.next().is_some() {
+        format!("{line}…")
+    } else {
+        line
+    }
+}
+
+fn session_title(name: Option<&str>, first_message: &str) -> String {
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        return name.to_owned();
+    }
+    const WIDTH: usize = 28;
+    let compact = first_message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = compact.chars();
+    let title: String = chars.by_ref().take(WIDTH).collect();
+    if title.is_empty() {
+        "未命名会话".into()
+    } else if chars.next().is_some() {
+        format!("{title}…")
+    } else {
+        title
+    }
 }
 
 fn relative_time(timestamp_ms: f64) -> String {
@@ -442,6 +531,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_session_keeps_safe_modes_and_explains_bypass_reset() {
+        use kiana_policy::PermissionMode::*;
+        assert_eq!(
+            new_session_permission_note(Some(AcceptEdits), Some(AcceptEdits)).as_deref(),
+            Some("新会话沿用「改文件不问」档位。")
+        );
+        assert_eq!(
+            new_session_permission_note(Some(ReadOnly), Some(Default)).as_deref(),
+            Some("新会话未能沿用「只读」，当前为「改文件先问」。")
+        );
+        let bypass = new_session_permission_note(Some(BypassPermissions), Some(Default));
+        assert!(bypass.as_deref().is_some_and(
+            |note| note.contains("未沿用「跳过权限检查」") && note.contains("/permissions")
+        ));
+        assert_eq!(new_session_permission_note(None, None), None);
+    }
+
+    #[test]
     fn rename_shortcut_keeps_r_available_for_search() {
         assert!(!rename_shortcut("r", false, ""));
         assert!(!rename_shortcut("r", true, "rust"));
@@ -460,8 +567,8 @@ mod tests {
         )
         .unwrap();
         writeln!(file, r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"最新消息"}}]}}}}"#).unwrap();
-        let (last, model) = session_preview(file.path().to_str().unwrap());
-        assert_eq!(last, "最新消息");
+        let (lines, model) = session_preview(file.path().to_str().unwrap());
+        assert_eq!(lines, vec!["旧消息", "最新消息"]);
         assert_eq!(model, "test-model");
         assert_eq!(relative_time(f64::NAN), "时间未知");
     }
@@ -476,6 +583,37 @@ mod tests {
             r#"{{"type":"message","message":{{"role":"user","content":"末尾"}}}}"#
         )
         .unwrap();
-        assert_eq!(session_preview(file.path().to_str().unwrap()).0, "末尾");
+        assert_eq!(
+            session_preview(file.path().to_str().unwrap()).0,
+            vec!["末尾"]
+        );
+    }
+
+    #[test]
+    fn preview_shows_last_sentences_and_skips_tool_results() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"user","content":"第一句。第二句！"}}}}"#
+        )
+        .unwrap();
+        writeln!(file, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"tool_result","content":"隐藏"}},{{"type":"text","text":"第三句？最后一句"}}]}}}}"#).unwrap();
+        let (lines, _) = session_preview(file.path().to_str().unwrap());
+        assert_eq!(lines, vec!["第二句！", "第三句？", "最后一句"]);
+    }
+
+    #[test]
+    fn session_title_prefers_name_and_shortens_first_message() {
+        assert_eq!(session_title(Some("  发布准备  "), "原始消息"), "发布准备");
+        assert_eq!(
+            session_title(None, "  第一条\n消息   很长   "),
+            "第一条 消息 很长"
+        );
+        let long = "很".repeat(40);
+        let title = session_title(None, &long);
+        assert_eq!(title.chars().count(), 29);
+        assert!(title.ends_with('…'));
+        assert_eq!(session_title(None, "   "), "未命名会话");
     }
 }

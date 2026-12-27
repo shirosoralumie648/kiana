@@ -8,6 +8,7 @@ const DISABLED: &str = "已禁用 · disableBypassPermissionsMode";
 const MODES: [Mode; 5] = Mode::DISPLAY_ORDER;
 
 use crate::terminal_ui::shortcuts::next_permission as next;
+use crate::terminal_ui::style::permission_badge;
 
 pub(in crate::agent_tui) fn label(mode: Mode) -> &'static str {
     mode.ui_label()
@@ -71,9 +72,11 @@ impl Ui {
                 } else {
                     summary(mode)
                 };
+                let (symbol, _) = permission_badge(Some(mode));
+                let label = self.locale.permission(Some(mode));
                 Choice::new(
                     mode.as_str(),
-                    label(mode),
+                    &format!("{symbol} {label}"),
                     &format!("{active}{description}"),
                 )
             })
@@ -138,7 +141,8 @@ impl Ui {
         }
         self.context_percent.take();
         let scope = if saved { "，已设为默认" } else { "" };
-        self.notice = format!("已切到{}{scope} · {}", label(mode), summary(mode));
+        let label = self.locale.permission(Some(mode));
+        self.notice = format!("已切到{label}{scope} · {}", summary(mode));
         Ok(())
     }
 

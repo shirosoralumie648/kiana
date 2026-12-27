@@ -2,7 +2,9 @@
 use super::{
     locale::Locale,
     mouse::Hits,
-    style::{Hint, Ink, Mint, Peach, Rule, Strong, Theme, fill, right_start},
+    style::{
+        Blue, Hint, Ink, Mint, Peach, Rule, Strong, Theme, fill, permission_badge, right_start,
+    },
 };
 use kiana_tui::text::visible_width;
 
@@ -108,9 +110,10 @@ pub(crate) fn session_status(
             "model",
         ));
     }
+    let (symbol, ink) = permission_badge(session.permission_mode());
     status.push(StatusItem::new(
-        locale.permission(session.permission_mode()),
-        Mint,
+        format!("{symbol} {}", locale.permission(session.permission_mode())),
+        ink,
         "permissions",
     ));
     status
@@ -228,7 +231,7 @@ mod tests {
             vec![
                 StatusItem::new("fixture-model-with-a-long-label".into(), Strong, "model"),
                 StatusItem::new("关闭思考".into(), Hint, "effort"),
-                StatusItem::new("工作区权限".into(), Mint, "permissions"),
+                StatusItem::new("+ 工作区内自动".into(), Blue, "permissions"),
             ]
         };
         let bind: fn(&str) -> Option<&'static str> = |key| match key {
@@ -239,10 +242,10 @@ mod tests {
             "Ctrl+S" => Some("stash"),
             _ => None,
         };
-        let mut narrow = Hits::new(34, 2);
+        let mut narrow = Hits::new(37, 2);
         let row = draw(
             Theme::Plain,
-            (34, 1),
+            (37, 1),
             &mut narrow,
             &hints,
             statuses(),
@@ -251,9 +254,9 @@ mod tests {
         );
         assert!(row.contains("Enter 发送"));
         assert!(row.contains("Esc 取消"));
-        assert!(row.ends_with("工作区权限"));
+        assert!(row.ends_with("+ 工作区内自动"));
         assert!(!row.contains("Ctrl+T"));
-        assert!(visible_width(&row) <= 34);
+        assert!(visible_width(&row) <= 37);
         let target = |hits: &Hits<&'static str>, x| {
             hits.target(Pointer {
                 x,
@@ -263,7 +266,7 @@ mod tests {
             .map(|(target, _)| *target)
         };
         assert_eq!(target(&narrow, 1), Some("send"));
-        assert_eq!(target(&narrow, 33), Some("permissions"));
+        assert_eq!(target(&narrow, 36), Some("permissions"));
         let mut wide = Hits::new(200, 2);
         let row = draw(
             Theme::Plain,

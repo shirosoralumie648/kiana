@@ -61,9 +61,9 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
     let raw = reason.as_str().unwrap_or_default();
     if let Some(tool) = tool.as_str() {
         for (mode, label) in [
-            ("default", "默认权限"),
-            ("workspace", "工作区权限"),
-            ("accept-edits", "自动编辑模式"),
+            ("default", "改文件先问"),
+            ("workspace", "工作区内自动"),
+            ("accept-edits", "改文件不问"),
         ] {
             for (action, name) in [
                 ("write", "修改文件"),

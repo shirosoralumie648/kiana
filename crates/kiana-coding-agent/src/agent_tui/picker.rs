@@ -41,6 +41,54 @@ impl Ui {
         .collect()
     }
 
+    fn model_title_hints(&self, title: &mut String, w: usize, hits: &mut Hits<Target>, y: usize) {
+        for (hint, key) in [("Ctrl+R 刷新", "\x12"), ("Ctrl+O 详情", "\x0f")] {
+            let x = visible_width(title) + 3;
+            let width = visible_width(hint);
+            if x + width <= w {
+                hits.row(x, y, width, Target::Key(key));
+                title.push_str("   ");
+                title.push_str(hint);
+            }
+        }
+    }
+
+    fn session_columns(
+        &self,
+        items: &[Choice],
+        w: usize,
+        rows: usize,
+        hits: &mut Hits<Target>,
+        y: usize,
+    ) -> Vec<String> {
+        let t = self.theme;
+        let list_w = ((w * 42) / 100).clamp(24, w.saturating_sub(24));
+        let preview_w = w.saturating_sub(list_w + 1);
+        let selected = self.selected.min(items.len() - 1);
+        let start = window(selected, items.len(), rows);
+        let left = menu::choices(t, items, selected, list_w, rows);
+        for r in 0..rows {
+            let index = start + r;
+            if index < items.len() {
+                hits.row(0, y + r, list_w, Target::Choice(index));
+            }
+        }
+        let preview = &items[selected].preview;
+        (0..rows)
+            .map(|r| {
+                let left = left.get(r).cloned().unwrap_or_else(|| " ".repeat(list_w));
+                let right = preview.get(r).map_or_else(
+                    || t.paper(Sheet, &" ".repeat(preview_w)),
+                    |line| {
+                        let text = clip(line, preview_w);
+                        t.paper(Sheet, &fill(&t.ink(Hint, &text), preview_w))
+                    },
+                );
+                format!("{left}{}{right}", t.ink(Rule, "│"))
+            })
+            .collect()
+    }
+
     pub(super) fn picker_lines(
         &mut self,
         kind: Picker,
@@ -123,21 +171,19 @@ impl Ui {
         }
         if cap > 1 {
             if kind == Picker::Models {
-                for (hint, key) in [("Ctrl+R 刷新", "\x12"), ("Ctrl+O 详情", "\x0f")] {
-                    let x = visible_width(&title) + 3;
-                    let width = visible_width(hint);
-                    if x + width <= w {
-                        hits.row(x, y, width, Target::Key(key));
-                        title.push_str("   ");
-                        title.push_str(hint);
-                    }
-                }
+                self.model_title_hints(&mut title, w, hits, y);
             }
             lines.push(t.ink(Hint, &title))
         }
         if kind == Picker::Actions && self.query.text.contains(char::is_whitespace) {
             hits.row(2, y + lines.len(), 14, Target::Key("\r"));
             lines.push(t.ink(Mint, command_hint(&self.query.text)));
+        } else if kind == Picker::Sessions
+            && w >= 64
+            && cap.saturating_sub(lines.len()) >= 4
+            && !items.is_empty()
+        {
+            lines.extend(self.session_columns(&items, w, cap - lines.len(), hits, y + lines.len()));
         } else {
             hits.choices(
                 y + lines.len(),

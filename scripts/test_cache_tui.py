@@ -185,7 +185,7 @@ class DynamicCache(panels.ResourceFixture):
 
     def test_permissions_keep_prefix(self):
         self.capture(1)
-        self.key("\x1b[Z", "已切到自动编辑")
+        self.key("\x1b[Z", "已切到改文件不问")
         self.capture(2)
         self.key("\x1b[Z", "已切到只读")
         self.capture(3)

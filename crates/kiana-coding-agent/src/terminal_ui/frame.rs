@@ -6,6 +6,46 @@ use super::{
 use kiana_tui::{keys::is_key_release, terminal::ProcessTerminal, terminal_colors::Terminal};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Multiplexer {
+    None,
+    Tmux,
+    Screen,
+}
+
+impl Multiplexer {
+    fn detect() -> Self {
+        let present = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+        if present("TMUX") {
+            Self::Tmux
+        } else if present("STY") {
+            Self::Screen
+        } else {
+            Self::None
+        }
+    }
+
+    fn title(self, title: &str) -> String {
+        let title = kiana_tui::sanitizer::sanitize_single_line(title);
+        let payload = format!("0;{title}");
+        match self {
+            Self::None => format!("\x1b]{payload}\x1b\\"),
+            Self::Tmux => format!("\x1bPtmux;\x1b\x1b]{payload}\x1b\x1b\\\x1b\\"),
+            // Screen ends its DCS at the first ST, so terminate the inner OSC with BEL.
+            Self::Screen => format!("\x1bP\x1b]{payload}\x07\x1b\\"),
+        }
+    }
+
+    fn title_stack(self, save: bool) -> String {
+        let csi = if save { "\x1b[22;0t" } else { "\x1b[23;0t" };
+        match self {
+            Self::None => csi.into(),
+            Self::Tmux => format!("\x1bPtmux;{}\x1b\\", csi.replace('\x1b', "\x1b\x1b")),
+            Self::Screen => format!("\x1bP{csi}\x1b\\"),
+        }
+    }
+}
+
 struct Device {
     term: ProcessTerminal,
     pending: Rc<RefCell<Vec<String>>>,
@@ -15,6 +55,9 @@ struct Device {
     focused: bool,
     mouse: Capture,
     locale: Option<Locale>,
+    title: Option<String>,
+    title_mux: Multiplexer,
+    title_saved: bool,
 }
 
 impl Device {
@@ -50,6 +93,9 @@ impl Device {
             last: String::new(),
             on_exit: String::new(),
             inline,
+            title: None,
+            title_mux: Multiplexer::detect(),
+            title_saved: false,
         }
     }
     pub(crate) fn size(&self) -> (usize, usize) {
@@ -103,6 +149,32 @@ impl Device {
     pub(crate) fn eof(&self) -> bool {
         self.term.stdin_eof()
     }
+    pub(crate) fn set_title(&mut self, title: Option<&str>) {
+        let next = title.map(kiana_tui::sanitizer::sanitize_single_line);
+        if next == self.title {
+            return;
+        }
+        if let Some(title) = next.as_deref() {
+            if !self.title_saved {
+                let save = self.title_mux.title_stack(true);
+                self.term.write(&save);
+                self.title_saved = true;
+            }
+            let seq = self.title_mux.title(title);
+            self.term.write(&seq);
+        } else if self.title.is_some() {
+            // Clear first for terminals without a title stack, then let
+            // terminals that support one restore the title we replaced.
+            let clear = self.title_mux.title("");
+            self.term.write(&clear);
+            if self.title_saved {
+                let restore = self.title_mux.title_stack(false);
+                self.term.write(&restore);
+            }
+            self.title_saved = false;
+        }
+        self.title = next;
+    }
     pub(crate) fn show(&mut self, frame: String) -> bool {
         if frame == self.last {
             return false;
@@ -118,6 +190,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        self.set_title(None);
         self.term.write("\x1b[?1004l");
         if self.mouse.enabled {
             self.term.write(mouse::OFF);
@@ -289,6 +362,11 @@ impl Screen {
             || self.link.as_ref().is_some_and(|l| l.closed())
             || self.device.borrow().eof()
     }
+    pub(crate) fn set_title(&mut self, title: Option<&str>) {
+        if self.active() {
+            self.device.borrow_mut().set_title(title);
+        }
+    }
     pub(crate) fn show(&mut self, frame: String) -> bool {
         if !self.active() {
             return false;
@@ -308,5 +386,37 @@ impl Screen {
         {
             cell.get_mut().drain().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_sequences_wrap_for_tmux_and_screen_and_strip_controls() {
+        assert_eq!(
+            Multiplexer::None.title("Kiana · 做完了"),
+            "\x1b]0;Kiana · 做完了\x1b\\"
+        );
+        assert_eq!(Multiplexer::None.title("ki\x1bana\n"), "\x1b]0;kiana\x1b\\");
+        assert_eq!(
+            Multiplexer::Tmux.title("做完了"),
+            "\x1bPtmux;\x1b\x1b]0;做完了\x1b\x1b\\\x1b\\"
+        );
+        assert_eq!(
+            Multiplexer::Screen.title("做完了"),
+            "\x1bP\x1b]0;做完了\x07\x1b\\"
+        );
+        assert_eq!(Multiplexer::None.title_stack(true), "\x1b[22;0t");
+        assert_eq!(Multiplexer::None.title_stack(false), "\x1b[23;0t");
+        assert_eq!(
+            Multiplexer::Tmux.title_stack(true),
+            "\x1bPtmux;\x1b\x1b[22;0t\x1b\\"
+        );
+        assert_eq!(
+            Multiplexer::Screen.title_stack(false),
+            "\x1bP\x1b[23;0t\x1b\\"
+        );
     }
 }

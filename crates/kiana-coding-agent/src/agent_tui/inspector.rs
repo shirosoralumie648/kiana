@@ -1,26 +1,21 @@
 //! Compact views over the active Kiana session. Detailed reports and JSON
 //! stay with the session command handlers.
 use super::*;
-use crate::terminal_ui::style::{Ink, Ink::*};
+use crate::terminal_ui::style::{Hint, Ink, permission_badge};
 use std::path::Path;
 
 impl Ui {
-    pub(super) fn permission(&self) -> (Ink, &'static str) {
-        use kiana_policy::PermissionMode::*;
-        let Some(mode) = self.session.permission_mode() else {
-            return if self.work {
-                (Hint, "默认权限")
-            } else {
-                (Red, "权限检查已关闭")
-            };
-        };
-        let ink = match mode {
-            ReadOnly => Blue,
-            AcceptEdits => Peach,
-            BypassPermissions => Red,
-            Workspace | Default => Hint,
-        };
-        (ink, settings::label(mode))
+    pub(super) fn permission(&self) -> (Ink, String) {
+        let mode = self.session.permission_mode();
+        if mode.is_none() && self.work {
+            return (Hint, "默认权限".into());
+        }
+        let (symbol, ink) = permission_badge(mode);
+        let label = mode.map_or_else(
+            || self.locale.text("native.permission.off"),
+            |mode| self.locale.permission(Some(mode)),
+        );
+        (ink, format!("{symbol} {label}"))
     }
 
     pub(super) fn environment_source(&self) -> Option<String> {

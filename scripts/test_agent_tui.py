@@ -407,7 +407,7 @@ class PlanOptions(Terminal):
         self.assertIn("› 批准并自动接受编辑", choices)
         self.key("\x1b", "已保留计划模式")
         self.send("/plan approve", "› 批准并自动接受编辑")
-        self.key("\r", "计划已批准。当前权限 · 自动编辑")
+        self.key("\r", "计划已批准。当前权限 · ~ 改文件不问")
         self.assertFalse(self.requests)
         self.quit()
 

@@ -302,10 +302,9 @@ impl Ui {
         };
         let mut left = t.ink(Mint, &format!("{phase}  {state}{}s", elapsed.as_secs()));
         let stop = t.key("Esc", &self.locale.text("native.key.stop"));
-        let permission = t.ink(
-            Hint,
-            &self.locale.permission(self.session.permission_mode()),
-        );
+        let mode = self.session.permission_mode();
+        let (symbol, ink) = permission_badge(mode);
+        let permission = t.ink(ink, &format!("{symbol} {}", self.locale.permission(mode)));
         let right =
             if visible_width(&left) + visible_width(&stop) + visible_width(&permission) + 5 <= w {
                 format!("{stop} · {permission}")
