@@ -18,6 +18,7 @@
 //! - [`resolver`]：模型引用、scope、CLI 选择与恢复等解析逻辑。
 //! - [`runtime`]：`ModelRuntime`，编排层；其余模块大多由它驱动。
 //! - [`registry`]：`ModelRegistry` 同步门面，扩展 API 的入口，底层由 `runtime` 支撑。
+//! - [`recommendation`]：按任务推荐模型的三档纯逻辑（省钱 / 均衡 / 最好）。
 //!
 //! # 依赖方向与阅读顺序
 //! 内部依赖是有向无环的：`registry` → `runtime` → `remote_catalog` → `catalog_http` →
@@ -39,6 +40,7 @@ mod hosted;
 mod login;
 pub mod model_family;
 pub mod public_catalog;
+pub mod recommendation;
 pub mod registry;
 pub mod remote_catalog;
 pub mod resolver;

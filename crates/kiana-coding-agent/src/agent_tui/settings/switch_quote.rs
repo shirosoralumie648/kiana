@@ -13,6 +13,8 @@ pub(super) struct PendingSwitch {
     quote: Option<SwitchQuote>,
     tool_gap: bool,
     displayed: bool,
+    // 三档选择带过来的原因说明，确认切换后继续显示，不被通用提示盖掉。
+    pub(super) notice: Option<String>,
 }
 
 impl Ui {
@@ -44,6 +46,7 @@ impl Ui {
             effort,
             persist,
             displayed: false,
+            notice: None,
         });
         Ok(())
     }
@@ -69,6 +72,7 @@ impl Ui {
             return Ok(());
         }
         let pending = self.selection.quote.take().expect("displayed preview");
+        let notice = pending.notice.clone();
         self.idle()?;
         let id = format!("{}/{}", pending.model.provider, pending.model.id);
         let live = model_catalog::lookup(&self.session, &id)?;
@@ -82,12 +86,22 @@ impl Ui {
             return Err("会话或模型目录已有变化，请重新查看切换报价。".into());
         }
         if self.session.model_switch_quote(&live) != pending.quote {
-            return self
-                .preview_model_switch(live, pending.effort, pending.persist)
-                .await;
+            self.preview_model_switch(live, pending.effort, pending.persist)
+                .await?;
+            if let Some(next) = self.selection.quote.as_mut() {
+                next.notice = notice.clone();
+            }
+            if let Some(notice) = notice {
+                self.notice = notice;
+            }
+            return Ok(());
         }
         self.commit_model_switch(live, pending.effort, pending.persist)
-            .await
+            .await?;
+        if let Some(notice) = notice {
+            self.notice = notice;
+        }
+        Ok(())
     }
 
     pub(in crate::agent_tui) fn model_quote_frame(&mut self, cols: usize, rows: usize) -> String {

@@ -101,6 +101,10 @@ impl Controls {
                     .ok_or("没有选中的模型。")?
                     .id
                     .clone();
+                if let Some(tier) = model_list::tier_from_id(&id) {
+                    ui.notice = format!("「{}」按当前任务推荐，按 Enter 选择。", tier.label());
+                    return Ok(None);
+                }
                 model_catalog::details(&ui.session, &id)?
             } else {
                 format!(

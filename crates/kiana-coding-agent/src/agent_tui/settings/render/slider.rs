@@ -2,7 +2,10 @@
 use super::*;
 
 pub(super) fn is_model(row: &Choice) -> bool {
-    row.id != upstream::ADD && row.id != selection::SHOW_ALL && !row.hint.starts_with("未配置")
+    row.id != upstream::ADD
+        && row.id != selection::SHOW_ALL
+        && !row.hint.starts_with("未配置")
+        && crate::agent_tui::model_list::tier_from_id(&row.id).is_none()
 }
 
 pub(super) fn line(
@@ -106,6 +109,11 @@ mod tests {
             "provider/id",
             "id",
             "未配置 · provider"
+        )));
+        assert!(!is_model(&Choice::new(
+            crate::agent_tui::model_list::TIER_CHEAP,
+            "省钱",
+            "按当前任务推荐"
         )));
         assert!(is_model(&Choice::new("provider/id", "id", "provider")));
     }
