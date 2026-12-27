@@ -8,6 +8,7 @@ mod error;
 mod pptx;
 mod rels;
 mod xlsx;
+pub mod xlsx_form;
 mod xml;
 
 use std::collections::HashMap;
