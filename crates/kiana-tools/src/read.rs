@@ -1221,7 +1221,9 @@ static NEXT_READ_TOOL_ID: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
     ToolOperationError::with_code(
         "file_too_large",
-        format!("File content ({size} bytes) exceeds maximum of {limit} bytes."),
+        format!(
+            "File content ({size} bytes) exceeds maximum of {limit} bytes; more content follows. Use offset/limit to read it in pages, or bash to read the rest."
+        ),
     )
 }
 

@@ -4,7 +4,7 @@
 use super::{
     Result,
     keys::{self, Keys},
-    snapshot::Item,
+    snapshot::{self, Item},
     source::Policy,
 };
 use kiana_config::cloud::{DeviceSession, load_device_session};
@@ -12,7 +12,11 @@ use kiana_protocol::mesh_sync::backup::{
     HEADERS, Head, Listing, MAX_CHUNK, MAX_STREAM, OVERHEAD, Part, ZERO,
 };
 use reqwest::{Method, RequestBuilder, Response};
-use std::{collections::BTreeMap, path::Path};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const INVALID: &str = "备份服务返回了无效记录，未继续操作。";
 const NETWORK: &str = "连接备份服务失败。重新联网后执行 kiana backup now 将从已保存的分片继续。";
@@ -254,4 +258,162 @@ impl Remote {
         }
         Ok(out)
     }
+}
+
+/// 试还原只需要读云端分片并交给本地校验；抽成接口便于测试注入损坏和计数。
+#[allow(clippy::double_must_use)]
+#[async_trait::async_trait]
+pub(super) trait Reader: Send + Sync {
+    fn heads(&self) -> Vec<Head>;
+    async fn first(&self, head: &Head, keys: &Keys) -> Result<(Part, Vec<u8>)>;
+    async fn rest(&self, head: &Head, keys: &Keys, first: (Part, Vec<u8>)) -> Result<Vec<u8>>;
+}
+
+#[async_trait::async_trait]
+impl Reader for Remote {
+    fn heads(&self) -> Vec<Head> {
+        self.heads
+            .values()
+            .filter(|head| head.committed > 0)
+            .cloned()
+            .collect()
+    }
+
+    async fn first(&self, head: &Head, keys: &Keys) -> Result<(Part, Vec<u8>)> {
+        self.read_part(head, 0, keys, ZERO).await
+    }
+
+    async fn rest(&self, head: &Head, keys: &Keys, first: (Part, Vec<u8>)) -> Result<Vec<u8>> {
+        self.restore(head, keys, first).await
+    }
+}
+
+pub(super) struct Candidate {
+    pub(super) stream: String,
+    pub(super) label: Option<String>,
+    pub(super) kind: Option<&'static str>,
+    pub(super) project: Option<String>,
+    pub(super) data: Option<Vec<u8>>,
+    pub(super) error: Option<String>,
+    pub(super) newer: bool,
+}
+
+impl Candidate {
+    fn from_item(head: &Head, item: &Item, data: Option<Vec<u8>>, error: Option<String>) -> Self {
+        let (kind, label, project) = match item {
+            Item::Session { project, id, .. } => ("session", id.clone(), project.clone()),
+            Item::Artifact { project, name } => ("artifact", name.clone(), project.clone()),
+        };
+        Self {
+            stream: head.stream.clone(),
+            label: Some(label),
+            kind: Some(kind),
+            project: Some(project),
+            data,
+            error,
+            newer: false,
+        }
+    }
+
+    fn broken(head: &Head, error: String, newer: bool) -> Self {
+        Self {
+            stream: head.stream.clone(),
+            label: None,
+            kind: None,
+            project: None,
+            data: None,
+            error: Some(error),
+            newer,
+        }
+    }
+}
+
+pub(super) async fn select(
+    reader: &dyn Reader,
+    keys: &Keys,
+    selector: Option<&str>,
+) -> Result<Vec<Candidate>> {
+    let mut heads = reader.heads();
+    heads.sort_by_key(|head| std::cmp::Reverse(head.updated_at));
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    let mut unknown = Vec::new();
+    for head in heads {
+        let by_name = selector.is_none() || selector == Some(head.stream.as_str());
+        let first = match reader.first(&head, keys).await {
+            Ok(value) => value,
+            Err(error) => {
+                let candidate = Candidate::broken(&head, error, false);
+                if by_name {
+                    items.push(candidate);
+                } else {
+                    unknown.push(candidate);
+                }
+                continue;
+            }
+        };
+        let item = match Item::decode(&first.1) {
+            Ok((item, _)) => item,
+            Err(error) => {
+                let newer = snapshot::newer_item(&first.1);
+                let mut candidate = Candidate::broken(&head, error, newer);
+                if let Some(split) = first.1.iter().take(4096).position(|&c| c == b'\n')
+                    && let Ok(Value::Object(map)) =
+                        serde_json::from_slice::<Value>(&first.1[..split])
+                {
+                    candidate.project = map
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    candidate.label = map
+                        .get("id")
+                        .or_else(|| map.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    candidate.kind = match map.get("kind").and_then(Value::as_str) {
+                        Some("session") => Some("session"),
+                        Some("artifact") => Some("artifact"),
+                        _ => None,
+                    };
+                }
+                if by_name {
+                    items.push(candidate);
+                } else {
+                    unknown.push(candidate);
+                }
+                continue;
+            }
+        };
+        if keys.name(&format!("project/{}", item.project())) != head.project {
+            items.push(Candidate::from_item(
+                &head,
+                &item,
+                None,
+                Some("备份项目标识不一致。".into()),
+            ));
+            continue;
+        }
+        if let Some(name) = selector
+            && name != head.stream
+            && name != item.label()
+            && name != item.project()
+        {
+            continue;
+        }
+        if !seen.insert(item.identity()) {
+            continue;
+        }
+        let candidate = match reader.rest(&head, keys, first).await {
+            Ok(data) => Candidate::from_item(&head, &item, Some(data), None),
+            Err(error) => Candidate::from_item(&head, &item, None, Some(error)),
+        };
+        items.push(candidate);
+    }
+    if items.is_empty() && !unknown.is_empty() {
+        items.extend(unknown);
+    }
+    if items.is_empty() {
+        return Err("没有匹配的完整备份。请用 kiana backup status 查看可恢复的记录。".into());
+    }
+    Ok(items)
 }

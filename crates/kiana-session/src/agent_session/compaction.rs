@@ -981,9 +981,8 @@ impl Core {
         target_ids: impl IntoIterator<Item = String>,
     ) -> Result<(), AgentSessionError> {
         for target_id in target_ids {
-            // TS 让 `appendContextEdit` 的异常直接冒出 `omitRecoveryAttempt`；这里同样
-            // 传播错误，而不是把它当成“无事发生”——持久化失败后继续用超限上下文重试
-            // 只会无限重复同一个溢出。
+            // TS 让 `appendContextEdit` 的异常直接冒出；持久化失败后继续用超限上下文
+            // 重试只会无限重复同一个溢出。
             let edit_id = self
                 .with_session_mut(|manager| manager.append_context_edit(&target_id, None))
                 .map_err(|error| AgentSessionError::Other(error.to_string()))?;
@@ -996,7 +995,6 @@ impl Core {
     }
 
     // -- 自动重试 -----------------------------------------------------------
-
     pub(super) fn finish_cancelled_retry(&self) {
         let attempt = self.reset_retry_budget();
         if attempt == 0 {
@@ -1008,14 +1006,11 @@ impl Core {
             final_error: Some("Retry cancelled".to_string()),
         });
     }
-
     pub(super) fn reset_retry_budget(&self) -> u64 {
         self.retry_attempt.swap(0, Ordering::SeqCst)
     }
-
-    /// 自动重试的前置：检查重试设置与上限（超出则回退计数），按 TS 的指数退避公式算
-    /// 延迟并发出 `auto_retry_start`，省略失败消息后让出（退避期间可被 `abort_retry`
-    /// 取消，取消时发 `auto_retry_end(success=false)`）。返回是否应该重试。
+    /// 自动重试的前置：检查设置与上限，按指数退避算出延迟并发出 `auto_retry_start`；
+    /// 退避期间可被 `abort_retry` 取消（取消时发 `auto_retry_end(success=false)`）。
     pub(super) async fn prepare_retry(
         &self,
         message: &AssistantMessage,
@@ -1034,15 +1029,21 @@ impl Core {
             Some(settings.max_agent_delay_ms),
             attempt as f64,
         ) as u64;
+        let error_message = message.error_message.clone().filter(|m| !m.is_empty());
+        let error_message = error_message.unwrap_or_else(|| "Unknown error".to_string());
+        self.telemetry
+            .record_retry_event(&kiana_telemetry::error_class::RetryEvent {
+                attempt: attempt as u32,
+                reason: kiana_telemetry::error_class::classify_error(None, &error_message)
+                    .to_string(),
+                delay_ms,
+                model_switched: false,
+            });
         self.emit(AgentSessionEvent::AutoRetryStart {
             attempt,
             max_attempts: settings.max_retries.max(0.0) as u64,
             delay_ms,
-            error_message: message
-                .error_message
-                .clone()
-                .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| "Unknown error".to_string()),
+            error_message,
         });
         // TS 不捕获：无法持久化恢复省略时错误直接冒泡出 prompt()，且不发出取消事件。
         self.omit_recovery_attempt(message)?;

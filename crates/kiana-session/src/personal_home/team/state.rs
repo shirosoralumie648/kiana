@@ -107,6 +107,8 @@ pub struct Run {
     pub events: Vec<Event>,
     pub cancelled: bool,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "agreement::Ledger::is_empty")]
+    pub(super) agreement: agreement::Ledger,
 }
 
 impl Run {
@@ -153,7 +155,7 @@ impl Run {
                     .iter()
                     .any(|s| s.id == *id && s.phase == Phase::Done)
             })
-            && self.required_inputs_ready(i)
+            && (self.required_inputs_ready(i) && self.agreement_ready(i))
     }
 
     pub(super) fn role(&self, i: usize) -> Result<&Role> {
@@ -189,6 +191,7 @@ impl Run {
         if let Some(source) = &self.source {
             source.validate(self)?;
         }
+        agreement::validate_ledger(self)?;
         ensure(
             definition::slug(&self.id)
                 && text(&self.goal, 8192)
@@ -429,6 +432,7 @@ impl Board {
                     o.insert("inputChecks".into(), json!(checks));
                 }
                 required_inputs::add_view(r, o);
+                agreement::add_view(r, o);
                 o.insert("status".into(), json!(r.status()));
                 o.insert(
                     "handoffs".into(),

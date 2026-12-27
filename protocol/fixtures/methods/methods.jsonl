@@ -198,3 +198,5 @@
 {"type":"response","command":"preview_checkpoint","success":true,"id":"c-98"}
 {"type":"restore_checkpoint","id":"c-99"}
 {"type":"response","command":"restore_checkpoint","success":true,"id":"c-99"}
+{"v":1,"id":"c-100","method":"session.recover","params":{"session_id":"example","action":"example","expected_focus_epoch":0,"expected_last_message":"example","idempotency_key":"example"}}
+{"v":1,"id":"c-100","result":{"accepted":false,"action":"example","has_images":false,"applied":false}}

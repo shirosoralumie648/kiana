@@ -35,6 +35,7 @@
 //! - 取消信号来自 `StreamOptions.signal`，经 `AbortScope` 传给重试循环；在重试层面它只
 //!   负责打断退避，更底层的请求中断由 `kiana-ai` 的流实现处理。
 
+mod answer_room;
 pub mod branch_summarization;
 pub mod cliff;
 mod context_usage;
@@ -58,6 +59,7 @@ mod tests;
 mod types;
 pub mod utils;
 
+pub use answer_room::{AnswerRoomEstimate, estimate_answer_room};
 pub use branch_summarization::*;
 pub use cliff::{CliffOptions, CliffResult, CliffToolSignature, CompactionMode, cliff_compact};
 pub use context_usage::{

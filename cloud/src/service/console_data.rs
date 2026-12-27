@@ -60,36 +60,46 @@ const METRICS: &[&str] = &[
     "reasoningTokens",
     "costMicros",
     "unknownCost",
+    "searchUses",
+    "searchCostMicros",
+    "unknownSearch",
 ];
 
 /// Historical full UTC days use the rollup. Partial days use the same
 /// dimensions from the surviving raw receipts to avoid reading the full month.
 const USAGE_ROWS: &str = "
 WITH metered AS (
-    SELECT day,model,api,device,source,requests,succeeded,input_tokens,output_tokens,
-           cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros,unknown_cost
+    SELECT day,model,api,device,source,api_key,requests,succeeded,input_tokens,output_tokens,
+           cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros,unknown_cost,
+           search_uses,search_cost_micros,unknown_search
     FROM model_usage_daily WHERE account_id=?1 AND day>=?4 AND day<?5
     UNION ALL
-    SELECT started_ms/86400000*86400000,model,api,coalesce(device_id,''),source,count(*),sum(status=200),
+    SELECT started_ms/86400000*86400000,model,api,coalesce(device_id,''),source,coalesce(api_key_id,''),count(*),sum(status=200),
            sum(coalesce(input_tokens,0)),sum(coalesce(output_tokens,0)),sum(coalesce(cache_read_tokens,0)),
-           sum(coalesce(cache_write_tokens,0)),sum(coalesce(reasoning_tokens,0)),sum(coalesce(cost_micros,0)),sum(cost_micros IS NULL)
+           sum(coalesce(cache_write_tokens,0)),sum(coalesce(reasoning_tokens,0)),sum(coalesce(cost_micros,0)),sum(cost_micros IS NULL),
+           sum(coalesce(search_uses,0)),sum(coalesce(search_cost_micros,0)),
+           sum(search_requested=1 AND search_uses IS NULL)
     FROM (
-        SELECT started_ms,model,api,device_id,source,status,input_tokens,output_tokens,
-               cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros
+        SELECT started_ms,model,api,device_id,source,api_key_id,status,input_tokens,output_tokens,
+               cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros,search_uses,search_cost_micros,
+               search_requested
         FROM model_requests WHERE account_id=?1 AND admitted=1
             AND started_ms>=?2 AND started_ms<min(?3,?4)
         UNION ALL
-        SELECT started_ms,model,api,device_id,source,status,input_tokens,output_tokens,
-               cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros
+        SELECT started_ms,model,api,device_id,source,api_key_id,status,input_tokens,output_tokens,
+               cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros,search_uses,search_cost_micros,
+               search_requested
         FROM model_requests WHERE account_id=?1 AND admitted=1
             AND started_ms>=max(?2,?4,?5) AND started_ms<?3
-    ) GROUP BY 1,2,3,4,5
+    ) GROUP BY 1,2,3,4,5,6
 )
 SELECT day,model,api,device,source,sum(requests) AS requests,sum(succeeded) AS succeeded,
     sum(input_tokens) AS inputTokens,sum(output_tokens) AS outputTokens,sum(cache_read_tokens) AS cacheReadTokens,
     sum(cache_write_tokens) AS cacheWriteTokens,sum(reasoning_tokens) AS reasoningTokens,
-    sum(cost_micros) AS costMicros,sum(unknown_cost) AS unknownCost
-FROM metered GROUP BY day,model,api,device,source ORDER BY day,model,api,device,source";
+    sum(cost_micros) AS costMicros,sum(unknown_cost) AS unknownCost,
+    sum(search_uses) AS searchUses,sum(search_cost_micros) AS searchCostMicros,
+    sum(unknown_search) AS unknownSearch,api_key AS apiKey
+FROM metered GROUP BY day,model,api,device,source,api_key ORDER BY day,model,api,device,source,api_key";
 
 async fn usage_rows(db: &D1Database, account: &str, start: u64, end: u64) -> Api<Vec<Value>> {
     let day_start = start.div_ceil(DAY) * DAY;
@@ -157,17 +167,19 @@ pub(super) async fn export(req: &Request, db: &D1Database, account: &str) -> Api
     let fields: Vec<_> = ["day", "model", "api", "device", "source"]
         .into_iter()
         .chain(METRICS.iter().copied())
+        .chain(["key"])
         .collect();
-    let mut grouped: BTreeMap<(u64, String, String), Value> = BTreeMap::new();
+    let mut grouped: BTreeMap<(u64, String, String, String), Value> = BTreeMap::new();
     for row in rows {
         let key = (
             row["day"].as_u64().unwrap_or_default(),
             row["model"].as_str().unwrap_or("").to_owned(),
             row["device"].as_str().unwrap_or("").to_owned(),
+            row["apiKey"].as_str().unwrap_or("").to_owned(),
         );
         let item = grouped
             .entry(key.clone())
-            .or_insert_with(|| json!({"day":key.0,"model":key.1,"device":key.2}));
+            .or_insert_with(|| json!({"day":key.0,"model":key.1,"device":key.2,"key":key.3}));
         for field in METRICS {
             item[*field] = json!(
                 item[*field].as_u64().unwrap_or_default()
@@ -216,6 +228,7 @@ const LOG_FIELDS: &str = "
     elapsed_ms AS elapsedMs,first_output_ms AS firstOutputMs,streamed,admitted,
     input_tokens AS inputTokens,output_tokens AS outputTokens,cache_read_tokens AS cacheReadTokens,
     cache_write_tokens AS cacheWriteTokens,reasoning_tokens AS reasoningTokens,cost_micros AS costMicros,
+    search_requested AS searchRequested,search_uses AS searchUses,search_cost_micros AS searchCostMicros,
     price_version AS priceVersion";
 
 fn valid_nonce(value: &str) -> bool {

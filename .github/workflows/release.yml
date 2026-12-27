@@ -653,3 +653,73 @@ jobs:
         run: |
           tag=${GITHUB_REF_NAME#release/}
           python3 -B scripts/auto_release.py record --tag "$tag"
+
+  # Publish Homebrew/Scoop metadata to the orphan packages branch and best-effort
+  # submit winget after the GitHub Release is actually published. Only this job
+  # writes packages refs; it never touches master, dev or existing release tags.
+  packages:
+    name: publish package manager manifests
+    needs: [prepare, release]
+    if: ${{ !cancelled() && needs.prepare.outputs.publish == 'true' && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: kiana-packages-publish
+      cancel-in-progress: false
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Download published SHA256SUMS and Windows archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg-sums"
+          gh release download "$TAG" --repo "${{ github.repository }}" \
+            --pattern SHA256SUMS --dir "$RUNNER_TEMP/pkg-sums" --clobber
+          gh release download "$TAG" --repo "${{ github.repository }}" \
+            --pattern 'kiana-*-windows-x86_64.zip' --dir "$RUNNER_TEMP/pkg-sums" --clobber
+          (cd "$RUNNER_TEMP/pkg-sums" && sha256sum --strict -c --ignore-missing SHA256SUMS)
+      - name: Generate package manifests from SHA256SUMS (non-blocking)
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 -B scripts/release_packages.py generate \
+            --tag "$TAG" \
+            --checksums "$RUNNER_TEMP/pkg-sums/SHA256SUMS" \
+            --out "$RUNNER_TEMP/pkg-out" \
+            --layout auto \
+            --non-blocking
+      - name: Publish Homebrew and Scoop to packages branch (non-blocking)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 -B scripts/release_packages.py publish-packages \
+            --tag "$TAG" --manifest-dir "$RUNNER_TEMP/pkg-out"
+      - name: Submit winget PR best-effort (non-blocking)
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 -B scripts/release_packages.py submit-winget \
+            --tag "$TAG" --manifest-dir "$RUNNER_TEMP/pkg-out"
+      - name: Upload generated manifests for manual winget use
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-manifests-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/pkg-out/
+          if-no-files-found: warn
+          retention-days: 14

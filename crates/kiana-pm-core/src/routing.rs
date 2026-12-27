@@ -22,6 +22,13 @@ pub struct Ceiling {
     pub capabilities: Vec<MeshCapability>,
     pub allow_write: bool,
     pub allow_network: bool,
+    /// `Some(false)` 表示执行者自检未通过，暂不接单。缺省视为就绪，
+    /// 兼容旧客户端和旧登记数据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    /// 未就绪时的固定原因类别，见 `crate::reasons`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +52,7 @@ impl Device {
     pub fn permits(&self, access: Access, network: bool) -> bool {
         let c = &self.ceiling;
         self.online
+            && c.ready != Some(false)
             && c.capabilities.contains(&MeshCapability::Filesystem)
             && (access == Access::Read || c.allow_write)
             && (access != Access::Execute || c.capabilities.contains(&MeshCapability::Shell))

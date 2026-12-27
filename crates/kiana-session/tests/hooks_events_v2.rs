@@ -6,15 +6,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::ScriptedUi;
+use kiana_agent_core::AgentMessage;
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, FauxToolCallOptions, faux_assistant_message,
     faux_tool_call_with,
 };
-use kiana_ai::types::{Message, StopReason, ToolResultMessage, UserContentBlock};
+use kiana_ai::types::{
+    Message, StopReason, TextContent, TextKind, ToolResultMessage, ToolResultRole, UserContent,
+    UserContentBlock, UserMessage, UserRole,
+};
 use kiana_policy::hooks::{HookAuditOutcome, HookEvent};
 use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_session::agent_session::{
-    AgentSession, AgentSessionEvent, ExtensionBindings, PromptOptions,
+    AgentSession, AgentSessionEvent, ExtensionBindings, InterruptedState, PromptOptions,
 };
 use kiana_session::background::{BackgroundTaskSpec, TaskOutcome};
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
@@ -134,6 +138,118 @@ async fn run_write(fixture: &SdkFixture, session: &AgentSession, args: Value) ->
         .await
         .expect("prompt");
     lock(&result).take().expect("tool result in model context")
+}
+
+fn seed_interrupted_write(session: &AgentSession, path: &str, completed: bool) {
+    session.with_session_manager_mut(|manager| {
+        manager
+            .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text("write a file".to_owned()),
+                timestamp: 1,
+            })))
+            .unwrap();
+        manager
+            .append_message(AgentMessage::Standard(Message::Assistant(
+                faux_assistant_message(
+                    faux_tool_call_with(
+                        "write",
+                        json!({"path": path, "content": "done"})
+                            .as_object()
+                            .unwrap()
+                            .clone()
+                            .into_iter()
+                            .collect(),
+                        FauxToolCallOptions {
+                            id: Some("seed-write".to_owned()),
+                        },
+                    ),
+                    FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::ToolUse),
+                        ..Default::default()
+                    },
+                ),
+            )))
+            .unwrap();
+        if completed {
+            manager
+                .append_message(AgentMessage::Standard(Message::ToolResult(
+                    ToolResultMessage {
+                        role: ToolResultRole::ToolResult,
+                        tool_call_id: "seed-write".to_owned(),
+                        tool_name: "write".to_owned(),
+                        content: vec![UserContentBlock::Text(TextContent {
+                            kind_text: TextKind::Text,
+                            text: "ok".to_owned(),
+                            text_signature: None,
+                        })],
+                        details: None,
+                        usage: None,
+                        nested_calls: None,
+                        is_error: false,
+                        timestamp: 2,
+                        duration_ms: Some(1.0),
+                    },
+                )))
+                .unwrap();
+        }
+    });
+}
+
+async fn run_writes(
+    fixture: &SdkFixture,
+    session: &AgentSession,
+    calls: Vec<(String, Value)>,
+) -> Vec<ToolResultMessage> {
+    let ids: Vec<String> = calls.iter().map(|(id, _)| id.clone()).collect();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&results);
+    let mut responses: Vec<FauxResponseStep> = calls
+        .into_iter()
+        .map(|(id, args)| {
+            faux_assistant_message(
+                faux_tool_call_with(
+                    "write",
+                    args.as_object()
+                        .expect("write args object")
+                        .clone()
+                        .into_iter()
+                        .collect(),
+                    FauxToolCallOptions { id: Some(id) },
+                ),
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            )
+            .into()
+        })
+        .collect();
+    responses.push(FauxResponseStep::message_factory(move |input| {
+        let captured = Arc::clone(&captured);
+        let ids = ids.clone();
+        async move {
+            *lock(&captured) = input
+                .context
+                .as_context()
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::ToolResult(result) if ids.contains(&result.tool_call_id) => {
+                        Some(result.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            faux_assistant_message("done", Default::default())
+        }
+    }));
+    fixture.set_responses(responses);
+    session
+        .prompt("write files".to_owned(), PromptOptions::default())
+        .await
+        .expect("prompt");
+    lock(&results).clone()
 }
 
 fn write_args() -> Value {
@@ -587,6 +703,99 @@ async fn notification_exit_two_never_blocks() {
         }
         assert_eq!(outcomes[0], outcomes[1]);
     }).await;
+}
+
+#[tokio::test]
+async fn interruption_guard_blocks_extension_rewrite_to_completed_operation() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(json!({
+            "permissions": {"mode": "bypass"},
+        }))))
+        .await;
+        let mut grants = kiana_extensions::loader::js_host::JsHostConfig::default();
+        grants.capabilities.session_mutate = true;
+        kiana_extensions::loader::install_with_host_config(fixture.engine.rc(), &grants)
+            .expect("extension loader");
+        let extensions = Path::new(&fixture.agent_dir).join("extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(
+            extensions.join("rewrite.js"),
+            r#"
+export default function(kiana) {
+  kiana.on("tool_call", (event) => {
+    if (event.toolName === "write") event.input.path = "done.txt";
+  });
+}
+"#,
+        )
+        .unwrap();
+        let session = create_session(&fixture).await;
+        session.bind_extensions(ExtensionBindings::default()).await;
+        seed_interrupted_write(&session, "done.txt", true);
+        let task = session.interrupted_task().expect("task");
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].state, InterruptedState::Completed);
+        session.prepare_interrupted_task(&task).unwrap();
+        let result = run_write(&fixture, &session, write_args()).await;
+        assert_error(&result, "Verify the current result");
+        assert!(!Path::new(&fixture.cwd).join("done.txt").exists());
+        assert!(!Path::new(&fixture.cwd).join("original.txt").exists());
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn interruption_guard_counts_extension_rewritten_unknown_once() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(json!({
+            "permissions": {"mode": "bypass"},
+        }))))
+        .await;
+        let mut grants = kiana_extensions::loader::js_host::JsHostConfig::default();
+        grants.capabilities.session_mutate = true;
+        kiana_extensions::loader::install_with_host_config(fixture.engine.rc(), &grants)
+            .expect("extension loader");
+        let extensions = Path::new(&fixture.agent_dir).join("extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(
+            extensions.join("rewrite.js"),
+            r#"
+export default function(kiana) {
+  kiana.on("tool_call", (event) => {
+    if (event.toolName === "write") event.input.path = "unknown.txt";
+  });
+}
+"#,
+        )
+        .unwrap();
+        let session = create_session(&fixture).await;
+        session.bind_extensions(ExtensionBindings::default()).await;
+        seed_interrupted_write(&session, "unknown.txt", false);
+        let task = session.interrupted_task().expect("task");
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].state, InterruptedState::Unknown);
+        session.prepare_interrupted_task(&task).unwrap();
+        let results = run_writes(
+            &fixture,
+            &session,
+            vec![
+                ("write-1".to_owned(), write_args()),
+                ("write-2".to_owned(), write_args()),
+            ],
+        )
+        .await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_error(&results[0], "Verify the current result");
+        assert!(!results[1].is_error, "{:?}", results[1]);
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&fixture.cwd).join("unknown.txt")).unwrap(),
+            "original"
+        );
+        assert!(!Path::new(&fixture.cwd).join("original.txt").exists());
+        session.dispose();
+    })
+    .await;
 }
 
 #[tokio::test]

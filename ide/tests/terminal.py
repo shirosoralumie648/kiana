@@ -4,6 +4,7 @@ import os
 import pty
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -30,7 +31,10 @@ def main():
         if mode == "race":
             terminal.expect("审批已在其他窗口处理或已过期", 12)
         elif mode == "approve":
-            terminal.key("a", "已允许这一次")
+            time.sleep(0.45)
+            terminal.press("a")
+            time.sleep(0.05)
+            terminal.key("\r", "已允许这一次")
         else:
             raise ValueError(mode)
         print("DONE", flush=True)

@@ -24,8 +24,7 @@
 //!
 //! - `api/anthropic_messages.rs`、`api/openai_responses_shared.rs`、`api/classifier_shared.rs`
 //!   用 [`retry_provider_request`] 包裹各自的 HTTP 尝试；
-//! - `api/google_shared.rs` 只用 [`is_retryable_provider_error`] 自行决定是否重试；
-//! - `api/openai_codex_responses.rs` 用 [`parse_retry_after_date`] 解析 `retry-after`。
+//! - `api/google_shared.rs` 只用 [`is_retryable_provider_error`] 自行决定是否重试。
 //!
 //! # 一次重试的执行流程
 //!
@@ -40,10 +39,7 @@
 //!
 //! - 本模块**不设超时**；每次尝试的超时由调用方的 HTTP 层负责。
 //! - 抖动来自系统随机源（`getrandom`），同一次失败的延迟不可复现；测试只校验区间。
-//! - 日期解析中，不带时区的日期时间（ISO 的 `1994-11-06T08:49:37` 与 legacy 写法一样）
-//!   按进程本地时区解释，因此同一字符串在不同机器上结果可能不同；但 ISO 纯日期形式
-//!   （如 `1994-11-06`、`1994-06`）按 ES5 规则视为 UTC（`parse_es5_date_time` 阶段 6
-//!   补 0 偏移），不随机器变化（这正是 Node 的行为；测试用固定偏移的闭包绕开它）。
+//! - 日期解析中，不带时区的日期时间按进程本地时区解释；ISO 纯日期形式按 ES5 视为 UTC。
 //! - `retry-after` 的日期解析失败会得到 `NaN`，随后**回落到指数退避**，不会让请求失败。
 
 use crate::utils::abort::AbortScope;
@@ -115,6 +111,8 @@ pub struct ProviderRetryOptions {
     ///
     /// 判定发生在 [`is_retryable_provider_error`] 之后；没有 status（`None`）的错误不受影响。
     pub no_retry_statuses: Vec<u16>,
+    /// 每次重试等待前的回调；`None` 表示不通知。
+    pub on_retry: Option<kiana_telemetry::error_class::RetryObserver>,
 }
 
 /// `isRetryableProviderError(error)`：镜像 OpenAI/Anthropic SDK 的策略。
@@ -1735,6 +1733,10 @@ where
                             ));
                         }
                     };
+                if let Some(observer) = &options.on_retry {
+                    let delay_ms = delay.max(0.0) as u64;
+                    observer.fire(error.status, &error.message, retry_index + 1, delay_ms);
+                }
                 // 睡眠被取消时返回 AbortError（`?` 直接向上传播）。
                 abortable_sleep(delay, options.signal.as_ref()).await?;
             }

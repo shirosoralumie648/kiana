@@ -23,7 +23,7 @@ fn prompt_text(value: &str) -> String {
         .collect::<String>()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Editor {
     pub text: String,
     at: usize,
@@ -31,6 +31,22 @@ pub(crate) struct Editor {
     edits: edits::Edits,
     folds: pastes::Folds,
     pub(crate) rejected: bool,
+    // 整体清空（Ctrl+C）和手动删空要分开：前者取消原位编辑并恢复原文，后者按删除处理。
+    cleared: bool,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            at: 0,
+            column: None,
+            edits: Default::default(),
+            folds: Default::default(),
+            rejected: false,
+            cleared: true,
+        }
+    }
 }
 
 /// A visible slice of the draft. The prefix includes the prompt and any
@@ -85,8 +101,13 @@ impl Editor {
             edits: Default::default(),
             folds: Default::default(),
             rejected: text.len() > Self::LIMIT,
+            cleared: false,
             text,
         }
+    }
+
+    pub(crate) fn was_cleared(&self) -> bool {
+        self.cleared
     }
     /// A recalled item is one undoable replacement of the original draft.
     pub(crate) fn recall(&mut self, body: &str) {

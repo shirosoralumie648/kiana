@@ -4,6 +4,7 @@
 use super::{Result, files, portable, snapshot};
 use kiana_core::artifact_store::{ARTIFACT_SCHEME, ArtifactStore};
 use kiana_protocol::mesh_sync::backup::MAX_STREAM;
+use kiana_session_core::session_manager::{CURRENT_SESSION_VERSION, get_default_session_dir_path};
 use kiana_tools::definition::archive::{restored_id, scope_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,7 +15,7 @@ use std::{
 
 const INVALID: &str = "无法安全备份或恢复会话归档。请检查会话目录和归档完整性。";
 // A raw RS byte cannot occur in a JSON string or in the legacy JSONL payload.
-const SEPARATOR: u8 = 0x1e;
+pub(super) const SEPARATOR: u8 = 0x1e;
 const RECOVERED: &str = "recovered-owners.json";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -66,6 +67,75 @@ fn references(text: &str, refs: &mut BTreeSet<String>) {
             refs.insert(id.to_owned());
         }
     }
+}
+
+fn collect_strings(value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => references(text, refs),
+        Value::Array(values) => {
+            for value in values {
+                collect_strings(value, refs);
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values() {
+                collect_strings(value, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 试还原用：找出会话正文引用、但备份附加段里没有随附的归档编号。
+pub(super) fn missing(body: &[u8]) -> Vec<String> {
+    let mut chunks = body.split(|b| *b == SEPARATOR);
+    let payload = chunks.next().unwrap_or_default();
+    let mut present = BTreeSet::new();
+    for chunk in chunks {
+        if let Ok(entry) = serde_json::from_slice::<Entry>(chunk) {
+            present.insert(entry.id);
+        }
+    }
+    let mut refs = BTreeSet::new();
+    for row in payload.split(|b| *b == b'\n') {
+        let Ok(turn) = serde_json::from_slice::<snapshot::Turn>(row) else {
+            continue;
+        };
+        match turn.history {
+            Some(
+                super::history::History::Tool { .. } | super::history::History::Compaction { .. },
+            ) => references(&turn.text, &mut refs),
+            Some(super::history::History::Assistant { calls, .. }) => {
+                for call in calls {
+                    collect_strings(&call.arguments, &mut refs);
+                }
+            }
+            _ => {}
+        }
+    }
+    refs.difference(&present).cloned().collect()
+}
+
+/// 试还原用：归档附加段是否含当前版本不认识的字段或归属类型。
+pub(super) fn newer_archive(body: &[u8]) -> bool {
+    body.split(|b| *b == SEPARATOR).skip(1).any(|chunk| {
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(chunk) else {
+            return false;
+        };
+        if snapshot::extra(&map, &["owner", "id", "body"]) {
+            return true;
+        }
+        let Some(Value::Object(owner)) = map.get("owner") else {
+            return false;
+        };
+        let allowed = match owner.get("kind").and_then(Value::as_str) {
+            Some("agent" | "home") => &["kind"][..],
+            Some("work") => &["kind", "work", "uid"][..],
+            Some(_) => return true,
+            None => return false,
+        };
+        snapshot::extra(owner, allowed)
+    })
 }
 
 fn inventory(
@@ -318,6 +388,36 @@ pub(super) fn restore(
         }
         let _ = std::fs::remove_dir(dest);
         return Err(error);
+    }
+    Ok(())
+}
+
+/// 试还原用：在隔离临时目录走真实恢复路径写入会话，再读回解析确认能打开。
+pub(super) fn verify_session(base: &Path, id: &str, created: &str, body: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(base).map_err(|_| INVALID)?;
+    let agent = files::child(base, "agent").map_err(|_| INVALID)?;
+    let cwd = files::child(base, "cwd").map_err(|_| INVALID)?;
+    let default = get_default_session_dir_path(&cwd.to_string_lossy(), &agent.to_string_lossy());
+    let name = Path::new(&default)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(INVALID)?;
+    let sessions = files::child(&agent, "sessions").map_err(|_| INVALID)?;
+    let folder = files::child(&sessions, name).map_err(|_| INVALID)?;
+    let path = folder.join(format!("{id}.jsonl"));
+    restore(&path, id, created, &cwd, body)?;
+    let raw = files::read(&path, MAX_STREAM, false).map_err(|_| INVALID)?;
+    let mut lines = raw.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+    let header: Value =
+        serde_json::from_slice(lines.next().ok_or(INVALID)?).map_err(|_| INVALID)?;
+    if header["type"] != "session"
+        || header["id"] != id
+        || header["version"].as_f64() != Some(CURRENT_SESSION_VERSION)
+    {
+        return Err(INVALID.into());
+    }
+    for line in lines {
+        serde_json::from_slice::<Value>(line).map_err(|_| INVALID)?;
     }
     Ok(())
 }

@@ -749,6 +749,7 @@ pub(crate) async fn post_json(
         max_retry_delay_ms: options.and_then(|options| options.max_retry_delay_ms),
         signal: signal.clone().map(crate::utils::abort::AbortScope::from),
         no_retry_statuses: no_retry_statuses.to_vec(),
+        on_retry: None,
     };
     // 重试器只把 `ProviderError`（message/status/头）传回来；完整错误暂存在这里，
     // 成功时随函数返回被丢弃，失败时在尾段取回。

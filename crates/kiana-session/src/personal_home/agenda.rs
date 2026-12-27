@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 mod reminders;
+mod reply_wait;
 use reminders::Reminder;
 pub(crate) use reminders::poll_reminders;
 pub use reminders::{AgendaReminderNotice, AgendaReminderStatus};
@@ -14,7 +15,7 @@ const FILE: &str = "personal-agenda.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 128;
 const MAX_SHOWN: usize = 8;
-const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
+const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off | wait ...]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -278,6 +279,9 @@ pub(crate) fn editor(root: &Path, owner: &str) -> Result<Value, String> {
 }
 
 pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
+    if args.first() == Some(&"wait") {
+        return reply_wait::command(root, &args[1..]);
+    }
     let parse = |s: &str| s.parse::<u32>().map_err(|_| USAGE);
     let action = match args {
         [] => {
@@ -301,6 +305,7 @@ pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
                     reminder,
                 ));
             }
+            lines.push(reply_wait::list(root)?);
             lines.push("重新打开工作台时，已到期 5 分钟内补提醒，超过 5 分钟记为错过。改期待办、完成、删除或关闭提醒会撤销该提醒，重开待办后须重新设置。".into());
             lines.push(USAGE.into());
             return Ok(lines.join("\n"));

@@ -580,4 +580,8 @@ impl AgentSession {
             .runner()
             .is_some_and(|runner| runner.has_handlers(event_type))
     }
+
+    pub fn cwd(&self) -> &std::path::Path {
+        std::path::Path::new(&self.core.cwd)
+    }
 }

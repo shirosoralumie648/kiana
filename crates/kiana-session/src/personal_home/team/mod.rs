@@ -22,6 +22,7 @@ mod delivery;
 pub(crate) use definition::valid_tools;
 pub use definition::{Flow, Resource, Role, Step, Team, Trigger};
 pub use delivery::ProjectSetup;
+mod agreement;
 mod evidence;
 mod required_inputs;
 pub use evidence::Evidence;

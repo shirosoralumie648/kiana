@@ -105,6 +105,8 @@ pub enum AcceptanceFamily {
     FileWritten,
     /// `tests_passed:<command>`
     TestsPassed,
+    /// `run_answered:non_empty`：执行成功并给出了非空回答。
+    RunAnswered,
     /// 无法用代码判定。
     Undecidable,
 }
@@ -120,6 +122,7 @@ impl AcceptanceFamily {
             Self::FileCsvColumns => "file_csv_columns",
             Self::FileWritten => "file_written",
             Self::TestsPassed => "tests_passed",
+            Self::RunAnswered => "run_answered",
             Self::Undecidable => "undecidable",
         }
     }
@@ -181,6 +184,8 @@ pub struct AcceptanceContext<'a> {
     pub workdir: PathBuf,
     /// 运行时执行记录。
     pub executions: &'a [ExecutionRecord],
+    /// 本次运行给出的回答（用于 `run_answered:non_empty`）；调用方未提供时为 `None`。
+    pub answer: Option<&'a JsonValue>,
 }
 
 impl<'a> AcceptanceContext<'a> {
@@ -189,7 +194,22 @@ impl<'a> AcceptanceContext<'a> {
         Self {
             workdir: workdir.into(),
             executions,
+            answer: None,
         }
+    }
+
+    /// 附上本次运行的最终回答（yield 输出或最终回复文本）。
+    pub fn with_answer(mut self, answer: Option<&'a JsonValue>) -> Self {
+        self.answer = answer;
+        self
+    }
+}
+
+/// `WorkTerminal::Success` 上的回答值，与 `terminal_from_outcome` 写入的来源一致。
+pub(crate) fn terminal_answer(terminal: &crate::subagent::WorkTerminal) -> Option<&JsonValue> {
+    match terminal {
+        crate::subagent::WorkTerminal::Success { output } => output.as_ref(),
+        _ => None,
     }
 }
 

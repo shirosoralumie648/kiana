@@ -12,13 +12,13 @@ pub(super) async fn route(req: &Request, env: &Env, db: &D1Database, user: &Prin
     let mut key = user.account_id.clone();
     let sql = match section.as_str() {
         "settings" => {
-            "SELECT theme,language,setup_hidden FROM console_preferences WHERE account_id=?1 LIMIT 100 OFFSET ?2"
+            "SELECT theme,language,setup_hidden,web_search_disabled FROM console_preferences WHERE account_id=?1 LIMIT 100 OFFSET ?2"
         }
         "devices" => {
             "SELECT id,name,os,persistent,enrolled_at,expires_at,revoked_at FROM devices WHERE account_id=?1 ORDER BY id LIMIT 100 OFFSET ?2"
         }
         "usage" => {
-            "SELECT id,model,started_ms,status,input_tokens,output_tokens FROM model_requests WHERE account_id=?1 ORDER BY started_ms,id LIMIT 100 OFFSET ?2"
+            "SELECT id,model,started_ms,status,input_tokens,output_tokens,search_requested,search_uses,search_cost_micros FROM model_requests WHERE account_id=?1 ORDER BY started_ms,id LIMIT 100 OFFSET ?2"
         }
         "security" => {
             "SELECT id,at_ms,kind,object_id FROM account_security_events WHERE account_id=?1 ORDER BY at_ms,id LIMIT 100 OFFSET ?2"

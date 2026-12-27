@@ -122,6 +122,9 @@ fn reject(reason: &str) -> PermissionCardChoice {
     }
 }
 
+pub const APPROVAL_UI_UNAVAILABLE_REASON: &str = "\0approval-ui-unavailable";
+pub const APPROVAL_PROMPT_CANCELLED_REASON: &str = "\0approval-prompt-cancelled";
+
 fn cancelled() -> PermissionCardChoice {
-    reject("Approval was cancelled.")
+    reject(APPROVAL_PROMPT_CANCELLED_REASON)
 }

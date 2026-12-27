@@ -26,11 +26,14 @@ pub(super) struct Dialog {
     max_scroll: usize,
     visible: bool,
     answers: Value,
+    guard: ApprovalGuard,
 }
 
 mod approval;
+mod hints;
 pub(crate) mod project;
-use approval::{Scope, permission_reason};
+use approval::{ApprovalGuard, Scope, permission_reason, read_action};
+pub(in crate::agent_tui) use approval::{DraftRoute, IDLE_HOLD, draft_typing_key, type_draft_key};
 
 impl Dialog {
     pub(super) fn new(
@@ -125,6 +128,7 @@ impl Dialog {
             max_scroll: 0,
             visible: false,
             answers: json!({}),
+            guard: ApprovalGuard::default(),
         })
     }
     fn approval_action(
@@ -173,6 +177,15 @@ impl Dialog {
                     kiana_json::js_object::stringify(&p["arguments"]),
                 ))
             }
+            "item/read/requestApproval" => read_action(p, source, cwd),
+            "item/tool/requestApproval" => {
+                let tool = p["tool"].as_str()?;
+                Some((
+                    locale.format("native.approval.tool", &[("tool", tool)]),
+                    p["cwd"].as_str().unwrap_or(cwd).to_owned(),
+                    kiana_json::js_object::stringify(&p["arguments"]),
+                ))
+            }
             "item/tool/requestUserInput" => None,
             _ => return None,
         };
@@ -208,6 +221,10 @@ impl Dialog {
         }
     }
     pub(super) fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
+        self.key_at(key, rows, Instant::now())
+    }
+
+    pub(super) fn key_at(&mut self, key: &str, rows: usize, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
         if is("escape") || is("ctrl+c") {
             return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
@@ -225,7 +242,7 @@ impl Dialog {
                 self.scroll.saturating_add(step).min(self.max_scroll)
             };
         } else if self.action.is_some() {
-            return self.approval_key(key);
+            return self.approval_key(key, now);
         } else if is("up") || is("down") || is("tab") || is("shift+tab") {
             self.selected = menu::cycle(self.selected, self.count(), is("down") || is("tab"));
         } else if is("enter") {
@@ -360,6 +377,7 @@ impl Dialog {
     pub(super) fn pointer(&mut self, target: Target, up: bool) {
         match target {
             Target::DialogChoice(i) if !self.input.rejected && i < self.count() => {
+                self.engage(Instant::now());
                 self.selected = i;
                 if self.multi() && !self.writing() {
                     self.toggle();
@@ -418,55 +436,6 @@ impl Dialog {
             t.rule(w),
         ]
     }
-    fn hint(&self, w: usize) -> &'static str {
-        if self.scope.project {
-            return if self.feedback {
-                "Enter 拒绝并发送理由   Esc 返回"
-            } else if self.count() == 1 {
-                "3 拒绝并说明   Esc 稍后处理"
-            } else {
-                "Enter 确认   ←→ 切换请求   Esc 稍后处理"
-            };
-        }
-        if self.scope.editing {
-            return "Enter 保存前缀   Tab 返回   Esc 拒绝";
-        }
-        match (self.feedback, self.action.is_some(), self.multi(), w) {
-            (true, _, _, 0..=29) => "Enter 拒绝   Tab 返回",
-            (true, _, _, _) => "Enter 拒绝并发送理由   Tab 返回选择   Esc 直接拒绝",
-            (_, _, _, 0..=19) => "Enter 确认  Esc",
-            (_, _, _, 0..=29) => "Enter 确认  Esc 取消",
-            (_, true, _, 68..) => "1/Y 允许   3/N 说明   Tab 填写拒绝理由   Enter 确认   Esc 拒绝",
-            (_, true, _, _) => "1/Y 允许   3/N 说明   Enter 确认   Esc 拒绝",
-            (_, _, true, _) => "↑↓ 选择   空格 多选   Enter 确认   Esc 取消",
-            _ => "↑↓ 选择   Enter 确认   Esc 取消",
-        }
-    }
-
-    fn display_hint(&self, width: usize) -> String {
-        if self.locale != Locale::English
-            || self.action.is_none()
-            || self.scope.project
-            || self.scope.editing
-        {
-            return self.hint(width).into();
-        }
-        let key = if self.feedback {
-            "native.approval.reason_keys"
-        } else {
-            "native.approval.shortcut"
-        };
-        let text = self.locale.text(key);
-        if visible_width(&text) <= width {
-            return text;
-        }
-        if self.feedback {
-            self.locale.text("native.approval.reason_keys_short")
-        } else {
-            self.locale.text("native.approval.shortcut_short")
-        }
-    }
-
     pub(super) fn render_into(
         &mut self,
         t: Theme,
@@ -484,6 +453,9 @@ impl Dialog {
         };
         let top = total_rows - rows;
         self.visible = cols >= 24 && rows >= 9;
+        if self.visible && self.action.is_some() {
+            self.present(Instant::now());
+        }
         if !self.visible {
             if self.action.is_some() {
                 self.selected = self.count().saturating_sub(1);
@@ -579,117 +551,10 @@ impl Dialog {
         for s in &mut lines {
             s.insert_str(0, "  ")
         }
-        context.resize(top, String::new());
-        context.extend(lines);
+        context = self.finish_frame(context, lines, top, cols, t);
         t.frame(&context, cols, total_rows, cursor)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn open(event: Value) -> (Events, Dialog) {
-        let mut client = Events::default();
-        client.set_cwd("/project");
-        client.start("session", "turn");
-        let req = client.event(&event);
-        let dialog = Dialog::new(
-            &req[0],
-            &event,
-            &Feed::default(),
-            "/project",
-            Locale::default(),
-        )
-        .unwrap();
-        (client, dialog)
-    }
-    #[test]
-    fn a_second_question_is_never_answered_by_the_first_key_burst() {
-        let (mut client, mut dialog) = open(json!({
-            "type":"extension_ui_request","id":"survey","method":"ask_user",
-            "questions":[
-                {"header":"地区","question":"选择地区","options":[{"label":"东区"},{"label":"西区"}],"multiSelect":true},
-                {"header":"备注","question":"补充要求","options":[]}
-            ]
-        }));
-        assert!(dialog.key("\r", 20).is_none());
-        assert!(dialog.render(Theme::Plain, 64, 20, 1).contains("地区"));
-        for key in [" ", "\x1b[B", " ", "\r", "\r"] {
-            assert!(dialog.key(key, 20).is_none())
-        }
-        assert!(dialog.render(Theme::Plain, 64, 20, 1).contains("补充要求"));
-        dialog.key("请分别报价", 20);
-        let reply = dialog.key("\r", 20).unwrap();
-        assert_eq!(
-            client.answer(&reply).unwrap()["value"],
-            json!([
-                {"selectedIndices":[0,1],"other":null},
-                {"selectedIndices":[],"other":"请分别报价"}
-            ])
-        );
-        assert!(client.answer(&reply).is_none());
-    }
-
-    #[test]
-    fn policy_warnings_keep_risk_and_custom_details() {
-        let reason = "default mode asks before execute actions (tool 'bash').";
-        let (_, mut dialog) = open(json!({
-            "type":"extension_ui_request","method":"permission_card","id":"run",
-            "worker":true,"toolName":"bash","args":{"command":"pwd"},"cwd":"/project",
-            "dangerous":true, "decisionReason":reason
-        }));
-        let screen = dialog.render(Theme::Plain, 80, 24, 1);
-        assert!(screen.contains("高风险 · 成员请求运行命令"));
-        assert!(screen.contains("运行命令前确认。工具 bash"));
-        let custom = format!("{reason} Extra restriction");
-        assert_eq!(permission_reason(&json!(custom), &json!("bash")), custom);
-    }
-
-    #[test]
-    fn shrinking_an_approval_never_retains_an_invisible_allow_choice() {
-        let (mut client, mut dialog) = open(json!({
-            "type":"extension_ui_request","method":"permission_card","id":"run",
-            "worker":true,"toolName":"bash","args":{"command":"pwd"},"cwd":"/project"
-        }));
-        assert!(dialog.render(Theme::Plain, 80, 24, 1).contains("pwd"));
-        assert!(dialog.key("\x1b[A", 24).is_none());
-        assert!(dialog.render(Theme::Plain, 19, 7, 1).contains("放大终端"));
-        for key in ["y", "\r"] {
-            assert!(dialog.key(key, 7).is_none());
-        }
-        assert!(dialog.render(Theme::Plain, 80, 24, 1).contains("拒绝"));
-        let answer = dialog.key("\r", 24).unwrap();
-        assert_eq!(answer["result"]["decision"], "decline");
-        assert_eq!(client.answer(&answer).unwrap()["cancelled"], true);
-    }
-
-    #[test]
-    fn extension_editor_keeps_the_given_text_and_returns_the_edit() {
-        let (mut client, mut dialog) = open(
-            json!({"type":"extension_ui_request","method":"editor","id":"edit","title":"编辑","prefill":"原文"}),
-        );
-        let frame = dialog.render(Theme::Plain, 80, 24, 1);
-        assert!(frame.contains("原文"));
-        assert_eq!(frame.matches("Kiana").count(), 1);
-        dialog.key("补充", 24);
-        let answer = dialog.key("\r", 24).unwrap();
-        assert_eq!(client.answer(&answer).unwrap()["value"], "原文补充");
-    }
-
-    #[test]
-    fn rejecting_with_feedback_is_one_shot_even_when_the_reason_says_yes() {
-        let (mut client, mut dialog) = open(json!({
-            "type":"extension_ui_request","method":"permission_card","id":"run",
-            "worker":true,"toolName":"bash","args":{"command":"pwd"},"cwd":"/project"
-        }));
-        dialog.render(Theme::Plain, 80, 24, 1);
-        dialog.key("\t", 24);
-        dialog.key("Allow once", 24);
-        let answer = dialog.key("\r", 24).unwrap();
-        let reply = client.answer(&answer).unwrap();
-        assert_eq!(reply["value"], "Reject");
-        assert_eq!(reply["reason"], "Allow once");
-        assert!(client.answer(&answer).is_none());
-    }
-}
+mod tests;

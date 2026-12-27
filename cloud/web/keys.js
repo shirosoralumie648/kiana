@@ -59,7 +59,8 @@ function render(key,now) {
   meta.textContent=key.prefix+'…　最近使用 '+when(key.lastUsedAt)+'　到期 '+when(key.expiresAt);
   const usage=document.createElement('p');
   usage.textContent='今日 '+key.today+' / '+(key.dailyLimit??'账号上限')+'　本月 '+key.month+' 次　'+
-    (key.models.join('、')||'全部托管模型')+(key.usageRead?'　可读用量':'');
+    (key.models.join('、')||'全部托管模型')+(key.usageRead?'　可读用量':'')+
+    (key.allowWebSearch?'　允许联网搜索':'　不允许联网搜索');
   const actions=document.createElement('div');
   actions.className='key-actions';
   const logs=document.createElement('a');
@@ -133,7 +134,8 @@ form.addEventListener('submit',event=>{
   const values=new FormData(form);
   const args={action:'create',name:String(values.get('name')).trim(),
     expiresAt:Date.parse(String(values.get('expiry'))),dailyLimit:Number(values.get('limit'))||null,
-    usageRead:values.has('usage'),models:String(values.get('models')).split(/[,，]/u).map(x=>x.trim()).filter(Boolean)};
+    usageRead:values.has('usage'),allowWebSearch:values.has('webSearch'),
+    models:String(values.get('models')).split(/[,，]/u).map(x=>x.trim()).filter(Boolean)};
   void change(args);
 });
 rotateForm.addEventListener('submit',event=>{

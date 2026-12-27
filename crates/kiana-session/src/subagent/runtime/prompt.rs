@@ -82,9 +82,10 @@ impl SubagentRuntime {
         self.parent.output_language.as_deref()
     }
 
-    /// 依次拼接定义提示词、预加载技能和允许继承的项目指令。
+    /// 依次拼接环境信息、定义提示词、预加载技能和允许继承的项目指令。
     pub fn system_prompt(&self) -> String {
-        let mut prompt = self.definition.prompt.clone();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let mut prompt = prompt_with_environment(&self.definition.prompt, &self.parent.cwd, &today);
         if self.options.pm_assignment {
             prompt.push_str(
                 "\n\nYou are the worker for a project PM assignment. Implement the brief within the authorized scope. ",
@@ -154,9 +155,34 @@ fn bind_output_language(prompt: &mut String, language: OutputLanguage<'_>) {
     prompt.push_str(close);
 }
 
+fn prompt_with_environment(role_prompt: &str, cwd: &std::path::Path, date: &str) -> String {
+    format!(
+        "<environment>\nWorking directory: {}\nCurrent date: {date}\nOperating system: {}\nArchitecture: {}\n</environment>\n\n{role_prompt}",
+        cwd.display(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_block_precedes_custom_prompt_unchanged() {
+        let cwd = std::path::Path::new("/tmp/work dir");
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let custom = "CUSTOM PROMPT: 保留原文，不做删改。\n第二行原样保留。";
+        let prompt = prompt_with_environment(custom, cwd, &date);
+        assert!(prompt.starts_with("<environment>\n"));
+        assert!(prompt.contains("Working directory: /tmp/work dir\n"));
+        assert!(prompt.contains(&format!("Current date: {date}\n")));
+        assert!(prompt.contains(&format!("Operating system: {}\n", std::env::consts::OS)));
+        assert!(prompt.contains(&format!("Architecture: {}\n", std::env::consts::ARCH)));
+        assert!(prompt.ends_with(&format!("</environment>\n\n{custom}")));
+        assert!(!prompt.contains("<output_language>"));
+        assert_eq!(prompt.matches("CUSTOM PROMPT").count(), 1);
+    }
 
     #[test]
     fn worker_hints_require_an_explicit_wholly_file_based_contract() {

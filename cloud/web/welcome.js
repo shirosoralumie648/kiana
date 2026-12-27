@@ -24,8 +24,8 @@ function render() {
     ['start','使用 GitHub 登录','Sign in with GitHub'],['installation','安装终端','Install the terminal'],
     ['install-title','安装终端','Install the terminal'],['platform-label','系统','Operating system'],
     ['privacy-link','隐私说明','Privacy'],['privacy-title','隐私说明','Privacy'],
-    ['privacy-copy','执行发生在你授权的设备和项目目录内。云端保存账号、设备、对话、工单和回执摘要，用于跨设备工作。项目目录、执行日志和上游模型密钥不对网页公开。备份内容在终端加密后上传。',
-      'Work runs on the devices and project directories you authorize. The cloud stores account and device records, conversations, tickets and receipt summaries for use across devices. The console has no access to project directories, execution logs or upstream model keys. The terminal encrypts backups before upload.'],
+    ['privacy-copy','执行发生在你授权的设备和项目目录内。云端保存账号、设备、对话、工单和回执摘要，用于跨设备工作。项目目录、执行日志和上游模型密钥不对网页公开。备份内容在终端加密后上传。使用联网搜索时，搜索词会发送给你所选的模型服务商（如 Anthropic、OpenAI 或 Google）；Kiana 只记录搜索次数和费用，不保存搜索词、网址和搜索结果。',
+      'Work runs on the devices and project directories you authorize. The cloud stores account and device records, conversations, tickets and receipt summaries for use across devices. The console has no access to project directories, execution logs or upstream model keys. The terminal encrypts backups before upload. When web search is used, search terms are sent to the model provider you chose (such as Anthropic, OpenAI or Google); Kiana records only the search count and cost, not search terms, URLs or search results.'],
     ['copy','复制','Copy'],['language-toggle','English','简体中文']
   ]) id(key).textContent = text(zh,en);
   const current = command();

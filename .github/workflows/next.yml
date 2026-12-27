@@ -1,0 +1,63 @@
+name: next
+# `next` collects finished work. A pull request into it is only compiled, then merged at once. The tests run when a
+# batch goes from next to dev. See docs/wiki/10-engineering-operations.md.
+on:
+  push:
+    branches: [next]
+  pull_request:
+    branches: [next]
+    types: [opened, synchronize, reopened, ready_for_review]
+concurrency:
+  group: next-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_BUILD_JOBS: "4"
+  # Compiling again on a newer next only has to redo what changed.
+  CARGO_INCREMENTAL: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # One job on purpose: a second one would wait for a machine again.
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            cloud -> target
+            ide/native -> target
+          shared-key: kiana-next
+          # Pull requests read the copy that a push to next keeps.
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Compile on top of the newest next, then merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CAN_MERGE: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          python3 -B scripts/land_next.py

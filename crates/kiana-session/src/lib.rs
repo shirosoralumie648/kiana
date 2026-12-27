@@ -53,6 +53,7 @@ pub mod integrations;
 pub mod logging_bridge;
 pub mod memory_admin;
 pub mod memory_config;
+pub mod memory_intent;
 pub use agent_session::memory_dream;
 pub mod memory_wiring;
 pub mod panel_commands;

@@ -5,6 +5,7 @@
 use super::background::{cron_startup_config_with_env, generate_daemon_token};
 use super::modes::to_print_output_mode;
 use super::permissions::{apply_cli_permission_overrides, mcp_sandbox, should_start_in_plan_mode};
+use super::runtime_services::remote_workspace_enabled;
 use super::startup_args::{
     is_plain_runtime_metadata_command, resolve_app_mode, validate_fork_flags,
     validate_session_id_flags,
@@ -513,4 +514,31 @@ fn daemon_tokens_are_independent_256_bit_hex_values() {
     assert_eq!(token.len(), 64);
     assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_ne!(token, generate_daemon_token().unwrap());
+}
+
+#[test]
+fn remote_workspace_flag_mirrors_remote_availability_and_skips_help_and_list_models() {
+    let mut args = Args::default();
+    assert!(!remote_workspace_enabled(&args));
+
+    args.remote = Some("test-host:/workspace".into());
+    assert_eq!(
+        remote_workspace_enabled(&args),
+        !kiana_core::config::is_offline_mode_enabled()
+    );
+
+    args.offline = true;
+    assert!(!remote_workspace_enabled(&args));
+    args.offline = false;
+
+    args.ephemeral = true;
+    assert!(!remote_workspace_enabled(&args));
+    args.ephemeral = false;
+
+    args.help = true;
+    assert!(!remote_workspace_enabled(&args));
+    args.help = false;
+
+    args.list_models = Some(ListModelsArg::True);
+    assert!(!remote_workspace_enabled(&args));
 }

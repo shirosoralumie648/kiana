@@ -100,10 +100,7 @@ pub(super) fn foreground_task_outcome(
     };
 
     if let Some(isolation) = &outcome.result.isolation {
-        content.push_str(&format!(
-            "\n\nIsolation: {} (retained: {})",
-            isolation.path, isolation.retained
-        ));
+        content.push_str(&crate::subagent::isolation::handoff::isolation_outcome_notice(isolation));
     }
     if let Some(acceptance) = &outcome.result.acceptance {
         for leaf in acceptance

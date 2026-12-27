@@ -19,5 +19,6 @@ mod mesh_client;
 mod mesh_live_e2e;
 mod print_integration_commands;
 mod print_mode_parity;
+mod session_recover;
 mod signal_exit_codes;
 mod stdout_cleanliness;

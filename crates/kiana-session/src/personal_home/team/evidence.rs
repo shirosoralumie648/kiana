@@ -4,6 +4,7 @@ use crate::subagent::claims::{ClaimConflictAggregator, ClaimConflictKind, ClaimR
 
 pub(super) const INPUT_BYTES: usize = 32_768;
 mod inputs;
+pub(super) use inputs::ObservationCheck;
 const MARKER: &str = "\n```team-evidence\n";
 const MAX_ROWS: usize = 32;
 const MAX_CONFLICTS: usize = 32;
@@ -14,21 +15,21 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Input {
-    id: String,
-    version: u32,
-    sha256: String,
-    sent_bytes: usize,
-    total_bytes: usize,
-    check: Option<String>,
+    pub(super) id: String,
+    pub(super) version: u32,
+    pub(super) sha256: String,
+    pub(super) sent_bytes: usize,
+    pub(super) total_bytes: usize,
+    pub(super) check: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Span {
-    input: String,
-    version: u32,
-    start: usize,
-    end: usize,
+pub(super) struct Span {
+    pub(super) input: String,
+    pub(super) version: u32,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -69,7 +70,7 @@ struct Observation {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-enum Stance {
+pub(super) enum Stance {
     Supports,
     Refutes,
     Correction,
@@ -98,16 +99,16 @@ pub struct Evidence {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ObservedClaim {
-    id: String,
-    object: String,
-    version: String,
-    scope: String,
-    value: String,
-    source: Span,
-    stance: Stance,
-    source_sha256: String,
-    observed_at: u64,
+pub(super) struct ObservedClaim {
+    pub(super) id: String,
+    pub(super) object: String,
+    pub(super) version: String,
+    pub(super) scope: String,
+    pub(super) value: String,
+    pub(super) source: Span,
+    pub(super) stance: Stance,
+    pub(super) source_sha256: String,
+    pub(super) observed_at: u64,
 }
 
 #[derive(Default)]
@@ -194,10 +195,10 @@ impl Run {
         let step = &self.flow.steps[i];
         let opted_in = |step: &Step| {
             step.project.is_empty()
-                && step
-                    .instruction
-                    .lines()
-                    .any(|line| line.trim() == "[team-evidence]")
+                && step.instruction.lines().any(|line| {
+                    let line = line.trim();
+                    line == "[team-evidence]" || line.starts_with("[team-agree]")
+                })
         };
         opted_in(step)
             || (step.project.is_empty()

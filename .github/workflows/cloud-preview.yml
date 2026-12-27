@@ -1,16 +1,69 @@
 name: cloud-preview
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, closed]
+    # next only compiles. See next.yml.
+    branches-ignore: [next]
 permissions:
   contents: read
 concurrency:
   group: cloud-preview-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 jobs:
-  pages:
-    # Forks and automated dependency bots stay in the unprivileged cloud CI.
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && vars.KIANA_PREVIEW_PROJECT != ''
+  guard:
+    # 不需要任何密钥，始终运行；未配置预览项目时成功结束，让 deploy 跳过而不是失败。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.config.outputs.enabled }}
+      deployable: ${{ steps.config.outputs.deployable }}
+    steps:
+      - name: Check preview configuration
+        id: config
+        shell: bash
+        env:
+          PREVIEW_PROJECT: ${{ vars.KIANA_PREVIEW_PROJECT }}
+          PREVIEW_ACCOUNT_ID: ${{ vars.KIANA_PREVIEW_ACCOUNT_ID }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          project="${PREVIEW_PROJECT:-}"
+          account="${PREVIEW_ACCOUNT_ID:-}"
+          head_repo="${HEAD_REPO:-}"
+          actor="${ACTOR:-}"
+          enabled=true
+          reason=''
+          if [[ ! "$project" =~ ^kiana-preview-[a-z0-9-]+$ ]]; then
+            enabled=false
+            reason='KIANA_PREVIEW_PROJECT 必须匹配 kiana-preview-[a-z0-9-]+'
+          elif [[ ! "$account" =~ ^[a-f0-9]{32}$ ]]; then
+            enabled=false
+            reason='KIANA_PREVIEW_ACCOUNT_ID 必须是 32 位小写十六进制'
+          fi
+          deployable=false
+          if [[ "$enabled" == true && "$head_repo" == "${GITHUB_REPOSITORY:-}" && "$actor" != 'dependabot[bot]' ]]; then
+            deployable=true
+          fi
+          {
+            echo '### cloud-preview 预览配置'
+            if [[ "$enabled" == true ]]; then
+              echo "- 预览配置齐全，项目 $project。"
+            else
+              echo "- 没配置，未发布预览：$reason。"
+            fi
+            if [[ "$enabled" == true && "$deployable" != true ]]; then
+              echo '- 这个 PR 来自 fork 或 Dependabot，不部署预览。'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+          echo "deployable=$deployable" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: guard
+    # 同仓库非 Dependabot PR 才运行；fork PR 永远拿不到密钥，也不会部署。
+    if: needs.guard.outputs.enabled == 'true' && needs.guard.outputs.deployable == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: cloud-preview

@@ -13,7 +13,9 @@ use super::{
 use crate::agent_session::AgentSession;
 use crate::integrations::git::{GitDiffScope, GitError, GitRunner, collect_git_diff};
 use crate::integrations::review::output::{format_findings, gate_summary};
-use crate::integrations::review::prompt::{ReviewArgs, ReviewScope, build_review_prompt};
+use crate::integrations::review::prompt::{
+    GENERAL_RUBRIC, ReviewArgs, ReviewScope, build_review_prompt,
+};
 use crate::integrations::review::store::MANUAL_REVIEW_VERSION;
 use crate::integrations::review::{
     ManualReview, REVIEW_CANCELLED, REVIEWER_TOOLS, ReviewSubagentRequest, SessionReviewSubagent,
@@ -28,8 +30,6 @@ use crate::subagent::work_store::{
     DurableWorkStore, WorkBegin, WorkFinish, WorkHeader, WorkRecord, WorkState,
 };
 
-const GENERAL_RUBRIC: &str =
-    "Review the changes for actionable correctness, reliability, and regression issues.";
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 
 pub(super) async fn execute(

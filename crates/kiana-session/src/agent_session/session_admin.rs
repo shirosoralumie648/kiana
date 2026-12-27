@@ -62,6 +62,12 @@ impl AgentSession {
         }
     }
 
+    /// 当前分支上最近一条位置标记是否就是 `data`。
+    pub(crate) fn focus_marker_is_current(&self, data: &JsonValue) -> bool {
+        self.core
+            .with_session(|manager| crate::work_context::latest_scope_marker(manager) == Some(data))
+    }
+
     pub(crate) fn append_work_control(
         &self,
         session_id: &str,
@@ -74,6 +80,19 @@ impl AgentSession {
     /// Effective main-session prompt mode for the current branch.
     pub fn prompt_mode(&self) -> kiana_resources::system_prompt::PromptMode {
         self.core.prompt_mode()
+    }
+
+    /// True when the current branch is a Work conversation (an active Work,
+    /// PM Home, or another Work role) rather than an ordinary Agent chat.
+    ///
+    /// A durable Work store can also be configured for Agent sessions by the
+    /// local Host, so capability alone does not identify a Work session.
+    pub fn is_work_session(&self) -> bool {
+        use kiana_resources::system_prompt::PromptMode;
+        matches!(
+            self.prompt_mode(),
+            PromptMode::WorkMasterPm | PromptMode::WorkSubPm | PromptMode::IndependentVerifier
+        )
     }
 
     /// True only for a personal PM conversation without an active Work.

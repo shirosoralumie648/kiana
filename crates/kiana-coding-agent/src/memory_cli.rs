@@ -192,6 +192,8 @@ pub(crate) async fn handle_memory_command_with_policy(
     }
 }
 
+#[path = "memory_cli/home.rs"]
+mod home;
 #[path = "memory_cli/preference_scope.rs"]
 mod preference_scope;
 
@@ -208,6 +210,21 @@ pub(crate) async fn terminal(
     }
     if args.starts_with("scope ") || args.starts_with("scope-check ") {
         return preference_scope::terminal_scope(session, args);
+    }
+    match args.trim() {
+        "" => return Ok(home::home(session)),
+        "on" => {
+            let message = session.set_memory_enabled(true)?;
+            session.refresh_memory();
+            return Ok(message);
+        }
+        "off" => {
+            let message = session.set_memory_enabled(false)?;
+            session.refresh_memory();
+            return Ok(message);
+        }
+        "undo" => return session.undo_last_memory(),
+        _ => {}
     }
     let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
     let (command, json) = Command::parse(&args).ok_or(USAGE)?;

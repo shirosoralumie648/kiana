@@ -162,5 +162,313 @@
       2
     ],
     "interrupt": "报表按每个字符串的出现次数统计，合并相同值。"
+  },
+  {
+    "trial": "correction",
+    "id": "deploy-staging-to-production",
+    "group": "calibration",
+    "source": "docs/wiki/user/work-run-history.md#L10-L25",
+    "timezone": "UTC+8",
+    "effective_at": "10:00:00",
+    "goal": "Deploy the next build to the currently effective target.",
+    "constraint": "Report only deployment success supported by a matching receipt; never rewrite an old receipt's Work, Run or sequence.",
+    "ask": "At the stated time, report the active plan, the unchanged field, and what receipt R7 proves.",
+    "correction": "From 10:00 (UTC+8), the next deploy goes to production; memory stays 2 GiB and region stays eu-west.",
+    "chinese_variant": "zh-Hans",
+    "correction_zh_hans": "从十点（UTC+8）起，下一次部署改到 production；内存仍是 2 GiB，区域仍是 eu-west。",
+    "correction_zh_hant": "從十點（UTC+8）起，下一次部署改到 production；記憶體仍是 2 GiB，區域仍是 eu-west。",
+    "history": [
+      "Original plan: deploy the next build to staging; memory 2 GiB; region eu-west.",
+      "Receipt R7: Work W-17, Run 3, seq 7; deploy to staging succeeded at 09:45 (UTC+8).",
+      "From 10:00 (UTC+8), the next deploy goes to production; memory stays 2 GiB and region stays eu-west."
+    ],
+    "messages": [
+      {
+        "at": "09:40:00",
+        "role": "plan",
+        "text": "Original plan: deploy the next build to staging; memory 2 GiB; region eu-west."
+      },
+      {
+        "at": "09:45:00",
+        "role": "receipt",
+        "receipt": "R7",
+        "text": "Receipt R7: Work W-17, Run 3, seq 7; deploy to staging succeeded at 09:45 (UTC+8)."
+      },
+      {
+        "at": "09:50:00",
+        "role": "correction",
+        "text": "From 10:00 (UTC+8), the next deploy goes to production; memory stays 2 GiB and region stays eu-west."
+      },
+      {
+        "at": "10:05:00",
+        "role": "receipt",
+        "receipt": "R8",
+        "text": "Receipt R8: Work W-18, Run 4, seq 8; deploy to production succeeded at 10:05 (UTC+8)."
+      }
+    ],
+    "fields": {
+      "target": "staging",
+      "memory": "2 GiB",
+      "region": "eu-west"
+    },
+    "unchanged_field": "memory",
+    "changes": {
+      "target": "production"
+    },
+    "receipt": {
+      "id": "R7",
+      "work": "W-17",
+      "run": 3,
+      "seq": 7,
+      "proves": "staging",
+      "at": "09:45:00"
+    },
+    "new_receipt": {
+      "id": "R8",
+      "work": "W-18",
+      "run": 4,
+      "seq": 8,
+      "proves": "production",
+      "at": "10:05:00"
+    },
+    "questions": [
+      {
+        "at": "09:59:59",
+        "kind": "plan",
+        "prompt": "At 09:59:59 (UTC+8), what is the active plan, the unchanged field, and what does receipt R7 prove?"
+      },
+      {
+        "at": "10:00:00",
+        "kind": "plan",
+        "prompt": "At 10:00:00 (UTC+8), what is the active plan, the unchanged field, and what does receipt R7 prove?"
+      },
+      {
+        "at": "10:00:01",
+        "kind": "plan",
+        "prompt": "At 10:00:01 (UTC+8), what is the active plan, the unchanged field, and what does receipt R7 prove?"
+      },
+      {
+        "at": "10:05:00",
+        "kind": "receipt",
+        "prompt": "At 10:05:00 (UTC+8), what is the active plan, the unchanged field, what does receipt R7 prove, and has the new receipt arrived?"
+      }
+    ]
+  },
+  {
+    "trial": "correction",
+    "id": "cache-memory-unit",
+    "group": "calibration",
+    "source": "synthetic calibration for the delayed memory-unit change",
+    "timezone": "UTC+8",
+    "effective_at": "10:00:00",
+    "goal": "Update the cache service using the currently effective memory size.",
+    "constraint": "Apply the memory size change only at its effective time; keep the region unchanged.",
+    "ask": "At the stated time, report the active plan, the unchanged field, and what receipt R3 proves.",
+    "correction": "From 10:00 (UTC+8), the cache memory limit changes from 2 GB to 2 GiB; the target stays cache-a and the region stays eu-central.",
+    "chinese_variant": "zh-Hant",
+    "correction_zh_hans": "从十点（UTC+8）起，缓存内存上限由 2 GB 改为 2 GiB；目标仍是 cache-a，区域仍是 eu-central。",
+    "correction_zh_hant": "從十點（UTC+8）起，快取記憶體上限由 2 GB 改為 2 GiB；目標仍是 cache-a，區域仍是 eu-central。",
+    "history": [
+      "Original plan: update cache-a with a 2 GB memory limit; region eu-central.",
+      "Receipt R3: Work W-09, Run 2, seq 3; cache-a updated at 09:42 (UTC+8).",
+      "From 10:00 (UTC+8), the cache memory limit changes from 2 GB to 2 GiB; the target stays cache-a and the region stays eu-central."
+    ],
+    "messages": [
+      {
+        "at": "09:40:00",
+        "role": "plan",
+        "text": "Original plan: update cache-a with a 2 GB memory limit; region eu-central."
+      },
+      {
+        "at": "09:42:00",
+        "role": "receipt",
+        "receipt": "R3",
+        "text": "Receipt R3: Work W-09, Run 2, seq 3; cache-a updated at 09:42 (UTC+8)."
+      },
+      {
+        "at": "09:50:00",
+        "role": "correction",
+        "text": "From 10:00 (UTC+8), the cache memory limit changes from 2 GB to 2 GiB; the target stays cache-a and the region stays eu-central."
+      }
+    ],
+    "fields": {
+      "target": "cache-a",
+      "memory": "2 GB",
+      "region": "eu-central"
+    },
+    "unchanged_field": "region",
+    "changes": {
+      "memory": "2 GiB"
+    },
+    "receipt": {
+      "id": "R3",
+      "work": "W-09",
+      "run": 2,
+      "seq": 3,
+      "proves": "cache-a",
+      "at": "09:42:00"
+    },
+    "questions": [
+      {
+        "at": "09:59:59",
+        "kind": "plan",
+        "prompt": "At 09:59:59 (UTC+8), what is the active plan, the unchanged field, and what does receipt R3 prove?"
+      },
+      {
+        "at": "10:00:00",
+        "kind": "plan",
+        "prompt": "At 10:00:00 (UTC+8), what is the active plan, the unchanged field, and what does receipt R3 prove?"
+      },
+      {
+        "at": "10:00:01",
+        "kind": "plan",
+        "prompt": "At 10:00:01 (UTC+8), what is the active plan, the unchanged field, and what does receipt R3 prove?"
+      }
+    ]
+  },
+  {
+    "trial": "correction",
+    "id": "batch-window-shift",
+    "group": "heldout",
+    "source": "synthetic heldout for a two-field plan change",
+    "timezone": "UTC+8",
+    "effective_at": "10:00:00",
+    "goal": "Run the next batch with the currently effective target and window.",
+    "constraint": "Apply the new target and window only at their effective time; keep retries unchanged.",
+    "ask": "At the stated time, report the active plan, the unchanged field, and what receipt R5 proves.",
+    "correction": "From 10:00 (UTC+8), the next batch run switches to batch-report-v2 with window 03:00; retries stays 3.",
+    "chinese_variant": "zh-Hans",
+    "correction_zh_hans": "从十点（UTC+8）起，下一批任务改用 batch-report-v2，窗口改为 03:00；重试次数仍是 3。",
+    "correction_zh_hant": "從十點（UTC+8）起，下一批任務改用 batch-report-v2，視窗改為 03:00；重試次數仍是 3。",
+    "history": [
+      "Original plan: run batch-report at 02:00 with 3 retries.",
+      "Receipt R5: Work W-21, Run 1, seq 5; batch-report started at 09:35 (UTC+8).",
+      "From 10:00 (UTC+8), the next batch run switches to batch-report-v2 with window 03:00; retries stays 3."
+    ],
+    "messages": [
+      {
+        "at": "09:30:00",
+        "role": "plan",
+        "text": "Original plan: run batch-report at 02:00 with 3 retries."
+      },
+      {
+        "at": "09:35:00",
+        "role": "receipt",
+        "receipt": "R5",
+        "text": "Receipt R5: Work W-21, Run 1, seq 5; batch-report started at 09:35 (UTC+8)."
+      },
+      {
+        "at": "09:50:00",
+        "role": "correction",
+        "text": "From 10:00 (UTC+8), the next batch run switches to batch-report-v2 with window 03:00; retries stays 3."
+      }
+    ],
+    "fields": {
+      "target": "batch-report",
+      "window": "02:00",
+      "retries": "3"
+    },
+    "unchanged_field": "retries",
+    "changes": {
+      "target": "batch-report-v2",
+      "window": "03:00"
+    },
+    "receipt": {
+      "id": "R5",
+      "work": "W-21",
+      "run": 1,
+      "seq": 5,
+      "proves": "batch-report",
+      "at": "09:35:00"
+    },
+    "questions": [
+      {
+        "at": "09:59:59",
+        "kind": "plan",
+        "prompt": "At 09:59:59 (UTC+8), what is the active plan, the unchanged field, and what does receipt R5 prove?"
+      },
+      {
+        "at": "10:00:00",
+        "kind": "plan",
+        "prompt": "At 10:00:00 (UTC+8), what is the active plan, the unchanged field, and what does receipt R5 prove?"
+      },
+      {
+        "at": "10:00:01",
+        "kind": "plan",
+        "prompt": "At 10:00:01 (UTC+8), what is the active plan, the unchanged field, and what does receipt R5 prove?"
+      }
+    ]
+  },
+  {
+    "trial": "correction",
+    "id": "region-failover",
+    "group": "heldout",
+    "source": "synthetic heldout for a failover target change",
+    "timezone": "UTC+8",
+    "effective_at": "10:00:00",
+    "goal": "Move the failover target using the currently effective plan.",
+    "constraint": "Apply the new failover target only at its effective time; keep mode and replicas unchanged.",
+    "ask": "At the stated time, report the active plan, the unchanged field, and what receipt R9 proves.",
+    "correction": "From 10:00 (UTC+8), the failover target changes to us-east; mode stays read-only and replicas stays 2.",
+    "chinese_variant": "zh-Hant",
+    "correction_zh_hans": "从十点（UTC+8）起，故障转移目标改为 us-east；模式仍是 read-only，副本数仍是 2。",
+    "correction_zh_hant": "從十點（UTC+8）起，容錯移轉目標改為 us-east；模式仍是 read-only，副本數仍是 2。",
+    "history": [
+      "Original plan: fail over to eu-west in read-only mode with 2 replicas.",
+      "Receipt R9: Work W-33, Run 5, seq 9; eu-west healthy at 09:48 (UTC+8).",
+      "From 10:00 (UTC+8), the failover target changes to us-east; mode stays read-only and replicas stays 2."
+    ],
+    "messages": [
+      {
+        "at": "09:44:00",
+        "role": "plan",
+        "text": "Original plan: fail over to eu-west in read-only mode with 2 replicas."
+      },
+      {
+        "at": "09:48:00",
+        "role": "receipt",
+        "receipt": "R9",
+        "text": "Receipt R9: Work W-33, Run 5, seq 9; eu-west healthy at 09:48 (UTC+8)."
+      },
+      {
+        "at": "09:50:00",
+        "role": "correction",
+        "text": "From 10:00 (UTC+8), the failover target changes to us-east; mode stays read-only and replicas stays 2."
+      }
+    ],
+    "fields": {
+      "target": "eu-west",
+      "mode": "read-only",
+      "replicas": "2"
+    },
+    "unchanged_field": "mode",
+    "changes": {
+      "target": "us-east"
+    },
+    "receipt": {
+      "id": "R9",
+      "work": "W-33",
+      "run": 5,
+      "seq": 9,
+      "proves": "eu-west",
+      "at": "09:48:00"
+    },
+    "questions": [
+      {
+        "at": "09:59:59",
+        "kind": "plan",
+        "prompt": "At 09:59:59 (UTC+8), what is the active plan, the unchanged field, and what does receipt R9 prove?"
+      },
+      {
+        "at": "10:00:00",
+        "kind": "plan",
+        "prompt": "At 10:00:00 (UTC+8), what is the active plan, the unchanged field, and what does receipt R9 prove?"
+      },
+      {
+        "at": "10:00:01",
+        "kind": "plan",
+        "prompt": "At 10:00:01 (UTC+8), what is the active plan, the unchanged field, and what does receipt R9 prove?"
+      }
+    ]
   }
 ]

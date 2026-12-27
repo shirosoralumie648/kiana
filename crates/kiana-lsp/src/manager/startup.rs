@@ -1,7 +1,10 @@
 //! Coordinates shared language-server startup and cancels waits for stale launches.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use indexmap::IndexMap;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -10,12 +13,14 @@ use tokio_util::sync::CancellationToken;
 use crate::client::ProgressTracker;
 use crate::{DiscoveryPolicy, LspClient, LspConfig, LspError, LspServerConfig, discovery};
 
-use super::Phase;
+use super::{LspServerManager, Phase};
 
 #[derive(Clone)]
 pub(super) struct Launch {
     pub(super) config: LspServerConfig,
     discovery: Option<DiscoveryRoute>,
+    project_env: IndexMap<String, String>,
+    pub(super) removed_env: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -31,7 +36,19 @@ impl Launch {
         Self {
             config,
             discovery: None,
+            project_env: IndexMap::new(),
+            removed_env: Vec::new(),
         }
+    }
+
+    pub(super) fn with_project_environment(
+        mut self,
+        project_env: IndexMap<String, String>,
+        removed_env: Vec<String>,
+    ) -> Self {
+        self.project_env = project_env;
+        self.removed_env = removed_env;
+        self
     }
 
     pub(super) fn discovered(
@@ -49,6 +66,8 @@ impl Launch {
                 policy,
                 overrides,
             }),
+            project_env: IndexMap::new(),
+            removed_env: Vec::new(),
         }
     }
 
@@ -57,31 +76,42 @@ impl Launch {
         project_root: &Path,
         workspace_root: &Path,
     ) -> Result<LspServerConfig, LspError> {
-        let Some(DiscoveryRoute {
+        let mut config = if let Some(DiscoveryRoute {
             name,
             path,
             policy,
             overrides,
         }) = self.discovery
-        else {
-            return Ok(self.config);
-        };
-        // Discovery precedes possible cooldown and shutdown waits. Recheck before launching.
-        if let Some((_, config)) = discovery::discover_all_for_file(
-            &path,
-            workspace_root,
-            policy,
-            &overrides,
-            |candidate| candidate != name,
-        )
-        .await
-        .into_iter()
-        .next()
-            && config.resolve_project_root(&path, workspace_root).await == project_root
         {
-            return Ok(config);
+            let search_path = self
+                .project_env
+                .get("PATH")
+                .map(|value| OsString::from(value.as_str()));
+            // Discovery precedes possible cooldown and shutdown waits. Recheck before launching.
+            if let Some((_, config)) = discovery::discover_all_for_file_on_path(
+                &path,
+                workspace_root,
+                policy,
+                &overrides,
+                |candidate| candidate != name,
+                search_path.as_deref(),
+            )
+            .await
+            .into_iter()
+            .next()
+                && config.resolve_project_root(&path, workspace_root).await == project_root
+            {
+                config
+            } else {
+                return Err(LspError::NoServerForFile { path });
+            }
+        } else {
+            self.config
+        };
+        for (key, value) in self.project_env {
+            config.env.entry(key).or_insert(value);
         }
-        Err(LspError::NoServerForFile { path })
+        Ok(config)
     }
 }
 
@@ -195,14 +225,22 @@ async fn start_client(
             () = tokio::time::sleep_until(retry_at) => {}
         }
     }
+    let removed_env = launch.removed_env.clone();
     let config = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Err(LspError::Cancelled),
         result = launch.resolve(project_root, document_root) => result?,
     };
-    LspClient::start_with_cancellation(config, project_root, document_root, cancellation, progress)
-        .await
-        .map(Arc::new)
+    LspClient::start_with_cancellation(
+        config,
+        project_root,
+        document_root,
+        cancellation,
+        progress,
+        &removed_env,
+    )
+    .await
+    .map(Arc::new)
 }
 
 pub(super) async fn wait_for_start(mut receiver: StartReceiver) -> StartResult {
@@ -221,5 +259,44 @@ fn incomplete_start_error() -> LspError {
     LspError::Io {
         operation: "start server task",
         message: "the startup task stopped before returning a result".to_owned(),
+    }
+}
+
+impl LspServerManager {
+    /// Supplies the resolved project environment for discovery and server processes.
+    /// Explicit per-server environment entries take precedence over project defaults.
+    pub fn with_project_environment(
+        mut self,
+        env: IndexMap<String, String>,
+        removed_env: Vec<String>,
+    ) -> Self {
+        self.project_env = env;
+        self.removed_env = removed_env;
+        self
+    }
+
+    pub(super) fn configured_launch(&self, config: LspServerConfig) -> Launch {
+        Launch::configured(config)
+            .with_project_environment(self.project_env.clone(), self.removed_env.clone())
+    }
+
+    pub(super) fn discovered_launch(
+        &self,
+        config: LspServerConfig,
+        name: &str,
+        path: &Path,
+    ) -> Launch {
+        Launch::discovered(
+            config,
+            name,
+            path,
+            self.discovery_policy,
+            Arc::clone(&self.config),
+        )
+        .with_project_environment(self.project_env.clone(), self.removed_env.clone())
+    }
+
+    pub(super) fn project_search_path(&self) -> Option<&OsStr> {
+        self.project_env.get("PATH").map(OsStr::new)
     }
 }

@@ -116,3 +116,38 @@ async fn fails_immediately_when_a_provider_requested_retry_delay_exceeds_the_lim
     assert!(error.contains("rate limited"), "{error}");
     assert_eq!(mock.request_count(), 1);
 }
+
+#[tokio::test]
+async fn reports_each_retry_after_two_429s_with_reason_and_delay() {
+    use kiana_telemetry::error_class::{RetryEvent, RetryObserver};
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<RetryEvent>::new()));
+    let sink = std::sync::Arc::clone(&events);
+    let mock = mock_http::MockHttp::new(vec![
+        rate_limited(429, "rate limited", &[("retry-after-ms", "10")]),
+        rate_limited(429, "rate limited", &[("retry-after-ms", "20")]),
+        mock_http::MockResponse::sse_raw(success_body()),
+    ]);
+    let mut opts = options(&mock, Some(2), Some(100));
+    opts.base.on_retry = Some(RetryObserver::new(move |event| {
+        sink.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+    }));
+    let message =
+        mock_http::run_completions_simple(&model(), &mock_http::text_context("hi"), opts).await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert_eq!(mock.request_count(), 3);
+    let recorded = events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert_eq!(recorded[0].attempt, 1);
+    assert_eq!(recorded[0].reason, "rate_limit");
+    assert_eq!(recorded[0].delay_ms, 10);
+    assert!(!recorded[0].model_switched);
+    assert_eq!(recorded[1].attempt, 2);
+    assert_eq!(recorded[1].reason, "rate_limit");
+    assert_eq!(recorded[1].delay_ms, 20);
+}

@@ -320,6 +320,10 @@ impl WorkEngine {
         if let Some(uid) = uid {
             data["workUid"] = json!(uid);
         }
+        // 重新打开会话也会走到这里。已经在这个位置就不再写，打开会话不改写它的记录。
+        if session_id == self.session.session_id() && self.session.focus_marker_is_current(&data) {
+            return Ok(());
+        }
         self.session
             .append_work_control(session_id, ACTIVE_WORK_CUSTOM_TYPE, data)
             .map_err(WorkEngineError::State)

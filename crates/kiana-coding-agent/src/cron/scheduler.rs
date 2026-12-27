@@ -24,6 +24,11 @@
 //!      - 超过 `next_run_at + grace_minutes` → `missed`；
 //!      - 否则先 CAS 写入 `next_run_at`（已推进）与 `pending_slot`，再写 execution 并 dispatch。
 //!
+//! `grace_minutes` 是「最晚允许启动」余量，不是只限制扫描时刻：每次认领（写 `pending_slot`
+//! 或恢复 pending）前都会重新读取时钟，排在慢任务后面导致启动时已超 grace 的槽位同样记
+//! `missed`，并在 execution 的 `error` 里区分 `at scan`（扫描时已过期）与 `after queueing`
+//! （扫描时未过期、排队后超过截止时间）。已认领开始执行的任务不因运行跨线被中止。
+//!
 //! # catch-up
 //!
 //! 恢复时若推进后的时间仍落在过去，下一次时间取 `now + clamp(半周期, 120s, 2h)`，
@@ -50,6 +55,30 @@ use super::store::{
 use super::time::now_secs;
 
 mod maintenance;
+
+/// missed 原因：扫描时已超宽限，或扫描时尚在宽限内、排队等待后被拖过截止时间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissedReason {
+    AtScan,
+    AfterQueueing,
+}
+
+impl MissedReason {
+    fn message(self, job: &CronJob, slot: i64, now: i64) -> String {
+        match self {
+            Self::AtScan => format!(
+                "next_run_at exceeded grace at scan (late by {}s, grace {}s)",
+                now.saturating_sub(slot),
+                job.grace_minutes.saturating_mul(60)
+            ),
+            Self::AfterQueueing => format!(
+                "next_run_at exceeded grace after queueing (late by {}s, grace {}s)",
+                now.saturating_sub(slot),
+                job.grace_minutes.saturating_mul(60)
+            ),
+        }
+    }
+}
 
 /// catch-up 半周期下限（秒）。
 pub const CATCH_UP_MIN_SECS: u64 = 120;
@@ -125,6 +154,7 @@ pub struct CronScheduler<S: CronStore> {
     config: CronConfig,
     dispatcher: Arc<dyn JobDispatcher>,
     counter: AtomicU64,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl<S: CronStore> CronScheduler<S> {
@@ -141,7 +171,22 @@ impl<S: CronStore> CronScheduler<S> {
             config,
             dispatcher,
             counter: AtomicU64::new(0),
+            clock: Arc::new(now_secs),
         }
+    }
+
+    /// 替换读取当前 epoch 秒的时钟（测试用可控时钟）。
+    #[must_use]
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> i64 + Send + Sync + 'static,
+    {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     /// 当前配置。
@@ -194,7 +239,7 @@ impl<S: CronStore> CronScheduler<S> {
                 continue;
             }
             if Self::exceeded_grace(&job, due, now) {
-                self.record_missed(&job, due, now, "next_run_at exceeded grace", &mut report)
+                self.record_missed(&job, due, now, MissedReason::AtScan, &mut report)
                     .await?;
                 continue;
             }
@@ -204,16 +249,41 @@ impl<S: CronStore> CronScheduler<S> {
         Ok(report)
     }
 
+    /// 认领前用当前时钟复核「最晚允许启动」；排队拖过截止时间则记 missed，不产生副作用。
+    async fn check_claim_grace(
+        &self,
+        job: &CronJob,
+        slot: i64,
+        scan_now: i64,
+        report: &mut TickReport,
+    ) -> Result<Option<i64>, CronError> {
+        let claim_now = self.now();
+        if Self::exceeded_grace(job, slot, claim_now) {
+            let reason = if Self::exceeded_grace(job, slot, scan_now) {
+                MissedReason::AtScan
+            } else {
+                MissedReason::AfterQueueing
+            };
+            self.record_missed(job, slot, claim_now, reason, report)
+                .await?;
+            return Ok(None);
+        }
+        Ok(Some(claim_now))
+    }
+
     /// CAS 推进 `next_run_at`、写入 `pending_slot`，然后 dispatch。
     async fn claim_and_dispatch(
         &self,
         job: CronJob,
         compiled: CompiledSchedule,
         slot: i64,
-        now: i64,
+        scan_now: i64,
         report: &mut TickReport,
         recovered: bool,
     ) -> Result<(), CronError> {
+        let Some(now) = self.check_claim_grace(&job, slot, scan_now, report).await? else {
+            return Ok(());
+        };
         let mut updated = job.clone();
         updated.next_run_at = self.advance(&compiled, slot, now);
         updated.pending_slot = Some(slot);
@@ -237,13 +307,14 @@ impl<S: CronStore> CronScheduler<S> {
         let execution_id = self.execution_id(&job.id, slot, now);
         let mut execution =
             CronExecution::claimed(execution_id.clone(), job, slot, self.owner.clone(), now);
+        let start_time = self.now();
         let execution = self
             .store
             .run_async(move |store| {
                 store.save_execution(&execution)?;
                 execution.status = ExecutionStatus::Running;
                 // Use the actual start time for the runtime duration.
-                execution.started_at = Some(now_secs());
+                execution.started_at = Some(start_time);
                 execution.attempts = 1;
                 store.save_execution(&execution)?;
                 Ok(execution)
@@ -255,24 +326,24 @@ impl<S: CronStore> CronScheduler<S> {
             report.recovered.push(job.id.clone());
         }
 
-        let request = DispatchRequest {
-            job: job.clone(),
-            slot,
-            execution_id: execution_id.clone(),
-        };
-        let result = self.dispatcher.dispatch(request).await;
+        let result = self
+            .dispatcher
+            .dispatch(DispatchRequest {
+                job: job.clone(),
+                slot,
+                execution_id: execution_id.clone(),
+            })
+            .await;
         let mut finished = execution;
         match result {
-            Ok(()) => {
-                finished.status = ExecutionStatus::Completed;
-            }
+            Ok(()) => finished.status = ExecutionStatus::Completed,
             Err(error) => {
                 finished.status = ExecutionStatus::Failed;
                 finished.error = Some(error);
                 report.failed.push(job.id.clone());
             }
         }
-        finished.finished_at = Some(now_secs());
+        finished.finished_at = Some(self.now());
         self.save_execution(finished).await?;
 
         let mut cleared = job.clone();
@@ -292,82 +363,12 @@ impl<S: CronStore> CronScheduler<S> {
         Ok(())
     }
 
-    async fn recover_pending(
-        &self,
-        job: CronJob,
-        compiled: &CompiledSchedule,
-        now: i64,
-        report: &mut TickReport,
-    ) -> Result<(), CronError> {
-        let Some(slot) = job.pending_slot else {
-            return Ok(());
-        };
-        let store = &self.store;
-        let executions = store.run_async(|store| store.list_executions()).await?;
-        let existing = executions
-            .iter()
-            .filter(|execution| execution.job_id == job.id && execution.slot == slot)
-            .max_by_key(|execution| execution.claimed_at);
-
-        if let Some(existing) = existing {
-            let mut execution = existing.clone();
-            if execution.status.is_active() {
-                if execution.owner.is_alive() {
-                    report.skipped.push(job.id);
-                    return Ok(());
-                }
-                execution.status = ExecutionStatus::Unknown;
-                execution.finished_at = Some(now);
-                execution.error = Some("owner process died".to_string());
-                if let Some(delivery) = execution.delivery.as_mut() {
-                    delivery.unknown = true;
-                }
-                let id = execution.id.clone();
-                self.save_execution(execution).await?;
-                report.unknown.push(id);
-            }
-            // 已有 execution（无论刚才标 unknown 还是终态）都绝不重派。
-            let mut updated = job.clone();
-            updated.pending_slot = None;
-            updated.pending_owner = None;
-            updated.next_run_at = self.advance(compiled, slot, now);
-            if compiled.is_one_shot() {
-                updated.enabled = false;
-            }
-            if self.compare_and_swap_job(updated).await?.is_some() {
-                report.recovered.push(job.id);
-            }
-            return Ok(());
-        }
-
-        if Self::exceeded_grace(&job, slot, now) {
-            self.record_missed(&job, slot, now, "pending slot exceeded grace", report)
-                .await?;
-            return Ok(());
-        }
-        if let Some(owner) = &job.pending_owner
-            && owner.is_alive()
-        {
-            report.skipped.push(job.id);
-            return Ok(());
-        }
-        // 崩在“持久化 pending”与“写 execution”之间：claim owner 后恰好 dispatch 一次。
-        let mut updated = job.clone();
-        updated.pending_owner = Some(self.owner.clone());
-        let Some(updated) = self.compare_and_swap_job(updated).await? else {
-            report.skipped.push(job.id);
-            return Ok(());
-        };
-        self.dispatch_claimed(&updated, slot, now, report, true)
-            .await
-    }
-
     async fn record_missed(
         &self,
         job: &CronJob,
         slot: i64,
         now: i64,
-        reason: &str,
+        reason: MissedReason,
         report: &mut TickReport,
     ) -> Result<(), CronError> {
         let execution_id = self.execution_id(&job.id, slot, now);
@@ -375,7 +376,7 @@ impl<S: CronStore> CronScheduler<S> {
             CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
         execution.status = ExecutionStatus::Missed;
         execution.finished_at = Some(now);
-        execution.error = Some(reason.to_string());
+        execution.error = Some(reason.message(job, slot, now));
         self.save_execution(execution).await?;
 
         let compiled = job.compile()?;
@@ -446,354 +447,4 @@ impl<S: CronStore> CronScheduler<S> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use super::super::schedule::ScheduleSpec;
-    use super::super::store::{MemoryCronStore, resolve_script_path};
-    use super::*;
-
-    fn at(text: &str) -> i64 {
-        super::super::time::parse_iso8601(text).expect("timestamp")
-    }
-
-    #[derive(Default)]
-    struct RecordingDispatcher {
-        seen: Mutex<Vec<DispatchRequest>>,
-        fail: bool,
-    }
-
-    #[async_trait]
-    impl JobDispatcher for RecordingDispatcher {
-        async fn dispatch(&self, request: DispatchRequest) -> Result<(), String> {
-            self.seen.lock().expect("seen").push(request);
-            if self.fail {
-                Err("dispatch failed".to_string())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    struct InspectingDispatcher {
-        store: Arc<MemoryCronStore>,
-        seen: Mutex<Vec<(Option<i64>, Option<i64>)>>,
-    }
-
-    #[async_trait]
-    impl JobDispatcher for InspectingDispatcher {
-        async fn dispatch(&self, _request: DispatchRequest) -> Result<(), String> {
-            let jobs = self.store.list_jobs().expect("jobs");
-            let job = jobs.first().expect("job");
-            self.seen
-                .lock()
-                .expect("seen")
-                .push((job.next_run_at, job.pending_slot));
-            Ok(())
-        }
-    }
-
-    fn job(id: &str, spec: ScheduleSpec, next_run_at: i64) -> CronJob {
-        let mut job = CronJob::new(id, "prompt", spec);
-        job.next_run_at = Some(next_run_at);
-        job.grace_minutes = 5;
-        job
-    }
-
-    fn scheduler(
-        store: Arc<MemoryCronStore>,
-        dispatcher: Arc<dyn JobDispatcher>,
-    ) -> CronScheduler<MemoryCronStore> {
-        CronScheduler::new(
-            store,
-            ProcessFingerprint::current(),
-            CronConfig::default(),
-            dispatcher,
-        )
-    }
-
-    #[tokio::test]
-    async fn one_shot_fires_once_and_stops() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        store
-            .save_job(&job(
-                "once",
-                ScheduleSpec::at("2026-11-07T09:59:00Z"),
-                now - 60,
-            ))
-            .expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher.clone());
-        let report = scheduler.tick(now).await.expect("tick");
-        assert_eq!(report.dispatched, vec!["once"]);
-        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
-        let stored = store.get_job("once").expect("get").expect("some");
-        assert_eq!(stored.pending_slot, None);
-        assert_eq!(stored.next_run_at, None);
-        assert!(!stored.enabled, "one-shot must disable itself after firing");
-
-        let report = scheduler.tick(now + 10).await.expect("tick again");
-        assert!(report.dispatched.is_empty());
-        let report = scheduler.tick(now + 10_000).await.expect("tick much later");
-        assert!(report.dispatched.is_empty());
-        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
-        assert!(
-            store
-                .list_executions()
-                .expect("executions")
-                .iter()
-                .all(|execution| { execution.status != ExecutionStatus::Missed })
-        );
-    }
-
-    #[tokio::test]
-    async fn next_run_at_and_pending_slot_are_persisted_before_dispatch() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(InspectingDispatcher {
-            store: store.clone(),
-            seen: Mutex::new(Vec::new()),
-        });
-        let now = at("2026-11-07T10:00:00Z");
-        store
-            .save_job(&job("hourly", ScheduleSpec::duration("1h"), now))
-            .expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher.clone());
-        let report = scheduler.tick(now).await.expect("tick");
-        assert_eq!(report.dispatched, vec!["hourly"]);
-        assert_eq!(
-            dispatcher.seen.lock().expect("seen").as_slice(),
-            &[(Some(now + 3_600), Some(now))]
-        );
-        let stored = store.get_job("hourly").expect("get").expect("some");
-        assert_eq!(stored.next_run_at, Some(now + 3_600));
-        assert_eq!(stored.pending_slot, None);
-        assert_eq!(stored.pending_owner, None);
-        assert_eq!(stored.last_run_at, Some(now));
-        let executions = store.list_executions().expect("executions");
-        assert_eq!(executions.len(), 1);
-        assert_eq!(executions[0].status, ExecutionStatus::Completed);
-    }
-
-    #[tokio::test]
-    async fn pending_slot_without_execution_is_recovered_exactly_once() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        let mut job = job("recover", ScheduleSpec::duration("1h"), now + 3_600);
-        job.pending_slot = Some(now - 10);
-        job.pending_owner = Some(ProcessFingerprint::for_pid(999_999_999));
-        store.save_job(&job).expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher.clone());
-        let report = scheduler.tick(now).await.expect("tick");
-        assert_eq!(report.dispatched, vec!["recover"]);
-        assert_eq!(report.recovered, vec!["recover"]);
-        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
-
-        let stored = store.get_job("recover").expect("get").expect("some");
-        assert_eq!(stored.pending_slot, None);
-        assert_eq!(stored.next_run_at, Some(now + 3_600));
-
-        let second = scheduler.tick(now + 1).await.expect("second tick");
-        assert!(second.dispatched.is_empty());
-        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn expired_pending_slot_is_missed_not_dispatched() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        let mut job = job("expired", ScheduleSpec::duration("1h"), now + 3_600);
-        job.grace_minutes = 0;
-        job.pending_slot = Some(now - 1_000);
-        job.pending_owner = Some(ProcessFingerprint::for_pid(999_999_999));
-        store.save_job(&job).expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher.clone());
-        let report = scheduler.tick(now).await.expect("tick");
-        assert!(report.dispatched.is_empty());
-        assert_eq!(report.missed, vec!["expired"]);
-        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 0);
-        let executions = store.list_executions().expect("executions");
-        assert_eq!(executions[0].status, ExecutionStatus::Missed);
-    }
-
-    #[tokio::test]
-    async fn dead_owner_execution_becomes_unknown_and_is_never_redelivered() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        let slot = now - 10;
-        let mut job = job("dead", ScheduleSpec::duration("1h"), now + 3_600);
-        job.pending_slot = Some(slot);
-        job.pending_owner = Some(ProcessFingerprint::for_pid(999_999_999));
-        store.save_job(&job).expect("save");
-        let mut execution = CronExecution::claimed(
-            "run-dead",
-            &job,
-            slot,
-            ProcessFingerprint::for_pid(999_999_999),
-            slot,
-        );
-        execution.status = ExecutionStatus::Running;
-        execution.delivery = Some(DeliveryRecord {
-            claim_token: "token".to_string(),
-            claimed_at: slot,
-            delivered_at: None,
-            unknown: false,
-        });
-        store.save_execution(&execution).expect("save execution");
-
-        let scheduler = scheduler(store.clone(), dispatcher.clone());
-        let report = scheduler.tick(now).await.expect("tick");
-        assert!(report.dispatched.is_empty());
-        assert_eq!(report.unknown, vec!["run-dead"]);
-        let stored = store.get_execution("run-dead").expect("get").expect("some");
-        assert_eq!(stored.status, ExecutionStatus::Unknown);
-        assert!(stored.delivery.as_ref().expect("delivery").unknown);
-
-        let second = scheduler.tick(now + 1).await.expect("second");
-        assert!(second.dispatched.is_empty());
-        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 0);
-        let stored = store.get_job("dead").expect("get").expect("some");
-        assert_eq!(stored.pending_slot, None);
-    }
-
-    #[tokio::test]
-    async fn live_owner_execution_is_left_alone() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        let slot = now - 10;
-        let mut job = job("live", ScheduleSpec::duration("1h"), now + 3_600);
-        job.pending_slot = Some(slot);
-        job.pending_owner = Some(ProcessFingerprint::current());
-        store.save_job(&job).expect("save");
-        let mut execution =
-            CronExecution::claimed("run-live", &job, slot, ProcessFingerprint::current(), slot);
-        execution.status = ExecutionStatus::Running;
-        store.save_execution(&execution).expect("save");
-
-        let scheduler = scheduler(store.clone(), dispatcher);
-        let report = scheduler.tick(now).await.expect("tick");
-        assert!(report.dispatched.is_empty());
-        assert_eq!(
-            store
-                .get_execution("run-live")
-                .expect("get")
-                .expect("some")
-                .status,
-            ExecutionStatus::Running
-        );
-    }
-
-    #[tokio::test]
-    async fn overdue_jobs_are_missed_and_next_run_uses_catch_up_clamp() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        let mut short = job("short", ScheduleSpec::duration("10s"), now - 100_000);
-        short.grace_minutes = 0;
-        let mut long = job("long", ScheduleSpec::duration("8h"), now - 100_000);
-        long.grace_minutes = 0;
-        store.save_job(&short).expect("save");
-        store.save_job(&long).expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher.clone());
-        let report = scheduler.tick(now).await.expect("tick");
-        assert_eq!(report.missed.len(), 2);
-        assert!(report.dispatched.is_empty());
-
-        let short = store.get_job("short").expect("get").expect("some");
-        assert_eq!(short.next_run_at, Some(now + 120), "half 5s clamps to 120s");
-        let long = store.get_job("long").expect("get").expect("some");
-        assert_eq!(long.next_run_at, Some(now + 7_200), "half 4h clamps to 2h");
-    }
-
-    #[tokio::test]
-    async fn missing_next_run_is_initialized_on_first_tick() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher::default());
-        let now = at("2026-11-07T10:00:00Z");
-        let mut job = CronJob::new("cron", "prompt", ScheduleSpec::cron("0 9 * * *"));
-        job.next_run_at = None;
-        store.save_job(&job).expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher);
-        let report = scheduler.tick(now).await.expect("tick");
-        assert_eq!(report.initialized, vec!["cron"]);
-        let stored = store.get_job("cron").expect("get").expect("some");
-        assert_eq!(stored.next_run_at, Some(at("2026-11-08T09:00:00Z")));
-    }
-
-    #[tokio::test]
-    async fn dispatch_failure_is_recorded_as_failed() {
-        let store = Arc::new(MemoryCronStore::new());
-        let dispatcher = Arc::new(RecordingDispatcher {
-            seen: Mutex::new(Vec::new()),
-            fail: true,
-        });
-        let now = at("2026-11-07T10:00:00Z");
-        store
-            .save_job(&job("fails", ScheduleSpec::duration("1h"), now))
-            .expect("save");
-        let scheduler = scheduler(store.clone(), dispatcher);
-        let report = scheduler.tick(now).await.expect("tick");
-        assert_eq!(report.failed, vec!["fails"]);
-        let executions = store.list_executions().expect("executions");
-        assert_eq!(executions[0].status, ExecutionStatus::Failed);
-        assert_eq!(executions[0].error.as_deref(), Some("dispatch failed"));
-    }
-
-    #[tokio::test]
-    async fn delivery_is_claimed_once_and_unknown_after_owner_death() {
-        let store = Arc::new(MemoryCronStore::new());
-        let now = at("2026-11-07T10:00:00Z");
-        let job = job("delivery", ScheduleSpec::duration("1h"), now);
-        store.save_job(&job).expect("save");
-        let execution = CronExecution::claimed(
-            "run-delivery",
-            &job,
-            now,
-            ProcessFingerprint::for_pid(999_999_999),
-            now,
-        );
-        store.save_execution(&execution).expect("save");
-        let scheduler = scheduler(store.clone(), Arc::new(RecordingDispatcher::default()));
-
-        let record = scheduler
-            .claim_delivery("run-delivery", "token")
-            .expect("claim");
-        assert_eq!(record.claim_token, "token");
-        let error = scheduler
-            .claim_delivery("run-delivery", "second")
-            .expect_err("second claim");
-        assert!(matches!(error, CronError::DeliveryAlreadyClaimed(_)));
-
-        scheduler
-            .recover_orphaned_executions(now + 1)
-            .expect("recover");
-        let stored = store
-            .get_execution("run-delivery")
-            .expect("get")
-            .expect("some");
-        assert_eq!(stored.status, ExecutionStatus::Unknown);
-        assert!(stored.delivery.as_ref().expect("delivery").unknown);
-        let error = scheduler
-            .mark_delivered("run-delivery", "token", now + 2)
-            .expect_err("unknown delivery");
-        assert!(matches!(error, CronError::DeliveryUnknown(_)));
-    }
-
-    #[tokio::test]
-    async fn script_escaping_managed_directory_is_rejected_by_validation() {
-        let dir = std::env::temp_dir().join(format!(
-            "kiana-cron-scripts-{}-{}",
-            std::process::id(),
-            now_secs()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut job = CronJob::new("script", "prompt", ScheduleSpec::duration("1h"));
-        job.script = Some("../escape.sh".to_string());
-        assert!(job.validate(Some(&dir)).is_err());
-        assert!(resolve_script_path(&dir, "../escape.sh").is_err());
-    }
-}
+mod tests;

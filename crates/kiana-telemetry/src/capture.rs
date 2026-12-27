@@ -28,7 +28,9 @@ impl Default for ContentCapture {
 pub(crate) fn is_content_key(key: &str) -> bool {
     matches!(
         key,
-        "gen_ai.input.messages"
+        "gen_ai.system.instructions"
+            | "gen_ai.tool.definitions"
+            | "gen_ai.input.messages"
             | "gen_ai.output.messages"
             | "gen_ai.tool.call.arguments"
             | "gen_ai.tool.call.result"
@@ -81,9 +83,16 @@ impl ContentCapture {
         self.filter_attributes_for_export(attributes, false);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn max_chars(self) -> usize {
+    /// 配置的字符上限。
+    pub fn max_chars(self) -> usize {
         self.max_chars
+    }
+
+    /// 脱敏待写入 span 的正文内容（保留换行和路径，不改写普通文本）。
+    pub fn scrub(self, text: &str) -> String {
+        let mut text = text.to_owned();
+        scrub_text(&mut text, false);
+        text
     }
 
     pub(crate) fn filter_attributes_for_export(
@@ -200,5 +209,41 @@ mod tests {
             capture.maybe_string("secret prompt"),
             Some("secret prompt".to_string())
         );
+    }
+
+    #[test]
+    fn prompt_and_tool_definition_keys_follow_capture_and_scrub() {
+        let mut attrs = crate::index::SpanAttributes::new();
+        attrs.insert(
+            "gen_ai.system.instructions".into(),
+            crate::index::AttributeValue::String("token sk-testsecret1234567890abc".into()),
+        );
+        attrs.insert(
+            "gen_ai.tool.definitions".into(),
+            crate::index::AttributeValue::String("read tool".into()),
+        );
+        let mut disabled = attrs.clone();
+        ContentCapture::disabled().filter_attributes(&mut disabled);
+        assert!(disabled.is_empty(), "{disabled:?}");
+        ContentCapture::enabled().filter_attributes(&mut attrs);
+        assert_eq!(
+            attrs["gen_ai.system.instructions"],
+            crate::index::AttributeValue::String("token [REDACTED]".into())
+        );
+        assert_eq!(
+            attrs["gen_ai.tool.definitions"],
+            crate::index::AttributeValue::String("read tool".into())
+        );
+    }
+
+    #[test]
+    fn scrub_and_max_chars_are_exposed() {
+        let capture = ContentCapture::from_settings(true, 7, None);
+        assert_eq!(capture.max_chars(), 7);
+        assert_eq!(
+            capture.scrub("key sk-testsecret1234567890abc"),
+            "key [REDACTED]"
+        );
+        assert_eq!(capture.capture("abcdefgh"), Some(("abcdefg", true)));
     }
 }

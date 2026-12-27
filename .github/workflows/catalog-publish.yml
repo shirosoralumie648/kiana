@@ -30,6 +30,7 @@ jobs:
           CATALOG_PUBLIC_KEY: ${{ vars.KIANA_CATALOG_PUBLIC_KEY }}
           CATALOG_R2_ACCOUNT: ${{ vars.CATALOG_R2_ACCOUNT }}
           CATALOG_R2_BUCKET: ${{ vars.CATALOG_R2_BUCKET || 'kiana-model-catalog' }}
+          KIANA_DEFAULT_CLOUD_ORIGIN: ${{ vars.KIANA_DEFAULT_CLOUD_ORIGIN }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CATALOG_R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CATALOG_R2_SECRET_ACCESS_KEY }}
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required

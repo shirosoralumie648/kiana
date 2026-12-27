@@ -14,6 +14,12 @@ let changePending = false;
 let latestRead = 0;
 let lastPortfolio = '';
 let localWarning = '';
+let previousDeskModel = null;
+let modelSwitchError = '';
+let modelSwitching = false;
+let modelOptionSignature = '';
+let deskImageSignature = '';
+let modelSelectChoices = [];
 const chosen = new Set();
 let batchPending = false;
 let batchWarning = '';
@@ -57,12 +63,15 @@ function welcome() {
 function controls() {
   const busy = view?.pending != null;
   $('#send').hidden = busy;
-  $('#send').disabled = !secret || !view?.model || !input.value.trim() || changePending;
+  $('#send').disabled = !secret || !view?.model || !input.value.trim() || changePending ||
+    modelSwitching || view?.modelSwitching === true;
   $('#stop').hidden = !busy;
   $('#stop').disabled = changePending || !!view?.stopping;
-  const warning = localWarning || view?.problem || '';
+  const warning = view?.problem || localWarning || '';
   $('#notice').hidden = !warning;
   $('#notice').textContent = warning;
+  renderModelControls();
+  renderDeskImages();
 }
 function charterCard(alias, charter, open) {
   const box = node('details', undefined, 'charter');
@@ -266,6 +275,12 @@ function disconnect() {
   secret = '';
   view = null;
   selected = lastPortfolio = localWarning = '';
+  previousDeskModel = null;
+  modelSwitchError = '';
+  modelSwitching = false;
+  modelOptionSignature = '';
+  deskImageSignature = '';
+  modelSelectChoices = [];
   closeReview();
   projectReply.close();
   devices.close();
@@ -282,7 +297,7 @@ function disconnect() {
   $('#batch').hidden = true;
   changePending = false;
   input.value = '';
-  for (const id of ['#messages', '#briefs', '#projects', '#model', '#summary', '#count']) $(id).replaceChildren();
+  for (const id of ['#messages', '#briefs', '#projects', '#model', '#summary', '#count', '#model-select', '#desk-images']) $(id).replaceChildren();
   $('#offline').hidden = false;
   $('main').hidden = $('nav').hidden = true;
   $('#lock').disabled = $('#refresh').disabled = true;
@@ -340,6 +355,146 @@ async function refresh() {
     if (started === connection && serial === latestRead && secret) {
       timer = setTimeout(refresh, document.hidden ? 9000 : 900);
     }
+  }
+}
+let refreshImpl = refresh;
+
+function renderModelControls() {
+  const select = $('#model-select');
+  if (!select) return;
+  const options = (view?.modelOptions || []).slice();
+  if (view?.modelInfo && !options.some(o => o.provider === view.modelInfo.provider && o.id === view.modelInfo.id)) {
+    options.push({
+      provider: view.modelInfo.provider,
+      id: view.modelInfo.id,
+      label: view.modelInfo.name || view.modelInfo.id,
+      vision: !!view.modelInfo.vision,
+    });
+  }
+  const sig = JSON.stringify(options.map(o => [o.provider, o.id, o.label, !!o.vision]));
+  if (sig !== modelOptionSignature) {
+    modelOptionSignature = sig;
+    modelSelectChoices = options;
+    select.replaceChildren(...options.map((o, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = o.label || (o.id + ' · ' + o.provider);
+      return opt;
+    }));
+  }
+  const curIdx = options.findIndex(o => view?.modelInfo && o.provider === view.modelInfo.provider && o.id === view.modelInfo.id);
+  if (document.activeElement !== select) select.value = curIdx >= 0 ? String(curIdx) : '';
+  const switching = modelSwitching || view?.modelSwitching === true;
+  select.disabled = switching || view?.pending != null || !view?.modelInfo;
+  $('#model-vision').hidden = switching || !view?.modelInfo || view.modelInfo.vision === true || !options.some(o => o.vision);
+  $('#model-back').hidden = switching || !previousDeskModel;
+  const errEl = $('#model-switch-error');
+  errEl.hidden = !modelSwitchError;
+  errEl.textContent = modelSwitchError;
+}
+
+function sendModelChange(payload) {
+  return fetch('/api/model', {
+    method: 'POST',
+    cache: 'no-store',
+    credentials: 'omit',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(12000),
+  });
+}
+
+async function performDeskSwitch(target, isBack) {
+  if (modelSwitching || view?.modelSwitching === true || !view || view.pending != null || !target) return;
+  const before = view.modelInfo ? { provider: view.modelInfo.provider, id: view.modelInfo.id } : null;
+  let switched = false;
+  let uncertain = false;
+  let failureText = '';
+  let nextPrevious = previousDeskModel;
+  modelSwitching = true;
+  modelSwitchError = '';
+  controls();
+  try {
+    const response = await sendModelChange({ revision: view.revision, provider: target.provider, id: target.id });
+    if (!response.ok) {
+      const txt = (await response.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 240);
+      failureText = txt || '模型未能切换，请稍后重试。';
+    } else {
+      const data = await response.json();
+      switched = true;
+      nextPrevious = isBack ? null : (data.previous && data.previous.provider
+        ? { provider: data.previous.provider, id: data.previous.id }
+        : before);
+    }
+  } catch (_) {
+    uncertain = true;
+    failureText = '未能确认切换结果，请查看最新模型状态。';
+  } finally {
+    modelSwitching = false;
+  }
+  if (switched) {
+    previousDeskModel = nextPrevious;
+    modelSwitchError = '';
+    localWarning = '';
+  } else {
+    modelSwitchError = failureText;
+    const select = $('#model-select');
+    if (select && view?.modelInfo) {
+      const curIdx = modelSelectChoices.findIndex(
+        o => o.provider === view.modelInfo.provider && o.id === view.modelInfo.id
+      );
+      select.value = curIdx >= 0 ? String(curIdx) : '';
+    }
+  }
+  controls();
+  if (switched || uncertain) {
+    try {
+      await refreshImpl();
+    } catch (_) {}
+  }
+}
+
+function switchDeskModel(provider, id) {
+  return performDeskSwitch({ provider, id }, false);
+}
+
+function switchBackDeskModel() {
+  return previousDeskModel
+    ? performDeskSwitch({ provider: previousDeskModel.provider, id: previousDeskModel.id }, true)
+    : Promise.resolve();
+}
+
+function renderDeskImages() {
+  const hostEl = $('#desk-images');
+  if (!hostEl) return;
+  const items = view?.imageItems || [];
+  const count = view?.imageCount || 0;
+  const vision = view?.modelInfo ? view.modelInfo.vision === true : true;
+  const sig = count + '|' + vision + '|' + items.map(it =>
+    it.key + ':' + (it.dataUrl ? it.dataUrl.length : 0) + ':' + (it.status || '') + ':' + (it.reason || '')
+  ).join('|');
+  if (sig === deskImageSignature) return;
+  deskImageSignature = sig;
+  hostEl.replaceChildren();
+  if (count > 0) hostEl.append(node('div', '图片 ' + count + ' 张', 'desk-image-count'));
+  if (view?.modelInfo && !vision && count > 0) {
+    hostEl.append(node('div', '当前模型看不到这张图（原图已保留）', 'desk-image-warning'));
+  }
+  let hasImg = false;
+  for (const it of items) {
+    if (typeof it.dataUrl === 'string' && /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(it.dataUrl)) {
+      const img = document.createElement('img');
+      img.className = 'desk-image-thumb';
+      img.src = it.dataUrl;
+      img.alt = '会话图片缩略图';
+      hostEl.append(img);
+      hasImg = true;
+    }
+    const note = typeof it.reason === 'string' && it.reason
+      ? it.reason
+      : (!hasImg ? (it.status ? '图片预览暂不可用，原图仍保留在会话中。' : '图片预览加载中…') : '');
+    if (note) hostEl.append(node('div', note, 'desk-image-note'));
   }
 }
 async function change(stop) {
@@ -547,6 +702,18 @@ $('#composer').onsubmit = event => { event.preventDefault(); change(false); };
 $('#stop').onclick = () => change(true);
 $('#lock').onclick = disconnect;
 $('#refresh').onclick = refresh;
+$('#model-select').onchange = () => {
+  const idx = Number($('#model-select').value);
+  const pick = modelSelectChoices[idx];
+  if (pick && view?.modelInfo && (pick.provider !== view.modelInfo.provider || pick.id !== view.modelInfo.id)) {
+    switchDeskModel(pick.provider, pick.id);
+  }
+};
+$('#model-vision').onclick = () => {
+  const pick = (view?.modelOptions || []).find(o => o.vision);
+  if (pick) switchDeskModel(pick.provider, pick.id);
+};
+$('#model-back').onclick = () => { switchBackDeskModel(); };
 input.oninput = () => { localWarning = ''; controls(); };
 input.onkeydown = event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !matchMedia('(pointer: coarse)').matches) {

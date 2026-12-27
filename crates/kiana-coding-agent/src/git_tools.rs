@@ -1,6 +1,6 @@
 //! 通过宿主扩展注册只读 Git 工具。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kiana_agent_core::types::{
@@ -170,13 +170,15 @@ impl GitTool {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<(String, Value), String> {
+        // 嵌套子代理可能把工具工作目录收窄到工作区的某个子目录；Git 输出必须跟着
+        // 这个有效目录走，不能继续使用扩展创建时的父目录。
+        let cwd = kiana_extensions::current_cwd_override().unwrap_or_else(|| self.cwd.clone());
         match &self.query {
             GitQuery::Status(settings) => {
-                let snapshot =
-                    collect_git_status_snapshot(&*self.runner, &self.cwd, settings, cancel)
-                        .await
-                        .and_then(|snapshot| snapshot.ok_or(GitError::NotARepository))
-                        .map_err(|error| error.to_string())?;
+                let snapshot = collect_git_status_snapshot(&*self.runner, &cwd, settings, cancel)
+                    .await
+                    .and_then(|snapshot| snapshot.ok_or(GitError::NotARepository))
+                    .map_err(|error| error.to_string())?;
                 Ok((
                     format_git_status_prompt(&snapshot),
                     json!({
@@ -198,7 +200,10 @@ impl GitTool {
                         _ => return Err("scope must be one of: working, staged, all".to_owned()),
                     },
                 };
-                let path = params.get("path").map(diff_path).transpose()?;
+                let path = params
+                    .get("path")
+                    .map(|value| diff_path(value, &cwd))
+                    .transpose()?;
                 let max_bytes = match params.get("maxBytes") {
                     None => *diff_max_bytes,
                     Some(value) => value
@@ -212,9 +217,9 @@ impl GitTool {
                 };
                 let diff = collect_git_diff(
                     &*self.runner,
-                    &self.cwd,
+                    &cwd,
                     scope,
-                    path,
+                    path.as_deref(),
                     Some(max_bytes),
                     cancel,
                 )
@@ -229,16 +234,24 @@ impl GitTool {
     }
 }
 
-fn diff_path(value: &Value) -> Result<&str, String> {
-    value
+fn diff_path(value: &Value, cwd: &Path) -> Result<String, String> {
+    let raw = value
         .as_str()
-        .filter(|path| {
-            !path.is_empty()
-                && !path.contains('\0')
-                && !path.starts_with(':')
-                && Path::new(path)
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
-        })
-        .ok_or_else(|| "path must be a non-empty relative Git path without NUL bytes".to_owned())
+        .ok_or_else(|| "path must be a non-empty literal relative Git path".to_owned())?;
+    // 权限层按 `resolve_permission_path` 解析参数里的 `path`（展开 `~`/`$HOME`、去掉
+    // 前导 `@`、归一化 unicode 空格），并把 Git pathspec 元字符当普通字符。这里必须
+    // 复用同一套解析并拒绝通配/转义，否则权限规则检查的文件和 Git 实际 diff 的文件
+    // 可能不是同一个。
+    let base = kiana_policy::resolve_permission_path(cwd, ".");
+    let resolved = kiana_policy::resolve_literal_relative_path(cwd, raw).ok_or_else(|| {
+        "path must be a non-empty literal relative Git path inside the working directory".to_owned()
+    })?;
+    let relative = resolved
+        .strip_prefix(&base)
+        .map_err(|_| "path must be a relative Git path inside the working directory".to_owned())?;
+    let relative = relative.to_string_lossy();
+    if relative.is_empty() {
+        return Ok(".".to_owned());
+    }
+    Ok(relative.replace('\\', "/"))
 }

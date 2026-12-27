@@ -32,6 +32,7 @@ impl DesktopHost {
         }
         let mut config = SidecarConfig::new(PathBuf::from(binary));
         config.terminal_approvals = cfg!(target_os = "linux");
+        config.project_environment = true;
         config.cwd = Some(PathBuf::from(root));
         *slot = Some(HttpSidecarSupervisor::start(
             &tokio::runtime::Handle::current(),

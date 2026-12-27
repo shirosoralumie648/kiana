@@ -38,6 +38,10 @@ const reasons = {
   upstream_connection:'未能建立上游连接。',
   upstream_interrupted:'上游传输中断。',
   upstream_stream_error:'上游在流中报告错误。',
+  web_search_unavailable:'这个模型不能联网搜索。',
+  web_search_disabled:'管理员或账号已停用联网搜索。',
+  web_search_not_allowed:'这个接口密钥没有允许联网搜索。',
+  web_search_tool_denied:'请求包含联网搜索清单以外的工具。',
   client_disconnected:'客户端中途断开，可能只接收到部分内容。',
   unfinished:'服务未保存结束记录。'
 };
@@ -56,9 +60,11 @@ function rowView(row) {
     search.value = row.id;
     void openDetail(row.id);
   });
+  const searches = !row.searchRequested ? '—'
+    : row.searchUses == null ? '次数未知' : `${count(row.searchUses)} 次`;
   return [
     link,time(row.startedAt),row.model,row.api,row.deviceId ?? '—',
-    labels[row.finish] ?? '未知',duration(row.firstOutputMs),duration(row.elapsedMs)
+    labels[row.finish] ?? '未知',duration(row.firstOutputMs),duration(row.elapsedMs),searches
   ];
 }
 
@@ -86,7 +92,7 @@ async function list(cursor) {
     more.hidden = !next;
     showState(state,rows.length ? 'ready' : 'empty',rows.length ? `已加载 ${rows.length} 条记录。` : '所选条件下没有请求。');
     results.replaceChildren();
-    if (rows.length) results.append(dataTable('请求列表',['编号','受理时间','模型','协议','设备','状态','首字','总耗时'],rows.map(rowView)));
+    if (rows.length) results.append(dataTable('请求列表',['编号','受理时间','模型','协议','设备','状态','首字','总耗时','联网搜索'],rows.map(rowView)));
     latency.replaceChildren();
     if (data.latency.length) latency.append(dataTable(
       data.latencySampled ? '首字延迟和输出速度（最近最多 2,000 个样本）' : '首字延迟和输出速度',
@@ -127,7 +133,10 @@ async function openDetail(id) {
       {label:'输入 / 输出 token',value:`${count(row.inputTokens)} / ${count(row.outputTokens)}`},
       {label:'缓存读 / 写 token',value:`${count(row.cacheReadTokens)} / ${count(row.cacheWriteTokens)}`},
       {label:'思考 token',value:count(row.reasoningTokens)},
-      {label:'参考价估算',value:dollars(row.costMicros)}
+      {label:'联网搜索',value:row.searchRequested ? '已请求' : '未请求'},
+      {label:'搜索次数',value:!row.searchRequested ? '0' : row.searchUses == null ? '未知' : count(row.searchUses)},
+      {label:'搜索费',value:dollars(row.searchCostMicros)},
+      {label:'参考价估算（含搜索费）',value:dollars(row.costMicros)}
     ]);
     detail.setAttribute('aria-busy','false');
     detail.replaceChildren(heading,explanation,block,timeline);

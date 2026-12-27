@@ -266,6 +266,12 @@ pub enum BackgroundTaskError {
     /// 非终态 outcome。
     #[error("background task outcome must be terminal, got {0}")]
     InvalidOutcome(String),
+    /// 收尾策略不允许启动新的付费调用。
+    #[error("background task blocked by closeout policy: {reason}")]
+    CloseoutBlocked {
+        /// 拦截原因。
+        reason: String,
+    },
 }
 
 /// 持久化 journal。

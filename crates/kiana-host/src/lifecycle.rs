@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kiana_config::logging::LogLevel;
 use tokio_util::sync::CancellationToken;
@@ -113,6 +113,7 @@ async fn supervise(
     output: File,
     signals: &mut sys::ShutdownSignals,
 ) -> io::Result<u8> {
+    let started = Instant::now();
     let _extension_runtime = match kiana_extensions::ensure_extension_runtime() {
         Ok(guard) => Some(guard),
         Err(error) => {
@@ -123,6 +124,10 @@ async fn supervise(
             None
         }
     };
+    diagnostics.write(&format!(
+        "host startup step=extensions elapsed_ms={}",
+        started.elapsed().as_millis()
+    ));
     let cancel = CancellationToken::new();
     let connection = async {
         if cancel.is_cancelled() {
@@ -247,8 +252,21 @@ async fn serve_until_shutdown(
     tokio::pin!(connection);
     let code = tokio::select! {
         biased;
-        code = signal => code,
-        code = &mut connection => return code,
+        code = signal => {
+            diagnostics.write("host shutdown signal received");
+            code
+        }
+        code = &mut connection => {
+            match &code {
+                Ok(0) => diagnostics.write("host connection closed"),
+                Ok(code) => diagnostics.write_level(
+                    LogLevel::Warn,
+                    &format!("host connection ended code={code}"),
+                ),
+                Err(_) => {}
+            }
+            return code;
+        }
     };
     cancel.cancel();
     if tokio::time::timeout(RPC_SHUTDOWN, connection)

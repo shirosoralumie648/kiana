@@ -863,17 +863,14 @@ pub(crate) async fn create_agent_session_with_env(
     }
 
     // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
-    // lease + execution claim，再做恢复修复；元数据写入不能在 claim 之前发生，否则被
-    // 拒绝的进程仍会改别人的会话文件。两条规则保持不变：恢复的会话只在缺 thinking
-    // 条目时补一条；全新会话先记 model 再记 thinking level。写入失败仍使创建失败。
+    // lease + execution claim；元数据写入不能在 claim 之前发生，否则被拒绝的进程仍会改
+    // 别人的会话文件。冷打开已有会话不补 thinking 条目（推迟到第一次真正 run 开始前），
+    // 全新会话先记 model 再记 thinking level。写入失败仍使创建失败。
     if session.execution_refusal().is_none() {
         let thinking_level_name = thinking_level_name(thinking_level);
         let metadata_result: Result<(), kiana_session_core::session_manager::SessionManagerError> =
             session.with_session_manager_mut(|manager| {
                 if has_existing_session {
-                    if !has_thinking_entry {
-                        manager.append_thinking_level_change(thinking_level_name)?;
-                    }
                     Ok(())
                 } else {
                     if let Some(found) = &model {

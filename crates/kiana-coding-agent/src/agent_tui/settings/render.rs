@@ -25,7 +25,11 @@ impl Ui {
             .flatten()
             .filter(|row| slider::is_model(row));
         let efforts = selected_model.and_then(|row| self.selection.efforts.get(&row.id));
-        let show_slider = cap > 2 && selected_model.is_some();
+        let show_slider = effort_slider_shown(
+            cap,
+            selected_model.is_some(),
+            self.feed.model_list.vision_only,
+        );
         let show_names = cap > 4 && show_slider && efforts.is_some();
         let reserve = usize::from(cap > 1) + usize::from(show_slider) + usize::from(show_names);
         if cap > reserve + 1 {
@@ -83,6 +87,9 @@ impl Ui {
         let shown = cap - reserve - start;
         hits.choices(y + start, self.selected, items.len(), shown, Target::Choice);
         lines.extend(menu::choices(t, items, self.selected, w, shown));
+        if model && self.feed.model_list.vision_only && items.is_empty() {
+            lines.push(t.ink(Hint, &clip(EMPTY_VISION_PICKER_MESSAGE, w)));
+        }
         if !model && self.bypass_disabled() {
             let first = window(self.selected, items.len(), shown);
             if let Some(i) = items.iter().position(|row| row.id == "bypass")
@@ -125,6 +132,16 @@ impl Ui {
     // Hit regions for shortcuts require a fully displayed key label. Keep
     // Enter clickable even when CJK text leaves only a few columns.
     pub(in crate::agent_tui) fn model_hint(&self, width: usize) -> &'static str {
+        if self.feed.model_list.vision_only {
+            return [
+                "↑↓ 选模型  Enter 仅本会话切换  Esc 返回",
+                "Enter 仅本会话切换",
+                "Enter 切换",
+            ]
+            .into_iter()
+            .find(|s| visible_width(s) <= width)
+            .unwrap_or("Esc");
+        }
         let labels = if self.has_effort_choice() {
             [
                 "↑↓ 模型   ←→ 强度   Tab 保存范围   Enter 确认   Esc 返回",
@@ -145,6 +162,11 @@ impl Ui {
     }
 
     fn scope_line(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
+        if self.feed.model_list.vision_only {
+            return self
+                .theme
+                .ink(Mint, &clip("仅本会话切换 · 原图保留，不改默认模型", w));
+        }
         if w < 23 {
             hits.row(0, y, w, Target::Key("\t"));
             let scope = if self.selection.save {

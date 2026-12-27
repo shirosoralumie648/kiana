@@ -22,9 +22,10 @@ pub(crate) use wsl::{WSL_PROTECTED_PATHS, ensure_supported_wsl};
 /// 1. 先 `--ro-bind / /`，让整个文件系统只读；
 /// 2. 逐个 `--bind` 可写根，再逐个 `--ro-bind` 保护子路径（后绑定的规则胜出）；
 /// 3. `/tmp` 用 tmpfs 覆盖（除非策略显式把 `/tmp` 当可写根/只读子路径）；
-/// 4. `--dev /dev` / `--proc /proc` 提供最小设备与进程视图，然后屏蔽敏感路径；
-/// 5. 命名空间：user / pid / ipc，按需 net；
-/// 6. `--chdir` 到策略工作目录，`--cap-drop ALL`，`--` 分隔原始命令。
+/// 4. 把策略显式允许读取的单个路径用 `--ro-bind` 挂回（不被私有 `/tmp` 遮住）；
+/// 5. `--dev /dev` / `--proc /proc` 提供最小设备与进程视图，然后屏蔽敏感路径；
+/// 6. 命名空间：user / pid / ipc，按需 net；
+/// 7. `--chdir` 到策略工作目录，`--cap-drop ALL`，`--` 分隔原始命令。
 pub(crate) fn build_args(
     policy: &SandboxPolicy,
     cwd: &Path,
@@ -161,6 +162,17 @@ fn filesystem_args(policy: &SandboxPolicy, cwd: &Path) -> Result<Vec<String>, Sa
         );
         push(&mut output, &cwd_text);
         push(&mut output, &cwd_text);
+    }
+
+    // 超大 stdin 等单个文件落在宿主 /tmp 时会被上面的私有 tmpfs 遮住；只把策略
+    // 显式允许读取的单个路径 ro-bind 回来，不把整个宿主 /tmp 变成策略可见根。
+    // 已删除的文件和 /tmp 本身跳过，避免过期授权阻止启动或整体开放临时目录。
+    for readable in policy.readable_paths() {
+        if readable == Path::new("/tmp") || !readable.exists() {
+            continue;
+        }
+        let readable = path_string(readable)?;
+        output.extend(["--ro-bind", &readable, &readable].map(String::from));
     }
 
     // Keep host process fds and device nodes outside the sandbox, even when a
@@ -333,3 +345,5 @@ mod tests {
 
 #[cfg(test)]
 mod git_tests;
+#[cfg(test)]
+mod readable_tests;

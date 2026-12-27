@@ -155,6 +155,16 @@ fn is_placeholder(value: &str) -> bool {
                 .and_then(|value| value.strip_suffix('\''))
         })
         .unwrap_or(value);
+    // `<你的密码>`、`${DB_PASSWORD}` 是占位写法，不是真的密钥。
+    let wrapped = |open: &str, close: char| {
+        value
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close))
+            .is_some_and(|name| !name.is_empty() && !name.contains(['<', '>', '{', '}']))
+    };
+    if wrapped("<", '>') || wrapped("${", '}') {
+        return true;
+    }
     matches!(
         value,
         "[REDACTED]"
@@ -162,7 +172,6 @@ fn is_placeholder(value: &str) -> bool {
             | "[REDACTED_AWS_KEY]"
             | "[REDACTED_PRIVATE_KEY]"
             | "[REDACTED_TOKEN]"
-            | "<placeholder>"
     )
 }
 

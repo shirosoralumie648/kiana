@@ -889,6 +889,32 @@ impl ContinuityRuntime {
         }
     }
 
+    /// Record black-box tool (bash/powershell) before/after deltas into the restore ledger,
+    /// including deletions and content-paired renames.
+    pub(crate) fn record_observed_tool_changes(
+        &self,
+        workdir: &Path,
+        changes: Vec<(crate::provenance::FileChangeKind, String, Option<String>)>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let Some(manager) = &self.checkpoints else {
+            return;
+        };
+        match manager.ledger(workdir) {
+            Ok(mut ledger) => {
+                if let Err(error) = ledger
+                    .record_observed_changes(&changes)
+                    .and_then(|()| ledger.save())
+                {
+                    self.push_diagnostic(format!("command delta ledger update failed: {error}"));
+                }
+            }
+            Err(error) => self.push_diagnostic(format!("agent-write ledger unavailable: {error}")),
+        }
+    }
+
     /// 工具成功后把写入的文件记入 per-workdir ledger。
     pub fn record_agent_write(&self, workdir: &Path, path: &Path) {
         let Some(manager) = &self.checkpoints else {

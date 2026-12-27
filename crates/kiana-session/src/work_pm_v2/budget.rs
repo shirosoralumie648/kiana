@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::background::closeout::PermissionWindow;
 use crate::fleet::{AgentId, Fleet};
 
 use super::{WorkProject, WorkProjectError};
@@ -17,6 +18,61 @@ pub struct WorkBudgetStatus {
     pub reserved_usd: f64,
     /// Latched at 80% of reported spend or committed exposure.
     pub warning: bool,
+}
+
+impl WorkBudgetStatus {
+    /// Remaining usable budget in USD. Floating-point noise is suppressed so a
+    /// fully committed budget reports `0.0` instead of a tiny positive value.
+    pub fn remaining_usd(&self) -> f64 {
+        let raw = self.limit_usd - self.spent_usd - self.reserved_usd;
+        let scale = self
+            .limit_usd
+            .abs()
+            .max(self.spent_usd.abs())
+            .max(self.reserved_usd.abs());
+        if !raw.is_finite() || raw <= scale * f64::EPSILON * 8.0 {
+            0.0
+        } else {
+            raw
+        }
+    }
+
+    /// Whether the remaining budget permits starting a new paid call.
+    pub fn allows_new_paid_call(&self) -> bool {
+        self.remaining_usd() > 0.0
+    }
+
+    /// User-facing remaining budget description.
+    pub fn describe_remaining(&self) -> String {
+        format!(
+            "剩余额度：{:.4} USD（上限 {:.4}，已花 {:.4}，已预留 {:.4}）",
+            self.remaining_usd(),
+            self.limit_usd,
+            self.spent_usd,
+            self.reserved_usd
+        )
+    }
+
+    /// Gate a new paid call by both the closeout permission window and the
+    /// remaining budget. Unknown/expired permission is rejected before budget.
+    pub fn ensure_new_paid_call(
+        &self,
+        permission: PermissionWindow,
+        now_ms: u64,
+    ) -> Result<(), WorkProjectError> {
+        if !permission.allows_new_paid_calls(now_ms) {
+            return Err(budget_error(&format!(
+                "closeout policy does not allow new paid calls: {}",
+                permission.describe(now_ms)
+            )));
+        }
+        if !self.allows_new_paid_call() {
+            return Err(budget_error(
+                "remaining budget does not allow a new paid call",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -272,3 +328,6 @@ pub(super) fn validate_amount(value: f64) -> Result<(), WorkProjectError> {
 fn budget_error(message: &str) -> WorkProjectError {
     WorkProjectError::Budget(message.to_owned())
 }
+
+#[cfg(test)]
+mod tests;

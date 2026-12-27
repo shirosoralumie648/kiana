@@ -30,7 +30,9 @@ use super::types::{
 };
 
 mod acceptance;
+mod background;
 mod timeline;
+pub use background::{BackgroundObservation, build_background_projection};
 use timeline::timeline_entry_from_session;
 
 impl WorkEngine {

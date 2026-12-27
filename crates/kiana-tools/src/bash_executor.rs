@@ -5,8 +5,10 @@
 //!
 //! # 与 bash 工具的区别（必须保留）
 //!
-//! 这里对**每一块**输出都做 `stripAnsi` + `sanitizeBinaryOutput` + 删除 `\r`；bash 工具
-//! （`OutputAccumulator`）保留原始字节，ANSI 一直到 TUI/HTML 渲染时才解释。
+//! 这里对**每一块**输出都做 `stripAnsi` + 去控制字符（保留 `\r` 供进度条折叠）供滚动
+//! 缓冲与流式回调使用；bash 工具（`OutputAccumulator`）保留原始字节，ANSI 一直到
+//! TUI/HTML 渲染时才解释。最终返回值在滚动缓冲上经 `clean_command_output` 清理一次
+//! （进度条只留最后状态、合并重复行、二进制换成说明），与 `bash` 工具给模型的文本一致。
 //!
 //! # 流式细节
 //!
@@ -15,8 +17,9 @@
 //!   （顺序不能反：先切分再解码会让被块边界切开的转义序列泄漏成可见字符）；
 //! - 滚动缓冲比较的 `outputBytes` 是**文本的 UTF-16 code unit 数**（`text.length`），
 //!   而阈值是 `DEFAULT_MAX_BYTES * 2`（字节数）——这一量纲混用是当前稳定行为，改动需同步测试；
-//! - 累计输入字节 `totalBytes > DEFAULT_MAX_BYTES` 时开始写临时文件（写入的是**已清理**的
-//!   文本，不是原始字节；与 `OutputAccumulator` 相反）。
+//! - 累计输入字节 `totalBytes > DEFAULT_MAX_BYTES` 时开始写临时文件（写入的是**清理前的
+//!   原文**，与 `OutputAccumulator` 一致，供存档和用户查看；建文件前已在
+//!   `raw_chunks` 里暂存的原文会先重放进去）。
 //!
 //! # 调用方
 //!
@@ -33,7 +36,8 @@
 //!    本模块**不轮询**取消，取消是否生效取决于实现；
 //! 3. `exec` 返回后先决定错误处理，再 `flush` 解码器尾部（未完成的多字节序列变成
 //!    U+FFFD，残留的 ANSI 前缀也在这里输出）；
-//! 4. 取 `state.error`（有则返回 `Err`），拼接滚动缓冲并 `truncate_tail`；
+//! 4. 取 `state.error`（有则返回 `Err`），拼接滚动缓冲、清理、`truncate_tail`，运行超过
+//!    1 秒时追加用时；
 //! 5. 返回 [`BashResult`]；取消时 `exit_code` 置 `None`。
 //!
 //! # 失败模式与注意事项
@@ -50,23 +54,25 @@
 //!   最旧的输出（至少保留一块）。UTF-16 单元数不超过其来源的原始字节数，所以发生丢弃时
 //!   累计原始输入必然已超过阈值、临时文件已经创建——完整内容只能从 `full_output_path` 读；
 //! - `full_output_path` 只表示临时文件被创建过，与 `truncated` 不互为充要：`truncated`
-//!   为真时一定会创建（结束前会按需补建）。反方向要分情况：跨过原始字节阈值后至少还有
-//!   一块清理后非空的文本时，临时文件已创建（此时 `truncated` 可为假）；若跨过阈值的块
-//!   清理后为空且此后没有非空块，`append_text` 在阈值判断之前就因空文本提前返回，
-//!   临时文件不会被创建，路径仍为 `None`。
+//!   为真时一定会创建（结束前会按需补建）；二进制输出即使很小也会创建；跨过原始字节
+//!   阈值时即使清理后为空也会创建。因此未截断的结果也可能带路径。
 
 use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
-use kiana_core::ansi::{split_incomplete_ansi_suffix, strip_ansi};
+use kiana_core::ansi::split_incomplete_ansi_suffix;
 use kiana_core::output_files::create_output_file_stream;
-use kiana_core::shell::sanitize_binary_output;
 pub use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations, BashResult};
 use tokio_util::sync::CancellationToken;
 
 use crate::bash::scrubbed_shell_env;
 use crate::output_accumulator::Utf8StreamDecoder;
+use crate::output_clean::{
+    BinaryOutputStats, binary_output_notice, clean_command_output, collapse_carriage_returns,
+    format_elapsed_note, is_binary_output, strip_control_and_ansi,
+};
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_tail, utf16_len};
 
 /// 流式输出回调（已清理）。TS: `onChunk?: (chunk: string) => void`。
@@ -102,8 +108,10 @@ impl std::fmt::Debug for BashExecutorOptions {
 
 /// 执行状态。`onData` 回调是 `Fn`，用互斥量做内部可变性。
 struct BashExecState {
-    /// 滚动缓冲：返回值与临时文件重放都从这里取；超过上限时会丢弃最旧的块。
+    /// 滚动缓冲：清理后的文本（保留 `\r` 供最终折叠进度条）；超过上限时会丢弃最旧的块。
     output_chunks: Vec<String>,
+    /// 尚未写入临时文件的原始输入字节；临时文件创建时重放并清空。
+    raw_chunks: Vec<Vec<u8>>,
     /// `text.length` 之和（UTF-16 code unit，不是字节）。
     output_bytes: usize,
     /// 已创建的临时文件路径；`finish_temp_file` 之后仍保留，用于 `full_output_path`。
@@ -112,6 +120,8 @@ struct BashExecState {
     temp_file: Option<BufWriter<std::fs::File>>,
     /// 累计输入原始字节数。
     total_bytes: usize,
+    /// 是否出现过二进制/乱码输出（按全部原始文本累计，不按单块判断）。
+    binary_stats: BinaryOutputStats,
     /// 上一块末尾未完成的 ANSI 转义序列。
     pending_ansi: String,
     decoder: Utf8StreamDecoder,
@@ -123,10 +133,12 @@ impl BashExecState {
     fn new() -> Self {
         Self {
             output_chunks: Vec::new(),
+            raw_chunks: Vec::new(),
             output_bytes: 0,
             temp_file_path: None,
             temp_file: None,
             total_bytes: 0,
+            binary_stats: BinaryOutputStats::default(),
             pending_ansi: String::new(),
             decoder: Utf8StreamDecoder::new(),
             error: None,
@@ -150,13 +162,14 @@ impl BashExecState {
             }
         };
         let mut writer = BufWriter::new(std_file);
-        // 把已经进入滚动缓冲的清理后文本重放到文件开头，保证文件从第一块开始连续。
-        // 调用点都在写入当前块之前，因此文件内容的顺序与 output_chunks 一致。
+        // 把此前暂存的原始文本重放到文件开头，保证文件从第一块开始连续且保留清理前原文。
+        // 调用点都在写入当前块之前，因此文件内容的顺序与输出顺序一致。
         // 若重放写入失败，函数返回 Err 且不记录 path：已创建的文件会留在临时目录，
         // 本模块不清理它。
-        for chunk in &self.output_chunks {
-            writer.write_all(chunk.as_bytes())?;
+        for chunk in &self.raw_chunks {
+            writer.write_all(chunk)?;
         }
+        self.raw_chunks.clear();
         self.temp_file_path = Some(path);
         self.temp_file = Some(writer);
         Ok(())
@@ -170,25 +183,39 @@ impl BashExecState {
         }
     }
 
+    /// 记录本块原始字节：超过阈值后写临时文件，否则暂存到 `raw_chunks`。
+    ///
+    /// 临时文件保存清理前的原文（原始字节，不经解码/清理），供存档和用户查看。
+    fn record_raw_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        // 判断用的是累计**原始输入**字节，且发生在写入本块之前。
+        if self.total_bytes > DEFAULT_MAX_BYTES {
+            self.ensure_temp_file()?;
+        }
+        if let Some(writer) = self.temp_file.as_mut() {
+            writer.write_all(data)?;
+        } else {
+            self.raw_chunks.push(data.to_vec());
+        }
+        Ok(())
+    }
+
     fn append_text(
         &mut self,
         raw_text: &str,
         on_chunk: Option<&BashChunkCallback>,
     ) -> std::io::Result<()> {
-        // 清理：去 ANSI、替换二进制垃圾、归一换行。
-        let text = sanitize_binary_output(&strip_ansi(raw_text)).replace('\r', "");
-        if text.is_empty() {
+        if raw_text.is_empty() {
             return Ok(());
         }
+        self.binary_stats.add(raw_text);
+        // 清理：去 ANSI 和控制字符（保留 `\r` 供最终折叠进度条）。
+        let text = strip_control_and_ansi(raw_text);
 
-        // 超过阈值后开始写临时文件。判断用的是累计**原始输入**字节，且发生在写入本块
-        // 之前；空块已在上面提前返回，因此不会触发建文件。
-        if self.total_bytes > DEFAULT_MAX_BYTES {
-            self.ensure_temp_file()?;
-        }
-
-        if let Some(writer) = self.temp_file.as_mut() {
-            writer.write_all(text.as_bytes())?;
+        if text.is_empty() {
+            return Ok(());
         }
 
         // 滚动缓冲。
@@ -206,7 +233,11 @@ impl BashExecState {
         // full_output_path 取回；滚动缓冲本身不再是完整日志。
 
         if let Some(on_chunk) = on_chunk {
-            on_chunk(&text);
+            // 流式回调只给界面看：进度条只留本块最后一次状态，不做重复行合并。
+            let chunk = collapse_carriage_returns(&text);
+            if !chunk.is_empty() {
+                on_chunk(&chunk);
+            }
         }
         Ok(())
     }
@@ -214,6 +245,7 @@ impl BashExecState {
     fn feed(&mut self, data: &[u8], on_chunk: Option<&BashChunkCallback>) -> std::io::Result<()> {
         // total_bytes 在解码前累加：它衡量喂进来的原始字节，而不是清理后的文本。
         self.total_bytes += data.len();
+        self.record_raw_bytes(data)?;
         let decoded = self.decoder.decode(data, false);
         let combined = format!("{}{}", self.pending_ansi, decoded);
         let split = split_incomplete_ansi_suffix(&combined);
@@ -285,8 +317,10 @@ fn exec_error_carries_safety_conclusion(error: &(dyn std::error::Error + Send + 
 /// `cwd` 原样交给 [`BashOperations::exec`]，本模块不校验目录是否存在；`timeout` 与 `env`
 /// 固定传 `None`（本入口没有这两个参数）。`options` 缺省表示无回调、无取消。
 ///
-/// 返回值：`output` 是清理后的文本（去 ANSI、去二进制控制字符、去 `\r`），超过默认截断
-/// 上限（2000 行 / 50 KiB，即 `TruncationOptions::default()`）时只保留尾部。`exit_code` 为
+/// 返回值：`output` 是清理后的文本（去 ANSI/控制字符、进度条只留最后状态、连续重复行
+/// 合并、二进制换成说明），超过默认截断上限（2000 行 / 50 KiB，即
+/// `TruncationOptions::default()`）时只保留尾部。`full_output_path` 指向的临时文件保留
+/// 清理前的原文。`exit_code` 为
 /// `None` 有两种来源——运行被取消，或 `operations.exec` 返回的退出码本身就是 `None`
 /// （TS 的 `null`）——用 [`BashResult::cancelled`] 区分。`execution_status` 从
 /// [`BashExecResult::execution_status`] 原样复制；取消只清空 `exit_code`，不改写状态。
@@ -300,6 +334,7 @@ pub async fn execute_bash_with_operations(
     operations: &dyn BashOperations,
     options: Option<BashExecutorOptions>,
 ) -> Result<BashResult, BashExecError> {
+    let started_at = Instant::now();
     let signal = options.as_ref().and_then(|options| options.signal.clone());
     let on_chunk = options
         .as_ref()
@@ -370,34 +405,71 @@ pub async fn execute_bash_with_operations(
         return Err(Box::new(error));
     }
 
-    // 滚动缓冲的拼接结果：可能已经丢弃过最旧的块（见 append_text 的注释）。
-    let full_output = state.output_chunks.concat();
-    let truncation_result = truncate_tail(&full_output, &TruncationOptions::default());
-    if truncation_result.truncated
-        && let Err(error) = state.ensure_temp_file()
-    {
-        // 只有按行数截断、且此前从未超原始字节阈值时才需要在这里补建文件。
-        state.finish_temp_file();
-        return Err(Box::new(error));
-    }
+    let (output, truncated) = match finalize_output(&mut state, started_at) {
+        Ok(result) => result,
+        Err(error) => {
+            state.finish_temp_file();
+            return Err(Box::new(error));
+        }
+    };
     state.finish_temp_file();
     // cancelled 取执行结束时的 token 状态；取消时丢弃退出码。
     let cancelled = signal.as_ref().is_some_and(CancellationToken::is_cancelled);
 
     Ok(BashResult {
-        // output 始终来自滚动缓冲；截断时用 truncate_tail 的尾部结果。
-        output: if truncation_result.truncated {
-            truncation_result.content
-        } else {
-            full_output
-        },
+        // output 来自滚动缓冲清理后的文本；截断时用 truncate_tail 的尾部结果。
+        output,
         exit_code: if cancelled { None } else { exit_code },
         cancelled,
-        truncated: truncation_result.truncated,
+        truncated,
         full_output_path: state
             .temp_file_path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
         execution_status,
     })
+}
+
+/// 把滚动缓冲清理成给模型的文本，并按需保留清理前原文的临时文件。
+fn finalize_output(
+    state: &mut BashExecState,
+    started_at: Instant,
+) -> std::io::Result<(String, bool)> {
+    // 滚动缓冲的拼接结果：可能已经丢弃过最旧的块（见 append_text 的注释）。
+    let raw_output = state.output_chunks.concat();
+    let binary = state.binary_stats.is_binary() || is_binary_output(&raw_output);
+    if binary && state.temp_file_path.is_none() {
+        // 二进制输出换成说明后，清理前的原文只留在临时文件里，供存档和用户查看。
+        state.ensure_temp_file()?;
+    }
+    let saved_path = state
+        .temp_file_path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let mut cleaned_output = if binary {
+        binary_output_notice(state.total_bytes, saved_path.as_deref())
+    } else {
+        clean_command_output(&raw_output, state.total_bytes, saved_path.as_deref())
+    };
+    if let Some(note) = format_elapsed_note(started_at.elapsed()) {
+        if cleaned_output.is_empty() {
+            cleaned_output = note;
+        } else {
+            cleaned_output.push_str("\n\n");
+            cleaned_output.push_str(&note);
+        }
+    }
+    let truncation_result = truncate_tail(&cleaned_output, &TruncationOptions::default());
+    if truncation_result.truncated {
+        // 只有按行数截断、且此前从未超原始字节阈值时才需要在这里补建文件。
+        state.ensure_temp_file()?;
+    }
+    Ok((
+        if truncation_result.truncated {
+            truncation_result.content
+        } else {
+            cleaned_output
+        },
+        truncation_result.truncated,
+    ))
 }

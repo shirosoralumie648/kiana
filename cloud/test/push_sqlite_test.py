@@ -1,0 +1,1110 @@
+"""在 SQLite 里直接执行 0025 迁移和推送模块里的真实 SQL。
+
+这些测试不编译 Rust，只验证新表约束、级联关系和从 Rust 源提取出来的 SQL
+语句语义，补上本地不能跑 wasm 集成测试的空缺。
+"""
+import re
+import sqlite3
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS = ROOT / "migrations"
+PUSH = ROOT / "src" / "service" / "push"
+SERVICE = ROOT / "src" / "service"
+
+
+def database():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        conn.executescript(path.read_text())
+    return conn
+
+
+def sql_of(path, start):
+    """取出包含 start 的那条 Rust 字符串字面量（这些 SQL 里没有双引号）。"""
+    source = path.read_text()
+    index = source.index(start)
+    begin = source.rfind('"', 0, index)
+    end = source.index('"', index)
+    return source[begin + 1:end]
+
+
+def fill(template, *args, **named):
+    """模拟 Rust format!：{{ / }} 转义，具名和位置占位符替换。"""
+    out = template.replace("{{", "\x00").replace("}}", "\x01")
+    for key, value in named.items():
+        out = out.replace("{" + key + "}", value)
+    for value in args:
+        out = out.replace("{}", value, 1)
+    return out.replace("\x00", "{").replace("\x01", "}")
+
+
+def fragment(name):
+    """取出 items.rs 里返回一段固定 SQL 的函数内容。"""
+    source = (PUSH / "items.rs").read_text()
+    match = re.search(r'fn ' + name + r'\(\) -> &\'static str \{\s*"(.*?)"\s*\}', source, re.S)
+    assert match, "items.rs 里找不到 " + name
+    return match.group(1)
+
+
+def item_key():
+    return fragment("item_key")
+
+
+def add_account(conn, account_id):
+    conn.execute(
+        "INSERT INTO accounts(id,github_id,created_at) VALUES (?,?,?)",
+        (account_id, "gh-" + account_id, 1),
+    )
+
+
+def add_session(conn, digest, account_id, expires_at):
+    conn.execute(
+        "INSERT INTO browser_sessions(digest,account_id,expires_at) VALUES (?,?,?)",
+        (digest, account_id, expires_at),
+    )
+
+
+def add_legacy(conn, sid, desk, endpoint, expires_at, account_id="acct-a", **extra):
+    # 旧订阅外键指向登录会话；测试里按需补一条会话行。
+    if conn.execute("SELECT 1 FROM browser_sessions WHERE digest=?", (sid,)).fetchone() is None:
+        add_session(conn, sid, account_id, expires_at)
+    values = {"session_digest": sid, "desk": desk, "endpoint": endpoint, "expires_at": expires_at}
+    values.update(extra)
+    conn.execute(
+        "INSERT INTO pm_push({}) VALUES ({})".format(
+            ",".join(values), ",".join("?" * len(values))
+        ),
+        tuple(values.values()),
+    )
+
+
+def add_device(conn, sid, device_id, account_id, desk, endpoint, expires_at, **extra):
+    values = {
+        "session_digest": sid,
+        "id": device_id,
+        "account_id": account_id,
+        "desk": desk,
+        "name": "手机",
+        "platform": "ios",
+        "endpoint": endpoint,
+        "created_at": 10,
+        "last_used_at": 10,
+        "expires_at": expires_at,
+    }
+    values.update(extra)
+    conn.execute(
+        "INSERT INTO pm_push_device({}) VALUES ({})".format(
+            ",".join(values), ",".join("?" * len(values))
+        ),
+        tuple(values.values()),
+    )
+
+
+class PushDeviceSchemaTest(unittest.TestCase):
+    def test_schema_constraints_and_cascades(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_session(conn, "session-1", "acct-a", 100)
+        add_legacy(conn, "session-1", "desk-a", "https://push.example/legacy", 100)
+        add_device(
+            conn, "token-digest-1", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 10**12,
+        )
+        conn.execute(
+            "INSERT INTO pm_push_preference(desk,account_id,updated_at) VALUES (?,?,?)",
+            ("desk-a", "acct-a", 5),
+        )
+
+        legacy = conn.execute("SELECT * FROM pm_push WHERE session_digest='session-1'").fetchone()
+        self.assertEqual(legacy["items"], "[]")
+        self.assertEqual(legacy["resolved"], "{}")
+        self.assertEqual(legacy["deferred"], "[]")
+        self.assertEqual(legacy["failure_count"], 0)
+        self.assertEqual(legacy["test_pending"], 0)
+
+        # 浏览器登录会话过期/删除只级联旧订阅，常用设备继续保留。
+        conn.execute("DELETE FROM browser_sessions WHERE digest='session-1'")
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_preference").fetchone()[0], 1)
+
+        # 删账号才清理常用设备和偏好。
+        conn.execute("DELETE FROM accounts WHERE id='acct-a'")
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_preference").fetchone()[0], 0)
+
+        # CHECK 约束。
+        add_account(conn, "acct-b")
+        for bad in (
+            dict(platform="windows"),
+            dict(test_pending=2),
+            dict(event="bogus"),
+            dict(urgent="accepted"),
+            dict(combine=2),
+        ):
+            with self.subTest(device=bad):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    add_device(
+                        conn, "sid-" + str(len(str(bad))), "22222222-2222-4222-8222-222222222222",
+                        "acct-b", "desk-b", "https://push.example/bad-" + str(len(str(bad))),
+                        10**12, **bad,
+                    )
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO pm_push_preference(desk,account_id,quiet_start,updated_at) VALUES (?,?,?,?)",
+                ("desk-x", "acct-b", 60, 1),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO pm_push_preference(desk,account_id,quiet_start,quiet_end,updated_at) "
+                "VALUES (?,?,?,?,?)",
+                ("desk-y", "acct-b", 60, 60, 1),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO pm_push_preference(desk,account_id,quiet_offset,updated_at) VALUES (?,?,?,?)",
+                ("desk-z", "acct-b", 900, 1),
+            )
+        add_legacy(conn, "sid-legacy", "desk-b", "https://push.example/legacy-b", 10**12, account_id="acct-b")
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute("UPDATE pm_push SET test_pending=2 WHERE session_digest='sid-legacy'")
+
+    def test_trusted_device_auth_survives_expired_login(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        # 7 天不打开网页：没有 browser_sessions 行，设备仍在有效期内。
+        at = 7 * 24 * 60 * 60 * 1000
+        add_device(
+            conn, "token-digest", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", at + 1000,
+        )
+        sql = sql_of(SERVICE / "auth.rs", "SELECT account_id,'push:'||id")
+        row = conn.execute(sql, ("token-digest", at)).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["account_id"], "acct-a")
+        self.assertEqual(row["device_id"], "push:11111111-1111-4111-8111-111111111111")
+        self.assertEqual(row["persistent"], 1)
+
+        # 过期后不再认这个设备令牌。
+        self.assertIsNone(conn.execute(sql, ("token-digest", at + 1000)).fetchone())
+        self.assertIsNone(conn.execute(sql, ("wrong-digest", at)).fetchone())
+
+        # 管理员禁用或账号正在删除时也不认。
+        conn.execute(
+            "INSERT INTO admin_account_controls(account_id,disabled) VALUES ('acct-a',1)"
+        )
+        self.assertIsNone(conn.execute(sql, ("token-digest", at)).fetchone())
+        conn.execute("DELETE FROM admin_account_controls WHERE account_id='acct-a'")
+        conn.execute(
+            "INSERT INTO account_deletions(account_id,requested_at,due_at,started_at) "
+            "VALUES ('acct-a',1,2,3)"
+        )
+        self.assertIsNone(conn.execute(sql, ("token-digest", at)).fetchone())
+        conn.execute("UPDATE account_deletions SET started_at=NULL WHERE account_id='acct-a'")
+        self.assertIsNotNone(conn.execute(sql, ("token-digest", at)).fetchone())
+
+    def test_logout_removes_only_own_push_device(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_device(
+            conn, "push-a", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/a", 10**12,
+        )
+        add_device(
+            conn, "push-b", "22222222-2222-4222-8222-222222222222",
+            "acct-b", "desk-b", "https://push.example/b", 10**12,
+        )
+        sql = sql_of(SERVICE / "auth.rs", "DELETE FROM pm_push_device WHERE session_digest=? AND account_id=?")
+        conn.execute(sql, ("push-a", "acct-b"))
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 2)
+        conn.execute(sql, ("push-a", "acct-a"))
+        rows = conn.execute("SELECT id FROM pm_push_device").fetchall()
+        self.assertEqual([row["id"] for row in rows], ["22222222-2222-4222-8222-222222222222"])
+
+
+class PushDeviceTrustTest(unittest.TestCase):
+    def test_trust_moves_subscription_and_limits_devices(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_session(conn, "session-1", "acct-a", 100)
+        add_legacy(conn, "session-1", "desk-a", "https://push.example/old", 100)
+        add_device(
+            conn, "old-token", "33333333-3333-4333-8333-333333333333",
+            "acct-a", "desk-a", "https://push.example/new", 10**12,
+        )
+        add_device(
+            conn, "other-account", "44444444-4444-4444-8444-444444444444",
+            "acct-b", "desk-b", "https://push.example/other-b", 10**12,
+        )
+
+        delete_endpoint = sql_of(PUSH / "device.rs", "DELETE FROM pm_push_device WHERE endpoint=?")
+        delete_old = sql_of(PUSH / "device.rs", "DELETE FROM pm_push_device WHERE session_digest=? AND account_id=?")
+        delete_legacy_sid = sql_of(PUSH / "device.rs", "DELETE FROM pm_push WHERE session_digest=?")
+        delete_legacy_endpoint = sql_of(PUSH / "device.rs", "DELETE FROM pm_push WHERE endpoint=?")
+        insert = sql_of(PUSH / "device.rs", "INSERT INTO pm_push_device(session_digest")
+
+        # 同一 endpoint 的旧设备、旧推送 cookie 对应设备、旧登录会话订阅都被替换。
+        conn.execute(delete_endpoint, ("https://push.example/new",))
+        conn.execute(delete_old, ("old-token", "acct-a"))
+        conn.execute(delete_legacy_sid, ("session-1",))
+        conn.execute(delete_legacy_endpoint, ("https://push.example/new",))
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push").fetchone()[0], 0)
+        # 另一个账号同 endpoint 的设备不归本次信任操作清理。
+        remaining = conn.execute("SELECT id FROM pm_push_device").fetchall()
+        self.assertEqual([row["id"] for row in remaining], ["44444444-4444-4444-8444-444444444444"])
+
+        insert_values = (
+            "new-token", "11111111-1111-4111-8111-111111111111", "acct-a", "desk-a",
+            "手机", "ios", "https://push.example/new", 100, 100, 10**12, None,
+        )
+        conn.execute(insert, insert_values)
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 2)
+
+        # 每账号最多 8 台有效设备（同 endpoint 重设不算新增）。
+        count_sql = sql_of(PUSH / "device.rs", "SELECT count(*) AS n FROM pm_push_device")
+        for index in range(7):
+            add_device(
+                conn, f"sid-{index}", f"5555555{index}-5555-4555-8555-555555555555",
+                "acct-a", "desk-a", f"https://push.example/{index}", 10**12,
+            )
+        add_device(
+            conn, "sid-expired", "66666666-6666-4666-8666-666666666666",
+            "acct-a", "desk-a", "https://push.example/expired", 50,
+        )
+        count = conn.execute(
+            count_sql, ("acct-a", 100, "https://push.example/candidate")
+        ).fetchone()["n"]
+        self.assertEqual(count, 8)
+        count = conn.execute(
+            count_sql, ("acct-a", 100, "https://push.example/new")
+        ).fetchone()["n"]
+        self.assertEqual(count, 7)
+        self.assertEqual(
+            conn.execute(count_sql, ("acct-b", 100, "https://push.example/candidate")).fetchone()["n"],
+            1,
+        )
+
+    def test_revoke_removes_target_and_writes_security_event(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_session(conn, "session-1", "acct-a", 1000)
+        add_legacy(conn, "session-1", "desk-a", "https://push.example/same", 1000)
+        add_device(
+            conn, "token-a", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/same", 10**12,
+            pending='{"h":"task-1"}', due_at=100,
+        )
+        lookup = sql_of(PUSH / "device.rs", "SELECT session_digest,endpoint FROM pm_push_device")
+        row = conn.execute(lookup, ("11111111-1111-4111-8111-111111111111", "acct-a", "desk-a")).fetchone()
+        self.assertEqual(row["session_digest"], "token-a")
+        self.assertIsNone(
+            conn.execute(lookup, ("11111111-1111-4111-8111-111111111111", "acct-b", "desk-a")).fetchone()
+        )
+
+        remove_device = sql_of(PUSH / "device.rs", "DELETE FROM pm_push_device WHERE id=? AND account_id=? AND session_digest=?")
+        remove_legacy = sql_of(PUSH / "device.rs", "DELETE FROM pm_push WHERE desk=? AND endpoint=?")
+        add_event = sql_of(
+            PUSH / "device.rs",
+            "INSERT INTO account_security_events(account_id,at_ms,kind,object_id)\n        VALUES",
+        )
+        conn.execute(remove_device, (row["id"] if "id" in row.keys() else "11111111-1111-4111-8111-111111111111", "acct-a", row["session_digest"]))
+        conn.execute(remove_legacy, ("desk-a", row["endpoint"]))
+        conn.execute(add_event, ("acct-a", 500, "push_revoked", "11111111-1111-4111-8111-111111111111"))
+
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push").fetchone()[0], 0)
+        events = conn.execute("SELECT kind,object_id FROM account_security_events").fetchall()
+        self.assertEqual([(e["kind"], e["object_id"]) for e in events], [("push_revoked", "11111111-1111-4111-8111-111111111111")])
+
+        # 撤销后下一条通知的 RETURNING 不再包含这台设备。
+        urgent = fill(
+            sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"),
+            "pm_push_device", "1", waiting=fragment("waiting_items"),
+        )
+        rows = conn.execute(
+            urgent, ("approval", "approval", 120100, 1, '[{"kind":"approval","ticketId":"task-2","requestId":"req-2"}]',
+                     "task-2", "desk-a", 100, 1),
+        ).fetchall()
+        self.assertEqual(rows, [])
+
+    def test_list_hides_endpoint_and_token_and_skips_expired(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_device(
+            conn, "token-a", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/a", 10**12,
+            last_delivered_at=700,
+        )
+        add_device(
+            conn, "token-old", "22222222-2222-4222-8222-222222222222",
+            "acct-a", "desk-a", "https://push.example/old", 50,
+        )
+        add_device(
+            conn, "token-b", "33333333-3333-4333-8333-333333333333",
+            "acct-b", "desk-b", "https://push.example/b", 10**12,
+        )
+        sql = sql_of(PUSH / "device.rs", "SELECT id,name,platform,created_at")
+        rows = conn.execute(sql, ("acct-a", 100)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(rows[0]["last_delivered_at"], 700)
+        self.assertNotIn("endpoint", rows[0].keys())
+        self.assertNotIn("session_digest", rows[0].keys())
+        self.assertNotIn("token", rows[0].keys())
+
+
+class PushItemsSqlTest(unittest.TestCase):
+    def test_resolved_patch_merges_and_expires_after_a_day(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_legacy(conn, "sid", "desk-a", "https://push.example/a", 10**12)
+        add_device(
+            conn, "sid-d", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12,
+        )
+        sql = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=CASE"), "pm_push_device", keep=item_key())
+        day = 24 * 60 * 60 * 1000
+        first = '{"approval:t1:r1":{"kind":"approval","ticketId":"t1","requestId":"r1"}}'
+        second = '{"review:t2":{"kind":"review","ticketId":"t2"}}'
+        conn.execute(sql, (1000 - day, first, first, 1000, first, "desk-a", 1000))
+        row = conn.execute("SELECT resolved,resolved_at FROM pm_push_device").fetchone()
+        self.assertEqual(row["resolved_at"], 1000)
+        self.assertEqual(set(eval_json(row["resolved"])), {"approval:t1:r1"})
+
+        conn.execute(sql, (2000 - day, second, second, 2000, second, "desk-a", 2000))
+        row = conn.execute("SELECT resolved,resolved_at FROM pm_push_device").fetchone()
+        self.assertEqual(set(eval_json(row["resolved"])), {"approval:t1:r1", "review:t2"})
+        self.assertEqual(row["resolved_at"], 2000)
+
+        # 超过 24 小时重新开始，只保留这一次的已处理项。
+        conn.execute(sql, (2000 + day + 1 - day, second, second, 2000 + day + 1, second, "desk-a", 2000 + day + 1))
+        row = conn.execute("SELECT resolved,resolved_at FROM pm_push_device").fetchone()
+        self.assertEqual(set(eval_json(row["resolved"])), {"review:t2"})
+        self.assertEqual(row["resolved_at"], 2000 + day + 1)
+
+        # 过期设备不更新。
+        conn.execute("UPDATE pm_push_device SET resolved='{}',resolved_at=0")
+        conn.execute(sql, (0, first, first, 10**13, first, "desk-a", 10**13))
+        self.assertEqual(conn.execute("SELECT resolved FROM pm_push_device").fetchone()["resolved"], "{}")
+
+    def test_prune_deferred_removes_resolved_items_and_clears_empty(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        deferred = (
+            '{"urgent":"approval","items":['
+            '{"kind":"approval","ticketId":"t1","requestId":"r1"},'
+            '{"kind":"review","ticketId":"t2"}]}'
+        )
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/a", 10**12,
+            deferred=deferred, deferred_until=5000,
+        )
+        add_legacy(
+            conn, "other", "desk-b", "https://push.example/b", 10**12,
+            deferred=deferred, deferred_until=5000,
+        )
+        key = item_key()
+        prune = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET deferred=json_set"), "pm_push_device", keep=key)
+        clear = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET deferred='[]'"), "pm_push_device")
+        keys = '["approval:t1:r1"]'
+        conn.execute(prune, (keys, keys, keys, "desk-a", 1000))
+        row = conn.execute("SELECT deferred,deferred_until FROM pm_push_device").fetchone()
+        parsed = eval_json(row["deferred"])
+        self.assertEqual(parsed["urgent"], "review")
+        self.assertEqual([i["ticketId"] for i in parsed["items"]], ["t2"])
+        self.assertEqual(row["deferred_until"], 5000)
+        # 其他 desk 不受影响。
+        other = conn.execute("SELECT deferred FROM pm_push WHERE desk='desk-b'").fetchone()
+        self.assertEqual(len(eval_json(other["deferred"])["items"]), 2)
+
+        keys = '["review:t2"]'
+        conn.execute(prune, (keys, keys, keys, "desk-a", 1000))
+        conn.execute(clear, ("desk-a", 1000))
+        row = conn.execute("SELECT deferred,deferred_until FROM pm_push_device").fetchone()
+        self.assertEqual(row["deferred"], "[]")
+        self.assertIsNone(row["deferred_until"])
+
+    def test_prune_deferred_keeps_approval_priority_and_expiry_guard(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        deferred = (
+            '{"urgent":"approval","items":['
+            '{"kind":"approval","ticketId":"t1","requestId":"r1"},'
+            '{"kind":"review","ticketId":"t2"}]}'
+        )
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/a", 10**12,
+            deferred=deferred, deferred_until=5000,
+        )
+        key = item_key()
+        prune = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET deferred=json_set"), "pm_push_device", keep=key)
+        keys = '["review:t2"]'
+        conn.execute(prune, (keys, keys, keys, "desk-a", 1000))
+        parsed = eval_json(conn.execute("SELECT deferred FROM pm_push_device").fetchone()["deferred"])
+        self.assertEqual(parsed["urgent"], "approval")
+        self.assertEqual([i["ticketId"] for i in parsed["items"]], ["t1"])
+
+        # 设备过期后不再处理延迟项。
+        conn.execute(
+            "UPDATE pm_push_device SET deferred=?,deferred_until=5000",
+            (deferred,),
+        )
+        keys = '["approval:t1:r1"]'
+        conn.execute(prune, (keys, keys, keys, "desk-a", 10**13))
+        self.assertEqual(
+            len(eval_json(conn.execute("SELECT deferred FROM pm_push_device").fetchone()["deferred"])["items"]),
+            2,
+        )
+
+    def test_clear_resolved_clears_urgent_for_finished_work(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/a", 10**12,
+            event="approval", urgent="approval", urgent_until=999, revision=5,
+        )
+        sql = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET event=CASE WHEN event=urgent"), "pm_push_device")
+        # 仍有待审批（waiting=1）时不清审批提醒。
+        conn.execute(sql, ("desk-a", 6, 1, 0))
+        row = conn.execute("SELECT event,urgent,urgent_until FROM pm_push_device").fetchone()
+        self.assertEqual((row["event"], row["urgent"], row["urgent_until"]), ("approval", "approval", 999))
+        # 审批处理完（waiting=0）后清掉 urgent 和 event。
+        conn.execute(sql, ("desk-a", 6, 0, 0))
+        row = conn.execute("SELECT event,urgent,urgent_until FROM pm_push_device").fetchone()
+        self.assertEqual((row["event"], row["urgent"], row["urgent_until"]), (None, None, 0))
+        # revision 不早于 after.revision 的行不动。
+        conn.execute("UPDATE pm_push_device SET event='review',urgent='review',urgent_until=999,revision=6")
+        conn.execute(sql, ("desk-a", 6, 1, 0))
+        row = conn.execute("SELECT event,urgent FROM pm_push_device").fetchone()
+        self.assertEqual((row["event"], row["urgent"]), ("review", "review"))
+
+
+def eval_json(raw):
+    import json
+    return json.loads(raw)
+
+
+class PushDigestSqlTest(unittest.TestCase):
+    def test_queue_only_combines_or_holds(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_legacy(conn, "sid", "desk-a", "https://push.example/a", 1000, revision=0)
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pending=json_patch"), "pm_push")
+        patch = '{"h1":"task-1"}'
+
+        # combine=0 且没有 hold：不排队（保持立即提醒语义）。
+        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        row = conn.execute("SELECT pending,due_at,revision FROM pm_push").fetchone()
+        self.assertEqual((row["pending"], row["due_at"], row["revision"]), ("{}", None, 0))
+
+        # combine=1：合并 pending，更新 revision。
+        conn.execute("UPDATE pm_push SET combine=1")
+        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        row = conn.execute("SELECT pending,due_at,revision FROM pm_push").fetchone()
+        self.assertEqual(eval_json(row["pending"]), {"h1": "task-1"})
+        self.assertEqual(row["due_at"], 120)
+        self.assertEqual(row["revision"], 1)
+
+        # 再来一个任务：json_patch 合并，due_at 保持原截止时间。
+        patch2 = '{"h2":"task-2"}'
+        conn.execute(sql, (patch2, 0, 150, 0, 0, 2, "desk-a", 110, 2, 110, 0, 110))
+        row = conn.execute("SELECT pending,due_at,revision FROM pm_push").fetchone()
+        self.assertEqual(eval_json(row["pending"]), {"h1": "task-1", "h2": "task-2"})
+        self.assertEqual(row["due_at"], 120)
+        self.assertEqual(row["revision"], 2)
+
+        # hold 大于当前时间（免打扰）：即使 combine=0 也排队并至少延到 hold。
+        conn.execute("UPDATE pm_push SET combine=0,hold_until=0,pending='{}',due_at=NULL,revision=0")
+        conn.execute(sql, (patch, 500, 120, 500, 0, 1, "desk-a", 100, 1, 100, 500, 100))
+        row = conn.execute("SELECT pending,hold_until,due_at,revision FROM pm_push").fetchone()
+        self.assertEqual(eval_json(row["pending"]), {"h1": "task-1"})
+        self.assertEqual(row["hold_until"], 500)
+        self.assertEqual(row["due_at"], 500)
+        self.assertEqual(row["revision"], 1)
+
+        # 同一 revision 已有加急审批时，不提前改写 revision。
+        conn.execute("UPDATE pm_push SET combine=0,hold_until=0,pending='{}',due_at=NULL,revision=0")
+        conn.execute(sql, (patch, 500, 120, 500, 1, 1, "desk-a", 100, 1, 100, 500, 100))
+        row = conn.execute("SELECT revision,due_at FROM pm_push").fetchone()
+        self.assertEqual((row["revision"], row["due_at"]), (0, 500))
+
+        # 旧 revision 或过期设备不更新。
+        conn.execute("UPDATE pm_push SET revision=1,combine=1,due_at=NULL,pending='{}'")
+        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        self.assertEqual(conn.execute("SELECT pending FROM pm_push").fetchone()["pending"], "{}")
+        conn.execute("UPDATE pm_push SET revision=0,expires_at=50")
+        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        self.assertEqual(conn.execute("SELECT pending FROM pm_push").fetchone()["pending"], "{}")
+
+    def test_flush_merges_deferred_and_pending(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_legacy(
+            conn, "sid", "desk-a", "https://push.example/legacy", 1000,
+            deferred='[]', deferred_until=None, pending='{"h1":true}', due_at=400,
+        )
+        add_device(
+            conn, "sid-d", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            deferred=(
+                '{"urgent":"approval","items":['
+                '{"kind":"approval","ticketId":"task-a","requestId":"req-a"}]}'
+            ),
+            deferred_until=500, pending='{"h2":"task-b"}', due_at=400,
+            event="review", urgent="review", urgent_until=999, delivered_count=4,
+        )
+        device_sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "1", name="pm_push_device")
+        rows = conn.execute(
+            device_sql, (500 + 120000, 500, 500, 500, 500, 500, 500, "desk-a")
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["endpoint"], "https://push.example/device")
+        self.assertEqual(rows[0]["session_digest"], "sid-d")
+        self.assertEqual(rows[0]["trusted"], 1)
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        self.assertEqual((row["event"], row["urgent"], row["urgent_until"]), ("approval", "approval", 500 + 120000))
+        items = eval_json(row["items"])
+        self.assertEqual([(i["kind"], i["ticketId"]) for i in items], [("approval", "task-a"), ("accepted", "task-b")])
+        self.assertEqual(row["delivered_count"], 1)
+        self.assertEqual(row["pending"], "{}")
+        self.assertIsNone(row["due_at"])
+        self.assertEqual(row["deferred"], "[]")
+        self.assertIsNone(row["deferred_until"])
+
+        # 旧数据的 pending 值是 true：计入 delivered_count，但不进入 items。
+        legacy_sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "0", name="pm_push")
+        # 该行没有 deferred_until，不会被 deferred 分支处理，改用 pending_sql 验证。
+        pending = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET event='accepted'"), "0", name="pm_push")
+        rows = conn.execute(pending, ("desk-a", 500, 500)).fetchall()
+        self.assertEqual(len(rows), 1)
+        row = conn.execute("SELECT * FROM pm_push").fetchone()
+        self.assertEqual(row["event"], "accepted")
+        self.assertIsNone(row["due_at"])
+        self.assertEqual(row["delivered_count"], 1)
+        self.assertEqual(row["items"], "[]")
+        self.assertEqual(row["pending"], "{}")
+
+    def test_flush_defers_when_due_later(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            deferred='{"urgent":"review","items":[{"kind":"review","ticketId":"task-a"}]}',
+            deferred_until=500, pending='{"h1":"task-b"}', due_at=600,
+            delivered_count=2,
+        )
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "1", name="pm_push_device")
+        rows = conn.execute(sql, (500 + 120000, 500, 500, 500, 500, 500, 500, "desk-a")).fetchall()
+        self.assertEqual(len(rows), 1)
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        items = eval_json(row["items"])
+        self.assertEqual([(i["kind"], i["ticketId"]) for i in items], [("review", "task-a")])
+        self.assertEqual(row["delivered_count"], 2)
+        self.assertEqual(eval_json(row["pending"]), {"h1": "task-b"})
+        self.assertEqual(row["due_at"], 600)
+        self.assertEqual(row["deferred"], "[]")
+        self.assertIsNone(row["deferred_until"])
+
+        # deferred_until 还没到或设备已过期时不处理。
+        add_device(
+            conn, "sid-2", "22222222-2222-4222-8222-222222222222",
+            "acct-a", "desk-a", "https://push.example/other", 1000,
+            deferred='{"urgent":"review","items":[]}', deferred_until=700,
+        )
+        rows = conn.execute(sql, (500 + 120000, 500, 500, 500, 500, 500, 500, "desk-a")).fetchall()
+        self.assertEqual(rows, [])
+        rows = conn.execute(sql, (500 + 120000, 500, 500, 500, 500, 500, 2000, "desk-a")).fetchall()
+        self.assertEqual(rows, [])
+
+    def test_pending_sql_counts_and_ignores_non_text_values(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            pending='{"h1":"task-1","h2":"task-2","h3":true}', due_at=500,
+        )
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET event='accepted'"), "1", name="pm_push_device")
+        rows = conn.execute(sql, ("desk-a", 500, 500)).fetchall()
+        self.assertEqual(len(rows), 1)
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        self.assertEqual(row["event"], "accepted")
+        self.assertEqual(row["delivered_count"], 3)
+        self.assertEqual(
+            [(i["kind"], i["ticketId"]) for i in eval_json(row["items"])],
+            [("accepted", "task-1"), ("accepted", "task-2")],
+        )
+        self.assertEqual(row["pending"], "{}")
+        self.assertIsNone(row["due_at"])
+
+    def test_next_due_reads_both_tables(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_legacy(conn, "sid", "desk-a", "https://push.example/a", 1000, due_at=700)
+        add_device(
+            conn, "sid-d", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 1000,
+            deferred_until=600,
+        )
+        add_device(
+            conn, "sid-old", "22222222-2222-4222-8222-222222222222",
+            "acct-a", "desk-a", "https://push.example/old", 50, due_at=10,
+        )
+        sql = sql_of(PUSH / "digest.rs", "SELECT min(due) AS due FROM (")
+        self.assertEqual(conn.execute(sql, ("desk-a", 100)).fetchone()["due"], 600)
+        conn.execute("UPDATE pm_push_device SET deferred_until=NULL WHERE session_digest='sid-d'")
+        self.assertEqual(conn.execute(sql, ("desk-a", 100)).fetchone()["due"], 700)
+        conn.execute("UPDATE pm_push SET due_at=NULL")
+        self.assertIsNone(conn.execute(sql, ("desk-a", 100)).fetchone()["due"])
+
+    def test_preference_hold_and_combine(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            due_at=1000, combine=0,
+        )
+        later = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET hold_until=?"), "pm_push_device")
+        # 已有更晚的 due_at 时保持原截止时间。
+        changed = conn.execute(later, (500, 500, "sid", "desk-a", 100)).rowcount
+        self.assertEqual(changed, 1)
+        row = conn.execute("SELECT hold_until,due_at FROM pm_push_device").fetchone()
+        self.assertEqual((row["hold_until"], row["due_at"]), (500, 1000))
+        # 原 due_at 更早时推迟到 until。
+        conn.execute("UPDATE pm_push_device SET due_at=300,hold_until=0")
+        conn.execute(later, (500, 500, "sid", "desk-a", 100))
+        row = conn.execute("SELECT hold_until,due_at FROM pm_push_device").fetchone()
+        self.assertEqual((row["hold_until"], row["due_at"]), (500, 500))
+        # 没有排队中的交付时只记 hold_until，不凭空设置 due_at。
+        conn.execute("UPDATE pm_push_device SET due_at=NULL,hold_until=0")
+        conn.execute(later, (500, 500, "sid", "desk-a", 100))
+        row = conn.execute("SELECT hold_until,due_at FROM pm_push_device").fetchone()
+        self.assertEqual((row["hold_until"], row["due_at"]), (500, None))
+
+        other = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET combine=?, hold_until=0"), "pm_push_device")
+        changed = conn.execute(other, (1, "sid", "desk-a", 100)).rowcount
+        self.assertEqual(changed, 1)
+        row = conn.execute("SELECT combine,hold_until FROM pm_push_device").fetchone()
+        self.assertEqual((row["combine"], row["hold_until"]), (1, 0))
+        # 过期设备、错误 desk 不更新。
+        self.assertEqual(conn.execute(other, (0, "sid", "desk-a", 1000)).rowcount, 0)
+        self.assertEqual(conn.execute(other, (0, "sid", "desk-b", 100)).rowcount, 0)
+
+
+class PushNotifySqlTest(unittest.TestCase):
+    def test_defer_urgent_merges_and_prefers_approval(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            revision=0, delivered_count=3, items='[{"kind":"accepted","ticketId":"old"}]',
+        )
+        sql = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET\n            deferred=CASE"), "pm_push_device", waiting=fragment("waiting_items"))
+        params = lambda event, items, until, at, revision: (
+            at, event, event, items, '{"urgent":"' + event + '","items":' + items + '}',
+            at, until, until, event, at, event, event, at, event, items, revision,
+            "desk-a", at, revision,
+        )
+        review_items = '[{"kind":"review","ticketId":"task-1"}]'
+        changed = conn.execute(sql, params("review", review_items, 2000, 100, 1)).rowcount
+        self.assertEqual(changed, 1)
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        deferred = eval_json(row["deferred"])
+        self.assertEqual(deferred["urgent"], "review")
+        self.assertEqual([i["ticketId"] for i in deferred["items"]], ["task-1"])
+        self.assertEqual(row["deferred_until"], 2000)
+        self.assertEqual((row["event"], row["urgent"], row["urgent_until"]), ("review", "review", 0))
+        self.assertEqual(row["revision"], 1)
+        self.assertEqual(row["delivered_count"], 0)
+        # 还没被浏览器取走的旧事项留着，不被这次覆盖。
+        self.assertEqual([i["ticketId"] for i in eval_json(row["items"])], ["task-1", "old"])
+
+        approval_items = '[{"kind":"approval","ticketId":"task-2","requestId":"req-2"}]'
+        conn.execute(sql, params("approval", approval_items, 3000, 200, 2))
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        deferred = eval_json(row["deferred"])
+        self.assertEqual(deferred["urgent"], "approval")
+        self.assertEqual(sorted(i["ticketId"] for i in deferred["items"]), ["task-1", "task-2"])
+        self.assertEqual(row["deferred_until"], 3000)
+        self.assertEqual((row["event"], row["urgent"]), ("approval", "approval"))
+
+        # 后续普通 review 不覆盖已有的加急审批，重复项去重，截止时间取更晚的。
+        conn.execute(sql, params("review", review_items, 1500, 300, 3))
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        deferred = eval_json(row["deferred"])
+        self.assertEqual(deferred["urgent"], "approval")
+        self.assertEqual(sorted(i["ticketId"] for i in deferred["items"]), ["task-1", "task-2"])
+        self.assertEqual(row["deferred_until"], 3000)
+        self.assertEqual((row["event"], row["urgent"]), ("approval", "approval"))
+
+        # 同一 revision 不重复处理。
+        self.assertEqual(conn.execute(sql, params("review", review_items, 1500, 300, 3)).rowcount, 0)
+        # 过期设备不更新。
+        self.assertEqual(conn.execute(sql, params("review", review_items, 1500, 2000, 4)).rowcount, 0)
+
+    def test_immediate_urgent_and_accepted_returning(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_legacy(conn, "sid-l", "desk-a", "https://push.example/l", 1000, revision=0)
+        add_device(
+            conn, "sid-d", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 1000, revision=0,
+        )
+        urgent = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"), "pm_push_device", "1", waiting=fragment("waiting_items"))
+        items = '[{"kind":"approval","ticketId":"task-1","requestId":"req-1"}]'
+        rows = conn.execute(
+            urgent, ("approval", "approval", 120100, 1, items, "task-1", "desk-a", 100, 1)
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["endpoint"], rows[0]["session_digest"], rows[0]["trusted"]),
+                         ("https://push.example/d", "sid-d", 1))
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        self.assertEqual(row["revision"], 1)
+        self.assertEqual(row["delivered_count"], 0)
+        self.assertEqual(row["ticket_hint"], "task-1")
+        self.assertEqual(eval_json(row["items"]), eval_json(items))
+        # 同一 revision 不会重复投递。
+        self.assertEqual(conn.execute(
+            urgent, ("approval", "approval", 120100, 1, items, "task-1", "desk-a", 100, 1)
+        ).fetchall(), [])
+
+        accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"), "pm_push_device", "1", waiting=fragment("waiting_items"))
+        conn.execute("UPDATE pm_push_device SET revision=1,combine=1,hold_until=0")
+        self.assertEqual(conn.execute(
+            accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
+        ).fetchall(), [])
+        conn.execute("UPDATE pm_push_device SET combine=0,hold_until=500")
+        self.assertEqual(conn.execute(
+            accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
+        ).fetchall(), [])
+        conn.execute("UPDATE pm_push_device SET hold_until=0")
+        rows = conn.execute(
+            accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        row = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        self.assertEqual((row["event"], row["revision"], row["delivered_count"], row["ticket_hint"]),
+                         ("accepted", 2, 1, "task-2"))
+
+
+    def test_items_wait_until_the_browser_takes_them(self):
+        """连着两次通知，浏览器只来取一次：两件都要在；处理完的不再提醒。"""
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12, revision=0,
+        )
+        waiting = fragment("waiting_items")
+        urgent = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"),
+                      "pm_push_device", "1", waiting=waiting)
+        accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"),
+                        "pm_push_device", "1", waiting=waiting)
+        ask = lambda n: '[{"kind":"approval","requestId":"r%d","ticketId":"t%d"}]' % (n, n)
+        conn.execute(urgent, ("approval", "approval", 9, 1, ask(1), "t1", "desk-a", 100, 1)).fetchall()
+        conn.execute(urgent, ("approval", "approval", 9, 2, ask(2), "t2", "desk-a", 100, 2)).fetchall()
+        conn.execute(accepted, (3, 1, '[{"kind":"accepted","ticketId":"t3"}]', "t3", "desk-a", 100, 3, 100)).fetchall()
+        waits = lambda: [i["ticketId"] for i in eval_json(
+            conn.execute("SELECT items FROM pm_push_device").fetchone()["items"])]
+        self.assertEqual(sorted(waits()), ["t1", "t2", "t3"])
+
+        # 在电脑上批掉 t1 后，手机醒来不再说它要审批。
+        done = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=CASE"), "pm_push_device", keep=item_key())
+        patch = '{"approval:t1:r1":{"kind":"approval","ticketId":"t1","requestId":"r1"}}'
+        conn.execute(done, (0, patch, patch, 200, patch, "desk-a", 200))
+        self.assertEqual(sorted(waits()), ["t2", "t3"])
+
+        # 一直没人来取也不会越攒越多，留最新的 20 件。
+        for n in range(4, 40):
+            conn.execute(urgent, ("approval", "approval", 9, n, ask(n), "t", "desk-a", 100, n)).fetchall()
+        self.assertEqual(len(waits()), 20)
+        self.assertEqual(waits()[0], "t39")
+
+    def test_a_review_that_comes_back_is_no_longer_resolved(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12,
+            resolved='{"review:t1":{"kind":"review","ticketId":"t1"},"review:t2":{"kind":"review","ticketId":"t2"}}',
+            resolved_at=100,
+        )
+        sql = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=(SELECT"), "pm_push_device", key=item_key())
+        conn.execute(sql, ('[{"kind":"review","ticketId":"t1"}]', "desk-a"))
+        row = conn.execute("SELECT resolved FROM pm_push_device").fetchone()
+        self.assertEqual(eval_json(row["resolved"]), {"review:t2": {"kind": "review", "ticketId": "t2"}})
+        conn.execute(sql, ('[{"kind":"review","ticketId":"t2"}]', "desk-a"))
+        self.assertEqual(conn.execute("SELECT resolved FROM pm_push_device").fetchone()["resolved"], "{}")
+
+
+class PushDeviceAlertsTest(unittest.TestCase):
+    """额度和公告提醒也要送到常用设备，登录过期后照样送。"""
+
+    def setUp(self):
+        self.conn = conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12,
+        )
+        add_device(
+            conn, "sid-b", "22222222-2222-4222-8222-222222222222",
+            "acct-b", "desk-b", "https://push.example/b", 10**12,
+        )
+
+    def row(self):
+        return self.conn.execute(
+            "SELECT quota_opted_at,quota_pending,notice_at FROM pm_push_device WHERE session_digest='sid'"
+        ).fetchone()
+
+    def test_quota_wake_reaches_a_device_that_opted_in(self):
+        conn = self.conn
+        wake = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET quota_pending=1")
+        opt = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET quota_opted_at=?")
+        params = (500, "desk-a", "acct-a", 500)
+        self.assertEqual(conn.execute(wake, params).fetchall(), [])
+        conn.execute(opt, (400, "sid"))
+        rows = conn.execute(wake, params).fetchall()
+        self.assertEqual([(r["session_digest"], r["trusted"]) for r in rows], [("sid", 1)])
+        self.assertEqual(self.row()["quota_pending"], 1)
+        # 还没取走时不重复叫醒；别的账号不受影响。
+        self.assertEqual(conn.execute(wake, params).fetchall(), [])
+        self.assertEqual(conn.execute(
+            "SELECT quota_pending FROM pm_push_device WHERE session_digest='sid-b'").fetchone()[0], 0)
+        # 开启之前发生的超额不补发。
+        conn.execute("UPDATE pm_push_device SET quota_pending=0,quota_opted_at=600")
+        self.assertEqual(conn.execute(wake, params).fetchall(), [])
+
+    def test_notice_wake_reaches_both_kinds_of_browser(self):
+        conn = self.conn
+        add_legacy(conn, "login", "desk-a", "https://push.example/l", 10**12)
+        find = sql_of(SERVICE / "push.rs", "SELECT p.session_digest,p.endpoint,0 AS trusted")
+        rows = conn.execute(find, ("acct-a", 500)).fetchall()
+        self.assertEqual(sorted((r["session_digest"], r["trusted"]) for r in rows), [("login", 0), ("sid", 1)])
+        mark = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET notice_at=max")
+        conn.execute(mark, ("sid", 500))
+        conn.execute(mark, ("sid", 400))
+        self.assertEqual(self.row()["notice_at"], 500)
+        # 送不出去就撤掉，但不撤后来新的一条。
+        undo = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET notice_at=NULL")
+        conn.execute(undo, ("sid", 400))
+        self.assertEqual(self.row()["notice_at"], 500)
+
+        waiting = sql_of(PUSH / "device.rs", "SELECT quota_pending,notice_at")
+        take = sql_of(PUSH / "device.rs", "UPDATE pm_push_device SET quota_pending=0,notice_at=NULL")
+        self.assertIsNotNone(conn.execute(waiting, ("sid",)).fetchone())
+        # 读完又来了一条新的：这次不算取走，留给下一次。
+        self.assertEqual(conn.execute(take, ("sid", 0, 499)).rowcount, 0)
+        self.assertEqual(conn.execute(take, ("sid", 0, 500)).rowcount, 1)
+        self.assertIsNone(conn.execute(waiting, ("sid",)).fetchone())
+        conn.execute("UPDATE pm_push_device SET quota_pending=1 WHERE session_digest='sid'")
+        self.assertEqual(conn.execute(take, ("sid", 1, None)).rowcount, 1)
+
+    def test_trusting_a_browser_keeps_its_quota_choice(self):
+        conn = self.conn
+        add_legacy(conn, "login", "desk-a", "https://push.example/l", 10**12)
+        choice = sql_of(PUSH / "device.rs", "SELECT min(at) AS at")
+        self.assertIsNone(conn.execute(choice, ("login", "", "acct-a")).fetchone()["at"])
+        conn.execute("INSERT INTO model_quota_push(session_digest,opted_at) VALUES('login',300)")
+        self.assertEqual(conn.execute(choice, ("login", "", "acct-a")).fetchone()["at"], 300)
+        # 重新信任同一台设备时沿用它自己的选择，不拿别的账号的。
+        conn.execute("DELETE FROM model_quota_push")
+        conn.execute("UPDATE pm_push_device SET quota_opted_at=200 WHERE session_digest='sid-b'")
+        self.assertIsNone(conn.execute(choice, ("login", "sid-b", "acct-a")).fetchone()["at"])
+        conn.execute("UPDATE pm_push_device SET quota_opted_at=250 WHERE session_digest='sid'")
+        self.assertEqual(conn.execute(choice, ("login", "sid", "acct-a")).fetchone()["at"], 250)
+
+
+class PushRouteSqlTest(unittest.TestCase):
+    def test_status_test_pending_and_items_ack(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        items = '[{"kind":"approval","ticketId":"task-1","requestId":"req-1"}]'
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            items=items, test_pending=1, last_delivered_at=800, failure_count=0,
+        )
+        status = fill(sql_of(PUSH / "route.rs", "SELECT event,revision,combine"), "pm_push_device")
+        row = conn.execute(status, ("sid", "desk-a", 100)).fetchone()
+        self.assertEqual(row["test_pending"], 1)
+        self.assertEqual(row["items"], items)
+        self.assertEqual(row["last_delivered_at"], 800)
+        self.assertIsNone(conn.execute(status, ("sid", "desk-a", 1000)).fetchone())
+
+        clear_test = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET test_pending=0"), "pm_push_device")
+        self.assertEqual(conn.execute(clear_test, ("sid", "desk-a")).rowcount, 1)
+        self.assertEqual(conn.execute(clear_test, ("sid", "desk-a")).rowcount, 0)
+
+        # 内容未被并发改写时清空 items。
+        ack = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET items='[]'"), "pm_push_device")
+        stale = '[{"kind":"review","ticketId":"task-9"}]'
+        self.assertEqual(conn.execute(ack, ("sid", "desk-a", stale)).rowcount, 0)
+        self.assertEqual(conn.execute("SELECT items FROM pm_push_device").fetchone()["items"], items)
+        self.assertEqual(conn.execute(ack, ("sid", "desk-a", items)).rowcount, 1)
+        self.assertEqual(conn.execute("SELECT items FROM pm_push_device").fetchone()["items"], "[]")
+
+    def test_test_endpoint_lookup_and_test_pending(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+        )
+        lookup = fill(sql_of(PUSH / "route.rs", "SELECT endpoint FROM {}"), "pm_push_device")
+        self.assertEqual(conn.execute(lookup, ("sid", "desk-a", 100)).fetchone()["endpoint"],
+                         "https://push.example/device")
+        self.assertIsNone(conn.execute(lookup, ("sid", "desk-b", 100)).fetchone())
+        mark = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET test_pending=1"), "pm_push_device")
+        self.assertEqual(conn.execute(mark, ("sid", "desk-a", 100)).rowcount, 1)
+        self.assertEqual(conn.execute("SELECT test_pending FROM pm_push_device").fetchone()[0], 1)
+
+    def test_browser_selection_uses_own_push_cookie_only(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_device(
+            conn, "push-sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+        )
+        select = sql_of(
+            PUSH / "device.rs",
+            "SELECT id,desk FROM pm_push_device\n            WHERE session_digest=? AND account_id=? AND desk=? AND expires_at>?",
+        )
+        row = conn.execute(select, ("push-sid", "acct-a", "desk-a", 100)).fetchone()
+        self.assertEqual(row["id"], "11111111-1111-4111-8111-111111111111")
+        # 另一个账号的浏览器会话不能借用这个 push cookie。
+        self.assertIsNone(conn.execute(select, ("push-sid", "acct-b", "desk-a", 100)).fetchone())
+        self.assertIsNone(conn.execute(select, ("push-sid", "acct-a", "desk-b", 100)).fetchone())
+        self.assertIsNone(conn.execute(select, ("push-sid", "acct-a", "desk-a", 1000)).fetchone())
+
+    def test_touch_extends_trust_expiry(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 500,
+        )
+        touch = sql_of(PUSH / "device.rs", "UPDATE pm_push_device SET last_used_at=?,expires_at=max")
+        ttl = 90 * 24 * 60 * 60 * 1000
+        self.assertEqual(conn.execute(touch, (100, 100 + ttl, "sid", 100)).rowcount, 1)
+        row = conn.execute("SELECT last_used_at,expires_at FROM pm_push_device").fetchone()
+        self.assertEqual((row["last_used_at"], row["expires_at"]), (100, 100 + ttl))
+        # 不会缩短已有的更长有效期。
+        conn.execute("UPDATE pm_push_device SET expires_at=?", (100 + ttl * 2,))
+        conn.execute(touch, (200, 200 + ttl, "sid", 200))
+        self.assertEqual(conn.execute("SELECT expires_at FROM pm_push_device").fetchone()[0], 100 + ttl * 2)
+        # 过期设备不续期。
+        conn.execute("UPDATE pm_push_device SET expires_at=50")
+        self.assertEqual(conn.execute(touch, (200, 200 + ttl, "sid", 200)).rowcount, 0)
+
+
+class PushDeliverySqlTest(unittest.TestCase):
+    def test_success_failure_alert_and_gone_cleanup(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_session(conn, "legacy-sid", "acct-a", 1000)
+        add_legacy(conn, "legacy-sid", "desk-a", "https://push.example/legacy", 1000)
+        add_device(
+            conn, "device-sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/device", 1000,
+            failure_count=2,
+        )
+        source = (PUSH / "deliver.rs").read_text()
+
+        def const(name):
+            match = re.search(r'const ' + name + r': &str =\s*"(.*?)";', source, re.S)
+            assert match, name
+            return match.group(1)
+
+        success = const("SUCCESS_DEVICE")
+        failure = const("FAILURE_DEVICE")
+        alert = const("ALERT_DEVICE")
+        delete = const("DELETE_DEVICE")
+
+        # 成功送达记录最近送达时间并清零连续失败。
+        conn.execute(success, (900, "device-sid", "https://push.example/device"))
+        row = conn.execute("SELECT last_delivered_at,failure_count FROM pm_push_device").fetchone()
+        self.assertEqual((row["last_delivered_at"], row["failure_count"]), (900, 0))
+
+        # 连续失败到第 3 次时写一条其他渠道可读的安全事件，之后不重复写。
+        for attempt, at in enumerate((1000, 1100, 1200, 1300), start=1):
+            conn.execute(failure, (at, "device-sid", "https://push.example/device"))
+            conn.execute(alert, (at, "device-sid", "https://push.example/device"))
+            count = conn.execute("SELECT failure_count,last_failure_at FROM pm_push_device").fetchone()
+            self.assertEqual(count["failure_count"], attempt)
+            self.assertEqual(count["last_failure_at"], at)
+        events = conn.execute("SELECT kind,object_id,at_ms FROM account_security_events WHERE kind='push_failing'").fetchall()
+        self.assertEqual([(e["kind"], e["object_id"], e["at_ms"]) for e in events],
+                         [("push_failing", "11111111-1111-4111-8111-111111111111", 1200)])
+
+        # 404/410 直接删除订阅，之后不再成为投递目标。
+        conn.execute(delete, ("device-sid", "https://push.example/device"))
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 0)
+        # 已删除设备的告警不会再插入事件。
+        conn.execute(alert, (1400, "device-sid", "https://push.example/device"))
+        self.assertEqual(conn.execute("SELECT count(*) FROM account_security_events WHERE kind='push_failing'").fetchone()[0], 1)
+
+        # 旧登录订阅失败告警通过 browser_sessions 找到账号；会话删掉后找不到就不写。
+        legacy_failure = const("FAILURE_LEGACY")
+        legacy_alert = const("ALERT_LEGACY")
+        legacy_delete = const("DELETE_LEGACY")
+        conn.execute("UPDATE pm_push SET failure_count=2 WHERE session_digest='legacy-sid'")
+        conn.execute(legacy_failure, (1500, "legacy-sid", "https://push.example/legacy"))
+        conn.execute(legacy_alert, (1500, "legacy-sid", "https://push.example/legacy"))
+        events = conn.execute("SELECT kind,object_id,at_ms FROM account_security_events WHERE kind='push_failing' ORDER BY id").fetchall()
+        self.assertEqual([(e["kind"], e["object_id"], e["at_ms"]) for e in events],
+                         [("push_failing", "11111111-1111-4111-8111-111111111111", 1200),
+                          ("push_failing", "browser", 1500)])
+        conn.execute("DELETE FROM browser_sessions WHERE digest='legacy-sid'")
+        # 级联已经删掉旧订阅，再执行告警 SQL 也不会插入事件。
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push").fetchone()[0], 0)
+        conn.execute(legacy_alert, (1600, "legacy-sid", "https://push.example/legacy"))
+        self.assertEqual(conn.execute("SELECT count(*) FROM account_security_events WHERE kind='push_failing'").fetchone()[0], 2)
+        conn.execute(legacy_delete, ("legacy-sid", "https://push.example/legacy"))
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push").fetchone()[0], 0)
+
+
+class PushPreferenceSqlTest(unittest.TestCase):
+    def test_preference_upsert_and_read(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        save = sql_of(PUSH / "filter.rs", "INSERT INTO pm_push_preference")
+        load = sql_of(PUSH / "filter.rs", "SELECT approval,accepted,review,projects")
+        first = (
+            "desk-a", "acct-a", 0, 1, 1, '["p1","p2"]', 1320, 420, 480, 0, 10,
+        )
+        conn.execute(save, first)
+        row = conn.execute(load, ("desk-a",)).fetchone()
+        self.assertEqual(
+            tuple(row), (0, 1, 1, '["p1","p2"]', 1320, 420, 480, 0)
+        )
+        # 再次保存覆盖同一行，不是插入新行；关闭免打扰时清空时段。
+        second = (
+            "desk-a", "acct-a", 1, 0, 1, '[]', None, None, 0, 1, 20,
+        )
+        conn.execute(save, second)
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_preference").fetchone()[0], 1)
+        row = conn.execute(load, ("desk-a",)).fetchone()
+        self.assertEqual(
+            tuple(row), (1, 0, 1, "[]", None, None, 0, 1)
+        )
+        self.assertIsNone(conn.execute(load, ("desk-missing",)).fetchone())
+
+
+if __name__ == "__main__":
+    unittest.main()

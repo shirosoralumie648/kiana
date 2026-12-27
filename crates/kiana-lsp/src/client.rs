@@ -149,6 +149,7 @@ impl LspClient {
             workspace_root,
             &CancellationToken::new(),
             Arc::default(),
+            &[],
         )
         .await
     }

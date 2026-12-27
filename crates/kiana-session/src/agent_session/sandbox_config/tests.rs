@@ -47,6 +47,7 @@ fn default_sessions_match_legacy_resolution() {
             engine.as_ref(),
             cwd,
             &additional,
+            &[],
             &SandboxSessionOverride::default(),
             None,
         );
@@ -89,4 +90,27 @@ fn default_sessions_match_legacy_resolution() {
         );
         assert!(!result.explicit_config);
     }
+}
+
+#[test]
+fn readable_paths_are_resolved_into_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd_path = dir.path().canonicalize().unwrap();
+    let cwd = cwd_path.to_str().unwrap();
+    let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::ReadOnly, cwd));
+    let relative = PathBuf::from("stdin.log");
+    let absolute = cwd_path.join("absolute-stdin.log");
+    let layers = ConfigLayers::new();
+    let result = resolve_on_host(
+        &layers,
+        Some(&engine),
+        cwd,
+        &[],
+        &[relative.clone(), absolute.clone()],
+        &SandboxSessionOverride::default(),
+        None,
+    );
+    let readable = result.execution_policy.policy().readable_paths();
+    assert!(readable.contains(&cwd_path.join(&relative)), "{readable:?}");
+    assert!(readable.contains(&absolute), "{readable:?}");
 }

@@ -50,11 +50,32 @@ pub(super) fn format_edit_result(
         );
     }
 
+    let mut message = format!("Successfully replaced {} block(s) in {path}.", edit_count);
+    let loose_edits: Vec<_> = plan
+        .edits
+        .iter()
+        .filter(|edit| edit.strategy != crate::index::multi_edit::EditStrategy::Exact)
+        .collect();
+    if !loose_edits.is_empty() {
+        message
+            .push_str("\nNote: matched loosely, not an exact match (不是精确匹配). Changed lines:");
+        for edit in loose_edits {
+            message.push_str(&format!(
+                "\nedits[{}] (strategy={}, {}):\n{}",
+                edit.edit_index,
+                edit.strategy.as_str(),
+                edit.line_range,
+                edit.snippet
+            ));
+        }
+        details.insert("exactMatch".to_string(), JsonValue::Bool(false));
+    }
+
     AgentToolResult {
         content: vec![UserContentBlock::Text(TextContent {
             kind_text: TextKind::Text,
             // 计数用 edit_count；1 也写作 "block(s)"（当前稳定文案，改动需同步测试）。
-            text: format!("Successfully replaced {} block(s) in {path}.", edit_count),
+            text: message,
             text_signature: None,
         })],
         details: JsonValue::Object(details),
@@ -62,6 +83,19 @@ pub(super) fn format_edit_result(
         usage: None,
         is_error: None,
         terminate: None,
+    }
+}
+
+/// 文件在读取后于目标段之外被外部改动、这次编辑保留了那些改动时，补充说明并打标记。
+pub(super) fn mark_external_change(result: &mut AgentToolResult<JsonValue>) {
+    if let Some(UserContentBlock::Text(text)) = result.content.first_mut() {
+        text.text.push_str(
+            "\nNote: the file changed on disk outside the edited region since it was read \
+             (文件在外面变过); those external changes were preserved.",
+        );
+    }
+    if let JsonValue::Object(details) = &mut result.details {
+        details.insert("externalChange".to_string(), JsonValue::Bool(true));
     }
 }
 

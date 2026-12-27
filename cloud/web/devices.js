@@ -2,11 +2,11 @@ import {request} from './console-api.js';
 import {confirmAction, dataTable, showState} from './console-components.js';
 import {failure, summary, time} from './console-data-page.js';
 
-const state = document.getElementById('state');
-const active = document.getElementById('active');
-const history = document.getElementById('history');
-const detail = document.getElementById('detail');
-const refresh = document.getElementById('refresh');
+const state = typeof document === 'undefined' ? null : document.getElementById('state');
+const active = typeof document === 'undefined' ? null : document.getElementById('active');
+const history = typeof document === 'undefined' ? null : document.getElementById('history');
+const detail = typeof document === 'undefined' ? null : document.getElementById('detail');
+const refresh = typeof document === 'undefined' ? null : document.getElementById('refresh');
 let listingVersion = 0;
 let detailVersion = 0;
 
@@ -16,7 +16,28 @@ const labels = {
   needs_review:'待确认', cancelled:'已取消'
 };
 
-function deviceRows(items) {
+// 与 crates/kiana-pm-core/src/reasons.rs 的固定类别保持一致，只显示固定文案。
+const reasonLabels = {
+  model_auth_failed:'模型鉴权失败', no_model:'没有可用模型', sandbox_failed:'沙箱启动失败',
+  timeout:'超时', checks_unverifiable:'验收条件无法检查',
+  workspace_unavailable:'允许目录不可用', workspace_not_writable:'允许目录不可写'
+};
+
+export function deviceReady(device) {
+  return device?.ready !== false;
+}
+
+export function readinessReason(device) {
+  if (deviceReady(device)) return null;
+  return device.readyReason || reasonLabels[device.ceiling?.reason] || '原因未知';
+}
+
+export function acceptLabel(device) {
+  if (!deviceReady(device)) return '未就绪';
+  return device.canAccept ? '可接单' : '不可接单';
+}
+
+export function deviceRows(items) {
   return items.map(device => {
     const button = document.createElement('button');
     button.type = 'button';
@@ -25,7 +46,7 @@ function deviceRows(items) {
     return [
       button, device.os, labels[device.status],
       device.online ? '在线' : '离线', time(device.lastSeenAt),
-      time(device.enrolledAt), time(device.expiresAt), device.canAccept ? '可接单' : '不可接单'
+      time(device.enrolledAt), time(device.expiresAt), acceptLabel(device)
     ];
   });
 }
@@ -77,6 +98,7 @@ async function openDevice(id, focus = true) {
     detail.setAttribute('aria-busy', 'false');
     summary(block, '设备状态', [
       {label:'连接',value:device.online ? '在线' : '离线'},
+      {label:'就绪状态',value:readinessReason(device) ? `未就绪：${readinessReason(device)}` : '已就绪'},
       {label:'最近在线',value:time(device.lastSeenAt)},
       {label:'权限上限',value:device.ceiling.capabilities.join('、') || '未登记'},
       {label:'到期时间',value:time(device.expiresAt)}
@@ -141,5 +163,7 @@ function actions(device, jobs) {
   return form;
 }
 
-refresh.addEventListener('click', load);
-void load();
+if (refresh) {
+  refresh.addEventListener('click', load);
+  void load();
+}

@@ -535,6 +535,8 @@ fn assert_rust_shape(name: &str, value: &Value) {
         SessionInterrupt => SessionInterrupt,
         SessionMessagesResponse => SessionMessagesResponse,
         SessionPrompt => SessionPrompt,
+        SessionRecover => SessionRecover,
+        SessionRecoverResult => SessionRecoverResult,
         SessionReadParams => SessionReadParams,
         SessionsListResponse => SessionsListResponse,
         Shutdown => Shutdown,

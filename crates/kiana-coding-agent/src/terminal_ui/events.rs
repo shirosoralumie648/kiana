@@ -33,6 +33,8 @@ pub(crate) struct Events {
     pending: BTreeMap<String, Dialog>,
     failure: Option<String>,
     interrupted: bool,
+    memory_context: bool,
+    memory_writes: usize,
 }
 
 struct Tool {
@@ -44,7 +46,7 @@ struct Tool {
 }
 
 enum Dialog {
-    Approval(String, bool),
+    Approval(String, bool, bool),
     WorkerCommand,
     Questions(Vec<Value>),
     Input,
@@ -74,6 +76,10 @@ pub(crate) fn content(message: &Value) -> String {
 
 fn cancelled(id: &str) -> Value {
     json!({"type":"extension_ui_response","id":id,"cancelled":true})
+}
+
+fn unavailable(id: &str) -> Value {
+    json!({"type":"extension_ui_response","id":id,"cancelled":true,"unavailable":true})
 }
 
 impl Events {
@@ -159,6 +165,18 @@ impl Events {
     }
 
     fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) {
+        let claimed_unsaved = self.memory_context
+            && self.memory_writes == 0
+            && kiana_session::memory_intent::claims_memory_saved(complete);
+        let noted;
+        let complete = if claimed_unsaved {
+            noted = format!(
+                "{complete}\n\n> 提示：本轮没有成功的记忆写入，“已记住”并未保存到记忆。可输入 /memory 查看。"
+            );
+            noted.as_str()
+        } else {
+            complete
+        };
         if let Some(rest) = complete.strip_prefix(&self.text) {
             self.append(rest, output);
         }
@@ -288,6 +306,14 @@ impl Events {
                     );
                 }
             }
+            "turn_end" if event["message"]["rawStopReason"] == "loopDetected" => {
+                self.failure = Some(
+                    event["message"]["errorMessage"]
+                        .as_str()
+                        .unwrap_or("Stopped by the loop guard")
+                        .to_owned(),
+                );
+            }
             "tool_execution_start" => self.start_tool(event, &mut output),
             "tool_execution_update" => self.update_tool(event, &mut output),
             "tool_execution_end" => self.end_tool(event, &mut output),
@@ -307,6 +333,9 @@ impl Events {
         let Some(name) = event["toolName"].as_str() else {
             return;
         };
+        if name == "memory" {
+            self.memory_context = true;
+        }
         self.announced.remove(id);
         // The scheduler emits raw input before the tool normalizes provider
         // aliases. Match the same canonical arguments used by the policy hook.
@@ -385,6 +414,9 @@ impl Events {
             tool.item["outputArchive"] = archive.clone();
         }
         let success = event["isError"] != true && !tool.declined;
+        if tool.name == "memory" && success {
+            self.memory_writes += 1;
+        }
         let item = &mut tool.item;
         item["status"] = json!(if success {
             "completed"
@@ -410,6 +442,15 @@ impl Events {
             item["contentItems"] = json!([{"type":"inputText","text":text}]);
             item["success"] = json!(success);
             item["durationMs"] = event["durationMs"].clone();
+        }
+        let image_count = result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "image")
+            .count();
+        if image_count > 0 {
+            item["imageCount"] = json!(image_count);
         }
         output.push(self.item(item, true));
     }

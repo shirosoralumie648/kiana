@@ -1,6 +1,7 @@
 //! Routes local IDE operations and enforces workspace space and trust boundaries.
 
 mod context;
+mod environment;
 mod files;
 pub(in crate::daemon) mod fleet_api;
 mod git;
@@ -282,7 +283,8 @@ impl Ide {
                     | SpaceEndpoint::GitCommit
                     | SpaceEndpoint::Replace
                     | SpaceEndpoint::ReplaceUndo
-                    | SpaceEndpoint::ReviewRestore => (
+                    | SpaceEndpoint::ReviewRestore
+                    | SpaceEndpoint::EnvironmentSelect => (
                         Some(self.mutation.write().expect("workspace mutations")),
                         None,
                     ),
@@ -341,6 +343,8 @@ impl Ide {
                     SpaceEndpoint::ReviewFinish => review::finish(&space, parse(body)?),
                     SpaceEndpoint::ReviewFile => review::file(&space, parse(body)?),
                     SpaceEndpoint::ReviewRestore => review::restore(&space, parse(body)?, feed),
+                    SpaceEndpoint::Environment => environment::read(&space, query),
+                    SpaceEndpoint::EnvironmentSelect => environment::select(&space, parse(body)?),
                 }
             }
         }
@@ -509,6 +513,8 @@ enum SpaceEndpoint {
     Pin,
     ExcludeMemory,
     Trust,
+    Environment,
+    EnvironmentSelect,
 }
 
 impl Route {
@@ -543,6 +549,8 @@ impl Route {
             (&Method::POST, "context/pin") => SpaceEndpoint::Pin,
             (&Method::POST, "context/exclude-memory") => SpaceEndpoint::ExcludeMemory,
             (&Method::POST, "trust") => SpaceEndpoint::Trust,
+            (&Method::GET, "environment") => SpaceEndpoint::Environment,
+            (&Method::POST, "environment/select") => SpaceEndpoint::EnvironmentSelect,
             _ => return None,
         };
         Some(Self::InSpace {

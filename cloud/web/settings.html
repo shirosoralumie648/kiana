@@ -30,6 +30,12 @@
         </select>
       </label>
     </fieldset>
+    <fieldset class="console-card">
+      <legend id="web-search-legend">联网搜索</legend>
+      <label><input id="web-search" type="checkbox"> <span id="web-search-label">允许托管模型联网搜索</span></label>
+      <p id="web-search-note">关闭后，带联网搜索的请求会被拒绝。搜索词会发给所选模型服务商，Kiana 只记录搜索次数和费用，不保存搜索词、网址和结果。</p>
+      <p id="web-search-status" role="status"></p>
+    </fieldset>
     <p><a id="resume-setup" href="/setup">重新打开引导</a></p>
     <p><a id="manage-keys" href="/keys">API 密钥</a></p>
     <p><a href="/account">账号与安全</a></p>

@@ -264,21 +264,7 @@ fn build_rules(
 
 const DEFAULT_PREAMBLE: &str = "You are an expert coding assistant operating inside kiana, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.";
 
-const DEFAULT_DOCS: &str = "Kiana documentation (read only when the user asks about kiana itself, its SDK, extensions, themes, skills, or TUI):
-- The installation's documentation and example paths are listed in <docs_paths>
-- When reading kiana docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory
-- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), kiana packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)
-- When working on kiana topics, read the docs and examples, and follow .md cross-references before implementing
-- Always read kiana .md files completely and follow links to related docs (e.g., tui.md for TUI API details)";
-
-static DOCS_PATHS: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "- Main documentation: {}\n- Additional docs: {}\n- Examples: {} (extensions, custom tools, SDK)",
-        kiana_core::config::get_readme_path().to_string_lossy(),
-        kiana_core::config::get_docs_path().to_string_lossy(),
-        kiana_core::config::get_examples_path().to_string_lossy(),
-    )
-});
+const DEFAULT_DOCS: &str = "Kiana documentation (read only when the user asks about kiana itself, via the internal_docs tool): use internal_docs with a topic (e.g. mcp, keybindings, permissions) or query to read offline version-matched docs, and base your answer on them.";
 
 /// 构造有序、可独立替换的系统提示 section。
 ///
@@ -302,7 +288,6 @@ pub fn build_system_prompt_sections(
         sections.insert("preamble".into(), DEFAULT_PREAMBLE.into());
         insert_tool_sections(&mut sections, &options, &declared_tools, true);
         sections.insert("docs".into(), DEFAULT_DOCS.into());
-        sections.insert("docs_paths".into(), (*DOCS_PATHS).clone());
     }
 
     insert_dynamic_sections(&mut sections, &options, &declared_tools);

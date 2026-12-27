@@ -93,8 +93,6 @@ use kiana_core::config::get_agent_dir;
 use kiana_core::text::strip_bom;
 use serde_json::Value;
 
-use crate::logging::{self, LogLevel};
-
 pub use cockpit::{CockpitKeybinding, cockpit_keybindings};
 pub use kiana_core::keybindings::{
     KeyIdList, Keybinding, KeybindingConflict, KeybindingDefinition, KeybindingDefinitions,
@@ -1130,7 +1128,7 @@ impl KeybindingsManager {
 
     fn log_diagnostics(&self) {
         for diagnostic in self.diagnostics() {
-            logging::log(LogLevel::Warn, "keybindings", diagnostic);
+            kiana_core::tracing::warn!(target: "keybindings", "{diagnostic}");
         }
     }
 

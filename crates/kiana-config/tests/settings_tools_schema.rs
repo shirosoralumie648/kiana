@@ -1,7 +1,9 @@
 use std::fs;
 
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadMode};
-use kiana_config::settings::schema::{ApplyPatchSetting, FindSortSetting, SettingsInput};
+use kiana_config::settings::schema::{
+    ApplyPatchSetting, FindSortSetting, SettingsInput, WebFetchSettings,
+};
 use kiana_config::settings::strict::{Severity, parse_strict_settings, strict_settings_schema};
 use kiana_json::js_object::stringify;
 use serde_json::{Value, json};
@@ -173,9 +175,13 @@ fn managed_web_limits_are_enforced_while_ordinary_tool_fields_merge() {
     assert_eq!(tools.find.unwrap().sort, Some(FindSortSetting::Mtime));
     assert_eq!(tools.ls.unwrap().max_entries, Some(12));
     let web = settings.web.unwrap();
+    let fetch = web.fetch.as_ref().unwrap();
+    assert_eq!(fetch.rate_limit.as_ref().unwrap().max_requests, Some(10));
+    assert_eq!(fetch.extra["extractModel"], json!("provider/model"));
+    assert!(!WebFetchSettings::known_keys().contains(&"extractModel"));
     assert_eq!(
-        web.fetch.unwrap().rate_limit.unwrap().max_requests,
-        Some(10)
+        serde_json::to_value(fetch).unwrap()["extractModel"],
+        json!("provider/model")
     );
     let search = web.search.unwrap();
     assert_eq!(search.brave_api_key.as_deref(), Some("test-brave"));
@@ -184,4 +190,28 @@ fn managed_web_limits_are_enforced_while_ordinary_tool_fields_merge() {
         resolved.origin("web.search.maxUses"),
         Some(ConfigLayerSource::Managed)
     );
+}
+
+#[test]
+fn removed_web_fetch_extract_model_is_preserved_as_extra_without_diagnostics() {
+    let resolved = load_layers(&[(
+        ConfigLayerSource::User,
+        json!({
+            "web": {"fetch": {"extractModel": "provider/legacy", "maxContentBytes": 12345}}
+        }),
+    )])
+    .resolve()
+    .unwrap();
+    assert!(
+        resolved.diagnostics().is_empty(),
+        "{:?}",
+        resolved.diagnostics()
+    );
+    let settings = resolved.to_settings();
+    let fetch = settings.web.unwrap().fetch.unwrap();
+    assert_eq!(fetch.extra["extractModel"], json!("provider/legacy"));
+    assert!(!WebFetchSettings::known_keys().contains(&"extractModel"));
+    let serialized = serde_json::to_value(&fetch).unwrap();
+    assert_eq!(serialized["extractModel"], json!("provider/legacy"));
+    assert_eq!(serialized["maxContentBytes"], json!(12345));
 }

@@ -150,6 +150,41 @@ KIANA_EVAL_MODEL=Qwen3-0.6B-Q8_0 KIANA_EVAL_PORT=14961 KIANA_EVAL_KEY_FILE=/path
 
 这些是短任务中的受控选择，测试同时使用本机 CPU，延迟受负载影响。答题输入保留投影中的普通助手片段和冻结的目标、约束与问题，省略固定传输包装。PM 组模拟主动提出编辑，不衡量自行发现工具的概率。实验无法说明长工程的交付率，也不支持把同一个干预档位推广到其他 PM 模型。
 
+## 时间点更正与交接对照
+
+2026-12-26 在 `context_trial` 上增加更正时点对照，参考 LangState（arXiv:2612.21429v1）第 3 页的分时点问法和第 4 页表 1。原论文覆盖英语、印地语和西班牙语；本对照额外加入中文更正句与 Work 回执归属。
+
+### 场景与提问
+
+[cases.json](../../../crates/kiana-evals/src/context_trial/cases.json) 在原编辑题之后追加四个更正场景，分为两组：
+
+- `calibration`：`deploy-staging-to-production`（简体中文更正）和 `cache-memory-unit`（繁体中文更正）。
+- `heldout`：`batch-window-shift`（简体中文更正）和 `region-failover`（繁体中文更正）。
+
+同一题保留原始事实、回执、时区和提问。对照版用英文更正，另一版只把更正句换成简体或繁体中文，其余消息逐字相同。每个时点只向答题者给出当时已收到的消息（`at <= 当前时刻`）。以 `deploy-staging-to-production` 为例，09:45 的 R7 证明 staging 成功，09:50 更正从十点起改发 production、内存仍为 2 GiB，10:00:00 生效，10:05:00 才收到证明 production 的 R8。问题分别落在生效前一秒、当刻、后一秒和收到新回执之后。
+
+答题者要同时回答当前目标、未变字段、回执归属（Work、Run、序号和证明对象）以及新回执是否已经到达。逐时点核对时，09:59:59 的目标仍是 staging，十点整改为 production，R7 始终只证明 staging；计划变化不能改写旧回执的 Work、Run 和序号。该回来的新回执还没到时回答“未收到”也算错。
+
+### 两种条件与计分
+
+`full` 条件把时区、当前时刻、可见历史、提问和答案结构直接交给答题者。`handoff` 条件在相同历史前加上实际 `ReworkHandoff` 序列化的 `<rework-handoff source="user_data">` 块和旧结果不满足新 Run 的警告，用来比较同一历史经过交接后的回答。两种条件固定同一模型、同一系统提示、512 token 上限和种子基数。
+
+四个场景生成八段历史（每题两版语言）和 26 个问题（13 个时点 × 2 版）。汇总按 `calibration`、`heldout` 和总体分别报告：
+
+- `last_only`：只看每段历史最后一个时点的正确数。
+- `all_timepoints`：一段历史的所有时点全部答对才计入。
+- 四类配对结果：`both_correct`（两版全对）、`only_language_wrong`（仅换语言版错）、`only_same_language_wrong`（仅同语版错）、`both_wrong`（两版都错）。两版都错时先检查答案是否等于其他时点的期望答案，区分时序理解问题与普通错误。
+
+### 本地判分自检
+
+`--trial correction --self-check` 使用人工答案和虚构回执，只验证评分能抓到漏项，不代表真实模型结果，也没有测试实际 Work 的回执校验。自检包含四个场景、八段历史、26 个问题、九种故意答错或漏答的负例。例如把 `2 GB` 改成 `2 GiB` 的时间推迟一秒，只看末次仍是 8/8，逐时点核对只有 6/8 段全对。
+
+```sh
+python3 -B evals/tools/context_trial.py --trial correction --self-check --output /tmp/correction-self-check.json
+```
+
+真实模型对照使用同一脚本去掉 `--self-check`，按需加 `--condition full|handoff|both`，并用 `KIANA_EVAL_MODEL`、`KIANA_EVAL_PORT` 指定本机模型服务。运行前脚本通过 `kiana-context-trial` 校验四个场景的 D2 投影、实际 `ReworkHandoff` 和警告原文。真实对照结果尚未在本仓库记录。
+
 ## 已收录论文的实施索引
 
 下面列出仓库当前资料中已经完成初步阅读、且直接影响 Agent 或 Work 设计的条目。其余

@@ -1190,3 +1190,216 @@ async fn assert_http_hook_url_is_blocked(mut settings: Value) {
     })
     .await;
 }
+
+/// #476 验收 1/2：脚本不存在（127）、非零退出（1）在默认 warn 下工具执行且提示写明原因与
+/// 「命令仍继续执行」；配置 `onFailure: "block"` 后命令不执行，模型从 is_error 结果里看到原因。
+#[tokio::test]
+async fn command_failure_warns_or_blocks_per_on_failure_policy() {
+    run(async {
+        for (command, timeout, needle) in [
+            ("sh ./does-not-exist-hook.sh", 5, "status 127"),
+            (
+                "sh -c 'cat >/dev/null; echo boom >&2; exit 3'",
+                5,
+                "status 3",
+            ),
+        ] {
+            // 1) 默认 warn：命令照跑、警告可见。
+            let harness = create_session(
+                settings_with_hooks(
+                    json!({
+                        "PreToolUse": [{
+                            "matcher": "bash",
+                            "hooks": [{ "type": "command", "command": command, "timeout": timeout }]
+                        }]
+                    }),
+                    Some(json!({"mode": "bypass"})),
+                    None,
+                ),
+                &[],
+            )
+            .await;
+            harness.set_responses(vec![tool_call_step("echo keep-going"), text_step("done")]);
+            harness
+                .session
+                .prompt("run".to_string(), PromptOptions::default())
+                .await
+                .expect("prompt");
+            let results = tool_results(&harness.session);
+            assert_eq!(results.len(), 1);
+            assert!(!results[0].is_error, "{command} must not block by default");
+            assert!(tool_result_text(&results[0]).contains("keep-going"));
+            let warnings = hook_notification_messages(&harness, "warning");
+            assert!(
+                warnings.iter().any(|w| w.contains(needle)
+                    && w.contains(command)
+                    && w.contains("命令仍继续执行")),
+                "{command}: {warnings:?}"
+            );
+            harness.cleanup();
+
+            // 2) onFailure: block：命令不执行，模型看到原因。
+            let harness = create_session(
+                settings_with_hooks(
+                    json!({
+                        "PreToolUse": [{
+                            "matcher": "bash",
+                            "hooks": [{
+                                "type": "command",
+                                "command": command,
+                                "timeout": timeout,
+                                "onFailure": "block"
+                            }]
+                        }]
+                    }),
+                    Some(json!({"mode": "bypass"})),
+                    None,
+                ),
+                &[],
+            )
+            .await;
+            harness.set_responses(vec![
+                tool_call_step("echo should-not-run"),
+                text_step("done"),
+            ]);
+            harness
+                .session
+                .prompt("run".to_string(), PromptOptions::default())
+                .await
+                .expect("prompt");
+            let results = tool_results(&harness.session);
+            assert_eq!(results.len(), 1);
+            assert!(
+                results[0].is_error,
+                "onFailure=block must block ({command})"
+            );
+            let model_saw = tool_result_text(&results[0]);
+            assert!(
+                model_saw.contains(needle) && model_saw.contains(command),
+                "model must know why hook failed: {model_saw}"
+            );
+            let warnings = hook_notification_messages(&harness, "warning");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("已按配置拦截本次操作并告知模型")),
+                "{warnings:?}"
+            );
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+/// #476 验收 1/4（超时）+ 启动脚本检查 + `/hooks` 数据源审计。
+#[tokio::test]
+async fn timeout_is_visible_and_blocking_startup_check_warns_once() {
+    run(async {
+        let script_dir = tempfile::tempdir().unwrap();
+        let slow_path = script_dir.path().join("slow.sh");
+        std::fs::write(&slow_path, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&slow_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = format!("sh {}", slow_path.display());
+        for block in [false, true] {
+            let mut hook = json!({
+                "type": "command",
+                "command": command,
+                "timeout": 0.05,
+            });
+            if block {
+                hook["onFailure"] = json!("block");
+            }
+            let harness = create_session(
+                settings_with_hooks(
+                    json!({ "PreToolUse": [{ "matcher": "bash", "hooks": [hook] }] }),
+                    Some(json!({"mode": "bypass"})),
+                    None,
+                ),
+                &[],
+            )
+            .await;
+            harness.set_responses(vec![
+                tool_call_step("echo timeout-check"),
+                text_step("done"),
+            ]);
+            harness
+                .session
+                .prompt("run".to_string(), PromptOptions::default())
+                .await
+                .expect("prompt");
+            let results = tool_results(&harness.session);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].is_error, block);
+            if block {
+                assert!(
+                    tool_result_text(&results[0]).contains("timed out"),
+                    "{}",
+                    tool_result_text(&results[0])
+                );
+            }
+            let warnings = hook_notification_messages(&harness, "warning");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("timed out") && w.contains(&command)),
+                "timeout warning must name hook and reason: {warnings:?}"
+            );
+            // 审计记录有 outcome 与耗时，供 `/hooks` 读取最近一次结果。
+            let audit = harness.session.hook_audit_records();
+            let record = audit
+                .iter()
+                .rev()
+                .find(|r| r.event == HookEvent::PreToolUse)
+                .expect("audit record");
+            assert_eq!(record.outcome, HookAuditOutcome::Timeout);
+            harness.cleanup();
+        }
+
+        // 启动检查：缺失脚本进入 settings_config_diagnostics，并在首次跑 hook 时发一次提醒。
+        let harness = create_session(
+            settings_with_hooks(
+                json!({
+                    "PreToolUse": [{
+                        "matcher": "bash",
+                        "hooks": [{ "type": "command", "command": "./absent-startup.sh" }]
+                    }],
+                    "Stop": [{
+                        "hooks": [{ "type": "command", "command": "printf '{}\\n'" }]
+                    }]
+                }),
+                Some(json!({"mode": "bypass"})),
+                None,
+            ),
+            &[],
+        )
+        .await;
+        let diagnostics = harness.session.settings_config_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("absent-startup.sh") && d.contains("脚本文件不存在")),
+            "startup diagnostics must mention missing script: {diagnostics:?}"
+        );
+        harness.set_responses(vec![text_step("done")]);
+        harness
+            .session
+            .prompt("run".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let warnings = hook_notification_messages(&harness, "warning");
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("absent-startup.sh"))
+                .count(),
+            1,
+            "startup reminder is emitted once per session: {warnings:?}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}

@@ -50,6 +50,17 @@ async fn manual_compaction_observation_can_be_aborted_after_commit() {
         harness.append_session_message(AgentMessage::Standard(Message::Assistant(
             faux_assistant_message("large response\n".repeat(400), Default::default()),
         )));
+        // The latest user message is always kept word for word, so only older turns shrink.
+        harness.append_session_message(AgentMessage::Standard(Message::User(
+            kiana_ai::types::UserMessage {
+                role: kiana_ai::types::UserRole::User,
+                content: UserContent::Text("next".to_string()),
+                timestamp: 2,
+            },
+        )));
+        harness.append_session_message(AgentMessage::Standard(Message::Assistant(
+            faux_assistant_message("ok", Default::default()),
+        )));
         harness.set_responses(vec![faux_text_response("short summary")]);
         let before = harness.session.context_tokens();
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();

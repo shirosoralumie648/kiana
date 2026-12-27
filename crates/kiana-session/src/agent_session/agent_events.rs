@@ -1,12 +1,11 @@
 //! 为 Core 安装 Agent 钩子，处理 Agent 事件、上下文刷新与恢复重放。
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
-use kiana_ai::types::AssistantMessageEvent;
-
 use super::*;
 use session_thread::log_bridge_error;
 
 mod context_bridge;
+mod telemetry;
 
 impl Core {
     // -- 安装 Agent 钩子 ----------------------------------------------------
@@ -194,145 +193,7 @@ impl Core {
 
     /// 记录运行指标和用量。遥测错误不影响会话。
     async fn observe_run_telemetry(&self, event: &AgentEvent) {
-        if matches!(event, AgentEvent::AgentStart) {
-            let collector = Arc::new(AgentRunCollector::new());
-            collector
-                .note_available_tools(self.agent.tools().iter().map(|tool| tool.name.as_str()));
-            *lock(&self.run_collector) = Some(Arc::clone(&collector));
-            if let Ok(span) = self.telemetry.begin_agent_run("kiana").await {
-                *lock(&self.agent_run_span) = Some(span);
-            }
-        }
-        if let Some(collector) = lock(&self.run_collector).clone() {
-            // 第 9 周：summary 的 token/cost 与遥测 API call 同源。turn_end 时把
-            // canonical 记账结果交给 collector，避免 provider 上报 cost=0 时两边不一致。
-            let accounted_usage = match event {
-                AgentEvent::TurnEnd {
-                    message: AgentMessage::Standard(Message::Assistant(assistant)),
-                    ..
-                } => self
-                    .model_for_message(assistant)
-                    .map(|model| account_provider_usage(&model, &assistant.usage, None).usage),
-                _ => None,
-            };
-            collector.observe_event_with_usage(event, accounted_usage.as_ref());
-        }
-        match event {
-            AgentEvent::TurnStart => {
-                *lock(&self.turn_tracker) = Some(TurnTracker::new());
-                let turn_index = self.turn_index.load(Ordering::SeqCst);
-                let model = self
-                    .current_model()
-                    .map(|model| model.id)
-                    .unwrap_or_default();
-                if let Ok(span) = self.telemetry.begin_turn(turn_index, &model).await {
-                    *lock(&self.turn_span) = Some(span);
-                }
-            }
-            AgentEvent::MessageUpdate {
-                assistant_message_event,
-                ..
-            } => {
-                let meaningful = match assistant_message_event {
-                    AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
-                        !delta.trim().is_empty()
-                    }
-                    AssistantMessageEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
-                        false
-                    }
-                    AssistantMessageEvent::ToolCallDelta { delta, .. } if !delta.is_empty() => true,
-                    _ => return,
-                };
-                if let Some(tracker) = lock(&self.turn_tracker).as_mut() {
-                    tracker.record_token(meaningful);
-                }
-            }
-            AgentEvent::TurnEnd { message, .. } => {
-                let tracker = lock(&self.turn_tracker).take();
-                let turn_span = lock(&self.turn_span).take();
-                if let Some(tracker) = tracker {
-                    let stop_reason = message
-                        .as_assistant()
-                        .map(|assistant| stop_reason_label(assistant.stop_reason));
-                    self.telemetry
-                        .finish_turn(turn_span, &tracker, stop_reason.as_deref())
-                        .await;
-                } else {
-                    self.telemetry.end_turn();
-                }
-            }
-            AgentEvent::MessageEnd {
-                message: AgentMessage::Standard(Message::Assistant(assistant)),
-            } => {
-                let is_error = assistant.stop_reason == StopReason::Error;
-                // 第 9 周成功路径 usage 记账：canonical 价格可用时重算，否则保持
-                // provider 上报值；`cost_source` 进入遥测属性。
-                let (usage, cost_source) = match self.model_for_message(assistant) {
-                    Some(model) => {
-                        let accounted = account_provider_usage(&model, &assistant.usage, None);
-                        (
-                            accounted.usage,
-                            Some(accounted.cost_source.as_str().to_string()),
-                        )
-                    }
-                    None => (assistant.usage.clone(), None),
-                };
-                let (ttft_ms, ttfm_ms) = lock(&self.turn_tracker)
-                    .as_ref()
-                    .map(|tracker| (tracker.ttft_ms(), tracker.ttfm_ms()))
-                    .unwrap_or_default();
-                let _ = self
-                    .telemetry
-                    .record_api_call(&ApiCallRecord {
-                        provider: assistant.provider.clone(),
-                        model: assistant.model.clone(),
-                        response_model: assistant.response_model.clone(),
-                        duration_ms: assistant.duration_ms.unwrap_or(0.0),
-                        ttft_ms,
-                        ttfm_ms,
-                        usage,
-                        cost_source,
-                        stop_reason: Some(stop_reason_label(assistant.stop_reason).to_string()),
-                        error_type: is_error.then(|| {
-                            assistant
-                                .error_message
-                                .clone()
-                                .unwrap_or_else(|| "provider_error".to_string())
-                        }),
-                    })
-                    .await;
-            }
-            AgentEvent::ToolExecutionEnd {
-                tool_call_id,
-                tool_name,
-                is_error,
-                duration_ms,
-                ..
-            } => {
-                let _ = self
-                    .telemetry
-                    .record_tool_call(&ToolCallRecord {
-                        tool_name: tool_name.clone(),
-                        tool_call_id: tool_call_id.clone(),
-                        status: if *is_error {
-                            ToolStatus::Error
-                        } else {
-                            ToolStatus::Ok
-                        },
-                        duration_ms: duration_ms.unwrap_or(0.0),
-                        error_type: is_error.then(|| "tool_error".to_string()),
-                    })
-                    .await;
-            }
-            AgentEvent::AgentEnd { .. } => {
-                let agent_run_span = lock(&self.agent_run_span).take();
-                if let Some(span) = agent_run_span {
-                    span.finish().await;
-                }
-                self.telemetry.end_agent_run();
-            }
-            _ => {}
-        }
+        self.observe_run_telemetry_impl(event).await;
     }
 
     async fn observe_original_event(&self, event: &AgentEvent) {
@@ -345,6 +206,45 @@ impl Core {
             }
         } else {
             self.observe_run_telemetry(event).await;
+        }
+    }
+
+    fn apply_nested_tool_call_replacements(&self, event: &mut AgentEvent) {
+        if lock(&self.nested_tool_calls).is_none() {
+            return;
+        }
+        match &event {
+            AgentEvent::MessageStart {
+                message: AgentMessage::Standard(Message::ToolResult(result)),
+            } => {
+                let summary = lock(&self.nested_tool_calls)
+                    .as_ref()
+                    .and_then(|runner| runner.take_record(&result.tool_call_id));
+                if let Some(summary) = summary {
+                    let mut updated = result.clone();
+                    if let Some(calls) = summary.calls {
+                        updated.nested_calls = Some(calls);
+                    }
+                    if let Some(usage) = summary.usage {
+                        updated.usage = Some(match updated.usage {
+                            Some(existing) => combine_usage(&existing, &usage),
+                            None => usage,
+                        });
+                    }
+                    lock(&self.nested_result_replacements)
+                        .insert(result.tool_call_id.clone(), updated.clone());
+                    *event = AgentEvent::MessageStart {
+                        message: AgentMessage::Standard(Message::ToolResult(updated)),
+                    };
+                }
+            }
+            AgentEvent::AgentEnd { .. } => {
+                if let Some(runner) = lock(&self.nested_tool_calls).as_ref() {
+                    runner.clear();
+                }
+                lock(&self.nested_result_replacements).clear();
+            }
+            _ => {}
         }
     }
 
@@ -412,40 +312,9 @@ impl Core {
         // 消息是值，agent-core 只在 `message_end` 才把消息放进 state，所以这里分两步：
         // `message_start` 造出替换消息并缓存，事件本身也换成替换消息（扩展/监听者看到与
         // TS 相同的对象）；`message_end` 再把缓存应用到此刻已在 state 里的那条消息。
-        if lock(&self.nested_tool_calls).is_some() {
-            match &event {
-                AgentEvent::MessageStart {
-                    message: AgentMessage::Standard(Message::ToolResult(result)),
-                } => {
-                    let summary = lock(&self.nested_tool_calls)
-                        .as_ref()
-                        .and_then(|runner| runner.take_record(&result.tool_call_id));
-                    if let Some(summary) = summary {
-                        let mut updated = result.clone();
-                        if let Some(calls) = summary.calls {
-                            updated.nested_calls = Some(calls);
-                        }
-                        if let Some(usage) = summary.usage {
-                            updated.usage = Some(match updated.usage {
-                                Some(existing) => combine_usage(&existing, &usage),
-                                None => usage,
-                            });
-                        }
-                        lock(&self.nested_result_replacements)
-                            .insert(result.tool_call_id.clone(), updated.clone());
-                        event = AgentEvent::MessageStart {
-                            message: AgentMessage::Standard(Message::ToolResult(updated)),
-                        };
-                    }
-                }
-                AgentEvent::AgentEnd { .. } => {
-                    if let Some(runner) = lock(&self.nested_tool_calls).as_ref() {
-                        runner.clear();
-                    }
-                    lock(&self.nested_result_replacements).clear();
-                }
-                _ => {}
-            }
+        self.apply_nested_tool_call_replacements(&mut event);
+        if let AgentEvent::MessageUpdate { message, .. } = &event {
+            self.note_stream_partial(message);
         }
         if let AgentEvent::MessageEnd { message } = &event
             && let AgentMessage::Standard(Message::ToolResult(result)) = message
@@ -621,6 +490,7 @@ impl Core {
                     }
                 }
             }
+            self.note_message_persisted(entry_id.as_deref(), &final_message);
             if let Some(entry_id) = entry_id {
                 let mut ids = lock(&self.entry_ids_by_message);
                 ids.insert(message_key(message), entry_id.clone());
@@ -648,9 +518,39 @@ impl Core {
         }
 
         // turn 结束后冲刷上下文型自定义消息。
-        if matches!(event, AgentEvent::TurnEnd { .. }) {
+        if let AgentEvent::TurnEnd { message, .. } = &event {
+            self.sync_terminal_assistant_message(message);
             self.flush_pending_custom_messages();
         }
+    }
+
+    /// 防死循环硬停发生在工具执行后，`message_end` 落盘的 assistant 还是 `toolUse`；
+    /// 这里把终态字段原位回填到已落盘条目，并同步会话层的 `last_stop_reason`。
+    fn sync_terminal_assistant_message(&self, message: &AgentMessage) {
+        let Some(assistant) = as_assistant(message) else {
+            return;
+        };
+        if assistant.raw_stop_reason.as_deref() != Some("loopDetected") {
+            return;
+        }
+        let entry_id = self.find_persisted_message_entry_id(message).or_else(|| {
+            self.branch().iter().rev().find_map(|entry| match entry {
+                SessionEntry::Message(item)
+                    if item.message.timestamp() == Some(assistant.timestamp) =>
+                {
+                    Some(entry.id().to_string())
+                }
+                _ => None,
+            })
+        });
+        if let Some(entry_id) = entry_id {
+            self.with_session_mut(|manager| {
+                let _ = manager.replace_message(&entry_id, message.clone());
+            });
+            lock(&self.entry_ids_by_message).insert(message_key(message), entry_id);
+        }
+        lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+        *lock(&self.last_assistant_message) = Some(assistant.clone());
     }
 
     /// 把 run 内记录的消息替换应用到一组快照消息（对应 TS 原地替换后的可见性）。

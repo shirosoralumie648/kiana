@@ -2,17 +2,26 @@
 
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use kiana_core::workspace_path::strip_root;
 use kiana_policy::PermissionRequest;
 
-pub(crate) const SPACE_PATH_DENIAL: &str = "Permission denied: path leaves the authorized Space";
-pub(crate) const SPACE_COMMAND_DENIAL: &str = "Permission denied: the Host cannot verify that this command stays within the authorized Space. No approval was requested.";
+pub(crate) const SPACE_PATH_DENIAL: &str = "Permission denied: path leaves the authorized Space (change the path to stay inside the project, or ask the user to allow access in settings).";
+pub(crate) const SPACE_COMMAND_SCOPE_NOTICE: &str =
+    "无法确认会影响哪些文件：静态分析无法确定这条命令的读写范围，它可能读写项目以外的文件。";
+/// 标记 Space 未知范围命令的高风险审批，供审批 broker 与前端识别（只允许单次批准）。
+pub const SPACE_HIGH_RISK_PROMPT_TAG: &str = "space-unverified-command";
 
 #[derive(Clone)]
 pub(crate) struct WorkspaceConfinement {
     root: PathBuf,
     identity: Option<RootIdentity>,
+    /// Space 未知范围命令专用沙箱的缓存（与 `addDirs` 等会话额外可写根隔离）。
+    pub(crate) sandbox_cache: Arc<Mutex<Option<Arc<kiana_sandbox::SandboxManager>>>>,
+    /// 测试注入沙箱可用/不可用状态；`None` 外层表示未注入。
+    #[cfg(test)]
+    pub(crate) sandbox_override: Arc<Mutex<Option<Option<Arc<kiana_sandbox::SandboxManager>>>>>,
 }
 
 // Holding the Unix directory open prevents reuse of its inode after replacement.
@@ -34,7 +43,13 @@ fn verified_root(root: &Path) -> Option<PathBuf> {
 impl WorkspaceConfinement {
     pub(crate) fn new(root: PathBuf) -> Self {
         let identity = verified_root(&root).and_then(|canonical| root_identity(&canonical));
-        Self { root, identity }
+        Self {
+            root,
+            identity,
+            sandbox_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            sandbox_override: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -45,11 +60,16 @@ impl WorkspaceConfinement {
         self.refusal(request).is_none()
     }
 
-    /// A command with unknown effects cannot be granted by a UI decision.
-    /// Distinguish that uncertainty from an actual out-of-Space path.
+    /// Known paths outside the Space still fail closed. Commands whose static
+    /// analysis is incomplete are handled by the permission engine instead:
+    /// inside a project-only sandbox when the host supports it, or behind a
+    /// one-time high-risk approval when it does not.
     pub(crate) fn refusal(&self, request: &PermissionRequest) -> Option<&'static str> {
-        if request.analysis_incomplete && request.command.is_some() {
-            return Some(SPACE_COMMAND_DENIAL);
+        if !self.contains(&request.cwd) {
+            return Some(SPACE_PATH_DENIAL);
+        }
+        if request.command.is_some() && request.analysis_incomplete {
+            return None;
         }
         if request.builtin
             && request.tool_name == "read"
@@ -62,12 +82,11 @@ impl WorkspaceConfinement {
                 return Some(SPACE_PATH_DENIAL);
             }
         }
-        let allowed = self.contains(&request.cwd)
-            && request
-                .paths
-                .iter()
-                .chain(&request.read_paths)
-                .all(|path| self.contains(path));
+        let allowed = request
+            .paths
+            .iter()
+            .chain(&request.read_paths)
+            .all(|path| self.contains(path));
         (!allowed).then_some(SPACE_PATH_DENIAL)
     }
 
@@ -222,5 +241,42 @@ mod tests {
         fs::rename(&root, &moved).unwrap();
         fs::create_dir(&root).unwrap();
         assert!(!confinement.contains(&root.join("new.txt")));
+    }
+
+    #[test]
+    fn incomplete_commands_are_delegated_while_known_escapes_stay_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let bound = WorkspaceConfinement::new(root.clone());
+        for command in [
+            "python3 -m pytest",
+            "node index.js",
+            "sed -i s/old/new/ note.txt",
+            "python3 main.py",
+            "python3 --version",
+            "source .venv/bin/activate && pytest",
+        ] {
+            let request = PermissionRequest::from_tool_call(
+                "bash",
+                &serde_json::json!({"command": command}),
+                &root,
+            );
+            assert!(request.analysis_incomplete, "{command}");
+            assert_eq!(bound.refusal(&request), None, "{command}");
+        }
+        let escape = PermissionRequest::from_tool_call(
+            "bash",
+            &serde_json::json!({"command": format!("cat '{}'", outside.path().display())}),
+            &root,
+        );
+        assert_eq!(bound.refusal(&escape), Some(SPACE_PATH_DENIAL));
+        let outside_cwd = PermissionRequest::from_tool_call(
+            "bash",
+            &serde_json::json!({"command": "python3 --version"}),
+            outside.path(),
+        );
+        assert_eq!(bound.refusal(&outside_cwd), Some(SPACE_PATH_DENIAL));
+        assert!(SPACE_COMMAND_SCOPE_NOTICE.contains("无法确认会影响哪些文件"));
     }
 }

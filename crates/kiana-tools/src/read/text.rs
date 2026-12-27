@@ -8,12 +8,15 @@ use super::*;
 
 impl ReadTextSettings {
     pub(super) fn description(self) -> String {
-        let mut description = if self.max_output_bytes == DEFAULT_MAX_BYTES {
-            READ_TOOL_DESCRIPTION.to_owned()
+        let max_output_bytes = self.output_bytes();
+        let mut description = if max_output_bytes == DEFAULT_MAX_BYTES {
+            format!(
+                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+                DEFAULT_MAX_BYTES / 1024
+            )
         } else {
             format!(
-                "Read the contents of a file. Images are sent as attachments. Text output is limited to {DEFAULT_MAX_LINES} lines or {} bytes. Use offset and limit for large files.",
-                self.max_output_bytes
+                "Read the contents of a file. Images are sent as attachments. Text output is limited to {DEFAULT_MAX_LINES} lines or {max_output_bytes} bytes. Use offset and limit for large files."
             )
         };
         if self.line_numbers {
@@ -78,11 +81,13 @@ impl ReadExecute {
             truncate_head_with_partial_first_line(&selected_content, &options)
         };
         if (truncation.truncated || selected_content.len() > request.output_bytes())
+            && !truncation.last_line_partial
             && let Some((outline, ranges)) = request.structured_preview(
                 &text_content,
                 selected_start..selected_end,
                 &truncation,
                 version.or_else(|| request.local_ranges.then(|| fingerprint_bytes(buffer))),
+                total_file_lines,
             )
         {
             let record =
@@ -166,11 +171,14 @@ fn format_buffered_output(
     let mut details = None;
     let mut output_text: String;
     if !legacy_output && truncation.truncated_by == Some(TruncatedBy::Bytes) {
-        output_text = truncation.content.clone();
-        if !output_text.is_empty() {
-            output_text.push_str("\n\n");
-        }
-        output_text.push_str("[... truncated ...]");
+        output_text = byte_truncated_output(
+            &truncation,
+            start_line_display,
+            total_file_lines,
+            all_lines,
+            path,
+            line_numbers,
+        );
         details = Some(ReadToolDetails {
             truncation: Some(truncation),
         });
@@ -212,7 +220,7 @@ fn format_buffered_output(
                 ));
             }
             _ => {
-                let max_bytes_display = format_size(DEFAULT_MAX_BYTES as u64);
+                let max_bytes_display = format_size(truncation.max_bytes);
                 output_text.push_str(&format!(
                             "\n\n[Showing lines {}-{} of {total_file_lines} ({max_bytes_display} limit). Use offset={} to continue.]",
                             js_number_text(start_line_display),
@@ -244,6 +252,74 @@ fn format_buffered_output(
     }
 
     Ok((output_text, details))
+}
+
+fn byte_truncated_output(
+    truncation: &TruncationResult,
+    start_line_display: f64,
+    total_file_lines: usize,
+    all_lines: &[&str],
+    path: &str,
+    line_numbers: bool,
+) -> String {
+    let end_line_display = start_line_display + truncation.output_lines as f64 - 1.0;
+    let next_offset = end_line_display + 1.0;
+    let max_bytes_display = format_size(truncation.max_bytes);
+    let shown_on_line =
+        truncation
+            .content
+            .rsplit('\n')
+            .next()
+            .map_or(truncation.content.len(), |line| {
+                if line_numbers {
+                    line.split_once('\t')
+                        .map_or(line.len(), |(_, body)| body.len())
+                } else {
+                    line.len()
+                }
+            });
+    let continue_note = if truncation.last_line_partial {
+        format!(
+            "Read another byte slice of line {} before offset={}.",
+            js_number_text(end_line_display),
+            js_number_text(next_offset),
+        )
+    } else {
+        format!("Use offset={} to continue.", js_number_text(next_offset))
+    };
+    let mut output = truncation.content.clone();
+    if !output.is_empty() {
+        output.push_str("\n\n");
+    }
+    output.push_str(&format!(
+        "[Showing lines {}-{} of {total_file_lines} ({max_bytes_display} limit). {continue_note}]",
+        js_number_text(start_line_display),
+        js_number_text(end_line_display),
+    ));
+    if truncation.last_line_partial {
+        let partial_line = start_line_display + truncation.output_lines as f64 - 1.0;
+        let line_index = (partial_line - 1.0).max(0.0) as usize;
+        if let Some(line) = all_lines.get(line_index) {
+            output.push_str(&format!(
+                "\n[Line {} is {}. This page showed its first {} bytes; use bash with sed and byte offsets to read another slice: sed -n '{}p' '{}' | tail -c +{} | head -c {}]",
+                js_number_text(partial_line),
+                format_size(line.len() as u64),
+                shown_on_line,
+                js_number_text(partial_line),
+                path,
+                shown_on_line.saturating_add(1),
+                truncation.max_bytes,
+            ));
+        }
+    }
+    output
+}
+
+impl ReadTextSettings {
+    fn output_bytes(self) -> usize {
+        self.max_output_bytes
+            .min(self.output_token_limit().saturating_mul(4))
+    }
 }
 
 pub(super) struct Request<'a> {
@@ -278,9 +354,7 @@ impl Request<'_> {
     }
 
     pub(super) fn output_bytes(&self) -> usize {
-        self.settings
-            .max_output_bytes
-            .min(self.settings.output_token_limit().saturating_mul(4))
+        self.settings.output_bytes()
     }
 
     pub(super) fn verify_preview(&self, version: Option<u64>) -> Result<(), ToolOperationError> {
@@ -299,24 +373,31 @@ impl Request<'_> {
         selected: Range<usize>,
         stats: &TruncationResult,
         version: Option<u64>,
+        total_file_lines: usize,
     ) -> Option<(TruncationResult, Vec<LineRange>)> {
         let explicit_range = self.offset.is_defined() || self.limit.is_defined();
         let target = if explicit_range { selected } else { 0..0 };
         let max_bytes = self.output_bytes();
         let with_hints = version.is_some();
+        let footer = format!(
+            "[Source outline of {total_file_lines} lines. Use offset=1 and limit={DEFAULT_MAX_LINES} to read a continuous page.]"
+        );
+        let footer_bytes = footer.len() + 2;
         let reserve = if with_hints {
             (max_bytes / 3).min(280)
         } else {
             0
-        };
+        }
+        .saturating_add(footer_bytes);
         let mut outline = crate::ast_truncate::truncate_source(
             self.absolute_path,
             source,
             target,
-            DEFAULT_MAX_LINES,
+            DEFAULT_MAX_LINES.saturating_sub(3),
             max_bytes.saturating_sub(reserve),
             self.settings.line_numbers,
         )?;
+        let hint_limit = max_bytes.saturating_sub(footer_bytes);
         if let Some(version) = version.filter(|_| with_hints && !outline.folded.is_empty()) {
             let header = format!(
                 "\n[Folded source ranges for the same path; previewVersion={version:016x}]"
@@ -329,9 +410,12 @@ impl Request<'_> {
                     "\n{}: lines {offset}-{}, offset={offset}, limit={limit}",
                     row.context, row.lines.end
                 );
-                if outline.content.len() + header.len() + hints.len() + hint.len() <= max_bytes
-                    && outline.content.lines().count() + hints.lines().count() + 2
-                        < DEFAULT_MAX_LINES
+                if outline.content.len() + header.len() + hints.len() + hint.len() <= hint_limit
+                    && outline.content.lines().count()
+                        + hints.lines().count()
+                        + hint.lines().count()
+                        + 2
+                        <= DEFAULT_MAX_LINES
                 {
                     hints.push_str(&hint);
                 }
@@ -341,6 +425,8 @@ impl Request<'_> {
                 outline.content.push_str(&hints);
             }
         }
+        outline.content.push_str("\n\n");
+        outline.content.push_str(&footer);
         let ranges = outline
             .complete_lines
             .into_iter()
@@ -353,6 +439,7 @@ impl Request<'_> {
                 content: outline.content,
                 truncated: true,
                 truncated_by: Some(stats.truncated_by.unwrap_or(TruncatedBy::Bytes)),
+                total_lines: total_file_lines as u64,
                 output_bytes,
                 output_lines,
                 last_line_partial: false,

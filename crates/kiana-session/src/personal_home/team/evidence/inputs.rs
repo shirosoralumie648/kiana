@@ -1,5 +1,17 @@
 use super::*;
 
+#[derive(Clone)]
+pub(in crate::personal_home::team) struct ObservationCheck {
+    pub(in crate::personal_home::team) raw_id: String,
+    pub(in crate::personal_home::team) object: String,
+    pub(in crate::personal_home::team) version: String,
+    pub(in crate::personal_home::team) scope: String,
+    pub(in crate::personal_home::team) value: String,
+    pub(in crate::personal_home::team) stance: Stance,
+    pub(in crate::personal_home::team) accepted: Option<ObservedClaim>,
+    pub(in crate::personal_home::team) reason: Option<&'static str>,
+}
+
 const MIN_SHARE: usize = 256;
 type Material<'a> = (&'a str, &'a str, u32, &'a str, Option<&'a str>);
 
@@ -116,6 +128,88 @@ impl Run {
         ))
     }
 
+    /// Inspect every observation a direct upstream delivered, keeping why a
+    /// source could not be verified instead of silently dropping it.
+    pub(in crate::personal_home::team) fn inspect_observations(
+        &self,
+        input: &Input,
+    ) -> Result<Vec<ObservationCheck>> {
+        let Some(delivery) = self.stages[self.index(&input.id)?].output() else {
+            return Ok(Vec::new());
+        };
+        let Some(evidence) = &delivery.evidence else {
+            return Ok(Vec::new());
+        };
+        let mut checks = Vec::new();
+        for observation in &evidence.declarations.observations {
+            let base = |reason: Option<&'static str>| ObservationCheck {
+                raw_id: observation.id.clone(),
+                object: observation.object.clone(),
+                version: observation.version.clone(),
+                scope: observation.scope.clone(),
+                value: observation.value.clone(),
+                stance: observation.stance,
+                accepted: None,
+                reason,
+            };
+            let Some([start, end]) = observation.output else {
+                checks.push(base(Some("missingOutput")));
+                continue;
+            };
+            let labels = [
+                &observation.id,
+                &observation.object,
+                &observation.version,
+                &observation.scope,
+                &observation.value,
+            ];
+            let duplicate = evidence
+                .declarations
+                .observations
+                .iter()
+                .filter(|o| o.id == observation.id)
+                .count()
+                != 1;
+            let reason = if delivery.edited.is_some() {
+                Some("editedDelivery")
+            } else if self.received(&evidence.sent, &observation.source).is_none() {
+                Some("unlocatedSource")
+            } else if !labels.into_iter().all(|s| label(s, 192)) {
+                Some("invalidLabels")
+            } else if duplicate {
+                Some("duplicateObservationId")
+            } else if end > input.sent_bytes {
+                Some("truncated")
+            } else if !bounded(delivery.content(), [start, end])
+                .is_some_and(|quote| quote.contains(&observation.value))
+            {
+                Some("unlocatedQuote")
+            } else {
+                None
+            };
+            let accepted = reason.is_none().then(|| ObservedClaim {
+                id: format!("{}:{}", input.id, observation.id),
+                object: observation.object.clone(),
+                version: observation.version.clone(),
+                scope: observation.scope.clone(),
+                value: observation.value.clone(),
+                source: Span {
+                    input: input.id.clone(),
+                    version: input.version,
+                    start,
+                    end,
+                },
+                stance: observation.stance,
+                source_sha256: input.sha256.clone(),
+                observed_at: delivery.at.saturating_mul(1000),
+            });
+            let mut check = base(reason);
+            check.accepted = accepted;
+            checks.push(check);
+        }
+        Ok(checks)
+    }
+
     fn received_claims(&self, sent: &[Input]) -> Result<(Vec<ObservedClaim>, bool)> {
         let mut claims = Vec::new();
         let mut incoming_truncated = false;
@@ -123,61 +217,13 @@ impl Run {
             if input.id == "@reference" {
                 continue;
             }
-            let Some(delivery) = self.stages[self.index(&input.id)?].output() else {
-                continue;
-            };
-            let Some(evidence) = &delivery.evidence else {
-                continue;
-            };
-            for observation in &evidence.declarations.observations {
-                let Some([start, end]) = observation.output else {
-                    continue;
-                };
-                let labels = [
-                    &observation.id,
-                    &observation.object,
-                    &observation.version,
-                    &observation.scope,
-                    &observation.value,
-                ];
-                if delivery.edited.is_some()
-                    || self.received(&evidence.sent, &observation.source).is_none()
-                    || !labels.into_iter().all(|s| label(s, 192))
-                    || evidence
-                        .declarations
-                        .observations
-                        .iter()
-                        .filter(|o| o.id == observation.id)
-                        .count()
-                        != 1
-                {
-                    continue;
-                }
-                if end > input.sent_bytes {
+            for check in self.inspect_observations(input)? {
+                if check.reason == Some("truncated") {
                     incoming_truncated = true;
-                    continue;
                 }
-                if !bounded(delivery.content(), [start, end])
-                    .is_some_and(|quote| quote.contains(&observation.value))
-                {
-                    continue;
+                if let Some(claim) = check.accepted {
+                    claims.push(claim);
                 }
-                claims.push(ObservedClaim {
-                    id: format!("{}:{}", input.id, observation.id),
-                    object: observation.object.clone(),
-                    version: observation.version.clone(),
-                    scope: observation.scope.clone(),
-                    value: observation.value.clone(),
-                    source: Span {
-                        input: input.id.clone(),
-                        version: input.version,
-                        start,
-                        end,
-                    },
-                    stance: observation.stance,
-                    source_sha256: input.sha256.clone(),
-                    observed_at: delivery.at.saturating_mul(1000),
-                });
             }
         }
         let pairs = conflict_pairs(&claims);

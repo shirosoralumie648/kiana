@@ -154,6 +154,18 @@ function conversationMarkdown(root, text, navigate, codeAction) {
   }
 }
 
+function toolSummaryTitle(row) {
+  const text = typeof row.text === 'string' ? row.text : '';
+  const denied =
+    row.failed === true &&
+    (text.includes('Permission denied') ||
+      text.includes('权限策略不允许') ||
+      text.includes('当前权限策略不允许') ||
+      text.includes('policy denied'));
+  const label = row.failed ? (denied ? '已拒绝（策略或权限未放行）' : '执行失败') : '执行步骤';
+  return label + ' · ' + (row.purpose || '工具');
+}
+
 function conversationView(host, post) {
   const entries = new Map();
   const message = (row) => {
@@ -165,7 +177,7 @@ function conversationView(host, post) {
       const details = document.createElement('details');
       details.open = row.failed === true;
       const title = document.createElement('summary');
-      title.textContent = (row.failed ? '执行失败' : '执行步骤') + ' · ' + (row.purpose || '工具');
+      title.textContent = toolSummaryTitle(row);
       const output = document.createElement('pre');
       output.textContent = row.text;
       details.append(title, output);
@@ -214,6 +226,52 @@ function conversationView(host, post) {
         button.onclick = () => post('returnToCheckpoint', { entry: row.id });
         article.append(button);
       }
+    }
+    if (Array.isArray(row.images) && row.images.length > 0) {
+      const box = document.createElement('div');
+      box.className = 'message-images';
+      const count = document.createElement('div');
+      count.className = 'message-images-count';
+      count.textContent = '图片 ' + row.images.length + ' 张';
+      box.append(count);
+      for (const img of row.images) {
+        const okThumb =
+          !!img &&
+          typeof img.dataUrl === 'string' &&
+          /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(img.dataUrl);
+        if (okThumb) {
+          const imgEl = document.createElement('img');
+          imgEl.className = 'message-image-thumb';
+          imgEl.src = img.dataUrl;
+          imgEl.alt = '图片缩略图';
+          box.append(imgEl);
+        }
+        const note =
+          img && typeof img.note === 'string' && img.note ? img.note : okThumb ? '' : '图片预览加载中…';
+        if (note) {
+          const n = document.createElement('div');
+          n.className = 'message-image-note';
+          n.textContent = note;
+          box.append(n);
+        }
+      }
+      article.append(box);
+    }
+    if (typeof row.imageNotice === 'string' && row.imageNotice) {
+      const notice = document.createElement('div');
+      notice.className = 'message-image-notice';
+      notice.textContent = row.imageNotice;
+      article.append(notice);
+    }
+    if (row.canSwitchVision === true && row.imageNotice) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'message-vision-switch';
+      button.textContent = '换一个能看图的模型';
+      button.onclick = () => {
+        post('switchVisionModel', {});
+      };
+      article.append(button);
     }
     return article;
   };

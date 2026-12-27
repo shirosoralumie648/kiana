@@ -4,6 +4,8 @@ on:
   push:
     branches: [dev, "release/**"]
   pull_request:
+    # next only compiles. See next.yml.
+    branches-ignore: [next]
 # A newer push to a pull request replaces its unfinished run. Runs on dev and release branches always finish.
 concurrency:
   group: cloud-${{ github.event.pull_request.number || github.run_id }}

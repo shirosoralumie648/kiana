@@ -160,3 +160,49 @@ fn expired_parser_time_limit_uses_line_fallback() {
         .is_none()
     );
 }
+
+#[test]
+fn overflowing_outline_marks_the_omitted_tail_instead_of_silently_stopping() {
+    let source = (1..=40)
+        .map(|index| {
+            format!("pub fn declaration_{index}() {{\n    println!(\"body {index}\");\n}}\n")
+        })
+        .collect::<String>();
+    let result = preview("many.rs", &source, 0..0, false);
+    assert!(result.content.contains("pub fn declaration_1() {"));
+    assert!(!result.content.contains("pub fn declaration_40() {"));
+    assert!(
+        result
+            .content
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains("lines omitted")),
+        "{}",
+        result.content
+    );
+}
+
+#[test]
+fn overflowing_outline_compacts_by_level_and_keeps_every_middle_declaration() {
+    let source = (1..=750)
+        .map(|index| {
+            format!(
+                "pub fn declaration_{index:04}() {{\n    let value = {index};\n    println!(\"{index}\");\n    let _ = value;\n    // filler\n}}\n"
+            )
+        })
+        .collect::<String>();
+    assert_eq!(source.lines().count(), 4500);
+    let result = truncate_source(Path::new("many.rs"), &source, 0..0, 2000, 50 * 1024, false)
+        .expect("the compact outline fits");
+    assert_eq!(result.content.matches("pub fn declaration_").count(), 750);
+    assert!(result.content.len() <= 50 * 1024);
+    assert!(result.content.lines().count() <= 2000);
+    for index in [1, 375, 750] {
+        assert!(
+            result
+                .content
+                .contains(&format!("pub fn declaration_{index:04}() {{")),
+            "missing declaration {index}"
+        );
+    }
+}

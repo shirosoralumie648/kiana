@@ -77,3 +77,29 @@ fn resolve_scoped_path_keeps_windows_drive_prefix() {
         "parent traversal outside workdir must be rejected"
     );
 }
+
+#[test]
+fn run_answered_criterion_checks_non_empty_final_answer() {
+    let temp = tempfile::tempdir().expect("temp");
+    let criteria = vec![kiana_protocol::mesh_sync::relay::work::RUN_ANSWERED_CRITERION.to_string()];
+    let answer = JsonValue::String("README 介绍了项目结构".to_string());
+    let report = evaluate_acceptance(
+        &criteria,
+        &AcceptanceContext::new(temp.path(), &[]).with_answer(Some(&answer)),
+    );
+    assert_eq!(report.status, AcceptanceStatus::Passed);
+    assert_eq!(report.leaves[0].family, AcceptanceFamily::RunAnswered);
+    assert_eq!(report.leaves[0].family.as_str(), "run_answered");
+    assert!(report.leaves[0].checked && report.leaves[0].holds);
+
+    let blank = JsonValue::String("  ".to_string());
+    let failed = evaluate_acceptance(
+        &criteria,
+        &AcceptanceContext::new(temp.path(), &[]).with_answer(Some(&blank)),
+    );
+    assert_eq!(failed.status, AcceptanceStatus::Failed);
+
+    let missing = evaluate_acceptance(&criteria, &AcceptanceContext::new(temp.path(), &[]));
+    assert_eq!(missing.status, AcceptanceStatus::Unverified);
+    assert!(!missing.leaves[0].checked);
+}

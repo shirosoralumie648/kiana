@@ -14,7 +14,7 @@ pub mod store;
 pub use output::{ReviewFinding, ReviewSeverity, parse_review_findings};
 pub use store::{ManualReview, load_manual_review, persist_manual_review};
 
-pub const REVIEWER_TOOLS: &[&str] = &["read", "ls", "grep", "find"];
+pub const REVIEWER_TOOLS: &[&str] = &["read", "ls", "grep", "find", "git_status", "git_diff"];
 pub const REVIEW_CANCELLED: &str = "review cancelled";
 
 pub struct ReviewSubagentRequest<'a> {

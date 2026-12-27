@@ -263,3 +263,129 @@ test('console browser shell, overview, preferences and expiry', {
   assert.equal(new URL(await login.getAttribute('href'),base).searchParams.get('return'),'/overview?period=7d#retain');
   assert.deepEqual(errors,[]);
 });
+
+test('setup page derives project alias and read-only eligibility from real candidates', {
+  skip: !(process.env.KIANA_PLAYWRIGHT || process.env.KIANA_CONSOLE_BROWSER), timeout: 60000
+}, async t => {
+  const driver = process.env.KIANA_PLAYWRIGHT || 'playwright';
+  const engine = process.env.KIANA_PLAYWRIGHT ? 'chromium' : process.env.KIANA_CONSOLE_BROWSER;
+  const pw = await import(driver);
+  const state = {
+    tickets: [],
+    devices: [{id:'dev-1',name:'Laptop',online:true,ceiling:{projects:['thesis'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}}]
+  };
+  const server = createServer((req,res) => {
+    const path = new URL(req.url,'http://127.0.0.1').pathname;
+    if (path.startsWith('/api/')) {
+      res.writeHead(200,{'Content-Type':'application/json'});
+      const body = path === '/api/auth/status' ? {accountId:'synthetic',deviceId:null,expiresAt:4102444800000}
+        : path === '/api/devices' ? {devices:state.devices}
+        : path === '/api/pm' ? {tickets:state.tickets}
+        : path === '/api/account/preferences' ? {theme:null,language:'en',setupHidden:0} : {};
+      res.end(JSON.stringify(body));
+      return;
+    }
+    const name = path.includes('.') ? path : path + '.html';
+    readFile(new URL('../web' + name,import.meta.url)).then(asset => {
+      res.setHeader('Content-Type', name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html');
+      res.end(asset);
+    }, () => res.writeHead(404).end());
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const browser = await pw[engine].launch(process.env.KIANA_CHROME
+    ? {executablePath:process.env.KIANA_CHROME,headless:true} : {headless:true});
+  t.after(() => browser.close());
+  const context = await browser.newContext({locale:'en-US',serviceWorkers:'block'});
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(base + '/setup');
+  const refreshNow = () => page.evaluate(() => window.dispatchEvent(new Event('online')));
+  const expectCommand = async expected => {
+    await page.waitForFunction(want => {
+      const value = document.getElementById('setup-command')?.textContent
+        ?? document.querySelectorAll('#steps li')[3]?.textContent ?? '';
+      return value.includes(want);
+    }, expected);
+  };
+  const expectNotReady = async () => {
+    await page.waitForFunction(() => /^(Not ready for a read-only first task|No project can accept)/u
+      .test(document.getElementById('setup-availability')?.textContent ?? ''));
+    const headings = await page.locator('#steps h2').allTextContents();
+    assert.ok(!headings.some(text => text.startsWith('Done · Start a read-only executor')), headings.join(' | '));
+  };
+  const expectReady = async alias => {
+    await page.waitForFunction(value => document.getElementById('setup-availability')?.textContent
+      .startsWith('Ready for a read-only first task: ' + value), alias);
+  };
+
+  // Issue's three input groups (each one online device, no accepted read history).
+  for (const [projects,capabilities] of [
+    [['gallery'],['filesystem']],
+    [['thesis'],['filesystem']],
+    [['thesis'],['shell']]
+  ]) {
+    state.tickets = [];
+    state.devices = [{id:'dev-1',name:'Laptop',online:true,ceiling:{projects,capabilities,allowWrite:false,allowNetwork:false}}];
+    await refreshNow();
+    await expectCommand('--project ' + projects[0]);
+    if (capabilities.includes('filesystem')) await expectReady(projects[0]);
+    else await expectNotReady();
+  }
+
+  // Disconnect drops current eligibility; reconnect restores it; history survives both.
+  await refreshNow();
+  state.devices = [{id:'dev-1',name:'Laptop',online:true,ceiling:{projects:['thesis'],capabilities:['filesystem']}}];
+  await refreshNow();
+  await expectReady('thesis');
+  state.tickets = [{access:'read',network:false,state:'accepted'}];
+  await refreshNow();
+  await page.getByText('Done · Complete your first read-only task',{exact:true}).waitFor();
+  state.devices = [{id:'dev-1',name:'Laptop',online:false,ceiling:{projects:['thesis'],capabilities:['filesystem']}}];
+  await refreshNow();
+  await expectNotReady();
+  await page.getByText('Done · Complete your first read-only task',{exact:true}).waitFor();
+  state.devices = [{id:'dev-1',name:'Laptop',online:true,ceiling:{projects:['thesis'],capabilities:['filesystem']}}];
+  await refreshNow();
+  await expectReady('thesis');
+  // Accepted read history does not make a shell-only current device look ready.
+  state.devices = [{id:'dev-1',name:'Laptop',online:true,ceiling:{projects:['thesis'],capabilities:['shell']}}];
+  await refreshNow();
+  await expectNotReady();
+  await page.getByText('Done · Complete your first read-only task',{exact:true}).waitFor();
+
+  // No project: gallery is labelled as an example, never claimed to be registered.
+  state.tickets = [];
+  state.devices = [{id:'dev-1',name:'Laptop',online:true,ceiling:{projects:[],capabilities:['filesystem']}}];
+  await refreshNow();
+  await expectCommand('--project gallery');
+  await page.getByText('gallery is an example alias',{exact:false}).first().waitFor();
+  await expectNotReady();
+
+  // Multiple projects (or across devices): ask instead of guessing, then update command and hint together.
+  state.devices = [
+    {id:'dev-1',name:'Laptop',online:true,ceiling:{projects:['thesis'],capabilities:['filesystem']}},
+    {id:'dev-2',name:'Tower',online:true,ceiling:{projects:['billing'],capabilities:['filesystem']}},
+    {id:'dev-3',name:'Old',online:true,ceiling:{projects:['billing'],capabilities:['shell']}}
+  ];
+  await refreshNow();
+  const select = page.locator('#setup-project');
+  await select.waitFor();
+  assert.equal(await select.inputValue(),'');
+  await page.getByText('Choose a project to see whether',{exact:false}).waitFor();
+  await select.selectOption('thesis');
+  await expectCommand('--project thesis');
+  await page.waitForFunction(() => !document.getElementById('setup-command')?.textContent.includes('gallery'));
+  await expectReady('thesis');
+  await select.selectOption('billing');
+  await expectCommand('--project billing');
+  await page.waitForFunction(() => !document.getElementById('setup-command')?.textContent.includes('thesis'));
+  await page.waitForFunction(() => {
+    const text = document.getElementById('setup-availability')?.textContent ?? '';
+    return text.startsWith('Ready for a read-only first task: billing') && text.includes('Tower') && !text.includes('Old');
+  });
+  assert.deepEqual(errors,[]);
+});

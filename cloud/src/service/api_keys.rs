@@ -22,6 +22,7 @@ pub(super) struct Grant {
     pub id: String,
     pub account: String,
     pub usage_read: i32,
+    pub allow_web_search: i32,
 }
 
 /// Inspect all supported SDK headers before public pairing or cookie fallback.
@@ -49,7 +50,7 @@ pub(super) async fn lookup(req: &Request, db: &D1Database) -> Api<Option<Grant>>
         return Err(UNAUTHORIZED);
     }
     let grant = one::<Grant>(db,
-        "SELECT id,account_id AS account,usage_read FROM account_api_keys k
+        "SELECT id,account_id AS account,usage_read,allow_web_search FROM account_api_keys k
         WHERE token_digest=?1 AND disabled_at IS NULL AND expires_at>?2
         AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=k.account_id AND disabled=1)
         AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=k.account_id AND started_at IS NOT NULL)",
@@ -73,6 +74,8 @@ enum Change {
         models: Vec<String>,
         #[serde(default)]
         usage_read: bool,
+        #[serde(default)]
+        allow_web_search: bool,
     },
     Rotate {
         id: String,
@@ -125,6 +128,7 @@ pub(super) async fn manage(
             daily_limit,
             mut models,
             usage_read,
+            allow_web_search,
         } => {
             if !safe_label(&name, 64)
                 || name.contains(PREFIX)
@@ -151,9 +155,10 @@ pub(super) async fn manage(
                 daily_limit.map_or(JsValue::NULL, Into::into),
                 kiana_json::stringify_native(&json!(models)).into(),
                 u32::from(usage_read).into(),
+                u32::from(allow_web_search).into(),
             ]);
-            "INSERT INTO account_api_keys(account_id,id,token_digest,prefix,created_at,name,expires_at,daily_limit,models,usage_read)
-             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
+            "INSERT INTO account_api_keys(account_id,id,token_digest,prefix,created_at,name,expires_at,daily_limit,models,usage_read,allow_web_search)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
              WHERE (SELECT count(*) FROM account_api_keys WHERE account_id=?1)<100
              AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=?1 AND started_at IS NOT NULL)
              AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=?1 AND disabled=1)
@@ -175,8 +180,8 @@ pub(super) async fn manage(
                 ms(at + overlap_ms),
                 expires_at.map_or(JsValue::NULL, ms),
             ]);
-            "INSERT INTO account_api_keys(account_id,id,token_digest,prefix,created_at,name,expires_at,daily_limit,models,usage_read,predecessor,previous_until)
-             SELECT account_id,?2,?3,?4,?5,name,coalesce(?8,expires_at),daily_limit,models,usage_read,id,?7
+            "INSERT INTO account_api_keys(account_id,id,token_digest,prefix,created_at,name,expires_at,daily_limit,models,usage_read,allow_web_search,predecessor,previous_until)
+             SELECT account_id,?2,?3,?4,?5,name,coalesce(?8,expires_at),daily_limit,models,usage_read,allow_web_search,id,?7
              FROM account_api_keys WHERE account_id=?1 AND id=?6 AND successor IS NULL AND disabled_at IS NULL AND expires_at>?5
              AND (SELECT count(*) FROM account_api_keys WHERE account_id=?1)<100
              AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=?1 AND started_at IS NOT NULL)
@@ -209,7 +214,7 @@ async fn list(db: &D1Database, account: &str) -> Api {
         db,
         "SELECT k.id,k.name,k.prefix,k.models,k.created_at AS createdAt,k.expires_at AS expiresAt,
             k.disabled_at AS disabledAt,k.last_used_at AS lastUsedAt,k.daily_limit AS dailyLimit,
-            k.usage_read AS usageRead,k.predecessor,k.successor,
+            k.usage_read AS usageRead,k.allow_web_search AS allowWebSearch,k.predecessor,k.successor,
             count(r.id) AS month,coalesce(sum(r.started_ms>=?3),0) AS today
          FROM account_api_keys k LEFT JOIN model_requests r ON r.account_id=k.account_id
             AND r.api_key_id=k.id AND r.admitted=1 AND r.started_ms>=?2

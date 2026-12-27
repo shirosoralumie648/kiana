@@ -26,6 +26,8 @@ pub const API_CALL_TOKENS: &str = "kiana.api.call.tokens";
 pub const API_CALL_COST_USD: &str = "kiana.api.call.cost";
 /// SSE 事件计数（标签 `event.type`）。
 pub const SSE_EVENTS: &str = "kiana.api.sse.events";
+/// API 重试计数（标签 `reason`/`model_switched`）。
+pub const API_RETRIES: &str = "kiana.api.retries";
 /// 工具调用耗时（毫秒，标签 `status`/`tool.kind`）。
 pub const TOOL_CALL_DURATION_MS: &str = "kiana.tool.call.duration";
 /// 工具调用计数（标签 `status`/`tool.kind`，**不含工具名**）。
@@ -57,6 +59,7 @@ pub const ALL_METRIC_NAMES: &[&str] = &[
     API_CALL_TOKENS,
     API_CALL_COST_USD,
     SSE_EVENTS,
+    API_RETRIES,
     TOOL_CALL_DURATION_MS,
     TOOL_CALLS,
     COMPACTION_DURATION_MS,

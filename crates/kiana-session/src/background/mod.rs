@@ -30,6 +30,7 @@
 //!   抑制迟到的 “completed” 通知；
 //! - `reference_project/codex/codex-rs/core/src/tasks/mod.rs`：后台 terminal 的终态语义。
 
+pub mod closeout;
 pub mod durable;
 pub mod journal;
 pub mod limits;
@@ -51,6 +52,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::process_identity::{current_process_start_token, process_is_alive};
 
+pub use closeout::{
+    ChargeReceipt, ChargeReceiptBook, ChargeSource, CloseoutChoice, CloseoutPolicy, CloseoutScope,
+    CloseoutSummary, CloseoutTask, PermissionWindow, StopEntry,
+};
 pub use durable::DurableTaskJournal;
 pub use journal::{
     BackgroundTaskError, BackgroundTaskJournal, BackgroundTaskNotification, BackgroundTaskNotifier,
@@ -185,6 +190,8 @@ pub struct BackgroundTaskSpec {
     pub scope_work_id: Option<i64>,
     /// 发起该后台任务时父会话的焦点 Work 规范 uid（跨 Work 通知隔离）。
     pub scope_work_uid: Option<String>,
+    /// 该后台命令的扣费来源；未指定时由工具/描述推断（保守默认 `Unknown`）。
+    pub charge_source: Option<ChargeSource>,
 }
 
 impl BackgroundTaskSpec {
@@ -206,6 +213,7 @@ impl BackgroundTaskSpec {
             run_id: None,
             scope_work_id: None,
             scope_work_uid: None,
+            charge_source: None,
         }
     }
 
@@ -240,6 +248,12 @@ impl BackgroundTaskSpec {
     pub fn with_acceptance(mut self, criteria: Vec<String>, workdir: impl Into<PathBuf>) -> Self {
         self.acceptance_criteria = criteria;
         self.workdir = Some(workdir.into());
+        self
+    }
+
+    /// 显式指定扣费来源（例如 bash 工具按完整命令行分类后传入）。
+    pub fn with_charge_source(mut self, charge_source: ChargeSource) -> Self {
+        self.charge_source = Some(charge_source);
         self
     }
 }
@@ -423,6 +437,10 @@ struct Inner {
     finish_lock: tokio::sync::Mutex<()>,
     /// 最近一次后台完成路径的错误（journal/notify 失败不会让父会话崩溃，但必须可诊断）。
     last_error: Mutex<Option<String>>,
+    /// 按父会话保存的收尾策略；没有记录时按正常对话处理。
+    closeout: Mutex<HashMap<String, closeout::SessionCloseout>>,
+    /// task id -> 扣费来源的内存 side table（持久化记录字段保持兼容）。
+    charge_sources: Mutex<HashMap<String, ChargeSource>>,
 }
 
 /// 后台任务管理器。
@@ -477,6 +495,8 @@ impl BackgroundTaskManager {
                 notify_lock: tokio::sync::Mutex::new(()),
                 finish_lock: tokio::sync::Mutex::new(()),
                 last_error: Mutex::new(None),
+                closeout: Mutex::new(HashMap::new()),
+                charge_sources: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -672,6 +692,15 @@ impl BackgroundTaskManager {
         abort_on_cancel: bool,
         initial_status: BackgroundTaskStatus,
     ) -> Result<PreparedTask, BackgroundTaskError> {
+        let charge_source = spec.charge_source.unwrap_or_else(|| {
+            closeout::infer_spec_charge_source(
+                &spec.tool,
+                spec.description.as_deref(),
+                spec.work_backed,
+            )
+        });
+        // 收尾策略检查发生在打开输出文件、写 journal 之前：被拦截的启动不留记录。
+        self.admit_launch(&spec.parent_session_id, charge_source, now_millis())?;
         let task_id = format!("task_{}", uuid::Uuid::new_v4());
         // 先登记再写 Running 记录：否则另一个会话的 sweep 可能在这两步之间把记录
         // 当成“进程丢失”终结掉。早期返回时 guard 随作用域 drop，登记不会残留。
@@ -719,6 +748,11 @@ impl BackgroundTaskManager {
             scope_work_uid: spec.scope_work_uid,
         };
         self.inner.options.journal.save(record).await?;
+        self.inner
+            .charge_sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(task_id.clone(), charge_source);
 
         let cancel = CancellationToken::new();
         let output = Arc::new(Mutex::new(output));

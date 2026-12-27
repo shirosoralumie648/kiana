@@ -34,11 +34,34 @@ impl Ui {
             .call(json!({"type":"list_checkpoints"}))
             .await
             .map_err(|e| e.to_string())?;
+        let can_undo = undo
+            && listing["canUndo"].as_bool().unwrap_or(false)
+            && listing["undoId"].as_str().is_some();
         let points = listing["points"]
             .as_array()
-            .filter(|items| !items.is_empty())
+            .filter(|items| !items.is_empty() || can_undo)
             .ok_or("当前对话没有可以回退的回合。")?;
         if undo {
+            if let Some(undo_id) = listing["undoId"].as_str().filter(|_| can_undo) {
+                let result = rpc
+                    .call(json!({
+                        "type":"undo_checkpoint",
+                        "sessionId":listing["sessionId"],
+                        "expectedLeafId":listing["leafId"],
+                        "undoId":undo_id,
+                    }))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.queue.pause();
+                if result["conversation"] == true {
+                    self.reset_conversation(self.scope());
+                }
+                self.feed.note(
+                    false,
+                    "已撤回上次撤销，文件和对话已复原（如需继续撤销请稍后再按 /undo）",
+                );
+                return Ok(());
+            }
             let first = points[0].clone();
             let mode = if first["checkpoint"].is_string() {
                 "both"
@@ -93,11 +116,21 @@ impl Ui {
                 .call(self.point_request("preview_checkpoint"))
                 .await
                 .map_err(|e| e.to_string())?;
-            let changes = format!(
+            let mut changes = format!(
                 "{} 个文件，跳过 {} 个",
                 count(&preview, "affected"),
                 skipped(&preview)
             );
+            if let Some(first) = preview["unrestored"]
+                .as_array()
+                .and_then(|items| items.first())
+            {
+                changes.push_str(&format!(
+                    "（未恢复如 {}：{}）",
+                    first["path"].as_str().unwrap_or_default(),
+                    first["reason"].as_str().unwrap_or_default()
+                ));
+            }
             choices.push(Choice::new("both", "回退代码和对话", &changes));
             choices.push(Choice::new("code", "只回退代码", &changes));
         }
@@ -139,7 +172,59 @@ impl Ui {
                 count(&result, "userEdits")
             )
         };
-        self.feed.note(false, format!("{conversation}  ·  {code}"));
+        let detail_note = unrestored_summary(&result);
+        self.feed
+            .note(false, format!("{detail_note}{conversation}  ·  {code}"));
+        if let Some(lines) = unrestored_lines(&result) {
+            self.feed.note(false, lines);
+        }
         Ok(())
     }
+}
+
+fn unrestored_items(value: &Value) -> &[Value] {
+    value["unrestored"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn unrestored_summary(value: &Value) -> String {
+    let items = unrestored_items(value);
+    if items.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = items
+        .iter()
+        .take(5)
+        .map(|item| {
+            format!(
+                "{}（{}）",
+                item["path"].as_str().unwrap_or_default(),
+                item["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    let more = if items.len() > shown.len() {
+        format!(
+            "，其余 {} 个见下方清单（可点击折叠）",
+            items.len() - shown.len()
+        )
+    } else {
+        String::new()
+    };
+    format!("没恢复：{}{more}。 ", shown.join("、"))
+}
+
+fn unrestored_lines(value: &Value) -> Option<String> {
+    let items = unrestored_items(value);
+    if items.is_empty() {
+        return None;
+    }
+    let mut text = String::from("未恢复文件清单（点击本条可折叠）：");
+    for item in items {
+        text.push_str(&format!(
+            "\n- {}：{}",
+            item["path"].as_str().unwrap_or_default(),
+            item["reason"].as_str().unwrap_or_default()
+        ));
+    }
+    Some(text)
 }

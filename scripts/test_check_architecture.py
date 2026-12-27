@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -166,6 +167,12 @@ class CheckArchitectureTests(unittest.TestCase):
         )
 
         self.assertIn("max_fn_lines", self.check("ratchet", violations=True))
+
+    def test_clippy_config_leaves_function_length_to_architecture_guard(self):
+        clippy = (SCRIPT.parent.parent / "clippy.toml").read_text(encoding="utf-8")
+        config = tomllib.loads(clippy)
+        self.assertEqual(set(config), {"disallowed-methods"})
+        self.assertIn("scripts/check_architecture.py --check-ratchet", clippy)
 
     def test_ratchet_init_sorts_paths_and_records_separate_counts(self):
         last_path = "crates/z-example/src/lib.rs"

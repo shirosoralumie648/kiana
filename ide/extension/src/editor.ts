@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { changedLine, projectPath, Review } from './review';
 import { Approval, displayArgs, reviewable } from './host';
+import { ApprovalKeyGuard } from './approval_keys';
 
 export class EditorReview implements vscode.TextDocumentContentProvider, vscode.CodeLensProvider {
   private readonly lenses = new vscode.EventEmitter<void>();
@@ -193,6 +194,7 @@ export class ApprovalTerminal implements vscode.Pseudoterminal {
   private opened = false;
   private submitting = false;
   private last = '';
+  private guard = new ApprovalKeyGuard();
   constructor(
     private cards: () => Approval[],
     private decide: (a: Approval, allow: boolean) => Promise<boolean>,
@@ -221,8 +223,11 @@ export class ApprovalTerminal implements vscode.Pseudoterminal {
     this.current = item;
     this.last = key;
     this.plan = plan;
+    this.guard.show(Date.now());
     if (plan) {
-      this.out.fire('\r\n计划等待批准，可在面板查看计划文档。\r\n[Y] 批准并开始   [N] 继续修改\r\n');
+      this.out.fire(
+        '\r\n计划等待批准，可在面板查看计划文档。\r\n[Y] 批准并开始（按 Enter 确认）   [N] 继续修改\r\n',
+      );
       return;
     }
     if (!item) {
@@ -233,15 +238,24 @@ export class ApprovalTerminal implements vscode.Pseudoterminal {
       '\n',
     );
     this.out.fire(
-      '\r\n' + plain(msg) + '\r\n' + (reviewable(item) ? '[Y] 允许一次   ' : '') + '[N] 拒绝\r\n',
+      '\r\n' +
+        plain(msg) +
+        '\r\n' +
+        (reviewable(item) ? '[Y] 允许一次（按 Enter 确认）   ' : '') +
+        '[N] 拒绝\r\n',
     );
   }
   handleInput(input: string) {
     const card = this.current;
     const plan = this.plan;
-    if ((!card && !plan) || this.submitting || !/^[yYnN]$/.test(input)) return;
-    const allow = input.toLowerCase() === 'y';
-    if (card && allow && !reviewable(card)) return;
+    if ((!card && !plan) || this.submitting) return;
+    const action = this.guard.input(input, Date.now(), !card || reviewable(card));
+    if (action === 'ignore') return;
+    if (action === 'arm') {
+      this.out.fire('\r\n已选中允许，按 Enter 确认，按 N 拒绝。\r\n');
+      return;
+    }
+    const allow = action === 'allow';
     this.submitting = true;
     void (card ? this.decide(card, allow) : this.decidePlan(plan!, allow))
       .then((ok) => {

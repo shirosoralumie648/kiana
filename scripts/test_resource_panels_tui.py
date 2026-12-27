@@ -102,7 +102,7 @@ class Resources(ResourceFixture):
         self.send("SHOW_TOOL", "请求调用 MCP 工具")
         names = [t["function"]["name"] for t in self.requests[0]["tools"]]
         self.assertIn("mcp__lab__echo", names)
-        self.key(DOWN + "\r", "已收到工具结果")
+        self.approve(DOWN, "已收到工具结果")
         self.assertIn("LOCAL_MCP_ECHO", json.dumps(self.requests[-1]))
         self.quit()
 
@@ -191,7 +191,7 @@ class Recovery(ResourceFixture):
         self.send("/mcp", "已连接")
         self.key(ESC, "Ctrl+P 命令")
         self.send("SHOW_TOOL", "请求调用 MCP 工具")
-        view = self.key(DOWN + "\r", "已收到工具结果")
+        view = self.approve(DOWN, "已收到工具结果")
         if "描述任务" not in view:
             self.expect("描述任务")
         tool_result = next(msg for msg in self.requests[-1]["messages"] if msg["role"] == "tool")

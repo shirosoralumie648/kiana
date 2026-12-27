@@ -57,6 +57,21 @@ pub enum HookAuditOutcome {
     AsyncStarted,
 }
 
+impl HookAuditOutcome {
+    /// 审计/埋点中的结果名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookAuditOutcome::Success => "success",
+            HookAuditOutcome::Blocked => "blocked",
+            HookAuditOutcome::Warning => "warning",
+            HookAuditOutcome::Timeout => "timeout",
+            HookAuditOutcome::SpawnError => "spawn_error",
+            HookAuditOutcome::InvalidOutput => "invalid_output",
+            HookAuditOutcome::AsyncStarted => "async_started",
+        }
+    }
+}
+
 /// 一条审计记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookAuditRecord {

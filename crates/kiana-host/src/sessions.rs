@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use kiana_config::logging::LogLevel;
 use kiana_session::agent_session_runtime::{
@@ -238,6 +239,7 @@ async fn create_session(
     no_extensions: bool,
     diagnostics: &Arc<Diagnostics>,
 ) -> Result<CreateAgentSessionRuntimeResult, AgentSessionRuntimeError> {
+    let started = Instant::now();
     let services = runtime::create_services(cwd, agent_dir, no_extensions, diagnostics).await?;
     runtime::refresh_catalog(&services, Arc::clone(diagnostics));
     let defaults = (!crate::http::state::is_ephemeral_active()).then(|| {
@@ -270,6 +272,10 @@ async fn create_session(
     for diagnostic in &services.diagnostics {
         diagnostics.write(&diagnostic.message);
     }
+    diagnostics.write(&format!(
+        "host startup step=session elapsed_ms={}",
+        started.elapsed().as_millis()
+    ));
     Ok(CreateAgentSessionRuntimeResult {
         session: result.session,
         extensions_result: result.extensions_result,

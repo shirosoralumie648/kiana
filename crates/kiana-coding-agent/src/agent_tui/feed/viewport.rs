@@ -231,6 +231,15 @@ impl Feed {
                     ));
                 }
             }
+            Entry::HookNotice { body, .. } => {
+                for (i, line) in wrap(body, w.saturating_sub(4)).into_iter().enumerate() {
+                    lines.push(format!(
+                        " {}  {}",
+                        t.ink(Red, if i == 0 { "!" } else { " " }),
+                        t.ink(Red, &line)
+                    ));
+                }
+            }
             Entry::Thinking(thought) => return thought.lines(t, w),
             Entry::Group(group) => {
                 let arrow = if self.open(id) { "▾" } else { "▸" };
@@ -277,6 +286,7 @@ impl Feed {
             &right,
             w,
         ));
+        lines.extend(image_lines(item, self.model_text_only));
         if self.archive.render(item, t, w, expanded, lines) {
             return;
         }
@@ -312,6 +322,19 @@ impl Feed {
             }
         }
     }
+}
+
+fn image_lines(item: &Value, text_only: bool) -> Vec<String> {
+    let count = item["imageCount"].as_u64().unwrap_or(0);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![format!("   图片 {count} 张")];
+    if text_only {
+        out.push("   当前模型看不到这张图（原图已保留）".into());
+        out.push("   输入 /model vision 换一个能看图的模型".into());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -361,5 +384,17 @@ mod tests {
         assert!(both.contains("result-first") && both.contains("result-second"));
         feed.toggle_tool(feed.latest_tool().unwrap(), 0);
         assert_eq!(view(&mut feed), one);
+    }
+
+    #[test]
+    fn image_lines_show_text_only_notice_only_for_text_models() {
+        let item = json!({"type":"fileChange", "imageCount": 2});
+        let text_only = image_lines(&item, true).join("\n");
+        assert!(text_only.contains("图片 2 张"));
+        assert!(text_only.contains("当前模型看不到这张图"));
+        assert!(text_only.contains("/model vision"));
+        let vision = image_lines(&item, false).join("\n");
+        assert_eq!(vision, "   图片 2 张");
+        assert!(image_lines(&json!({"type":"fileChange"}), true).is_empty());
     }
 }

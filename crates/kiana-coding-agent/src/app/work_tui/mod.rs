@@ -18,6 +18,7 @@ mod pointer;
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use pointer::Target;
 mod dispatch;
+mod handoff;
 mod progress;
 mod projects;
 mod render;
@@ -33,12 +34,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
 type Result<T> = std::result::Result<T, String>;
 fn uid(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
-
 #[derive(Clone, PartialEq, Eq)]
 enum Page {
     Home,
@@ -62,7 +61,6 @@ enum Page {
     Site(Box<projects::Preview>),
     Browser,
 }
-
 const ROOTS: [Page; 7] = [
     Page::Home,
     Page::Progress,
@@ -81,7 +79,6 @@ const TITLES: [&str; 7] = [
     "项目进展",
     "我的团队",
 ];
-
 impl Page {
     fn group(&self) -> usize {
         match self {
@@ -112,7 +109,6 @@ impl Page {
         )
     }
 }
-
 #[derive(Default)]
 struct Item {
     key: String,
@@ -135,7 +131,6 @@ impl Item {
         }
     }
 }
-
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
     locale: crate::terminal_ui::locale::Locale,
@@ -185,6 +180,7 @@ struct Ui {
     pick: usize,
     shortcut: Option<&'static str>,
     find: Option<(Editor, String)>,
+    handoff: handoff::Desk,
     quit: bool,
     quit_confirmation: Option<Instant>,
 }
@@ -250,6 +246,7 @@ impl Ui {
             pick: 0,
             shortcut: None,
             find: None,
+            handoff: Default::default(),
             quit: false,
             quit_confirmation: None,
         })
@@ -363,8 +360,10 @@ impl Ui {
         self.pick = 0;
         self.shortcut = None;
         self.find = None;
+        self.handoff.details = false;
         self.sync_selection();
     }
+
     // Several keys can arrive between frames. Clamp each step to the
     // last measured viewport so a key past the end never swallows the
     // next key in the opposite direction.
@@ -462,6 +461,7 @@ impl Ui {
                 draw = true;
             }
         }
+        draw |= self.sync_handoff().await;
         draw
     }
 

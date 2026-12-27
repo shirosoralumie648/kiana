@@ -169,7 +169,7 @@ impl AgentSession {
             return Ok(());
         };
         Repository::for_core(&self.core).update(|board| {
-            board.invalidate(&current);
+            board.prepare(&current);
             board.observe(signal, &current);
             Ok(())
         })

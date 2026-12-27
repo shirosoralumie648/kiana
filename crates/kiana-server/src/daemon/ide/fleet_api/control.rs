@@ -9,6 +9,7 @@ use kiana_session::fleet::{
     AgentId, AgentPatch, AgentTree, CancelPolicy, Fleet, MessageAnchor, MessageKind, PatchOutcome,
     SpawnRequest, TaskSpec,
 };
+use kiana_session::projections::{BackgroundKnowledge, BackgroundProjection};
 use kiana_session::role_charter::RoleCharter;
 use kiana_session::subagent::IsolationMode;
 use kiana_session::work_engine::{FleetTaskMutation, WorkEngine};
@@ -30,6 +31,21 @@ pub(super) struct Control {
     pending: RefCell<BTreeMap<AgentId, (AgentId, String)>>,
     published: RefCell<PublishedTree>,
     restored: BTreeSet<AgentId>,
+    background: RefCell<BackgroundObserver>,
+}
+
+/// 记住最近一次成功确认后台状态的时间；断线或读取失败时保留，供投影显示。
+#[derive(Default)]
+struct BackgroundObserver {
+    last_confirmed_at_ms: Option<u64>,
+}
+
+impl BackgroundObserver {
+    fn record(&mut self, projection: &BackgroundProjection) {
+        if projection.knowledge == BackgroundKnowledge::Known {
+            self.last_confirmed_at_ms = projection.last_confirmed_at_ms;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -237,7 +253,23 @@ impl Control {
             }
         };
         state.project_fleet();
+        self.refresh_background(state).await;
         Ok(result)
+    }
+
+    /// 观测当前后台工作并记住最近一次成功确认时间；断线时保留旧时间，不当作 0 个。
+    async fn refresh_background(&self, state: &State) {
+        let now = kiana_session::approval_broker::now_ms();
+        let last_confirmed_at_ms = self.background.borrow().last_confirmed_at_ms;
+        let projection = state
+            .engine
+            .background_projection(
+                Some(state.feed.space_id.as_str()),
+                now,
+                last_confirmed_at_ms,
+            )
+            .await;
+        self.background.borrow_mut().record(&projection);
     }
 
     async fn spawn(&self, state: &State, body: SpawnBatch) -> Result<Value, IdeError> {
@@ -545,5 +577,47 @@ fn take_elapsed(nodes: &mut Value, elapsed_seconds: &mut Vec<u64>) {
         let elapsed = node["elapsed_ms"].take().as_u64().unwrap_or_default();
         elapsed_seconds.push(elapsed / 1_000);
         take_elapsed(&mut node["children"], elapsed_seconds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kiana_session::projections::{
+        BackgroundKnowledge, BackgroundProjection, ExecutionIdentity,
+    };
+
+    use super::BackgroundObserver;
+
+    fn projection(
+        knowledge: BackgroundKnowledge,
+        last_confirmed_at_ms: Option<u64>,
+    ) -> BackgroundProjection {
+        BackgroundProjection {
+            identity: ExecutionIdentity::for_session("session-1"),
+            observed_at_ms: 500,
+            last_confirmed_at_ms,
+            knowledge,
+            can_continue: true,
+            main_turn_active: false,
+            keep_in_list: true,
+            running: None,
+            waiting_approval: None,
+            items: Vec::new(),
+            workflow_runs: Vec::new(),
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn background_observer_keeps_last_confirmation_across_unknown() {
+        let mut observer = BackgroundObserver::default();
+        observer.record(&projection(BackgroundKnowledge::Known, Some(1_234)));
+        assert_eq!(observer.last_confirmed_at_ms, Some(1_234));
+
+        observer.record(&projection(BackgroundKnowledge::Unknown, Some(9_999)));
+        assert_eq!(observer.last_confirmed_at_ms, Some(1_234));
+
+        observer.record(&projection(BackgroundKnowledge::Known, Some(2_345)));
+        assert_eq!(observer.last_confirmed_at_ms, Some(2_345));
     }
 }

@@ -200,7 +200,7 @@ impl Ui {
 
     pub(super) async fn memory_command(&mut self, args: &str, dream: bool) -> Result<(), String> {
         self.idle()?;
-        if !dream && matches!(args.trim(), "" | "check") {
+        if !dream && args.trim() == "check" {
             self.start_memory_review();
             return Ok(());
         }
@@ -210,6 +210,12 @@ impl Ui {
         let output = if dream {
             if !args.is_empty() {
                 return Err("用 /dream 整理已启用的持久记忆。".into());
+            }
+            if !self.session.memory_enabled() {
+                return Err(
+                    "记忆还没打开。输入 /memory on 打开后再用 /dream，或输入 /memory 查看状态。"
+                        .into(),
+                );
             }
             let summary = self.session.run_dream().await.map_err(|e| e.to_string())?;
             let c = summary.counts;

@@ -9,7 +9,7 @@ use crate::{LspConfig, LspServerConfig};
 
 mod for_file;
 
-pub(crate) use for_file::discover_all_for_file;
+pub(crate) use for_file::discover_all_for_file_on_path;
 
 const TYPESCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const TYPESCRIPT_MARKERS: &[&str] = &["tsconfig.json", "jsconfig.json", "package.json"];

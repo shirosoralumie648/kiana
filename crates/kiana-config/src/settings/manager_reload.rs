@@ -61,11 +61,7 @@ impl SettingsManager {
     pub async fn reload(&self) {
         let settings = self.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || settings.reload_blocking()).await {
-            crate::logging::log(
-                crate::logging::LogLevel::Warn,
-                "kiana::settings",
-                &format!("Could not reload settings: {error}"),
-            );
+            kiana_core::tracing::warn!(target: "kiana::settings", "Could not reload settings: {error}");
         }
     }
 

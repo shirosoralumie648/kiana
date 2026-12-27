@@ -77,6 +77,7 @@ async function load() {
       browser_revoked: '退出浏览器', preferences_changed: '修改设置',
       api_key_created: '创建 API 密钥', api_key_rotated: '轮换 API 密钥',
       api_key_disabled: '停用 API 密钥', api_key_deleted: '删除 API 密钥',
+      push_revoked: '撤销通知设备', push_failing: '通知连续失败',
     };
     item.textContent = `${date(event.at)} · ${labels[event.kind] || '账号安全变动'}`;
     return item;

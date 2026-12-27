@@ -8,6 +8,14 @@ pub(crate) async fn command(session: &AgentSession, args: &str) -> Result<String
         return local_command(&office.root, &["input-supply", payload.trim()]);
     }
     if let Some((op, raw)) = tail.split_once(char::is_whitespace)
+        && matches!(
+            op,
+            "agree-rework" | "agreement-rework" | "agree-waive" | "agreement-waive"
+        )
+    {
+        return local_command(&office.root, &[op, raw.trim()]);
+    }
+    if let Some((op, raw)) = tail.split_once(char::is_whitespace)
         && (matches!(op, "apply" | "import" | "advise")
             || (op == "flat" && raw.trim_start().starts_with('{')))
     {
@@ -25,7 +33,7 @@ fn create(root: &Path, t: Team) -> Result<String> {
 
 const USAGE: &str = concat!(
     "用法 kiana work team [list | show <id> | --json | templates | new <模板> [名称] | ",
-    "advise '<建议 JSON>' | skills [名称] | input-readiness <任务> <步骤> | input-supply '<JSON>' | evidence-preview <任务> <步骤> | evidence-recheck <任务> <步骤> <交付版本> <对象> <对象版本> <范围> <核实值> | evidence <任务> <步骤> [交付版本 | 交付版本 输入 输入版本 起始 结束] | brief [团队或任务 [步骤]] | flat <名称> <目标> --member <负责人> <交付物> <验收标准> [--member ...] [--lead <汇总人>] | flat '<分工 JSON>' | ",
+    "advise '<建议 JSON>' | skills [名称] | input-readiness <任务> <步骤> | input-supply '<JSON>' | agree-check <任务> <步骤> | agree-rework '<JSON>' | agree-waive '<JSON>' | evidence-preview <任务> <步骤> | evidence-recheck <任务> <步骤> <交付版本> <对象> <对象版本> <范围> <核实值> | evidence <任务> <步骤> [交付版本 | 交付版本 输入 输入版本 起始 结束] | brief [团队或任务 [步骤]] | flat <名称> <目标> --member <负责人> <交付物> <验收标准> [--member ...] [--lead <汇总人>] | flat '<分工 JSON>' | ",
     "delivery <项目> <目标> --accept <条件> [--name <名称>] [--write] [--bash] | ",
     "export <id> | import '<模板 JSON>' [名称] | run <团队> <流程> [目标] | apply '<JSON>']"
 );
@@ -83,6 +91,19 @@ fn flat_plan(parts: &[&str]) -> Result<FlatTeam> {
 pub fn local_command(root: &Path, parts: &[&str]) -> Result<String> {
     if matches!(parts.first(), Some(&("input-supply" | "input-readiness"))) {
         return required_inputs::local(root, parts);
+    }
+    if matches!(
+        parts.first(),
+        Some(
+            &("agree-check"
+                | "agreement-check"
+                | "agree-rework"
+                | "agreement-rework"
+                | "agree-waive"
+                | "agreement-waive")
+        )
+    ) {
+        return agreement::local(root, parts);
     }
     if matches!(
         parts.first(),

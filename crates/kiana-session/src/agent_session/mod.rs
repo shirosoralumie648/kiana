@@ -89,7 +89,7 @@ use kiana_agent_core::types::{
 };
 use kiana_agent_core::{
     AgentRunCollector, ApiCallRecord, CompactionRecord, SessionSpan, SessionTelemetry,
-    ToolCallRecord, ToolStatus, TurnTracker,
+    ToolCallRecord, TurnTracker,
 };
 use kiana_ai::request_policy::{
     ProviderErrorClass, TypedProviderError, account_provider_usage,
@@ -193,8 +193,8 @@ use kiana_session_core::compaction::recovery::{
 };
 use kiana_session_core::compaction::{
     CompactionPreparation, CompactionResult, CompactionSettings, calculate_context_tokens,
-    estimate_context_tokens, estimate_projected_context_tokens, estimate_tokens,
-    prepare_compaction_scoped, should_compact,
+    estimate_answer_room, estimate_context_tokens, estimate_projected_context_tokens,
+    estimate_tokens, prepare_compaction_scoped, should_compact,
 };
 use kiana_session_core::compaction_support::{
     CommitTransaction, HistorySnapshot, append_compaction_transactional,
@@ -271,6 +271,7 @@ mod connection_tools;
 mod output_archive;
 pub mod structured_output;
 mod tool_registry;
+pub use crate::workspace_confinement::SPACE_HIGH_RISK_PROMPT_TAG;
 pub use structured_output::{
     STRUCTURED_OUTPUT_DESCRIPTION, STRUCTURED_OUTPUT_MAX_ATTEMPTS,
     STRUCTURED_OUTPUT_MAX_RETRIES_ERROR, STRUCTURED_OUTPUT_PROMPT_SNIPPET,
@@ -329,11 +330,6 @@ struct MessageReplacement {
     replacement: AgentMessage,
 }
 
-/// 会话核心状态。所有字段都是 `Send + Sync`，因此 [`Agent`] 钩子用 `Weak<Core>` 引用它。
-///
-/// 字段按功能分组（运行状态原子量 / 队列与待写消息 / 取消令牌 / 消息身份与替换 /
-/// 工具表），每组前的注释说明该组的共同约束；单个字段的语义见字段文档。锁的约定：
-/// 所有 `Mutex` 临界区都是短同步段，绝不在 `.await` 期间持有（见文件级文档）。
 /// 一次 run 使用的 Work 作用域快照。
 #[derive(Debug, Clone, Default)]
 struct WorkScopeSnapshot {
@@ -346,15 +342,11 @@ struct WorkScopeSnapshot {
     contracts: HashMap<String, request_compile::Contract>,
 }
 
-/// 可在运行期整体替换的配置快照（外部配置变更后重建）。
+/// 会话核心状态。所有字段都是 `Send + Sync`，因此 [`Agent`] 钩子用 `Weak<Core>` 引用它。
 ///
-/// 不含 effective env、profile 选择与执行策略，这些不随热加载变化。
-struct ConfigSnapshot {
-    fingerprint: String,
-    origins: std::collections::BTreeMap<String, ConfigLayerSource>,
-    diagnostics: Vec<String>,
-}
-
+/// 字段按功能分组（运行状态原子量 / 队列与待写消息 / 取消令牌 / 消息身份与替换 /
+/// 工具表），每组前的注释说明该组的共同约束；单个字段的语义见字段文档。锁的约定：
+/// 所有 `Mutex` 临界区都是短同步段，绝不在 `.await` 期间持有（见文件级文档）。
 pub(crate) struct Core {
     provenance_sink: Mutex<Option<tool_policy::ProvenanceSink>>,
     orchestration: Mutex<
@@ -409,8 +401,8 @@ pub(crate) struct Core {
     workspace_confinement: Mutex<Option<crate::workspace_confinement::WorkspaceConfinement>>,
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
-    memory: Option<Arc<SessionMemory>>,
-    memory_resolution: MemoryResolution,
+    memory: Mutex<Option<Arc<SessionMemory>>>,
+    memory_resolution: Mutex<MemoryResolution>,
     /// Launcher override for the model's output language. Settings are read live otherwise.
     output_language_override: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
@@ -431,11 +423,11 @@ pub(crate) struct Core {
     recovery_lock: tokio::sync::Mutex<()>,
     recovery_report: Mutex<Option<recovery_protocol::RecoveryReport>>,
     work_recovery: Mutex<Option<Result<Option<crate::subagent::WorkRecoveryReport>, String>>>,
-    /// 会话打开时的恢复计划（只读分类；`InterruptedTurn` 已在构造前应用 canonical 修复）。
+    /// 会话打开时的恢复计划（只读分类；请求视图修复只在内存中完成）。
     initial_recovery: Mutex<Option<RecoveryPlan>>,
     /// 尚未消费的恢复 continuation（宿主调用 `take_recovery_continuation` 取走）。
     pending_recovery: Mutex<Option<RecoveryContinuation>>,
-    interruption_guard: Mutex<Option<InterruptedTask>>,
+    interruption_guard: Mutex<Option<interruption::InterruptionGuardState>>,
     /// 正在重放的 InterruptedPrompt 尾部 user（entry id + 消息键 + 原消息）。
     ///
     /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写
@@ -458,6 +450,10 @@ pub(crate) struct Core {
     external_permission_handler: Mutex<Option<Arc<dyn ExternalPermissionHandler>>>,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
+    /// 显式允许沙箱读取的单个宿主路径，例如超大 stdin 落盘的临时文件。
+    ///
+    /// 只影响子进程沙箱的读取边界，不改变文件工具的权限判断。
+    additional_readable_paths: Mutex<Vec<PathBuf>>,
     /// 会话初始化时取得的配置层栈，记录工作区根的来源及已持久化的目录编辑。
     workspace_config_layers: Mutex<ConfigLayers>,
     effective_env: Arc<EffectiveEnv>,
@@ -601,6 +597,10 @@ pub(crate) struct Core {
     tool_registry: Mutex<IndexMap<String, AgentTool>>,
     /// 来自扩展/SDK 的工具名（可能覆盖内建名）。权限层据此判定「不能凭名字自动放行」。
     custom_tool_names: Mutex<HashSet<String>>,
+    /// 其中已确认来自内置扩展（`builtin:<name>` 来源）的工具名。只有这份名单里的
+    /// `internal_docs` 能获得内建只读豁免，`git_diff`/`git_status` 也只在这份名单里
+    /// 才参与子代理只读审查自动放行。
+    bundled_extension_tools: Mutex<HashSet<String>>,
     /// 扩展在派发期间调用 `refreshTools()` 时置位；真正的刷新推迟到安全的读取点，
     /// 避免重入 `kiana-extensions` 正在可变借用的扩展表（regression #5109）。
     pending_tool_refresh: AtomicBool,
@@ -751,6 +751,7 @@ mod accessors;
 mod agent_events;
 mod background_events;
 mod checkpoint;
+mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;
@@ -769,11 +770,13 @@ mod commands;
 mod compaction;
 mod compaction_budget;
 mod config_watch;
+use config_watch::ConfigSnapshot;
 mod core_init;
 mod core_model;
 mod extension_api;
 pub mod fallback_models;
 pub mod fast_mode;
+mod hook_health;
 mod hook_runtime;
 mod model_switch_quote;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
@@ -782,8 +785,11 @@ mod lsp;
 mod mcp_sampling;
 #[path = "../memory_dream.rs"]
 pub mod memory_dream;
+mod memory_runtime;
 mod navigation;
 mod nested_instructions;
+mod network_approval;
+mod network_panel;
 mod permissions_api;
 mod plan_artifacts;
 mod plan_state;
@@ -797,7 +803,10 @@ pub use plan_state::{PlanStep, PlanStepStatus};
 mod interruption;
 mod post_run;
 mod project_checks;
-pub use interruption::{InterruptedState, InterruptedStep, InterruptedTask};
+pub use interruption::{
+    AUTO_CONTINUE_CUSTOM_TYPE, InterruptedRestartDraft, InterruptedState, InterruptedStep,
+    InterruptedTask, interrupted_continuation_prompt,
+};
 mod recovery_api;
 pub mod recovery_protocol;
 mod request;

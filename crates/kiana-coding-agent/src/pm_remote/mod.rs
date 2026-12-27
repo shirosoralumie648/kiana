@@ -14,7 +14,7 @@ mod screen;
 const HELP: &str = "kiana work pm [status] [--json]
 kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--accept 验收项]...
     [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
-kiana work pm choose <派工号> <设备> <项目> [--confirm] [--wait]
+kiana work pm choose <派工号> <设备> <项目> [--accept 验收项]... [--confirm] [--wait]
 kiana work pm auto-read <on|off>
 kiana work pm history <project> [clear --confirm]
 kiana work pm approve <派工号> <请求号> [--ticket] --confirm
@@ -120,10 +120,10 @@ fn command(words: &[&str]) -> Result<Action, String> {
             data["acceptanceCriteria"] = json!(checks);
             data
         }
-        ["choose", id, device, project, flags @ ..]
-            if flags.is_empty() || flags == ["--confirm"] =>
-        {
-            json!({"type":"choose","taskId":id,"device":device,"project":project,"confirmed":!flags.is_empty()})
+        ["choose", id, device, project, flags @ ..] => {
+            let (confirmed, checks) = parse_choose_flags(flags)?;
+            json!({"type":"choose","taskId":id,"device":device,"project":project,
+                "confirmed":confirmed,"acceptanceCriteria":checks})
         }
         ["history", project, "clear", "--confirm"] => {
             json!({"type":"clear_history","project":project,"confirmed":true})
@@ -146,6 +146,24 @@ fn command(words: &[&str]) -> Result<Action, String> {
         _ => return Err(HELP.into()),
     };
     serde_json::from_value(value).map_err(|_| HELP.into())
+}
+
+fn parse_choose_flags<'a>(flags: &[&'a str]) -> Result<(bool, Vec<&'a str>), String> {
+    let mut confirmed = false;
+    let mut checks = Vec::new();
+    let mut rest = flags;
+    while let Some((first, tail)) = rest.split_first() {
+        rest = tail;
+        match *first {
+            "--confirm" if !confirmed => confirmed = true,
+            "--accept" if !rest.is_empty() => {
+                checks.push(rest[0]);
+                rest = &rest[1..];
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    Ok((confirmed, checks))
 }
 
 fn new_request(action: Action) -> Request {
@@ -281,6 +299,19 @@ fn lines(view: &Value) -> Vec<String> {
             val(item, "state"),
             val(item, "objective")
         )));
+        let checks = array(item, "acceptanceCriteria")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|c| {
+                if kiana_protocol::mesh_sync::relay::work::criterion_auto_checkable(c) {
+                    format!("{c}（自动验收）")
+                } else {
+                    format!("{c}（需人工核对）")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        out.push(clean(&format!("  验收条件  {checks}")));
         if item["plan"].is_object() {
             out.push(clean(&planning_details(item)));
             if item["state"] == "queued" && item["device"].is_null() {
@@ -288,6 +319,9 @@ fn lines(view: &Value) -> Vec<String> {
                     "  核对后用 kiana work pm choose <派工号> <设备> <项目> --confirm 派工".into(),
                 );
             }
+        }
+        if item["attention"] == "needs_criteria" {
+            out.push("  需先补验收条件：kiana work pm choose <派工号> <设备> <项目> --accept <条件> --confirm".into());
         }
         for c in array(item, "choices") {
             out.push(clean(&format!(
@@ -308,4 +342,36 @@ fn lines(view: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_command_accepts_criteria_for_waiting_tickets() {
+        let action = command(&[
+            "choose",
+            "pm-1-0",
+            "dev",
+            "gallery",
+            "--accept",
+            "file:README.md exists",
+            "--accept",
+            "file:README.md non-empty",
+            "--confirm",
+        ])
+        .unwrap();
+        let Action::Choose {
+            confirmed,
+            acceptance_criteria,
+            ..
+        } = action
+        else {
+            panic!("expected choose");
+        };
+        assert!(confirmed);
+        assert_eq!(acceptance_criteria.len(), 2);
+        assert!(command(&["choose", "pm-1-0", "dev", "gallery", "--bogus"]).is_err());
+    }
 }

@@ -2,14 +2,8 @@
 
 use super::authority::{PreparedRole, prepare_role, widens};
 use super::registry::RoleDefinition;
-use super::scope::validate_scope;
 use super::workspace::handoff_snapshot;
 use super::*;
-
-const MAX_MAILBOX: usize = 32;
-const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-const MAX_ANCHORS: usize = 32;
-const MAX_HOPS: u8 = 8;
 
 pub(super) struct PendingPatch {
     id: uuid::Uuid,
@@ -26,7 +20,11 @@ impl Fleet {
         text: impl Into<String>,
         anchors: Vec<MessageAnchor>,
     ) -> Result<uuid::Uuid, FleetError> {
-        self.enqueue(from, to, MessageKind::Send, text.into(), anchors)
+        let status = self.enqueue_status(from, to, MessageKind::Send, text.into(), anchors)?;
+        if status.state == MessageDeliveryState::MailboxFull {
+            return Err(FleetError::MailboxFull);
+        }
+        Ok(status.message_id)
     }
 
     /// Queues a steering message for an agent and records it in the Fleet audit trail.
@@ -37,85 +35,11 @@ impl Fleet {
         text: impl Into<String>,
         anchors: Vec<MessageAnchor>,
     ) -> Result<uuid::Uuid, FleetError> {
-        self.enqueue(from, to, MessageKind::Steer, text.into(), anchors)
-    }
-
-    fn enqueue(
-        &self,
-        from: Option<AgentId>,
-        to: AgentId,
-        kind: MessageKind,
-        text: String,
-        anchors: Vec<MessageAnchor>,
-    ) -> Result<uuid::Uuid, FleetError> {
-        let payload_size = anchors.iter().fold(text.len(), |size, anchor| {
-            size.saturating_add(anchor.path.len())
-                .saturating_add(size_of::<u32>())
-        });
-        if text.trim().is_empty() || payload_size > MAX_MESSAGE_BYTES || anchors.len() > MAX_ANCHORS
-        {
-            return Err(FleetError::Invalid("invalid fleet message size".into()));
+        let status = self.enqueue_status(from, to, MessageKind::Steer, text.into(), anchors)?;
+        if status.state == MessageDeliveryState::MailboxFull {
+            return Err(FleetError::MailboxFull);
         }
-        for anchor in &anchors {
-            validate_scope(std::slice::from_ref(&anchor.path))?;
-            if anchor.line == 0 || anchor.path.contains('*') {
-                return Err(FleetError::Invalid(
-                    "message anchors require a file and positive line".into(),
-                ));
-            }
-        }
-        let hop = if let Some(from) = from {
-            let sender = self.entry(from)?;
-            let state = sender.state.borrow();
-            if state.status != AgentStatus::Running || from == to {
-                return Err(FleetError::Invalid("sender must be a running peer".into()));
-            }
-            state.message_hop.saturating_add(1)
-        } else {
-            0
-        };
-        if hop > MAX_HOPS {
-            return Err(FleetError::HopLimit);
-        }
-        let entry = self.entry(to)?;
-        let message = FleetMessage {
-            id: uuid::Uuid::new_v4(),
-            from,
-            to,
-            kind,
-            text,
-            anchors,
-            hop,
-        };
-        {
-            let mut state = entry.state.borrow_mut();
-            if !matches!(state.status, AgentStatus::Running | AgentStatus::Paused) {
-                return Err(bad_status("receive a message", state.status));
-            }
-            if state.mailbox.len() >= MAX_MAILBOX {
-                return Err(FleetError::MailboxFull);
-            }
-            state.mailbox.push_back(message.clone());
-        }
-        let id = message.id;
-        let event = match kind {
-            MessageKind::Send => AuditKind::Send,
-            MessageKind::Steer => AuditKind::Steer,
-        };
-        let audit_length = self.0.audit.borrow().len();
-        self.record(&entry, event, Some(message));
-        if let Err(error) = self.flush_checkpoint() {
-            entry.state.borrow_mut().mailbox.pop_back();
-            self.0.audit.borrow_mut().truncate(audit_length);
-            return Err(error);
-        }
-        entry.changed.notify_waiters();
-        self.emit(FleetEvent::MessageQueued {
-            agent_id: to,
-            message_id: id,
-            message_kind: kind,
-        });
-        Ok(id)
+        Ok(status.message_id)
     }
 
     /// Stage any permission widening for the trusted host's human approval.
@@ -457,6 +381,7 @@ impl Fleet {
             entry.changed.notify_waiters();
         }
         self.record(&entry, AuditKind::Cancel, None);
+        self.settle_terminal(agent);
         self.flush_checkpoint()?;
         let (status, agent_revision) = {
             let state = entry.state.borrow();
@@ -554,6 +479,7 @@ impl Fleet {
             state.pending_patch = pending_patch;
             return Err(error);
         }
+        self.settle_terminal(agent);
         let role_name = successor.state.borrow().prepared.config.role.clone();
         self.launch(successor);
         self.emit(FleetEvent::HandedOff {

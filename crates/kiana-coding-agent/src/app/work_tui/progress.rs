@@ -1,7 +1,40 @@
 //! Navigation joins project receipts with team runs, without assuming a
 //! team run and an individual Work have the same acceptance semantics.
 use super::*;
-use kiana_session::personal_home::progress as desk;
+
+/// 顶部计数直接来自列表行，避免计数和列表各算一份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Counts {
+    pub(super) needs: usize,
+    pub(super) working: usize,
+    pub(super) delivered: usize,
+}
+
+pub(super) fn progress_counts(items: &[Item]) -> Counts {
+    let mut counts = Counts::default();
+    for item in items {
+        match item.tag.as_str() {
+            "需要你" => counts.needs += 1,
+            "在做" => counts.working += 1,
+            "已交付" => counts.delivered += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+pub(super) fn progress_title(locale: crate::terminal_ui::locale::Locale, items: &[Item]) -> String {
+    let counts = progress_counts(items);
+    let needs_count = counts.needs.to_string();
+    let active = counts.working.to_string();
+    let delivered = counts.delivered.to_string();
+    let needs = locale.format("native.needs", &[("count", &needs_count)]);
+    let summary = locale.format(
+        "native.work.progress_summary",
+        &[("active", &active), ("delivered", &delivered)],
+    );
+    format!("{needs} · {summary}")
+}
 
 impl Ui {
     pub(super) fn progress_items(&self) -> Vec<Item> {
@@ -63,23 +96,31 @@ impl Ui {
             return "Esc 返回";
         };
         match t["state"].as_str() {
-            Some("queued") if ready(t) => "Enter 核对派工卡   F6 项目   Esc 返回",
-            Some("accepted") => "V 查看改动   A 收下   R 返工   Esc 返回",
-            Some("needs_review") => "V 查看原因   R 返工   X 放弃   Esc 返回",
-            Some("failed") => "V 查看日志   R 重试   X 放弃   Esc 返回",
-            _ => "V 查看记录   F6 项目   Esc 返回",
+            Some("queued") if ready(t) => "Enter 核对派工卡   L 记录   F6 项目   Esc 返回",
+            Some("accepted") => "V 记录   A 收下   R 返工   S 换人   T 细节   Esc 返回",
+            Some("needs_review") | Some("failed") => {
+                "V 记录   R 重试   S 换人   D 完成   X 放弃   T 细节   Esc 返回"
+            }
+            _ => "V 记录   T 细节   F6 项目   Esc 返回",
         }
     }
 
-    pub(super) fn ticket_action(&mut self, id: &str, k: &str) -> Result<()> {
-        let t = self.ticket(id).ok_or("工单已变化，请返回列表。")?;
+    pub(super) async fn ticket_action(&mut self, id: &str, k: &str) -> Result<()> {
+        let t = self.ticket(id).cloned().ok_or("工单已变化，请返回列表。")?;
         let state = t["state"].as_str().unwrap_or_default().to_owned();
         let state = state.as_str();
         let unresolved = matches!(state, "needs_review" | "failed");
         match k {
-            "open" if state == "queued" && ready(t) => self.open_card(Some(id), None)?,
-            "a" if state == "accepted" => self.dismiss(id, "accepted")?,
-            "x" if unresolved => self.dismiss(id, state)?,
+            "open" if state == "queued" && ready(&t) => self.open_card(Some(id), None)?,
+            "a" if state == "accepted" => {
+                self.acknowledge(id, state, "已标为已读，项目验收结论保持不变。")?
+            }
+            "x" if unresolved => {
+                self.acknowledge(id, state, "已放弃并收下，项目验收结论保持不变。")?
+            }
+            "d" if unresolved => {
+                self.acknowledge(id, state, "已标成完成并收下，项目验收结论保持不变。")?
+            }
             "r" if unresolved || state == "accepted" => {
                 if let Some(run) = t["assignment"]["run"].as_str() {
                     let step = t["assignment"]["step"]
@@ -89,25 +130,79 @@ impl Ui {
                     let team = self.board.run(run)?.team.clone();
                     let run = run.to_owned();
                     self.focus_step(team, run, step);
-                    self.message = "请在原团队分工中处理，保留成员工具限制。".into();
+                    self.message =
+                        "请在原团队分工中重试该步骤；会从原目标重新执行，已经做好的部分也会重做，不会只补没做的部分。"
+                            .into();
                 } else {
                     self.form = Some(Form::reissue(id, state == "failed", ""));
                 }
             }
-            "v" => {
-                let body = ticket_text(t, true);
-                self.go(Page::Document("项目记录与改动".into(), body));
+            "s" if unresolved || state == "accepted" => {
+                if let Some(run) = t["assignment"]["run"].as_str() {
+                    let step = t["assignment"]["step"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let team = self.board.run(run)?.team.clone();
+                    let run = run.to_owned();
+                    self.focus_step(team, run, step);
+                    self.message =
+                        "请在原团队分工中更换成员；会从原目标重新执行，已经做好的部分也会重做。"
+                            .into();
+                } else {
+                    self.form = Some(Form::reassign(id, ""));
+                }
             }
+            "t" => {
+                self.handoff.details = !self.handoff.details;
+                self.ensure_handoff(id);
+            }
+            "v" | "l" => self.open_record(id).await?,
             _ => {}
         }
         Ok(())
     }
 
-    fn dismiss(&mut self, id: &str, state: &str) -> Result<()> {
+    fn acknowledge(&mut self, id: &str, state: &str, message: &str) -> Result<()> {
         self.session.acknowledge_delivery(id, state)?;
         self.refresh()?;
-        self.previous();
-        self.message = "已标为已读，项目验收结论保持不变。".into();
+        if matches!(self.page, Page::Ticket(_)) {
+            self.previous();
+        } else {
+            self.sync_selection();
+        }
+        self.message = message.into();
+        Ok(())
+    }
+
+    async fn open_record(&mut self, id: &str) -> Result<()> {
+        let t = self.ticket(id).cloned().ok_or("工单已变化，请返回列表。")?;
+        let cached = self.handoff_extra(id).cloned();
+        let extra = match cached {
+            Some(extra) => extra,
+            None => {
+                let session = self.session.clone();
+                let ticket = t.clone();
+                let extra = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    handoff::load(&session, id, &ticket),
+                )
+                .await
+                .unwrap_or_else(|_| handoff::Extra {
+                    files_error: true,
+                    ..Default::default()
+                });
+                self.handoff
+                    .cache
+                    .insert(id.to_owned(), (ticket, extra.clone()));
+                extra
+            }
+        };
+        let raw = kiana_json::stringify_native_pretty(&t, 2);
+        self.go(Page::Document(
+            "工单记录".into(),
+            handoff::record(&t, Some(&extra), &raw),
+        ));
         Ok(())
     }
 
@@ -143,92 +238,59 @@ pub(super) fn status(state: &Value) -> &'static str {
     }
 }
 
-pub(super) fn ticket_text(t: &Value, log: bool) -> String {
-    let value = |v: &Value| v.as_str().unwrap_or("暂无记录").to_owned();
-    let receipt = &t["receipt"];
-    let p = &receipt["progress"];
-    let mut rows = vec![
-        format!("{} · {}", value(&t["project"]), value(&t["delivery"])),
-        value(&t["objective"]),
-        format!("工单  {}", value(&t["id"])),
-    ];
-    if let Some(parent) = t["activity"]["parent"].as_str() {
-        rows.push(format!("关联原工单  {parent}"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(tag: &str, index: usize) -> Item {
+        Item::new(
+            format!("ticket/{index}"),
+            format!("任务 {index}"),
+            "细节",
+            tag,
+        )
     }
-    rows.push(format!("验收要求  {}", dispatch::strings(&t["checks"])));
-    if t["waitingFor"]
-        .as_array()
-        .is_some_and(|ids| !ids.is_empty())
-    {
-        rows.push(format!("等待前置  {}", dispatch::strings(&t["waitingFor"])));
+
+    #[test]
+    fn progress_title_counts_the_same_rows_as_the_list() {
+        let items = vec![row("需要你", 1)];
+        let title = progress_title(crate::terminal_ui::locale::Locale::default(), &items);
+        assert_eq!(title, "需要你 1 · 进行中 / 在做 0 · 近 7 天已交付 0");
+        assert_eq!(
+            progress_counts(&items),
+            Counts {
+                needs: 1,
+                working: 0,
+                delivered: 0
+            }
+        );
     }
-    rows.push(String::new());
-    if let Some(at) = t["createdAtMs"].as_u64() {
-        rows.push(format!("{}  已入队", desk::time(at)));
-    }
-    if let Some(at) = t["activity"]["startedAtMs"].as_u64() {
-        rows.push(format!("{}  项目已接单", desk::time(at)));
-    }
-    for r in t["activity"]["reports"].as_array().into_iter().flatten() {
-        rows.push(format!(
-            "{}  {}",
-            desk::time(r["atMs"].as_u64().unwrap_or_default()),
-            status(&r["state"])
-        ));
-    }
-    if let Some(progress) = desk::tool_progress_caption(&t["toolProgress"]) {
-        rows.push(progress);
-    }
-    if let Some(o) = p.get("operations") {
-        rows.push(format!(
-            "改动摘要 · 内置工具成功写入 {} 次、编辑 {} 次、运行命令 {} 次",
-            o["writes"], o["edits"], o["commands"]
-        ));
-        if o["failed"].as_u64().is_some_and(|n| n > 0) {
-            rows.push(format!("工具失败、中断或超时 {} 次", o["failed"]));
+
+    #[test]
+    fn progress_counts_match_the_list_in_twenty_random_states() {
+        let tags = ["需要你", "在做", "已交付", "其他"];
+        let mut seed: u64 = 0x9e3779b97f4a7c15;
+        for case in 0..20 {
+            let mut items = Vec::new();
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (seed >> 33) as usize % 12;
+            for index in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let tag = tags[(seed >> 33) as usize % tags.len()];
+                items.push(row(tag, case * 100 + index));
+            }
+            let expected = Counts {
+                needs: items.iter().filter(|item| item.tag == "需要你").count(),
+                working: items.iter().filter(|item| item.tag == "在做").count(),
+                delivered: items.iter().filter(|item| item.tag == "已交付").count(),
+            };
+            let counts = progress_counts(&items);
+            assert_eq!(counts, expected, "第 {case} 组状态不一致");
+            let title = progress_title(crate::terminal_ui::locale::Locale::default(), &items);
+            assert!(title.contains(&format!("需要你 {}", expected.needs)));
+            assert!(title.contains(&format!("在做 {}", expected.working)));
+            assert!(title.contains(&format!("近 7 天已交付 {}", expected.delivered)));
+            assert!(expected.needs + expected.working + expected.delivered <= items.len());
         }
     }
-    for (i, check) in p["checkResults"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        rows.push(format!(
-            "验收 {}  {}  {}",
-            i + 1,
-            value(&check["family"]),
-            value(&check["status"])
-        ));
-    }
-    if t["coverage"].is_array() {
-        rows.push("要求与检查".to_string());
-        rows.push(dispatch::coverage_text(t));
-    }
-    if let Some(usage) = desk::usage(t) {
-        rows.push(format!("已用  {usage} token"));
-    }
-    if let Some(work) = receipt["workId"].as_u64() {
-        rows.push(format!(
-            "Work {work} · 证据 {} 条 · 检查 {}",
-            receipt["evidence"],
-            value(&p["checks"])
-        ));
-        rows.push(format!("候选版本  {}", value(&p["workspaceRevision"])));
-    }
-    if t["state"] == "needs_review" || t["state"] == "failed" {
-        rows.push("请检查项目记录中的拒绝、澄清或故障原因。重试会创建新的派工卡。".into());
-    }
-    if let Some(hint) = t["takeHint"].as_str() {
-        rows.push(hint.into());
-    }
-    if log {
-        rows.push(String::new());
-        rows.push(if receipt.is_null() {
-            "项目尚未提供执行记录。".to_owned()
-        } else {
-            kiana_json::stringify_native_pretty(receipt, 2)
-        });
-    }
-    rows.join("\n")
 }

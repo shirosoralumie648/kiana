@@ -65,6 +65,22 @@ impl GitOutput {
     }
 }
 
+/// 流式读取 git stdout 时的分块接收器。
+/// 满足 `FnMut(&[u8]) -> Result<(), GitError> + Send` 的闭包自动实现它。
+pub trait GitStreamSink: Send {
+    /// 收到一段 stdout 字节；返回错误会中止命令并清理子进程。
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), GitError>;
+}
+
+impl<F> GitStreamSink for F
+where
+    F: FnMut(&[u8]) -> Result<(), GitError> + Send,
+{
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), GitError> {
+        self(chunk)
+    }
+}
+
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait GitRunner: Send + Sync {
@@ -76,6 +92,28 @@ pub trait GitRunner: Send + Sync {
         max_bytes: usize,
         cancel: &CancellationToken,
     ) -> Result<GitOutput, GitError>;
+
+    /// 边读边把 stdout 分块交给 `sink`，不把完整输出攒进内存。
+    /// 默认实现退回有界 `run`；`SystemGitRunner` 覆写为流式读取，不受单次捕获上限约束。
+    async fn run_stream(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        sink: &mut dyn GitStreamSink,
+        cancel: &CancellationToken,
+    ) -> Result<(), GitError> {
+        if cancel.is_cancelled() {
+            return Err(GitError::Cancelled);
+        }
+        let output = self
+            .run(cwd, args, GIT_OUTPUT_LIMIT_BYTES, cancel)
+            .await?
+            .checked()?;
+        if output.truncated {
+            return Err(GitError::OutputTruncated("stdout"));
+        }
+        sink.write_chunk(&output.stdout)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,29 +160,14 @@ impl SystemGitRunner {
         self.timeout = timeout;
         self
     }
-}
 
-#[async_trait]
-impl GitRunner for SystemGitRunner {
-    async fn run(
-        &self,
-        cwd: &Path,
-        args: &[&str],
-        max_bytes: usize,
-        cancel: &CancellationToken,
-    ) -> Result<GitOutput, GitError> {
-        if cancel.is_cancelled() {
-            return Err(GitError::Cancelled);
-        }
-
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         command
             .current_dir(cwd)
             .args(args)
             .envs(FIXED_ENV.iter().copied())
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for name in SCRUBBED_ENV {
             command.env_remove(name);
@@ -161,7 +184,25 @@ impl GitRunner for SystemGitRunner {
         }
         #[cfg(unix)]
         command.process_group(0);
+        command
+    }
+}
 
+#[async_trait]
+impl GitRunner for SystemGitRunner {
+    async fn run(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<GitOutput, GitError> {
+        if cancel.is_cancelled() {
+            return Err(GitError::Cancelled);
+        }
+
+        let mut command = self.command(cwd, args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(GitError::Spawn)?;
         let mut group = ProcessGroupGuard(child.id());
         let stdout = child.stdout.take().expect("stdout was configured as piped");
@@ -193,6 +234,70 @@ impl GitRunner for SystemGitRunner {
             let _ = child.kill().await;
         }
         result
+    }
+
+    async fn run_stream(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        sink: &mut dyn GitStreamSink,
+        cancel: &CancellationToken,
+    ) -> Result<(), GitError> {
+        if cancel.is_cancelled() {
+            return Err(GitError::Cancelled);
+        }
+
+        let mut command = self.command(cwd, args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(GitError::Spawn)?;
+        let mut group = ProcessGroupGuard(child.id());
+        let mut stdout = child.stdout.take().expect("stdout was configured as piped");
+        let stderr = child.stderr.take().expect("stderr was configured as piped");
+        let capture = async {
+            let drain_stdout = async {
+                let mut buffer = [0; 8192];
+                loop {
+                    let count = stdout.read(&mut buffer).await?;
+                    if count == 0 {
+                        break;
+                    }
+                    sink.write_chunk(&buffer[..count])?;
+                }
+                Ok::<(), GitError>(())
+            };
+            let drain_stderr = async {
+                read_capped(stderr, GIT_OUTPUT_LIMIT_BYTES)
+                    .await
+                    .map_err(GitError::from)
+            };
+            let ((), (stderr, stderr_truncated)) = tokio::try_join!(drain_stdout, drain_stderr)?;
+            // 保留组长 PID 至管道读完，超时或取消时仍可结束持有管道的后代进程。
+            group.0 = None;
+            let exit_code = child.wait().await?.code();
+            Ok(GitOutput {
+                exit_code,
+                stdout: Vec::new(),
+                stderr,
+                truncated: stderr_truncated,
+            })
+        };
+
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(GitError::Cancelled),
+            result = tokio::time::timeout(self.timeout, capture) => {
+                result.unwrap_or(Err(GitError::TimedOut))
+            }
+        };
+        if result.is_err() {
+            drop(group);
+            let _ = child.kill().await;
+        }
+        let output = result?.checked()?;
+        if output.truncated {
+            return Err(GitError::OutputTruncated("stderr"));
+        }
+        Ok(())
     }
 }
 

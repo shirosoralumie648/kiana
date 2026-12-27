@@ -72,6 +72,7 @@ pub mod google_generative_ai;
 pub mod google_shared;
 pub mod google_vertex;
 mod hosted_request_id;
+pub mod input_projection;
 pub mod kiana_messages;
 pub mod lazy;
 pub mod llama_cpp_classify;

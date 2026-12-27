@@ -72,6 +72,7 @@
 
 pub mod capture;
 mod env;
+pub mod error_class;
 pub mod index;
 mod jsjson;
 pub mod json;

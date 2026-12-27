@@ -121,7 +121,10 @@ impl Feed {
                 Entry::Message(_, body) if body.is_empty() => {}
                 Entry::Tool(item) => {
                     self.groups.membership.remove(&id);
-                    if item["status"] != "completed" || !grouped && !is_lookup(item) {
+                    if item["status"] != "completed"
+                        || !grouped && !is_lookup(item)
+                        || item["imageCount"].as_u64().unwrap_or(0) > 0
+                    {
                         run = None;
                         continue;
                     }

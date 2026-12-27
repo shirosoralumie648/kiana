@@ -185,6 +185,131 @@ fn read_session(file: File, expected: Option<&str>) -> io::Result<Vec<FileEntry>
     Ok(entries)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextSourceStatus {
+    Included,
+    Empty,
+    ReadFailed,
+    NotSelected,
+}
+
+impl ContextSourceStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Included => "included",
+            Self::Empty => "empty",
+            Self::ReadFailed => "read_failed",
+            Self::NotSelected => "not_selected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ContextSourceReport {
+    pub source: String,
+    pub status: ContextSourceStatus,
+    pub total_records: usize,
+    pub selected_first: Option<usize>,
+    pub selected_last: Option<usize>,
+    pub complete_records: usize,
+    pub incomplete_records: usize,
+    pub omitted_by_count: usize,
+    pub omitted_by_bytes: usize,
+    pub selected_bytes: usize,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ContextReport {
+    pub sources: Vec<ContextSourceReport>,
+    pub material_complete: bool,
+    pub budget_bytes: usize,
+    /// 报告与正文合计占用；供测试和后续运行详情使用。
+    #[allow(dead_code)]
+    pub used_bytes: usize,
+}
+
+impl ContextReport {
+    pub(super) fn render(&self) -> String {
+        let status = if self.material_complete {
+            "complete"
+        } else {
+            "material_incomplete"
+        };
+        let mut rendered = format!(
+            "cron-context status={status} material_complete={} sources={} budget_bytes={}\n",
+            self.material_complete,
+            self.sources.len(),
+            self.budget_bytes
+        );
+        if !self.material_complete {
+            rendered.push_str(
+                "cron-context-material: 材料不全 (material incomplete). Some referenced session material is missing, truncated, or incomplete. You may still generate an ordinary summary, but do not describe missing material as \"no changes\" (不能把缺材料说成“没有变化”). To review history or choose a different range, run `kiana sessions list --all --json` to find session IDs, adjust the scheduled job's contextFrom, and rerun.\n",
+            );
+        }
+        for (index, source) in self.sources.iter().enumerate() {
+            let records = match (source.selected_first, source.selected_last) {
+                (Some(first), Some(last)) => format!("{first}-{last}/{}", source.total_records),
+                _ => format!("none/{}", source.total_records),
+            };
+            let reason = source
+                .reason
+                .as_deref()
+                .map(|reason| format!(" reason={reason}"))
+                .unwrap_or_default();
+            rendered.push_str(&format!(
+                "source[{index}] id={} status={} records={} complete={} incomplete={} omitted_by_count={} omitted_by_bytes={} bytes={}{reason}\n",
+                source.source,
+                source.status.as_str(),
+                records,
+                source.complete_records,
+                source.incomplete_records,
+                source.omitted_by_count,
+                source.omitted_by_bytes,
+                source.selected_bytes,
+            ));
+        }
+        rendered
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LoadedContext {
+    /// 结构化报告；供测试和后续运行详情使用。
+    #[allow(dead_code)]
+    pub report: ContextReport,
+    pub report_text: String,
+    pub body: String,
+}
+
+impl LoadedContext {
+    pub(super) fn empty(budget_bytes: usize) -> Self {
+        Self {
+            report: ContextReport {
+                sources: Vec::new(),
+                material_complete: true,
+                budget_bytes,
+                used_bytes: 0,
+            },
+            report_text: String::new(),
+            body: String::new(),
+        }
+    }
+
+    pub(super) fn render(&self) -> String {
+        if self.report_text.is_empty() {
+            return self.body.clone();
+        }
+        if self.body.is_empty() {
+            return self.report_text.clone();
+        }
+        let mut rendered = String::with_capacity(self.report_text.len() + self.body.len());
+        rendered.push_str(&self.report_text);
+        rendered.push_str(&self.body);
+        rendered
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

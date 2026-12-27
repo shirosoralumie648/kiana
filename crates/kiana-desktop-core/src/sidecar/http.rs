@@ -3,11 +3,13 @@
 use std::{
     collections::BTreeSet,
     net::SocketAddrV4,
+    path::Path,
     process::Stdio,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
+use kiana_core::project_environment::ProjectEnvironment;
 use kiana_session_core::work_protocol::SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -272,6 +274,23 @@ fn spawn_host(config: &SidecarConfig, token: &str) -> std::io::Result<Child> {
     ]);
     if let Some(cwd) = &config.cwd {
         command.arg("--cwd").arg(cwd);
+    }
+    if config.project_environment
+        && let Some(cwd) = &config.cwd
+    {
+        let project = ProjectEnvironment::resolve(Path::new(cwd), Path::new(cwd), true);
+        if project.has_runtime() {
+            for key in project.removed_env() {
+                command.env_remove(key);
+            }
+            let inherited = std::env::var_os("PATH");
+            if let Ok(path) = project.path(inherited.as_deref()) {
+                command.env("PATH", path);
+            }
+            for (key, value) in project.env_overrides() {
+                command.env(key, value);
+            }
+        }
     }
     command
         .env(TOKEN_ENV, token)

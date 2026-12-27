@@ -57,9 +57,19 @@ impl Core {
         registered.extend(
             self.custom_tools
                 .iter()
-                .filter(|definition| self.should_register_tool(&definition.name))
+                .filter(|definition| {
+                    let name = definition.name.as_str();
+                    name != "memory" && self.should_register_tool(name)
+                })
                 .map(add),
         );
+        if let Some(memory) = self.active_memory()
+            && self.should_register_tool("memory")
+        {
+            let definition =
+                crate::memory_wiring::memory_tool_definition(std::sync::Arc::clone(&memory));
+            registered.push(add(&definition));
+        }
 
         for definition in lock(&self.connection_tools).iter() {
             let name = &definition.name;

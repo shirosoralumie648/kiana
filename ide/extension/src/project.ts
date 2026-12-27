@@ -7,6 +7,7 @@ import {
   Host,
   HostError,
   asMessage,
+  type Interruption,
   displayArgs,
   withTurnUsage,
   reviewable,
@@ -14,7 +15,18 @@ import {
   runFailure,
   settledCommand,
 } from './host';
-import type { Active, Approval, Cursor, Frame, Message, Snapshot, Settings } from './host';
+import type {
+  Active,
+  Approval,
+  Cursor,
+  Frame,
+  Message,
+  ProjectEnvironment,
+  RecoverResult,
+  SessionModelInfo,
+  Snapshot,
+  Settings,
+} from './host';
 import { Review, changedLine, projectPath } from './review';
 import type { Baseline } from './review';
 import { EditorReview, ApprovalTerminal } from './editor';
@@ -50,10 +62,29 @@ export class Project {
   private terminal: ApprovalTerminal | undefined;
   private approvals: Approval[] = [];
   private work: Work | undefined;
+  private environment: ProjectEnvironment | undefined;
+  private environmentStatus: vscode.StatusBarItem | undefined;
+  private environmentSeq = 0;
+  private readonly environmentAsked = new Set<string>();
 
   private active: Active | undefined;
   private settings: Settings | undefined;
   private messages: Message[] = [];
+  private sessionModel: SessionModelInfo | undefined;
+  private modelSessionId: string | undefined;
+  private modelHost: Host | undefined;
+  private modelRpcInflight:
+    | { host: Host; sessionId: string; again: boolean; done: Promise<void> }
+    | undefined;
+  private previousSessionModel: { provider: string; id: string } | undefined;
+  private modelSwitchError = '';
+  private modelSwitching = false;
+  private thumbnails = new Map<string, string>();
+  private thumbnailNotes = new Map<string, string>();
+  private thumbnailInflight = new Set<string>();
+  private thumbnailRequested = new Set<string>();
+  private thumbnailEvicted = new Set<string>();
+  private thumbnailRunning = false;
   private pending: Baseline | undefined;
   private timer: NodeJS.Timeout | undefined;
   private cursor: Cursor | undefined;
@@ -70,6 +101,7 @@ export class Project {
   // A message that never ran. The panel puts it back into the input box.
   private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
   private unsentCount = 0;
+  private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
   private lastEntry: string | undefined;
@@ -89,6 +121,14 @@ export class Project {
   ) {
     this.storageKey = 'foreground.' + createHash('sha256').update(root).digest('hex');
     this.cursor = this.context.workspaceState.get<Cursor>(this.storageKey);
+    this.environmentStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
+    this.environmentStatus.command = 'kiana.projectEnvironment';
+    this.disposables.push(
+      this.environmentStatus,
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        if (this.selected) void this.refreshEnvironment();
+      }),
+    );
   }
   get pendingCount() {
     return this.approvals.length;
@@ -104,6 +144,8 @@ export class Project {
   }
   visible(visible: boolean) {
     this.work?.show(this.mode === 'work' && visible);
+    if (!this.selected) this.environmentStatus?.hide();
+    else this.updateEnvironmentStatus();
     if (visible && this.host?.ready) this.schedule();
   }
 
@@ -160,6 +202,7 @@ export class Project {
         this.settings = await host.settings();
         this.active = await host.active().catch(() => undefined);
         await this.refresh(view);
+        void this.refreshEnvironment();
       },
       (frame, cursor) => this.event(frame, cursor),
       () => {
@@ -169,6 +212,7 @@ export class Project {
         this.approvals = [];
         this.settings = undefined;
         this.active = undefined;
+        this.environment = undefined;
         this.terminal?.refresh();
         this.render();
       },
@@ -294,6 +338,101 @@ export class Project {
     this.render();
   }
 
+  private async captureBaseline(host: Host, session: string): Promise<Baseline | undefined> {
+    const start = await this.review?.baseline(session).catch(() => undefined);
+    for (const doc of vscode.workspace.textDocuments) {
+      if (!doc.isDirty || doc.uri.scheme !== 'file') continue;
+      const path = projectPath(host.root, doc.fileName);
+      if (path) start?.exclusions.add(path);
+    }
+    return start;
+  }
+
+  private clearPending(start: Baseline | undefined) {
+    if (this.pending === start) this.pending = undefined;
+  }
+
+  // 非模态询问上次中断任务的处理方式；切会话后旧弹窗不再执行，冲突时不盲重试。
+  private notifyInterruption(view: Snapshot) {
+    const interruption = view.interruption;
+    if (!interruption || this.disposed) return;
+    const key = view.session_id + ':' + interruption.last_message;
+    if (this.notifiedInterruption === key) return;
+    this.notifiedInterruption = key;
+    void this.runRecoverPrompt(view, interruption);
+  }
+
+  private async runRecoverPrompt(view: Snapshot, interruption: Interruption) {
+    const picked = await vscode.window.showInformationMessage(
+      '上次任务意外中断，要如何处理？',
+      '继续',
+      '重新来',
+      '不用了',
+    );
+    if (!picked || this.disposed || this.snapshot?.session_id !== view.session_id) return;
+    const host = this.host;
+    if (!host?.ready || host !== this.host) return;
+    const action = picked === '继续' ? 'continue' : picked === '重新来' ? 'restart' : 'discard';
+    let start: Baseline | undefined;
+    if (action === 'continue') {
+      if (this.submitting || this.busy || !this.review) {
+        this.refuse('当前任务还没结束，没有继续上次任务。结束后再选择恢复操作。');
+        return;
+      }
+      this.submitting = true;
+      this.render();
+      start = await this.captureBaseline(host, view.session_id);
+      if (
+        this.disposed ||
+        this.snapshot?.session_id !== view.session_id ||
+        host !== this.host ||
+        !host.ready
+      ) {
+        this.clearPending(start);
+        this.submitting = false;
+        this.render();
+        return;
+      }
+      this.pending = start;
+    }
+    let result: RecoverResult;
+    try {
+      result = await host.recover(view, action, interruption);
+    } catch (err) {
+      this.clearPending(start);
+      if (action === 'continue') this.submitting = false;
+      if (err instanceof HostError && ['E_CONFLICT', 'E_SESSION_BUSY', 'E_NOT_FOUND'].includes(err.code)) {
+        await this.refresh().catch(() => undefined);
+        this.failure = '会话状态已变化，请重新核对后再选择恢复操作。';
+        this.render();
+        void vscode.window.showInformationMessage(this.failure);
+      } else {
+        this.error = reason(err);
+        this.render();
+      }
+      return;
+    }
+    if (action === 'continue') {
+      this.submitting = false;
+      this.render();
+    }
+    if (this.disposed || this.snapshot?.session_id !== view.session_id) {
+      this.clearPending(start);
+      return;
+    }
+    if (action === 'restart') {
+      this.giveBack(result.draft ?? interruption.original, 'agent');
+    } else if (action === 'continue' && !start) {
+      this.error = '当前无法记录轮前文件状态，请手动审查改动。';
+    }
+    try {
+      await this.refresh();
+    } catch (err) {
+      this.error = reason(err);
+      this.render();
+    }
+  }
+
   // The panel empties its input box as soon as the user presses send.
   private async submit(text: string) {
     if (!text.trim()) return;
@@ -324,11 +463,13 @@ export class Project {
       const view = initial ?? (await host.snapshot());
       const cards = await host.approvals(view);
       const history = await host.history(view.session_id);
+      this.messages = withTurnUsage(history.flatMap(asMessage));
       this.snapshot = view;
+      this.syncSessionModel();
       await this.pollPlanning();
       this.approvals = cards;
       this.terminal?.refresh();
-      this.messages = withTurnUsage(history.flatMap(asMessage));
+      this.scheduleThumbnails();
       this.busy = Boolean(view.active_turn);
       if (this.error === this.rereadError) this.error = '';
       this.rereadError = '';
@@ -354,6 +495,7 @@ export class Project {
         seq: view.watermark_seq,
       });
       this.render();
+      this.notifyInterruption(view);
     } finally {
       this.refreshing = false;
       if (this.requested) {
@@ -441,12 +583,7 @@ export class Project {
     let sent: Waiting | undefined;
     try {
       const view = await host.snapshot();
-      const start = await this.review.baseline(view.session_id).catch(() => undefined);
-      for (const doc of vscode.workspace.textDocuments) {
-        if (!doc.isDirty || doc.uri.scheme !== 'file') continue;
-        const path = projectPath(host.root, doc.fileName);
-        if (path) start?.exclusions.add(path);
-      }
+      const start = await this.captureBaseline(host, view.session_id);
       this.pending = start;
       // The turn can start or fail before this request returns.
       this.waiting = sent = { text: text.trim(), entry: this.lastEntry };
@@ -552,8 +689,308 @@ export class Project {
       return;
     this.active = await host.selectModel(provider, model, thinking);
     this.settings = await host.settings();
+    this.previousSessionModel = undefined;
+    this.scheduleSessionModelSync();
     this.error = '';
     this.render();
+  }
+
+  private syncSessionModel(): void {
+    const view = this.snapshot;
+    if (!view) return;
+    const sid = view.session_id;
+    const host = this.host;
+    if (sid !== this.modelSessionId || host !== this.modelHost) {
+      this.modelSessionId = sid;
+      this.modelHost = host;
+      this.sessionModel = undefined;
+      this.previousSessionModel = undefined;
+      this.modelSwitchError = '';
+      this.thumbnails.clear();
+      this.thumbnailNotes.clear();
+      this.thumbnailInflight.clear();
+      this.thumbnailRequested.clear();
+      this.thumbnailEvicted.clear();
+    }
+    // Only conversations with image references need the current model's modalities.
+    if (this.messages.some((row) => row.images?.length)) this.scheduleSessionModelSync();
+    this.scheduleThumbnails();
+  }
+
+  private scheduleSessionModelSync(): void {
+    if (this.disposed || !this.host?.ready || !this.modelSessionId) return;
+    const host = this.host;
+    const sessionId = this.modelSessionId;
+    if (this.modelRpcInflight) {
+      if (this.modelRpcInflight.host === host && this.modelRpcInflight.sessionId === sessionId) {
+        this.modelRpcInflight.again = true;
+        return;
+      }
+      // A previous session's slow request must not block the current session.
+      this.modelRpcInflight = undefined;
+    }
+    const entry: { host: Host; sessionId: string; again: boolean; done: Promise<void> } = {
+      host,
+      sessionId,
+      again: false,
+      done: Promise.resolve(),
+    };
+    entry.done = this.fetchSessionModelLoop(entry)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.modelRpcInflight === entry) this.modelRpcInflight = undefined;
+      });
+    this.modelRpcInflight = entry;
+  }
+
+  private async fetchSessionModelLoop(entry: {
+    host: Host;
+    sessionId: string;
+    again: boolean;
+  }): Promise<void> {
+    do {
+      entry.again = false;
+      if (!entry.host.ready || this.disposed) break;
+      try {
+        const res = await entry.host.sessionModel(entry.sessionId);
+        if (
+          !this.disposed &&
+          this.host === entry.host &&
+          this.modelSessionId === entry.sessionId &&
+          this.snapshot?.session_id === entry.sessionId
+        ) {
+          this.sessionModel = res;
+          this.render();
+          this.scheduleThumbnails();
+        }
+      } catch {
+        // Background model lookup failure stays out of modelSwitchError and state.error.
+      }
+    } while (entry.again && !this.disposed);
+  }
+
+  private visionAvailableFlag(): boolean {
+    const sm = this.sessionModel;
+    return !!sm?.model && !sm.model.input?.includes('image');
+  }
+
+  private decoratedMessages(): Message[] {
+    if (!this.messages.some((row) => row.images?.length)) return this.messages;
+    const info = this.sessionModel?.model;
+    const textOnly = !!info && !info.input?.includes('image');
+    const canSwitch = this.visionAvailableFlag();
+    return this.messages.map((row) => {
+      if (!row.images?.length) return row;
+      const images = row.images.map((im) => {
+        const key = im.entryId + ':' + im.blockIndex;
+        const dataUrl = this.thumbnails.get(key);
+        const evictedNote = this.thumbnailEvicted.has(key)
+          ? '图片预览已超出缓存上限，暂不显示，原图仍保留在会话中。'
+          : undefined;
+        const note = this.thumbnailNotes.get(key) || evictedNote;
+        return {
+          entryId: im.entryId,
+          blockIndex: im.blockIndex,
+          ...(dataUrl ? { dataUrl } : {}),
+          ...(note ? { note } : dataUrl ? {} : { note: '图片预览加载中…' }),
+        };
+      });
+      return {
+        ...row,
+        images,
+        ...(textOnly ? { imageNotice: '当前模型看不到这张图' } : {}),
+        canSwitchVision: textOnly && canSwitch,
+      };
+    });
+  }
+
+  private scheduleThumbnails(): void {
+    if (this.disposed || this.thumbnailRunning || !this.host?.ready || !this.modelSessionId) return;
+    const batchItems: { entryId: string; blockIndex: number }[] = [];
+    const seen = new Set<string>();
+    for (const row of this.messages) {
+      for (const im of row.images ?? []) {
+        const key = im.entryId + ':' + im.blockIndex;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (
+          this.thumbnails.has(key) ||
+          this.thumbnailNotes.has(key) ||
+          this.thumbnailInflight.has(key) ||
+          this.thumbnailRequested.has(key)
+        )
+          continue;
+        this.thumbnailInflight.add(key);
+        this.thumbnailRequested.add(key);
+        batchItems.push({ entryId: im.entryId, blockIndex: im.blockIndex });
+        if (batchItems.length >= 32) break;
+      }
+      if (batchItems.length >= 32) break;
+    }
+    if (batchItems.length === 0) return;
+    this.thumbnailRunning = true;
+    void (async () => {
+      let updated = false;
+      try {
+        for (let i = 0; i < batchItems.length; i += 4) {
+          if (this.disposed) break;
+          const slice = batchItems.slice(i, i + 4);
+          await Promise.all(
+            slice.map(async (t) => {
+              const host = this.host;
+              const sid = this.modelSessionId;
+              const key = t.entryId + ':' + t.blockIndex;
+              try {
+                if (host?.ready && sid) {
+                  const res = await host.imagePreview(sid, t.entryId, t.blockIndex);
+                  if (!this.disposed && this.host === host && this.modelSessionId === sid) {
+                    if (res.status === 'ok' && typeof res.dataUrl === 'string') {
+                      if (this.thumbnails.size >= 64) {
+                        const first = this.thumbnails.keys().next().value;
+                        if (first !== undefined) {
+                          this.thumbnails.delete(first);
+                          this.thumbnailEvicted.add(first);
+                        }
+                      }
+                      this.thumbnails.set(key, res.dataUrl);
+                      this.thumbnailNotes.delete(key);
+                      this.thumbnailEvicted.delete(key);
+                      updated = true;
+                    } else {
+                      if (this.thumbnailNotes.size >= 64) {
+                        const first = this.thumbnailNotes.keys().next().value;
+                        if (first !== undefined) {
+                          this.thumbnailNotes.delete(first);
+                          this.thumbnailEvicted.add(first);
+                        }
+                      }
+                      this.thumbnailNotes.set(key, res.reason || '图片预览暂不可用，原图仍保留在会话中。');
+                      this.thumbnailEvicted.delete(key);
+                      updated = true;
+                    }
+                  }
+                }
+              } catch {
+                if (!this.disposed && this.host === host && this.modelSessionId === sid) {
+                  this.thumbnailNotes.set(key, '图片预览暂不可用，原图仍保留在会话中。');
+                  updated = true;
+                }
+              } finally {
+                this.thumbnailInflight.delete(key);
+              }
+            }),
+          );
+        }
+      } finally {
+        this.thumbnailRunning = false;
+      }
+      if (!this.disposed && updated) {
+        this.render();
+        this.scheduleThumbnails();
+      }
+    })().catch(() => {
+      this.thumbnailRunning = false;
+    });
+  }
+
+  private async switchToVisionModel(): Promise<void> {
+    if (this.modelSwitching || this.disposed) return;
+    if (!this.sessionModel && this.host?.ready && this.modelSessionId) {
+      const host = this.host;
+      const sid = this.modelSessionId;
+      try {
+        const res = await host.sessionModel(sid);
+        if (!this.disposed && this.host === host && this.modelSessionId === sid) this.sessionModel = res;
+      } catch {
+        // Fall through to candidates check below.
+      }
+    }
+    const candidates = this.sessionModel?.visionModels ?? [];
+    if (candidates.length === 0) {
+      this.modelSwitchError = '没有可用的图片模型，请先在设置中配置支持图片的模型。';
+      this.render();
+      return;
+    }
+    let target = candidates[0];
+    if (candidates.length > 1) {
+      const picked = await vscode.window.showQuickPick(
+        candidates.map((m) => ({
+          label: m.name || m.id,
+          description: m.provider,
+          provider: m.provider,
+          id: m.id,
+        })),
+        { title: '换一个能看图的模型（仅当前会话）' },
+      );
+      if (!picked || this.disposed) return;
+      target = candidates.find((m) => m.provider === picked.provider && m.id === picked.id) ?? {
+        provider: picked.provider,
+        id: picked.id,
+        name: picked.label,
+      };
+    }
+    await this.performModelSwitch({ provider: target.provider, id: target.id }, false);
+  }
+
+  private async switchBackModel(): Promise<void> {
+    const prev = this.previousSessionModel;
+    if (prev) await this.performModelSwitch({ provider: prev.provider, id: prev.id }, true);
+  }
+
+  private async performModelSwitch(
+    target: { provider: string; id: string },
+    isBack: boolean,
+  ): Promise<void> {
+    if (this.modelSwitching || !this.host?.ready || !this.modelSessionId || this.disposed) return;
+    const host = this.host;
+    const sessionId = this.modelSessionId;
+    const before = this.sessionModel?.model
+      ? { provider: this.sessionModel.model.provider, id: this.sessionModel.model.id }
+      : undefined;
+    let switched = false;
+    let uncertain = false;
+    let failure = '';
+    let confirmedModel: { provider: string; id: string; input: string[] } | undefined;
+    let confirmedPrevious: { provider: string; id: string } | undefined;
+    this.modelSwitching = true;
+    this.modelSwitchError = '';
+    this.render();
+    try {
+      const res = await host.setSessionModel(sessionId, target.provider, target.id);
+      confirmedModel = res.model ?? { ...target, input: [] };
+      confirmedPrevious = res.previous ? { provider: res.previous.provider, id: res.previous.id } : before;
+      switched = true;
+    } catch (err) {
+      if (err instanceof HostError && (err.code === 'E_SESSION_BUSY' || err.code === 'E_BUSY')) {
+        failure = '当前仍有任务正在处理，模型未切换。';
+      } else if (err instanceof HostError && err.code !== 'E_UNAVAILABLE') {
+        failure = '模型未能切换：' + err.message;
+      } else {
+        failure = '未能确认切换结果，请查看最新模型状态。';
+        uncertain = true;
+      }
+    } finally {
+      this.modelSwitching = false;
+    }
+    if (this.disposed || this.host !== host || this.modelSessionId !== sessionId) return;
+    if (switched) {
+      this.previousSessionModel = isBack ? undefined : confirmedPrevious;
+      if (confirmedModel)
+        this.sessionModel = { model: confirmedModel, visionModels: this.sessionModel?.visionModels ?? [] };
+      this.modelSwitchError = '';
+    } else {
+      this.modelSwitchError = failure;
+    }
+    this.render();
+    this.scheduleThumbnails();
+    if (switched || uncertain) {
+      try {
+        await this.refresh();
+      } catch {
+        // A failed post-switch refresh must not overwrite the switch outcome.
+      }
+      if (!this.disposed && this.host === host) this.scheduleSessionModelSync();
+    }
   }
 
   private async save(key: string, value: unknown, version: number) {
@@ -632,6 +1069,171 @@ export class Project {
         shellArgs: work ? ['work'] : [],
       })
       .show();
+  }
+
+  private environmentCwd() {
+    const host = this.host;
+    if (!host) return '';
+    const document = vscode.window.activeTextEditor?.document;
+    if (!document || document.uri.scheme !== 'file') return '';
+    const path = projectPath(host.root, document.fileName);
+    if (!path) return '';
+    const slash = path.lastIndexOf('/');
+    return slash < 0 ? '' : path.slice(0, slash);
+  }
+
+  private async refreshEnvironment() {
+    const host = this.host;
+    if (!host?.ready || this.disposed) return;
+    const cwd = this.environmentCwd();
+    const seq = ++this.environmentSeq;
+    let environment: ProjectEnvironment;
+    try {
+      environment = await host.environment(cwd);
+    } catch {
+      return;
+    }
+    if (this.disposed || this.host !== host || seq !== this.environmentSeq) return;
+    this.environment = environment;
+    this.updateEnvironmentStatus();
+    if (environment.selection_required) void this.askEnvironmentChoice(environment, cwd);
+  }
+
+  private updateEnvironmentStatus() {
+    const item = this.environmentStatus;
+    if (!item) return;
+    const environment = this.environment;
+    if (!this.selected || !this.host?.ready || !environment?.trusted) {
+      item.hide();
+      return;
+    }
+    const runtimes = environment.summary.filter((line) => !line.startsWith('Runtime '));
+    const warnings = environment.problems;
+    if (!runtimes.length && !warnings.length && !environment.envrc_present) {
+      item.hide();
+      return;
+    }
+    item.name = 'Kiana 项目环境';
+    item.tooltip = [
+      ...environment.summary,
+      ...warnings.filter((line) => !environment.summary.some((entry) => entry.includes(line))),
+      environment.envrc_present ? '.envrc 只读预览，不会自动执行' : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const text =
+      warnings.length || environment.selection_required
+        ? '$(warning) ' + (warnings[0] ?? '需要选择运行时环境')
+        : '$(terminal) ' + (runtimes.length ? runtimes.join(' · ') : '.envrc 未执行');
+    item.text = text.length > 80 ? text.slice(0, 79) + '…' : text;
+    item.show();
+  }
+
+  private async askEnvironmentChoice(environment: ProjectEnvironment, cwd: string) {
+    const counts = new Map<string, number>();
+    for (const choice of environment.choices) {
+      counts.set(choice.runtime, (counts.get(choice.runtime) ?? 0) + 1);
+    }
+    for (const [runtime, count] of counts) {
+      if (count < 2) continue;
+      const key = cwd + '|' + runtime;
+      if (this.environmentAsked.has(key)) continue;
+      this.environmentAsked.add(key);
+      const choices = environment.choices.filter((choice) => choice.runtime === runtime);
+      const picked = await vscode.window.showQuickPick(
+        choices.map((choice) => ({
+          label: choice.label,
+          description: [choice.source, choice.version].filter(Boolean).join(' · '),
+          detail: choice.bin,
+          id: choice.id,
+        })),
+        { placeHolder: '选择 ' + runtime + ' 环境（会记住这个项目里的选择）' },
+      );
+      if (!picked) return;
+      await this.chooseEnvironment(runtime, picked.id, cwd);
+      return;
+    }
+  }
+
+  private async chooseEnvironment(runtime: string, choice: string | null, cwd: string) {
+    const host = this.host;
+    if (!host?.ready) return;
+    try {
+      const environment = await host.selectEnvironment(runtime, choice, cwd);
+      if (this.disposed || this.host !== host) return;
+      this.environment = environment;
+      this.updateEnvironmentStatus();
+      if (environment.selection_required) void this.askEnvironmentChoice(environment, cwd);
+    } catch (error) {
+      this.error = reason(error);
+      this.render();
+    }
+  }
+
+  async environmentMenu() {
+    const host = this.host;
+    if (!host?.ready) return;
+    const cwd = this.environmentCwd();
+    let environment: ProjectEnvironment;
+    try {
+      environment = await host.environment(cwd);
+    } catch (error) {
+      this.error = reason(error);
+      this.render();
+      return;
+    }
+    if (this.disposed || this.host !== host) return;
+    this.environment = environment;
+    this.updateEnvironmentStatus();
+    if (!environment.trusted) {
+      void vscode.window.showInformationMessage('信任此工作区后才能识别项目环境。');
+      return;
+    }
+    type Item = vscode.QuickPickItem & {
+      runtime?: string;
+      choice?: string;
+      action?: 'envrc';
+    };
+    const items: Item[] = [];
+    for (const choice of environment.choices) {
+      items.push({
+        label: choice.label,
+        description: [choice.runtime, choice.source, choice.version].filter(Boolean).join(' · '),
+        detail: choice.bin,
+        runtime: choice.runtime,
+        choice: choice.id,
+      });
+    }
+    if (environment.envrc_present) {
+      items.push({
+        label: '查看 .envrc 内容',
+        description: '只读预览，不会执行',
+        action: 'envrc',
+      });
+    }
+    for (const line of environment.problems) {
+      items.push({ label: '$(warning) ' + line });
+    }
+    if (!items.length) {
+      void vscode.window.showInformationMessage('这个项目没有声明运行时环境。');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: environment.summary[0] ?? '项目环境',
+    });
+    if (!picked) return;
+    if (picked.action === 'envrc') {
+      const preview = environment.envrc_preview ?? '（没有读到 .envrc 内容）';
+      await vscode.window.showInformationMessage(
+        '这个 .envrc 不会自动执行。请先核对内容，再自行决定是否使用 direnv。',
+        { modal: true, detail: preview },
+        '我已知晓',
+      );
+      return;
+    }
+    if (picked.runtime && picked.choice) {
+      await this.chooseEnvironment(picked.runtime, picked.choice, cwd);
+    }
   }
 
   private reviewPath: string | undefined;
@@ -877,6 +1479,10 @@ export class Project {
         return;
       case 'model':
         return this.chooseModel();
+      case 'switchVisionModel':
+        return this.switchToVisionModel();
+      case 'switchModelBack':
+        return this.switchBackModel();
       case 'thinking':
         return this.chooseModel(true);
       case 'terminal':
@@ -932,6 +1538,7 @@ export class Project {
       if (!this.selected) this.panel.updateProjects();
     }
     this.editor?.updateStatus(this.reviewPath, this.selected && this.mode === 'agent');
+    this.updateEnvironmentStatus();
     if (!this.selected) return;
     const agent = this.mode === 'agent';
     const work = this.work;
@@ -984,7 +1591,7 @@ export class Project {
       partial: agent ? this.partial : '',
       tool: agent ? this.tool : '',
       toolOutput: agent ? this.toolOutput : '',
-      messages: agent ? this.messages : (work?.messages ?? []),
+      messages: agent ? this.decoratedMessages() : (work?.messages ?? []),
       approvals: agent
         ? this.approvals.map((a) => ({
             id: a.approval_id,
@@ -1019,7 +1626,16 @@ export class Project {
       reviewSelected: this.review?.selectedTurn,
       reviewFeedback: this.review?.feedbackCount,
       preexisting: agent ? Object.entries(this.review?.preexisting ?? {}) : [],
-      model: this.active?.configured ? this.active.model_id : '',
+      model: this.sessionModel?.model
+        ? this.sessionModel.model.id
+        : this.active?.configured
+          ? this.active.model_id
+          : '',
+      visionAvailable: this.visionAvailableFlag(),
+      canSwitchBack: !!this.previousSessionModel,
+      modelSwitching: this.modelSwitching,
+      modelSwitchError: this.modelSwitchError,
+      sessionModelId: this.sessionModel?.model?.id ?? '',
       thinking: this.active?.effective_thinking,
       hasLevels: (this.active?.supported_thinking_levels?.length ?? 0) > 1,
       settings: this.settings?.values.editor,
@@ -1040,6 +1656,8 @@ export class Project {
 
   async close() {
     this.disposed = true;
+    this.thumbnailInflight.clear();
+    this.environmentStatus?.hide();
     if (this.timer) clearTimeout(this.timer);
     if (this.rereadTimer) clearTimeout(this.rereadTimer);
     if (this.paint) clearTimeout(this.paint);

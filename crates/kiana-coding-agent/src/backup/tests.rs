@@ -1,7 +1,20 @@
-use super::{files, snapshot, source::Policy};
+use super::{
+    archives, files,
+    keys::Keys,
+    restore::{self, Reader, Status},
+    snapshot,
+    source::Policy,
+};
 use kiana_json::js_object::stringify;
+use kiana_protocol::mesh_sync::backup::{Head, Part, ZERO};
+use kiana_session_core::session_manager::get_default_session_dir_path;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 #[test]
 fn headers_and_explicit_projects_cannot_expand_scope() {
@@ -134,8 +147,6 @@ fn capture(policy: &Policy) -> Vec<u8> {
 
 #[test]
 fn decrypt_full_snapshot_verifies_credentials_and_unfinished_calls_never_left_the_source() {
-    use super::keys::Keys;
-    use kiana_protocol::mesh_sync::backup::{Part, ZERO};
     let dir = tempfile::tempdir().unwrap();
     let keys = Keys::load(dir.path(), "account", true).unwrap();
     let policy: Policy = serde_json::from_value(json!({"content":"full"})).unwrap();
@@ -234,4 +245,549 @@ fn portable_paths_are_bounded_and_literal_paths_do_not_turn_into_project_childre
     ] {
         assert!(!restore(&mapper.export(outside), new).contains("/checkout"));
     }
+}
+
+fn user_body() -> String {
+    format!(
+        "{}\n",
+        stringify(&json!({"id":"u1","parent":null,"time":ISO,"user":true,"text":"hello"}))
+    )
+}
+
+fn assistant_calls(calls: &[(&str, &str, Value)]) -> Value {
+    let calls = calls
+        .iter()
+        .map(|(id, name, arguments)| json!({"id":id,"name":name,"arguments":arguments}))
+        .collect::<Vec<_>>();
+    json!({"kind":"assistant","calls":calls,"thinking":[]})
+}
+
+fn tool_body(calls: &[(&str, &str, Value)]) -> String {
+    let mut body = format!(
+        "{}\n",
+        stringify(&json!({"id":"u1","parent":null,"time":ISO,"user":true,"text":"run tools"}))
+    );
+    body.push_str(&format!(
+        "{}\n",
+        stringify(
+            &json!({"id":"a1","parent":"u1","time":ISO,"user":false,"text":"working",
+            "history":assistant_calls(calls)})
+        )
+    ));
+    for (id, name, _) in calls {
+        body.push_str(&format!(
+            "{}\n",
+            stringify(
+                &json!({"id":format!("t-{id}"),"parent":"a1","time":ISO,"user":false,
+                "text":"done","history":{"kind":"tool","id":id,"name":name,"failed":false}})
+            )
+        ));
+    }
+    body
+}
+
+fn session_data(project: &str, id: &str, body: &str) -> Vec<u8> {
+    let mut bytes = snapshot::Item::Session {
+        project: project.into(),
+        id: id.into(),
+        created: ISO.into(),
+    }
+    .encode();
+    bytes.extend_from_slice(body.as_bytes());
+    bytes
+}
+
+fn artifact_data(project: &str, name: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = snapshot::Item::Artifact {
+        project: project.into(),
+        name: name.into(),
+    }
+    .encode();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn head(keys: &Keys, stream: &str, project: &str, updated_at: u64) -> Head {
+    Head {
+        vault: keys.vault.clone(),
+        stream: keys.name(stream),
+        project: keys.name(&format!("project/{project}")),
+        tag: keys.name("tag"),
+        parts: 1,
+        committed: 1,
+        length: 0,
+        updated_at,
+    }
+}
+
+fn part(keys: &Keys, head: &Head) -> Part {
+    Part {
+        vault: keys.vault.clone(),
+        project: head.project.clone(),
+        stream: head.stream.clone(),
+        index: 0,
+        previous: ZERO.into(),
+        tag: keys.name("part"),
+        complete: true,
+    }
+}
+
+struct FakeReader {
+    heads: Vec<Head>,
+    first: BTreeMap<String, super::Result<(Part, Vec<u8>)>>,
+    rest: BTreeMap<String, super::Result<Vec<u8>>>,
+    first_calls: AtomicUsize,
+    rest_calls: AtomicUsize,
+}
+
+impl FakeReader {
+    fn new() -> Self {
+        Self {
+            heads: Vec::new(),
+            first: BTreeMap::new(),
+            rest: BTreeMap::new(),
+            first_calls: AtomicUsize::new(0),
+            rest_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn add(&mut self, keys: &Keys, head: Head, first: Vec<u8>, rest: super::Result<Vec<u8>>) {
+        self.first
+            .insert(head.stream.clone(), Ok((part(keys, &head), first)));
+        self.rest.insert(head.stream.clone(), rest);
+        self.heads.push(head);
+    }
+}
+
+#[async_trait::async_trait]
+impl Reader for FakeReader {
+    fn heads(&self) -> Vec<Head> {
+        self.heads.clone()
+    }
+
+    async fn first(&self, head: &Head, _keys: &Keys) -> super::Result<(Part, Vec<u8>)> {
+        self.first_calls.fetch_add(1, Ordering::SeqCst);
+        match self.first.get(&head.stream) {
+            Some(Ok((part, data))) => Ok((part.clone(), data.clone())),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err("缺少测试分片。".into()),
+        }
+    }
+
+    async fn rest(
+        &self,
+        head: &Head,
+        _keys: &Keys,
+        _first: (Part, Vec<u8>),
+    ) -> super::Result<Vec<u8>> {
+        self.rest_calls.fetch_add(1, Ordering::SeqCst);
+        match self.rest.get(&head.stream) {
+            Some(Ok(data)) => Ok(data.clone()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err("缺少测试分片。".into()),
+        }
+    }
+}
+
+fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if path.is_dir() {
+                out.insert(rel, b"<dir>".to_vec());
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn session_bucket(dir: &Path, cwd: &Path) -> std::path::PathBuf {
+    let folder = get_default_session_dir_path(&cwd.to_string_lossy(), &dir.to_string_lossy());
+    let name = Path::new(&folder).file_name().unwrap();
+    dir.join("sessions").join(name)
+}
+
+#[tokio::test]
+async fn trial_reports_corrupt_second_backup_and_leaves_directories_untouched() {
+    let keydir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keydir.path(), "account", true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+
+    let good = session_data("repo", "sess-1", &user_body());
+    let broken = session_data("repo", "sess-2", &user_body());
+    let h1 = head(&keys, "stream-1", "repo", 200);
+    let h2 = head(&keys, "stream-2", "repo", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, h1.clone(), good.clone(), Ok(good));
+    reader.add(&keys, h2.clone(), broken, Err("分片校验失败。".into()));
+
+    let sessions = session_bucket(dir.path(), cwd.path());
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("existing.jsonl"), b"existing session").unwrap();
+    fs::write(cwd.path().join("work.txt"), b"work tree").unwrap();
+    let restored = dir.path().join("restored/repo/old.md");
+    fs::create_dir_all(restored.parent().unwrap()).unwrap();
+    fs::write(&restored, b"old deliverable").unwrap();
+    let before = tree(dir.path());
+    let cwd_before = tree(cwd.path());
+
+    let report = restore::trial_in(dir.path(), cwd.path(), &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.items.len(), 2);
+    assert_eq!(report.items[0].status, Status::Restorable);
+    assert_eq!(report.items[0].label.as_deref(), Some("sess-1"));
+    assert_eq!(report.items[0].stream, h1.stream);
+    assert_eq!(report.items[1].status, Status::Failed);
+    assert_eq!(report.items[1].label.as_deref(), Some("sess-2"));
+    assert_eq!(report.items[1].stream, h2.stream);
+    assert!(report.items[1].detail.contains("分片校验失败"));
+    assert!(report.items[1].hint.contains("kiana backup status"));
+    assert!(report.items[1].hint.contains("kiana backup now"));
+    assert!(report.temp_cleaned);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    assert_eq!(reader.first_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(reader.rest_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tree(dir.path()), before);
+    assert_eq!(tree(cwd.path()), cwd_before);
+    assert!(!dir.path().join(".backup.lock").exists());
+
+    let notes = report.notes.join("\n");
+    for phrase in [
+        "没有修改现有会话",
+        "不会执行历史命令",
+        "不会启动定时任务",
+        "不会重发外部请求",
+        "不代表外部动作曾经成功",
+        "不代表任务可以直接续跑",
+    ] {
+        assert!(notes.contains(phrase), "{phrase}");
+    }
+    let text = report.text();
+    assert!(text.contains("无法打开"));
+    assert!(text.contains("sess-2"));
+    assert!(text.contains("临时文件：已清理"));
+    let json: Value = serde_json::from_str(&report.json()).unwrap();
+    assert_eq!(json["items"][1]["status"], "failed");
+    assert_eq!(json["items"][1]["statusLabel"], "无法打开");
+    assert_eq!(json["tempCleaned"], true);
+    assert!(
+        json["notIncluded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str().is_some_and(|s| s.contains("交付文件")))
+    );
+    assert!(
+        json["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str().is_some_and(|s| s.contains("续跑")))
+    );
+}
+
+#[tokio::test]
+async fn trial_explains_text_only_backup_and_missing_deliverables() {
+    let keydir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keydir.path(), "account", true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let data = session_data("repo", "sess-1", &user_body());
+    let h = head(&keys, "stream-1", "repo", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, h, data.clone(), Ok(data));
+
+    let report = restore::trial_in(dir.path(), cwd.path(), &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.items[0].status, Status::Restorable);
+    assert!(report.items[0].hint.contains("backup.content 设为 full"));
+    assert!(
+        report.items[0]
+            .hint
+            .contains("backup.scope 设为 sessionsAndArtifacts 或 projects")
+    );
+    let included = report.not_included.join("\n");
+    assert!(included.contains("交付文件（deliverables）"));
+    assert!(included.contains("会话归档内容"));
+    assert!(included.contains("工具记录（本备份只有会话文字）"));
+    assert!(included.contains("定时任务"));
+    let hints = report.hints.join("\n");
+    assert!(hints.contains("backup.content 设为 full"));
+    assert!(hints.contains("backup.scope 设为 sessionsAndArtifacts 或 projects"));
+    assert!(hints.contains("另行运行 kiana backup restore"));
+    let text = report.text();
+    assert!(text.contains("未包含："));
+    assert!(text.contains("只有会话文字"));
+    assert!(text.contains("另行运行 kiana backup restore"));
+}
+
+#[test]
+fn trial_without_recovery_key_explains_next_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = match Keys::load(dir.path(), "account", false) {
+        Ok(_) => panic!("不应在本机创建密钥"),
+        Err(error) => error,
+    };
+    let hint = restore::key_hint(dir.path(), "account", error);
+    assert!(hint.contains("本机没有可用的备份密钥"));
+    assert!(hint.contains("kiana backup key export"));
+    assert!(hint.contains("kiana backup key import"));
+    assert!(hint.contains("kiana backup restore --dry-run"));
+    assert!(!super::keys::local(dir.path(), "account"));
+}
+
+#[tokio::test]
+async fn trial_reports_newer_formats_as_incompatible() {
+    let keydir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keydir.path(), "account", true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut reader = FakeReader::new();
+
+    let header = format!(
+        "{}\n{}",
+        stringify(
+            &json!({"kind":"session","project":"repo","id":"sess-new","created":ISO,
+            "formatVersion":2})
+        ),
+        user_body()
+    );
+    let h1 = head(&keys, "new-item", "repo", 400);
+    reader.add(
+        &keys,
+        h1,
+        header.as_bytes().to_vec(),
+        Ok(header.as_bytes().to_vec()),
+    );
+
+    let unknown = format!(
+        "{}\n{}",
+        stringify(&json!({"kind":"workspace","project":"repo","id":"ws-1","created":ISO})),
+        user_body()
+    );
+    let h2 = head(&keys, "unknown-kind", "repo", 300);
+    reader.add(
+        &keys,
+        h2,
+        unknown.as_bytes().to_vec(),
+        Ok(unknown.as_bytes().to_vec()),
+    );
+
+    let mut future_turn = snapshot::Item::Session {
+        project: "repo".into(),
+        id: "sess-turn".into(),
+        created: ISO.into(),
+    }
+    .encode();
+    future_turn.extend_from_slice(
+        format!(
+            "{}\n",
+            stringify(
+                &json!({"id":"u1","parent":null,"time":ISO,"user":true,"text":"hi",
+                "future":true})
+            )
+        )
+        .as_bytes(),
+    );
+    let h3 = head(&keys, "newer-turn", "repo", 200);
+    reader.add(&keys, h3, future_turn.clone(), Ok(future_turn));
+
+    let mut newer_archive = snapshot::Item::Session {
+        project: "repo".into(),
+        id: "sess-archive".into(),
+        created: ISO.into(),
+    }
+    .encode();
+    newer_archive.extend_from_slice(user_body().as_bytes());
+    newer_archive.push(archives::SEPARATOR);
+    newer_archive.extend_from_slice(
+        stringify(&json!({"owner":{"kind":"cloud"},"id":"archive-1","body":"x"})).as_bytes(),
+    );
+    let h4 = head(&keys, "newer-archive", "repo", 100);
+    reader.add(&keys, h4, newer_archive.clone(), Ok(newer_archive));
+
+    let report = restore::trial_in(dir.path(), cwd.path(), &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.items.len(), 4);
+    for check in &report.items {
+        assert_eq!(
+            check.status,
+            Status::Incompatible,
+            "{}",
+            check.label.as_deref().unwrap_or("")
+        );
+        assert!(check.hint.contains("升级 Kiana"));
+    }
+    assert_eq!(report.items[0].label.as_deref(), Some("sess-new"));
+    assert_eq!(report.items[1].label.as_deref(), Some("ws-1"));
+    assert_eq!(report.items[2].label.as_deref(), Some("sess-turn"));
+    assert_eq!(report.items[3].label.as_deref(), Some("sess-archive"));
+    let text = report.text();
+    assert!(text.contains("版本不兼容"));
+    assert!(text.contains("升级 Kiana"));
+}
+
+#[tokio::test]
+async fn trial_never_runs_commands_schedules_or_requests() {
+    let keydir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keydir.path(), "account", true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+
+    let marker = cwd.path().join("must-not-exist.txt");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/ping", listener.local_addr().unwrap());
+    let command = format!("touch {}", marker.display());
+    let body = tool_body(&[
+        ("c1", "bash", json!({"command": command})),
+        ("c2", "http_request", json!({"url": url})),
+    ]);
+    let data = session_data("repo", "sess-tools", &body);
+    let h = head(&keys, "stream-tools", "repo", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, h, data.clone(), Ok(data));
+
+    let cron = dir.path().join("cron/jobs.json");
+    fs::create_dir_all(cron.parent().unwrap()).unwrap();
+    fs::write(&cron, b"{\"jobs\":[\"daily\"]}").unwrap();
+    let before = tree(dir.path());
+
+    let report = restore::trial_in(dir.path(), cwd.path(), &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].status, Status::Restorable);
+    assert!(report.items[0].detail.contains("成功读取、解密并解析"));
+    assert!(!marker.exists());
+    assert!(listener.accept().is_err());
+    assert_eq!(fs::read(&cron).unwrap(), b"{\"jobs\":[\"daily\"]}");
+    assert_eq!(tree(dir.path()), before);
+    assert_eq!(reader.first_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reader.rest_calls.load(Ordering::SeqCst), 1);
+    let notes = report.notes.join("\n");
+    for phrase in [
+        "不会执行历史命令",
+        "不会启动定时任务",
+        "不会重发外部请求",
+        "不代表外部动作曾经成功",
+        "不代表任务可以直接续跑",
+    ] {
+        assert!(notes.contains(phrase), "{phrase}");
+    }
+    let text = report.text();
+    assert!(text.contains("另行运行 kiana backup restore"));
+    assert!(text.contains("正式恢复后仍需自行核对并重新选择"));
+}
+
+#[tokio::test]
+async fn trial_reports_conflicts_without_overwriting_existing_files() {
+    let keydir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keydir.path(), "account", true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+
+    let session = session_data("repo", "sess-1", &user_body());
+    let artifact = artifact_data("repo", "deliverables/report.md", b"# new report\n");
+    let hs = head(&keys, "stream-session", "repo", 200);
+    let ha = head(&keys, "stream-artifact", "repo", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, hs, session.clone(), Ok(session));
+    reader.add(&keys, ha, artifact.clone(), Ok(artifact));
+
+    let sessions = session_bucket(dir.path(), cwd.path());
+    fs::create_dir_all(&sessions).unwrap();
+    let old_session = sessions.join("sess-1.jsonl");
+    fs::write(&old_session, b"existing session bytes").unwrap();
+    let old_file = dir.path().join("restored/repo/deliverables/report.md");
+    fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    fs::write(&old_file, b"old report").unwrap();
+    let before = tree(dir.path());
+
+    let report = restore::trial_in(dir.path(), cwd.path(), &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.items.len(), 2);
+    assert_eq!(report.items[0].status, Status::Conflict);
+    assert_eq!(report.items[1].status, Status::Conflict);
+    assert!(report.items[0].hint.contains("--copy"));
+    assert!(report.items[0].hint.contains("--skip-existing"));
+    assert_eq!(fs::read(&old_session).unwrap(), b"existing session bytes");
+    assert_eq!(fs::read(&old_file).unwrap(), b"old report");
+    assert_eq!(tree(dir.path()), before);
+    assert!(report.text().contains("冲突"));
+    assert!(report.hints.join("\n").contains("--copy"));
+}
+
+#[tokio::test]
+async fn trial_reports_missing_archives_and_accepts_included_ones() {
+    let keydir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keydir.path(), "account", true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+
+    let archive_id = format!("o{}-{}", "a".repeat(24), "b".repeat(32));
+    let uri = format!("artifact://{archive_id}");
+    let body = tool_body(&[("c1", "read_archive", json!({"uri": uri}))]);
+    let missing = session_data("repo", "sess-missing", &body);
+    let mut included = snapshot::Item::Session {
+        project: "repo".into(),
+        id: "sess-included".into(),
+        created: ISO.into(),
+    }
+    .encode();
+    included.extend_from_slice(body.as_bytes());
+    included.push(archives::SEPARATOR);
+    included.extend_from_slice(
+        stringify(&json!({"owner":{"kind":"agent"},"id":archive_id,"body":"ARCHIVE_BODY"}))
+            .as_bytes(),
+    );
+    let h1 = head(&keys, "stream-missing", "repo", 200);
+    let h2 = head(&keys, "stream-included", "repo", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, h1, missing.clone(), Ok(missing));
+    reader.add(&keys, h2, included.clone(), Ok(included));
+
+    let report = restore::trial_in(dir.path(), cwd.path(), &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.items.len(), 2);
+    assert_eq!(report.items[0].status, Status::Missing);
+    assert!(report.items[0].detail.contains(&archive_id));
+    assert!(report.items[0].hint.contains("backup.content 设为 full"));
+    assert!(
+        report.items[0]
+            .hint
+            .contains("backup.scope 设为 sessionsAndArtifacts 或 projects")
+    );
+    assert_eq!(report.items[1].status, Status::Restorable);
+    assert!(report.items[1].hint.is_empty());
+    assert!(report.text().contains("缺失"));
+    assert!(report.hints.join("\n").contains("backup.content 设为 full"));
 }

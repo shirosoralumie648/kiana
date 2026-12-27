@@ -155,6 +155,15 @@ impl Terminal {
         self.master.write_all(keys.as_bytes()).expect("PTY input");
     }
 
+    /// Pick an option on the approval card, then confirm it. The card ignores keys for the first
+    /// 400ms, and keys typed within 700ms of the last message still go to the input box.
+    pub fn choose(&mut self, option: &str, label: &str) {
+        std::thread::sleep(Duration::from_millis(1000));
+        self.send(option);
+        self.wait_for_text(&format!("› {label}"));
+        self.send("\r");
+    }
+
     pub fn wait_for(&mut self, label: &str, predicate: impl Fn(&str) -> bool) -> Instant {
         let deadline = Instant::now() + IO_TIMEOUT;
         while !predicate(&String::from_utf8_lossy(&self.output)) {

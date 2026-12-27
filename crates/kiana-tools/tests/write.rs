@@ -443,3 +443,176 @@ async fn unsearchable_parent_reports_the_realpath_error() {
     );
     assert_eq!(fs::read_to_string(&file).expect("read"), "hello");
 }
+
+#[tokio::test]
+async fn write_rejects_placeholder_omission_without_touching_original_bytes() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("a.py");
+    let original = "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n";
+    fs::write(&file, original).expect("seed");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&file);
+
+    let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let content = "def a():\n    return 42\n\n# ... rest of code unchanged ...\n";
+    let error = execute(
+        &definition,
+        json!({ "path": file.to_string_lossy(), "content": content }),
+        &ctx,
+    )
+    .await
+    .expect_err("placeholder write must fail");
+    assert!(error.message.contains("placeholder"), "{}", error.message);
+    assert!(error.message.contains("edit"), "{}", error.message);
+    assert_eq!(fs::read(&file).expect("read"), original.as_bytes());
+
+    // 中文占位同样拒绝；换一种注释符号也不放过。
+    for line in [
+        "# 其余代码不变",
+        "// ... existing code ...",
+        "<!-- ... rest unchanged ... -->",
+        "/* ... remaining code unchanged ... */",
+        "-- ... rest of code unchanged ...",
+    ] {
+        let body = format!("def a():\n    return 42\n\n{line}\n");
+        execute(
+            &definition,
+            json!({ "path": file.to_string_lossy(), "content": body }),
+            &ctx,
+        )
+        .await
+        .expect_err("all placeholder variants must fail");
+        assert_eq!(fs::read(&file).expect("read"), original.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn write_allows_existing_bare_ellipsis_and_doc_prose_and_reports_shrinkage() {
+    let temp = TempDir::new().expect("temp");
+    let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+
+    // 1) 原文件本来就有 `// ...`：照常能改。
+    let existing_ellipsis = temp.path().join("ellipsis.rs");
+    fs::write(&existing_ellipsis, "fn a() {}\n// ...\nfn b() {}\n").expect("seed");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&existing_ellipsis);
+    execute(
+        &definition,
+        json!({
+            "path": existing_ellipsis.to_string_lossy(),
+            "content": "fn a() { println!(\"a\"); }\n// ...\nfn b() {}\n"
+        }),
+        &ctx,
+    )
+    .await
+    .expect("existing // ... line must not be rejected");
+    assert!(
+        fs::read_to_string(&existing_ellipsis)
+            .unwrap()
+            .contains("// ...")
+    );
+
+    // 2) Markdown 文档里出现“其余不变”和整行“其余不变”散文，不会被拦。
+    let md = temp.path().join("notes.md");
+    fs::write(&md, "旧段落 1\n旧段落 2\n").expect("seed");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&md);
+    let prose = "这里的规则是其余不变即可。\n其余不变\n函数的其余不变部分保持不变。\n";
+    execute(
+        &definition,
+        json!({ "path": md.to_string_lossy(), "content": prose }),
+        &ctx,
+    )
+    .await
+    .expect("doc prose must not be rejected");
+
+    // 3) 普通代码里没有省略号的正常行数覆盖不附带缩水提示；行数大减时附前后行数。
+    let big = temp.path().join("big.py");
+    let original_big: String = (0..100)
+        .map(|i| format!("def f{i}():\n    pass\n"))
+        .collect();
+    fs::write(&big, &original_big).expect("seed big");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&big);
+    let result = execute(
+        &definition,
+        json!({ "path": big.to_string_lossy(), "content": "def f0():\n    pass\n" }),
+        &ctx,
+    )
+    .await
+    .expect("shrink without placeholder still allowed");
+    let text = text_output(&result);
+    assert!(text.contains("200") && text.contains('2'), "{text}");
+    assert!(text.contains("Successfully wrote to"), "{text}");
+}
+
+#[tokio::test]
+async fn write_rejects_new_bare_ellipsis_lines_when_shrinking_code() {
+    let temp = TempDir::new().expect("temp");
+    let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let original: String = (0..8).map(|i| format!("fn f{i}() {{}}\n")).collect();
+
+    for (i, ellipsis) in [
+        "// ...",
+        "# ...",
+        "...",
+        "…",
+        "<!-- ... -->",
+        "/* ... */",
+        "-- ...",
+        "* ...",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = temp.path().join(format!("ellipsis_{i}.rs"));
+        fs::write(&file, &original).expect("seed");
+        let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&file);
+        let content = format!("fn f0() {{}}\n{ellipsis}\n");
+        let error = execute(
+            &definition,
+            json!({ "path": file.to_string_lossy(), "content": content }),
+            &ctx,
+        )
+        .await
+        .expect_err("bare ellipsis line must be rejected");
+        assert!(error.message.contains("placeholder"), "{}", error.message);
+        assert_eq!(fs::read(&file).expect("read"), original.as_bytes());
+    }
+
+    // 文档文件里整行省略号不算代码占位，照常放行。
+    let md = temp.path().join("shrink.md");
+    fs::write(&md, &original).expect("seed md");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&md);
+    execute(
+        &definition,
+        json!({ "path": md.to_string_lossy(), "content": "段落一\n...\n" }),
+        &ctx,
+    )
+    .await
+    .expect("doc bare ellipsis must not be rejected");
+}
+
+#[tokio::test]
+async fn write_confirms_new_placeholder_only_after_identical_resubmit() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("confirm.py");
+    let original = "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n";
+    fs::write(&file, original).expect("seed");
+    let _ = kiana_tools::read::ReadStateRegistry::global().record_full_read(&file);
+    let definition = create_write_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let content = "def a():\n    return 42\n\n# ... rest of code unchanged ...\n";
+    let request = json!({ "path": file.to_string_lossy(), "content": content });
+
+    let error = execute(&definition, request.clone(), &ctx)
+        .await
+        .expect_err("first submit must be rejected");
+    assert!(error.message.contains("placeholder"), "{}", error.message);
+    assert!(error.message.contains("re-submit"), "{}", error.message);
+    assert_eq!(fs::read(&file).expect("read"), original.as_bytes());
+
+    execute(&definition, request, &ctx)
+        .await
+        .expect("identical resubmit confirms the write");
+    assert_eq!(fs::read_to_string(&file).expect("read back"), content);
+}

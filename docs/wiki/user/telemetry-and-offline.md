@@ -6,7 +6,7 @@
 
 ## 先看本次会话的实际配置
 
-在交互终端输入 `:runtime`，无界面使用 `kiana --app agent -p '/status --runtime --json'`。结果显示当前模型、API、模型目录来源、窗口和输出上限、[适配器生效选项](../05-agent-model-and-tools.md#确认实际模型和遥测)、遥测记录与导出信号、内容采集及 Work 派工策略。普通 `/status --json` 保持原有结构。这个查询不打印凭据或完整端点。导出开启只表明本地已配置发送，不能证明接收方已收到。
+在交互终端输入 `:runtime`，无界面使用 `kiana --app agent -p '/status --runtime --json'`。结果显示当前模型、API、模型目录来源、窗口和输出上限、[适配器生效选项](../05-agent-model-and-tools.md#确认实际模型和遥测)、遥测记录与导出信号、内容记录开关与字符上限及 Work 派工策略。普通 `/status --json` 保持原有结构。这个查询不打印凭据或完整端点。导出开启只表明本地已配置发送，不能证明接收方已收到。
 
 分别检查安装上报、匿名用量偏好与运行期 OpenTelemetry。设置 `KIANA_TELEMETRY=0`、`OTEL_SDK_DISABLED=1`、离线开关或用户设置可能作用于不同环节。请使用明确的开关值，并核对实际会话。模型请求和已授权工具有自己的联网行为。
 
@@ -224,7 +224,7 @@ bash 等直接子进程会继承它们。库调用的离线开关在调用期间
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`（默认）、`http/json`、`grpc` | `http/protobuf`；未知值回退到它 |
 | `OTEL_EXPORTER_OTLP_HEADERS` | 逗号分隔的 `key=value` 请求头 | 空 |
 | `OTEL_SERVICE_NAME` | 资源属性 `service.name` | `kiana` |
-| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | 设为 `true`（大小写不敏感，可带首尾空白）才捕获提示词/工具参数与结果 | 关闭 |
+| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | 存在时覆盖 `telemetry.contentCapture`，设为 `true`（大小写不敏感，可带首尾空白）才捕获提示词、消息与工具内容 | 未设置时用 `telemetry.contentCapture`（默认关闭） |
 
 示例：
 
@@ -237,10 +237,43 @@ kiana
 限制与说明：
 
 - 导出启用且端点已配置时，会话默认每 30 秒尝试发送积累的追踪、指标和已接入的日志。首次导出等待一个完整周期，正常关闭时也会刷新待发数据。可用 `telemetry.exportIntervalMs` 设置周期，范围 1000–600000 毫秒。导出失败会记录诊断，Agent 主流程继续执行。
-- 默认不记录提示词与工具内容；只有显式设置捕获变量才记录，开启前请确认数据敏感性。该开关在会话遥测构造时读取一次，修改后需要重启会话。
+- 默认不记录提示词与工具内容。可以在 settings 中设置 `telemetry.contentCapture` 开启、`telemetry.contentCaptureMaxChars` 调整单条内容上限（默认 4096 字符）；环境变量 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 存在时优先于 settings。开启前请确认数据敏感性。`:runtime` 和“工作台设置 → 运行配置”显示当前开关与上限。该开关在会话遥测构造时读取一次，修改后需要重启会话。
 - OTLP 编码是子集，当前没有 gRPC 端到端测试；需要严格验证时优先使用 `http/protobuf`。
 - `--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的 OTLP 导出。
 - SDK 状态行的 `OTLP allowed` 表示导出策略允许发送，`OTLP blocked` 表示被设置或环境禁用。它与 `doctor` 使用同一判断。是否已配置并加载导出器请查看 `:runtime`，发送是否成功还需核对接收端。
+
+### 追踪 span 与耗时
+
+一次会话运行会在根 `invoke_agent` span 下记录 turn（`kiana.session.turn`）、模型请求（`chat <model>`）和工具调用（`execute_tool <tool>`）span；hook 与启动阶段也会留下 `kiana.hook.run`、`kiana.session.startup <phase>` span：
+
+- 模型请求发出时立即建立 `chat` span，收到最终回答（成功或失败）时写入响应模型、用量、耗时等属性并结束；工具开始执行时按 `tool_call_id` 建立 `execute_tool` span，执行结束后补状态和耗时收尾，并发执行的多个工具各自成 span 且时间区间可以重叠。
+- 工具执行期间，工具启动的子进程（例如 bash）拿到的 `TRACEPARENT` 指向该次工具 span，而不是会话根 span。
+- 压缩、hook 与启动阶段按真实起止时间记录 span，不把耗时整体记到收尾时刻。
+- 会话被取消或中途退出时，尚未结束的模型与工具 span 会被收尾，状态记为 `interrupted` 并带 `kiana.span.interrupted=true` 属性。
+- 没有配置 OTLP 端点时 span 只留在内存，不产生额外网络请求。
+
+### 错误类型、运行状态与重试
+
+- 模型调用失败的 `error.type` 归到固定 10 类：`authentication`、`rate_limit`、`overloaded`、`timeout`、`network`、`context_length`、`invalid_request`、`content_refusal`、`cancelled`、`other`。渠道返回的原始报错先按内容脱敏规则清理（例如 `sk-…` 换成 `[REDACTED]`）、压缩空白并截断到 500 字符，只放进 span 状态说明，不写进 `error.type`。
+- 工具调用的 `error.type`（同时写入 `kiana.tool.error_type`）复用 `run_collector` 的分类：`tool_error`、`tool_skipped`、`tool_blocked`（权限拦截）、`tool_timeout`（超时）、`tool_aborted`（用户取消）。
+- 整次运行的根 `invoke_agent` span 按最后结果收尾，并写 `kiana.run.stop_reason`：`normal`（正常结束，状态成功）、`cancelled`（取消）、`turn_limit`（轮数上限）、`budget_limit`（预算上限）、`loop_guard`（循环保护）、`error`（报错）。除 `normal` 外状态记为失败，原因写入状态说明（报错原因同样脱敏）。
+- 每次自动重试在当前 `chat` span 上记一个 `kiana.api.retry` 事件，带 `kiana.retry.attempt`（从 1 开始）、`kiana.retry.reason`（同上固定错误类型）、`kiana.retry.delay_ms`（实际等待毫秒数）、`kiana.retry.model_switched`；同时累计 `kiana.api.retries` 计数（标签 `reason`、`model_switched`）。当前重试路径在同一模型内重试，`model_switched` 为 `false`。
+- hook 执行记录 `kiana.hook.run` span（`kiana.hook.event`、`kiana.hook.outcome`、`kiana.hook.name`）以及 `kiana.hook.runs`、`kiana.hook.run.duration` 指标；启动阶段记录 `kiana.session.startup <phase>` span（当前为 `config`、`hooks`、`session`）和 `kiana.startup.phase.duration` 指标；模型流事件按有界类别挂到当前 `chat` span 的 `sse.<类型>` 事件上，并累计 `kiana.api.sse.events` 计数（标签 `event.type`）。
+
+### 内容捕获记录什么
+
+内容捕获关闭时，span 只记录模型、工具名、用量、耗时、状态和错误类型等元数据，不写提示词、消息正文、工具参数或结果。开启后在原有属性之外记录：
+
+| span | 属性 | 内容 |
+| --- | --- | --- |
+| `chat <model>` | `gen_ai.system.instructions` | 系统提示全文；未变化时只写 `gen_ai.system.instructions.sha256` 哈希 |
+| `chat <model>` | `gen_ai.tool.definitions` | 当前工具定义全文；未变化时只写 `gen_ai.tool.definitions.sha256` 哈希 |
+| `chat <model>` | `gen_ai.input.messages` | 本次请求的非 system 消息（用户消息、历史回答与工具结果） |
+| `chat <model>` | `gen_ai.output.messages` | 本次模型回复（失败时也写最终 assistant 消息） |
+| `execute_tool <tool>` | `gen_ai.tool.call.arguments` | 工具调用参数 |
+| `execute_tool <tool>` | `gen_ai.tool.call.result` | 工具执行结果，失败结果同样记录 |
+
+系统提示和工具定义在同一会话内第一次出现或内容发生变化时写全文，之后内容没变只写哈希，用来定位缓存前缀断点。每条正文先按密钥规则脱敏（例如 `sk-…`、Bearer 令牌、`authorization` 头等替换为 `[REDACTED]`），再按 `telemetry.contentCaptureMaxChars`（默认 4096 字符）截断；发生截断时该 span 带 `truncated=true` 属性。导出前仍会按同样的内容键规则过滤和脱敏。完整请求落本地文件不在这一开关范围内。
 
 ### 导出失败时如何判断
 

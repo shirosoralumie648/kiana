@@ -9,7 +9,7 @@ pub fn resolve_host_sandbox(
     inputs: &SandboxResolveInputs,
     agent_dir: &Path,
 ) -> SandboxResolution {
-    resolve(layers, permission, inputs, true, Some(agent_dir))
+    resolve(layers, permission, inputs, true, Some(agent_dir), &[])
 }
 
 pub(in crate::agent_session) fn resolve_on_host(
@@ -17,6 +17,7 @@ pub(in crate::agent_session) fn resolve_on_host(
     permissions: Option<&kiana_policy::PermissionEngine>,
     cwd: &str,
     additional_roots: &[PathBuf],
+    readable_paths: &[PathBuf],
     session_override: &SandboxSessionOverride,
     agent_dir: Option<&Path>,
 ) -> SandboxResolution {
@@ -39,7 +40,29 @@ pub(in crate::agent_session) fn resolve_on_host(
         },
         true,
         agent_dir,
+        readable_paths,
     )
+}
+
+/// 把宿主沙箱解析所需的拥有值包成可交给后台探测的闭包。
+pub(in crate::agent_session) fn deferred_host_resolver(
+    layers: ConfigLayers,
+    permissions: Option<Arc<kiana_policy::PermissionEngine>>,
+    cwd: String,
+    overrides: SandboxSessionOverride,
+    agent_dir: PathBuf,
+) -> impl FnOnce() -> SandboxResolution + Send + 'static {
+    move || {
+        resolve_on_host(
+            &layers,
+            permissions.as_deref(),
+            &cwd,
+            &[],
+            &[],
+            &overrides,
+            Some(&agent_dir),
+        )
+    }
 }
 
 pub(super) fn unavailable_backend_override(

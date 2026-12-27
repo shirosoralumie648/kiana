@@ -10,6 +10,7 @@ fn candidate() -> Version {
         detailed: true,
         tools: BTreeMap::new(),
         contract: "b".repeat(64),
+        thinking: Some(crate::work_d2::EffectiveThinking::Low),
     };
     let mut board = Board::default();
     board.propose(Entry::Flow, vec![], &binding, None);
@@ -121,6 +122,8 @@ async fn retries_changes_and_removed_versions_leave_independent_recomputable_att
         .filter_map(|s| s.split_once(" · 题集 ").map(|(_, id)| id))
         .collect();
     assert_eq!(sets.len(), 2);
+    assert!(text.contains("档位 Low"));
+    assert!(text.contains("思考 low") && text.contains("账单"));
     let one = report(&restored, Some(original)).unwrap();
     assert!(one.contains("3 次 · 按配对凭证"));
     assert!(!text.contains("wrong") && !text.contains("New input."));
@@ -147,6 +150,64 @@ async fn refuses_to_replace_records_and_never_promotes_missing_or_mutated_receip
     other.append(1, &records[1]).unwrap();
     assert!(Replay::read(&other).is_err());
     assert!(report(&repo, None).unwrap().contains("缺失或损坏"));
+}
+
+#[test]
+fn binding_serialization_keeps_unknown_tiers_unverified() {
+    use crate::work_d2::EffectiveThinking;
+    // 旧记录没有 thinking 字段：反序列化为 None 表示档位未知，不能当作已验证。
+    let legacy = json!({
+        "provider": "offline",
+        "endpoint": "a".repeat(64),
+        "model": "local-fixed",
+        "release": "test",
+        "detailed": true,
+        "tools": {},
+        "contract": "b".repeat(64),
+    });
+    let old: Binding = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(old.thinking, None);
+    assert_eq!(old.verified_label(), "未知档位（未记录）");
+    assert!(old.label().contains("档位未知（未记录）"));
+    // 旧记录重新序列化不出现 thinking，摘要保持不变。
+    let saved = serde_json::to_value(&old).unwrap();
+    assert!(saved.get("thinking").is_none());
+    assert_eq!(saved, legacy);
+
+    // 新记录保留档位并能往返。
+    let mut fresh = old.clone();
+    fresh.thinking = Some(EffectiveThinking::Low);
+    assert_eq!(fresh.verified_label(), "已在 Low 验证");
+    assert!(fresh.label().contains("档位 Low"));
+    let saved = serde_json::to_value(&fresh).unwrap();
+    assert_eq!(saved["thinking"], json!("low"));
+    let restored: Binding = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored, fresh);
+    assert!(old.differs_only_in_thinking(&fresh));
+    assert!(!fresh.differs_only_in_thinking(&fresh));
+    let mut other_model = fresh.clone();
+    other_model.model = "other".into();
+    assert!(!other_model.differs_only_in_thinking(&fresh));
+}
+
+#[test]
+fn audit_report_marks_legacy_manifest_tier_unknown_and_keeps_effort_and_cost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::fixture(tmp.path());
+    let mut v = candidate();
+    v.binding.thinking = None;
+    let plan = Plan {
+        baseline: "builtin".into(),
+        revised: v.rule(),
+        tasks: cases(v.entry),
+        activated: vec![],
+    };
+    let journal = Attempt::start(&repo, Manifest::new(&v, &plan, "Low".into())).unwrap();
+    journal.stop("模型请求未完成").unwrap();
+    let text = report(&repo, None).unwrap();
+    assert!(text.contains("档位未知（未记录）"));
+    assert!(!text.contains("档位 Low"));
+    assert!(text.contains("思考 Low") && text.contains("账单"));
 }
 
 #[test]

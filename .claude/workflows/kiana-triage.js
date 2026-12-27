@@ -5,8 +5,9 @@ export const meta = {
   phases: [
     { title: '读取', detail: '取出所有开着的 issue' },
     { title: '逐条看', detail: '对着现在的代码判断还要不要做' },
-    { title: '反驳', detail: '说“不用做”的，换人核对' },
-    { title: '排批次', detail: '按优先级、依赖和会改的文件分批' },
+    { title: '反驳', detail: '说“不用做”和“该砍掉”的，换人核对' },
+    { title: '产品经理', detail: '放在一起看，对用户最有用的往前排' },
+    { title: '排批次', detail: '按对用户的好处、优先级、依赖和会改的文件分批' },
   ],
 }
 
@@ -91,16 +92,37 @@ for (let round = 1; missing.length && round <= 3; round++) {
 }
 
 const order = n => [0, 1, 2].find(p => has(n, `priority/P${p}`)) ?? 3
-const work = [...seen.values()].filter(v => v.state === 'do').sort((a, b) => order(a.number) - order(b.number) || a.number - b.number)
+let work = [...seen.values()].filter(v => v.state === 'do').sort((a, b) => order(a.number) - order(b.number) || a.number - b.number)
+const brief = v => ({ ...v, priority: `P${order(v.number)}`, why: v.why.slice(0, 200) })
+const manager = work.length ? await agent(`${RULES}
+你是 Kiana 的产品经理。先读 docs/wiki/product/users-and-experience.md，给谁用、他们要走的几条路、怎么取舍都按那里写的来。.claude/backlog/product.json 是最近一次试用的结果，有就读。
+下面是还要做的 issue。放在一起看，不要一条一条看：
+- first：做完以后，用户在某条路上能感觉到变好的，最多 40 条，最有用的在前。试用里说最该先改的，对应的 issue 排最前。path 写哪条路，better 写哪一步会变成什么样。
+- drop：建议不做，或者并进另一条的。why 写清楚做了为什么反而更难用，或者和哪条重复。团队和企业的只是往后放，不算。P0、修 bug 和修自动检查的不能砍。没有就留空。\n\n${JSON.stringify(work.map(brief))}`, {
+  label: '产品经理看一遍', phase: '产品经理', effort: 'xhigh',
+  schema: object({ first: { type: 'array', items: object({ number, path: text, better: text }) }, drop: { type: 'array', items: object({ number, why: text }) } }),
+}) : null
+if (work.length && !manager) log('产品经理没有结果，这次只按优先级和依赖排')
+const useful = new Map((manager?.first ?? []).map(({ number: n, path, better }, i) => [n, { rank: i + 1, path, better }]))
+let suggestDrop = (manager?.drop ?? []).filter(d => order(d.number) > 0 && !useful.has(d.number) && work.some(v => v.number === d.number))
+if (suggestDrop.length) {
+  const review = await agent(`${RULES}
+产品经理建议不做下面这些 issue。你替会用到它们的人说话：读 issue 原文，去代码和 Wiki 里核对，谁会遇到、不做他怎么办、说重复的是不是真的全包含。站不住的写进 wrong，拿不准也算站不住。\n\n${JSON.stringify(suggestDrop)}`, {
+    label: '替用户说话', phase: '反驳', effort: 'xhigh', schema: REVIEW,
+  })
+  suggestDrop = review ? suggestDrop.filter(d => !review.wrong.some(w => w.number === d.number)) : []
+}
+// Left out only until the user has answered, so they are listed in the result and never lost.
+work = work.filter(v => !suggestDrop.some(d => d.number === v.number))
 let batches = []
 if (work.length) {
   const planned = await agent(`${RULES}
 把下面这些 issue 排成一批一批，每批最多 ${BATCH} 条，前面的先做。
-- 会丢数据、绕过审批、卡住用户的最先做，然后按优先级 P0、P1、P2。
+- 会丢数据、绕过审批、卡住用户的最先做。然后是带 useful 的，rank 小的在前。剩下的按优先级 P0、P1、P2。
 - after 里写的必须排在前面的批次，或者同一批。
 - 同一批尽量是同一块功能，但会改同一个文件的不要堆太多，它们只能一条一条做。
 - 能让后面更快、更可靠的早点做，比如修自动检查、共用的测试工具。
-每条都要排进去，只排一次。branch 用 fix/ 或 feat/ 开头的英文短名，about 用一句话说这批做完用户能感觉到什么。\n\n${JSON.stringify(work.map(v => ({ ...v, priority: `P${order(v.number)}`, why: v.why.slice(0, 200) })))}`, {
+每条都要排进去，只排一次。branch 用 fix/ 或 feat/ 开头的英文短名，about 用一句话说这批做完用户能感觉到什么。\n\n${JSON.stringify(work.map(v => ({ ...brief(v), useful: useful.get(v.number) })))}`, {
     label: '排批次', phase: '排批次', effort: 'xhigh',
     schema: object({ batches: { type: 'array', items: object({ branch: text, about: text, issues: numbers }) } }),
   })
@@ -121,7 +143,7 @@ if (work.length) {
 
 const short = state => [...seen.values()].filter(v => v.state === state).map(({ number, why }) => ({ number, why }))
 return {
-  batches, needsUser: short('ask'), alreadyDone: short('done'), duplicates: short('duplicate'),
+  batches, needsUser: short('ask'), suggestDrop, alreadyDone: short('done'), duplicates: short('duplicate'),
   later, doing, unread: missing,
   count: { open: open.total, toDo: work.length, batches: batches.length },
 }

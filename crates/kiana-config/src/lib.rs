@@ -126,6 +126,7 @@ pub mod defaults;
 pub mod index;
 pub mod keybindings;
 pub mod logging;
+mod logging_runtime;
 pub mod mcp_governance;
 pub mod models;
 pub mod resolve_config_value;

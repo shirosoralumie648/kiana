@@ -4,7 +4,9 @@ use std::process::Command;
 
 use kiana_config::settings::integrations::GitWorktreeSettings;
 use kiana_config::trust::manager::ProjectTrustStore;
-use kiana_session::integrations::git::{GitError, GitOutput, GitRunner, SystemGitRunner};
+use kiana_session::integrations::git::{
+    GIT_OUTPUT_LIMIT_BYTES, GitError, GitOutput, GitRunner, GitStreamSink, SystemGitRunner,
+};
 use kiana_session::integrations::worktree::{
     CreateWorktreeOptions, ManagedWorktrees, SweepOptions, SweepReason, inherit_project_trust,
 };
@@ -545,6 +547,639 @@ async fn worktree_carry_trust_and_sweep() {
                 .unwrap();
             assert_eq!(forced.removed[0].path, dirty.workspace_root);
             assert!(!dirty.workspace_root.exists());
+        })
+        .await;
+}
+
+fn git_commit(path: &Path, message: &str) {
+    git(
+        path,
+        &[
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+fn fixture_with_submodule() -> (tempfile::TempDir, PathBuf) {
+    let repo = tempfile::tempdir().unwrap();
+    let base = repo.path().canonicalize().unwrap();
+    let sub_src = base.join("sub-origin");
+    fs::create_dir(&sub_src).unwrap();
+    git(&sub_src, &["init", "-q"]);
+    fs::write(sub_src.join("tracked.txt"), "base\n").unwrap();
+    git(&sub_src, &["add", "--", "tracked.txt"]);
+    git_commit(&sub_src, "sub base");
+
+    let root = base.join("parent");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_src.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    fs::write(root.join("ordinary.txt"), "root base\n").unwrap();
+    git(&root, &["add", "--", "ordinary.txt", ".gitmodules"]);
+    git_commit(&root, "parent base");
+    (repo, root)
+}
+
+async fn assert_submodule_carry_refused(
+    root: &Path,
+    sub_dirty_paths: &[&str],
+    expected_untracked: &[&str],
+    name: &str,
+) {
+    let runner = SystemGitRunner::default();
+    let settings = GitWorktreeSettings::default();
+    let cancel = CancellationToken::new();
+    let manager = ManagedWorktrees::open(root, &runner, &settings).unwrap();
+    let source_tracked = fs::read(root.join("sub/tracked.txt")).unwrap();
+
+    // Also change a parent file so the old bug produced partial success.
+    fs::write(root.join("ordinary.txt"), "parent dirty\n").unwrap();
+    let before = git(
+        root,
+        &["status", "--porcelain=v1", "--ignore-submodules=none"],
+    );
+
+    let error = manager
+        .create_with_options(
+            Some(name),
+            0,
+            CreateWorktreeOptions {
+                carry_dirty: true,
+                retained: false,
+            },
+            &cancel,
+        )
+        .await
+        .expect_err("dirty submodule must refuse --carry-dirty");
+    assert!(error.contains("sub"), "unexpected error: {error}");
+    assert!(
+        error.contains("uncommitted"),
+        "error should explain uncommitted submodule changes: {error}"
+    );
+    for relative in sub_dirty_paths {
+        assert!(
+            root.join("sub").join(relative).exists(),
+            "source change {relative} must stay untouched"
+        );
+    }
+    for relative in expected_untracked {
+        assert!(root.join("sub").join(relative).is_file());
+    }
+    assert_eq!(
+        fs::read(root.join("sub/tracked.txt")).unwrap(),
+        source_tracked
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ordinary.txt")).unwrap(),
+        "parent dirty\n"
+    );
+    assert_eq!(
+        git(
+            root,
+            &["status", "--porcelain=v1", "--ignore-submodules=none"]
+        ),
+        before,
+        "source git state must not change"
+    );
+    assert!(
+        !root.join(".kiana/worktrees").join(name).exists(),
+        "temporary worktree directory must be rolled back"
+    );
+    assert!(
+        git(root, &["branch", "--list", &format!("kiana/{name}")])
+            .trim()
+            .is_empty(),
+        "temporary branch must be rolled back"
+    );
+    assert!(
+        !root
+            .join(format!(".kiana/worktrees/ownership/{name}.json"))
+            .exists(),
+        "no ownership record should remain"
+    );
+}
+
+#[tokio::test]
+async fn carry_dirty_refuses_dirty_submodules_without_losing_source_changes() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 1. Only tracked file modified inside the submodule.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/tracked.txt"), "modified\n").unwrap();
+                assert_submodule_carry_refused(&root, &["tracked.txt"], &[], "only-tracked").await;
+            }
+            // 2. Only untracked file added inside the submodule.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/untracked.txt"), "new\n").unwrap();
+                assert_submodule_carry_refused(
+                    &root,
+                    &["untracked.txt"],
+                    &["untracked.txt"],
+                    "only-untracked",
+                )
+                .await;
+            }
+            // 3. Both tracked modification and untracked file inside the submodule.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/tracked.txt"), "modified again\n").unwrap();
+                fs::write(root.join("sub/untracked.txt"), "new too\n").unwrap();
+                assert_submodule_carry_refused(
+                    &root,
+                    &["tracked.txt", "untracked.txt"],
+                    &["untracked.txt"],
+                    "both-dirty",
+                )
+                .await;
+            }
+            // 4. Staged-only modification inside the submodule is also refused.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/tracked.txt"), "staged sub\n").unwrap();
+                git(&root.join("sub"), &["add", "--", "tracked.txt"]);
+                assert_submodule_carry_refused(&root, &["tracked.txt"], &[], "staged-sub").await;
+            }
+            // 5. Cancellation leaves source files intact and cleans temporary state.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("sub/untracked.txt"), "keep\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                assert!(
+                    manager
+                        .create_with_options(
+                            Some("cancelled-carry"),
+                            0,
+                            CreateWorktreeOptions {
+                                carry_dirty: true,
+                                retained: false,
+                            },
+                            &cancel,
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("sub/untracked.txt")).unwrap(),
+                    "keep\n"
+                );
+                assert!(!root.join(".kiana/worktrees/cancelled-carry").exists());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn carry_dirty_allows_clean_submodule_gitlink_change_and_parent_only_changes() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // Clean submodule + parent dirty changes -> full carry succeeds.
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("ordinary.txt"), "parent changed\n").unwrap();
+                fs::write(root.join("added.txt"), "parent untracked\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let entry = manager
+                    .create_with_options(
+                        Some("clean-sub"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect("clean submodule must not be rejected");
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "parent changed\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("added.txt")).unwrap(),
+                    "parent untracked\n"
+                );
+            }
+
+            // Only committed gitlink pointer change (submodule worktree itself is clean).
+            for staged in [false, true] {
+                let (_repo, root) = fixture_with_submodule();
+                // Make a real new commit inside the submodule, worktree stays clean.
+                git(
+                    &root.join("sub"),
+                    &[
+                        "-c",
+                        "user.email=fixture@example.test",
+                        "-c",
+                        "user.name=Fixture",
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "sub advance",
+                    ],
+                );
+                if staged {
+                    git(&root, &["add", "--", "sub"]);
+                }
+                fs::write(root.join("ordinary.txt"), "parent with gitlink\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let name = if staged {
+                    "gitlink-staged"
+                } else {
+                    "gitlink-unstaged"
+                };
+                let entry = manager
+                    .create_with_options(
+                        Some(name),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect("gitlink pointer change must not be treated as dirty submodule");
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "parent with gitlink\n"
+                );
+            }
+
+            // Pure parent-only dirty changes on a repo with an uninitialized submodule entry.
+            {
+                let (repo, root) = fixture_with_submodule();
+                let sub_origin = repo.path().join("sub-origin");
+                fs::remove_dir_all(root.join("sub")).unwrap();
+                assert!(sub_origin.exists());
+                fs::write(root.join("ordinary.txt"), "only parent\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &runner, &settings).unwrap();
+                let entry = manager
+                    .create_with_options(
+                        Some("uninit-sub"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect("uninitialized submodule has no local changes to carry");
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "only parent\n"
+                );
+            }
+        })
+        .await;
+}
+
+struct LargeLsFilesGit<'a> {
+    inner: &'a SystemGitRunner,
+    ls_files_run_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl LargeLsFilesGit<'_> {
+    fn is_ls_files_stage(args: &[&str]) -> bool {
+        args == ["ls-files", "--stage", "-z"]
+    }
+}
+
+#[async_trait::async_trait]
+impl GitRunner for LargeLsFilesGit<'_> {
+    async fn run(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<GitOutput, GitError> {
+        if Self::is_ls_files_stage(args) {
+            // 模拟大仓库：完整 ls-files 输出超过 8 MiB，有界 run 只能拿到截断结果。
+            self.ls_files_run_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut output = self.inner.run(cwd, args, max_bytes, cancel).await?;
+            let limit = max_bytes.min(GIT_OUTPUT_LIMIT_BYTES);
+            output.stdout.resize(limit, b'x');
+            output.truncated = true;
+            return Ok(output);
+        }
+        self.inner.run(cwd, args, max_bytes, cancel).await
+    }
+
+    async fn run_stream(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        sink: &mut dyn GitStreamSink,
+        cancel: &CancellationToken,
+    ) -> Result<(), GitError> {
+        if !Self::is_ls_files_stage(args) {
+            return self.inner.run_stream(cwd, args, &mut *sink, cancel).await;
+        }
+        let real = self.inner.run(cwd, args, 4096, cancel).await?;
+        if !real.success() {
+            return Err(GitError::CommandFailed {
+                exit_code: real.exit_code,
+                stderr: String::from_utf8_lossy(&real.stderr).trim().to_owned(),
+            });
+        }
+        if real.truncated {
+            return Err(GitError::InvalidOutput("ls-files"));
+        }
+        let oid = "0123456789012345678901234567890123456789";
+        let mut bulk = Vec::new();
+        let mut index = 0usize;
+        while bulk.len() < GIT_OUTPUT_LIMIT_BYTES + 256 * 1024 {
+            bulk.extend_from_slice(
+                format!("100644 {oid} 0\tbulk/directory/ordinary-entry-{index:06}.txt\0")
+                    .as_bytes(),
+            );
+            index += 1;
+        }
+        // 真实 gitlink 排在 8 MiB 之后，确保流式扫描不会因上限提前停止。
+        let sizes = [997, 65536, 3, 8191, 17, 4096];
+        let mut turn = 0usize;
+        for part in [bulk.as_slice(), real.stdout.as_slice()] {
+            let mut offset = 0;
+            while offset < part.len() {
+                if cancel.is_cancelled() {
+                    return Err(GitError::Cancelled);
+                }
+                let end = (offset + sizes[turn % sizes.len()]).min(part.len());
+                sink.write_chunk(&part[offset..end])?;
+                offset = end;
+                turn += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn carry_dirty_streams_ls_files_past_capture_limit() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 1. 干净子模块 + 超过 8 MiB 的普通索引条目（gitlink 在上限之后）仍可携带。
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("ordinary.txt"), "parent changed\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let large = LargeLsFilesGit {
+                    inner: &runner,
+                    ls_files_run_calls: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &large, &settings).unwrap();
+                let entry = manager
+                    .create_with_options(
+                        Some("large-clean"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .expect(
+                        "ls-files output over 8 MiB must be streamed, not rejected as truncated",
+                    );
+                assert_eq!(
+                    large
+                        .ls_files_run_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "preflight must stream ls-files instead of bounded run"
+                );
+                assert_eq!(
+                    fs::read_to_string(entry.workspace_root.join("ordinary.txt")).unwrap(),
+                    "parent changed\n"
+                );
+                let source_gitlink = git(&root, &["ls-files", "-s", "--", "sub"]);
+                let target_gitlink = git(&entry.workspace_root, &["ls-files", "-s", "--", "sub"]);
+                assert!(source_gitlink.starts_with("160000 "));
+                assert_eq!(target_gitlink, source_gitlink);
+            }
+
+            // 2. 子模块有未提交改动且 gitlink 排在 8 MiB 之后时，仍能识别并拒绝。
+            {
+                let (_repo, root) = fixture_with_submodule();
+                fs::write(root.join("ordinary.txt"), "parent changed\n").unwrap();
+                fs::write(root.join("sub/tracked.txt"), "sub dirty\n").unwrap();
+                let runner = SystemGitRunner::default();
+                let large = LargeLsFilesGit {
+                    inner: &runner,
+                    ls_files_run_calls: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let settings = GitWorktreeSettings::default();
+                let cancel = CancellationToken::new();
+                let manager = ManagedWorktrees::open(&root, &large, &settings).unwrap();
+                let error = match manager
+                    .create_with_options(
+                        Some("large-dirty"),
+                        0,
+                        CreateWorktreeOptions {
+                            carry_dirty: true,
+                            retained: false,
+                        },
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(_) => panic!("dirty submodule beyond 8 MiB must still be refused"),
+                    Err(error) => error,
+                };
+                assert!(
+                    error.contains("sub") && error.contains("uncommitted"),
+                    "expected dirty submodule error, got: {error}"
+                );
+                assert_eq!(
+                    large
+                        .ls_files_run_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+                assert!(!root.join(".kiana/worktrees/large-dirty").exists());
+                assert!(
+                    git(&root, &["branch", "--list", "kiana/large-dirty"])
+                        .trim()
+                        .is_empty()
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("sub/tracked.txt")).unwrap(),
+                    "sub dirty\n"
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn system_git_runner_run_stream_reads_past_capture_limit() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path().canonicalize().unwrap();
+            git(&root, &["init", "-q"]);
+            fs::write(root.join("tracked.txt"), "base\n").unwrap();
+            git(&root, &["add", "--", "tracked.txt"]);
+            git_commit(&root, "base");
+            let oid = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+            let entry_count = 150_000usize;
+            let mut child = Command::new("git")
+                .args(["update-index", "--index-info"])
+                .current_dir(&root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
+                for index in 0..entry_count {
+                    writeln!(stdin, "100644 {oid} 0\tbulk/directory/file-{index:06}.txt").unwrap();
+                }
+                stdin.flush().unwrap();
+            }
+            let indexed = child.wait_with_output().unwrap();
+            assert!(
+                indexed.status.success(),
+                "update-index failed: {}",
+                String::from_utf8_lossy(&indexed.stderr)
+            );
+
+            let runner = SystemGitRunner::default().with_timeout(Duration::from_secs(30));
+            let cancel = CancellationToken::new();
+            let mut total_bytes = 0usize;
+            let mut nul_count = 0usize;
+            let mut chunks = 0usize;
+            runner
+                .run_stream(
+                    &root,
+                    &["ls-files", "--stage", "-z"],
+                    &mut |chunk: &[u8]| -> Result<(), GitError> {
+                        total_bytes += chunk.len();
+                        nul_count += chunk.iter().filter(|byte| **byte == 0).count();
+                        chunks += 1;
+                        Ok(())
+                    },
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert!(
+                total_bytes > GIT_OUTPUT_LIMIT_BYTES,
+                "expected > 8 MiB ls-files output, got {total_bytes} bytes"
+            );
+            assert_eq!(
+                nul_count,
+                entry_count + 1,
+                "all index entries must be delivered"
+            );
+            assert!(chunks > 1, "stdout must be delivered incrementally");
+
+            // 回调报错要立刻中止流并清理子进程。
+            let mut seen = 0usize;
+            let stopped = runner
+                .run_stream(
+                    &root,
+                    &["ls-files", "--stage", "-z"],
+                    &mut |_chunk: &[u8]| -> Result<(), GitError> {
+                        seen += 1;
+                        Err(GitError::Cancelled)
+                    },
+                    &cancel,
+                )
+                .await;
+            assert!(matches!(stopped, Err(GitError::Cancelled)));
+            assert_eq!(seen, 1, "stream must stop on first callback error");
+
+            // 非零退出码转换成 CommandFailed。
+            let failed = runner
+                .run_stream(
+                    &root,
+                    &["rev-parse", "--verify", "refs/heads/kiana-558-missing"],
+                    &mut |_chunk: &[u8]| -> Result<(), GitError> { Ok(()) },
+                    &cancel,
+                )
+                .await;
+            assert!(matches!(failed, Err(GitError::CommandFailed { .. })));
+
+            // 已取消的 token 不启动子进程。
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let refused = runner
+                .run_stream(
+                    &root,
+                    &["ls-files", "--stage", "-z"],
+                    &mut |_chunk: &[u8]| -> Result<(), GitError> { Ok(()) },
+                    &cancelled,
+                )
+                .await;
+            assert!(matches!(refused, Err(GitError::Cancelled)));
+
+            // 未覆写 run_stream 的 GitRunner 走默认回退实现。
+            let fallback = FailApply(&runner);
+            let mut head = String::new();
+            fallback
+                .run_stream(
+                    &root,
+                    &["rev-parse", "HEAD"],
+                    &mut |chunk: &[u8]| -> Result<(), GitError> {
+                        head.push_str(std::str::from_utf8(chunk).unwrap());
+                        Ok(())
+                    },
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(head.trim(), oid);
         })
         .await;
 }

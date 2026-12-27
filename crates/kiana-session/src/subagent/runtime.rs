@@ -53,7 +53,7 @@ use crate::approval_broker::{
 };
 use crate::continuity::{receipt_status, tool_result_text};
 
-use super::canonical_tool::{CanonicalToolId, ToolPermissionSet};
+use super::canonical_tool::ToolPermissionSet;
 use super::isolation::{
     IsolatedWorkspace, IsolationError, IsolationMode, IsolationOptions, adopt_workspace,
     create_workspace, workspace_has_ownership_record,
@@ -110,6 +110,9 @@ pub struct SubagentParentContext {
     pub provider_capabilities: ProviderCapabilities,
     /// 父会话里注册的扩展/SDK 工具名（可能遮蔽内建工具名）。
     pub custom_tools: Vec<String>,
+    /// `custom_tools` 中确认来自内置扩展工厂的工具名。只信这份名单，
+    /// 不能让 SDK/扩展注册的同名工具继承内置工具的只读特权。
+    pub bundled_extension_tools: Vec<String>,
     /// 父会话的 `shellCommandPrefix`：`bash` 实际执行 `prefix + "\n" + command`，
     /// 权限检查必须看到同一份文本。
     pub shell_command_prefix: Option<String>,
@@ -147,6 +150,7 @@ impl std::fmt::Debug for SubagentParentContext {
             .field("get_api_key", &self.get_api_key.is_some())
             .field("provider_capabilities", &self.provider_capabilities)
             .field("custom_tools", &self.custom_tools)
+            .field("bundled_extension_tools", &self.bundled_extension_tools)
             .field("shell_command_prefix", &self.shell_command_prefix)
             .field("project_context", &self.project_context.is_some())
             .field("mcp_annotations", &self.mcp_annotations)
@@ -189,6 +193,7 @@ impl SubagentParentContext {
             get_api_key: None,
             provider_capabilities: ProviderCapabilities::default(),
             custom_tools: Vec::new(),
+            bundled_extension_tools: Vec::new(),
             shell_command_prefix: None,
             project_context: None,
             mcp_annotations: std::collections::BTreeMap::new(),
@@ -236,6 +241,12 @@ impl SubagentParentContext {
     /// 设置父会话已渲染的项目指令快照。
     pub fn with_project_context(mut self, context: Option<String>) -> Self {
         self.project_context = context;
+        self
+    }
+
+    /// 设置确认来自内置扩展工厂的工具名。
+    pub fn with_bundled_extension_tools(mut self, tools: Vec<String>) -> Self {
+        self.bundled_extension_tools = tools;
         self
     }
 
@@ -700,6 +711,7 @@ impl SubagentRuntime {
         )
         .with_confinement(confinement.clone())
         .with_mcp_annotations(parent.mcp_annotations.clone())
+        .with_bundled_extension_tools(parent.bundled_extension_tools.clone())
         .with_tool_authorization(
             parent.parent_permission_engine.as_deref(),
             transcript.child_session_id(),
@@ -1150,8 +1162,7 @@ impl SubagentRuntime {
                 tool: call.name.clone(),
                 source,
             })?;
-        let builtin = CanonicalToolId::parse(&call.name).is_builtin()
-            && !self.parent.custom_tools.contains(&call.name);
+        let builtin = tool_scope::tool_is_builtin(&self.parent, &call.name);
         let permission_args = crate::agent_session::Core::tool_permission_args(
             &call.name,
             builtin,
@@ -1297,15 +1308,9 @@ impl SubagentRuntime {
                 source,
             })?
             .clone();
-        let canonical = CanonicalToolId::parse(tool_name);
-        // 扩展/SDK 工具可以遮蔽内建名：父会话用 `custom_tool_names` 区分，这里必须同样
-        // 处理，否则同名扩展工具会按内建工具的 ActionKind（例如 read）被只读模式放行。
-        let builtin = canonical.is_builtin()
-            && !self
-                .parent
-                .custom_tools
-                .iter()
-                .any(|name| name == tool_name);
+        // 扩展/SDK 工具可以遮蔽内建名：父会话用 `custom_tool_names` / 内置来源名单区分，
+        // 这里必须同样处理，否则同名扩展工具会按内建工具的 ActionKind（例如 read）被只读模式放行。
+        let builtin = tool_scope::tool_is_builtin(&self.parent, tool_name);
         let permission_args = crate::agent_session::Core::tool_permission_args(
             tool_name,
             builtin,
@@ -1795,7 +1800,7 @@ mod tests {
     use super::*;
     use crate::agent_definition::AgentDefinitionSource;
     use crate::agent_definition::parse_markdown_definition;
-    use crate::subagent::canonical_tool::ToolPattern;
+    use crate::subagent::canonical_tool::{CanonicalToolId, ToolPattern};
     use crate::subagent::result::SubagentStopReason;
 
     struct EchoExecute;

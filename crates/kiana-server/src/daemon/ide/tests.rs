@@ -191,3 +191,82 @@ fn pinned_directory_does_not_follow_a_replacement_symlink() {
     );
     assert!(matches!(Directory::pin(&child), Err(error) if error.status == StatusCode::FORBIDDEN));
 }
+
+#[test]
+fn environment_endpoint_requires_trust_and_remembers_choices() {
+    let directory = TempDir::new();
+    let agent = TempDir::new();
+    let bin = directory.path().join(".venv").join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("python"), b"fixture").unwrap();
+    fs::write(
+        directory.path().join(".venv").join("pyvenv.cfg"),
+        "version = 3.12.1\n",
+    )
+    .unwrap();
+    fs::write(directory.path().join(".nvmrc"), "18").unwrap();
+    let ide = Ide::with_agent_dir(directory.path(), agent.path()).unwrap();
+    let feed = EventFeed::default();
+    let space = format!("/api/v1/spaces/{}", ide.default_space_id());
+    let get = || {
+        let route =
+            Route::from_request(&hyper::Method::GET, &format!("{space}/environment")).unwrap();
+        ide.dispatch(route, None, &[], &feed)
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        let route = Route::from_request(&hyper::Method::POST, &format!("{space}/{path}")).unwrap();
+        let body = kiana_json::js_object::stringify(&body);
+        ide.dispatch(route, None, body.as_bytes(), &feed)
+    };
+    let untrusted = get().unwrap();
+    assert_eq!(untrusted["trusted"], false);
+    assert_eq!(untrusted["summary"], json!([]));
+    assert_eq!(untrusted["choices"], json!([]));
+    assert_eq!(
+        post(
+            "environment/select",
+            json!({"runtime":"python","choice":"venv:.venv"})
+        )
+        .unwrap_err()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post("trust", json!({"trusted":true})).unwrap()["trusted"],
+        true
+    );
+    let trusted = get().unwrap();
+    assert_eq!(trusted["trusted"], true);
+    assert!(
+        trusted["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|choice| choice["id"] == "venv:.venv")
+    );
+    let selected = post(
+        "environment/select",
+        json!({"runtime":"python","choice":"venv:.venv"}),
+    )
+    .unwrap();
+    assert!(
+        selected["summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains(".venv"))
+    );
+    assert!(
+        directory
+            .path()
+            .join(".kiana/project-environment.json")
+            .is_file()
+    );
+    let missing = post(
+        "environment/select",
+        json!({"runtime":"python","choice":"venv:missing"}),
+    )
+    .unwrap_err();
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(missing.body["code"], "E_INVALID_ENV_CHOICE");
+}

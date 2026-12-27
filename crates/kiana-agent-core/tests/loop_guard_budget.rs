@@ -349,17 +349,16 @@ async fn consecutive_bash_calls_warn_at_three_and_stop_at_five() {
         .stopped
         .expect("loop detected");
     assert_eq!(detection.kind, LoopDetectorKind::ConsecutiveToolCalls);
-    assert_eq!(detection.count, 5);
-    assert!(!messages.iter().any(is_reminder));
-    assert_terminal_turn(&events, StopReason::ToolUse, 1, 1);
+    assert_eq!(detection.count, 6);
+    assert_terminal_turn(&events, StopReason::Error, 1, 1);
 
-    // 5 次 assistant 请求；第 5 次在工具执行前硬停。
+    // 6 次 assistant 请求；第 5 次先发最后提醒并执行，第 6 次在工具执行前硬停。
     let requests = requests
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(requests.len(), 5);
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert_eq!(tool_result_messages(&events), 5);
+    assert_eq!(requests.len(), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(tool_result_messages(&events), 6);
     let last_result = events
         .iter()
         .rev()
@@ -404,7 +403,7 @@ async fn text_loop_reports_how_to_resume_without_a_tool_result() {
         scripted_stream(script, Arc::default()),
     )
     .await;
-    assert_terminal_turn(&events, StopReason::Stop, 1, 0);
+    assert_terminal_turn(&events, StopReason::Error, 1, 0);
     let messages = result.expect("loop guard closes the run");
     let last = assert_loop_stop_guidance(&messages, "continue from the last useful point");
     assert_eq!(last.content, content);
@@ -435,24 +434,20 @@ async fn repeated_tool_failures_report_how_to_resume_with_the_results_preserved(
         StopReason::ToolUse,
         1,
     );
-    let script = Arc::new(Mutex::new(VecDeque::from([reply.clone(), reply])));
+    let script = Arc::new(Mutex::new(VecDeque::from([
+        reply.clone(),
+        reply.clone(),
+        reply,
+    ])));
     let (result, events) = run(
         context,
         base_config().with_loop_guard(guard),
         scripted_stream(script, Arc::default()),
     )
     .await;
-    assert_terminal_turn(&events, StopReason::ToolUse, 1, 1);
+    assert_terminal_turn(&events, StopReason::Error, 1, 1);
     let messages = result.expect("loop guard closes the run");
     assert_loop_stop_guidance(&messages, "Resolve the reported error");
-    let Some(AgentMessage::Standard(Message::ToolResult(result))) = messages.last() else {
-        panic!("expected the final failed tool result");
-    };
-    assert!(result.is_error);
-    assert_eq!(
-        kiana_ai::utils::text::content_text_user(&result.content, "\n"),
-        "command failed"
-    );
 }
 
 fn assert_loop_stop_guidance<'a>(
@@ -1276,7 +1271,7 @@ async fn loop_guard_stop_emits_synthetic_results_and_resets_between_runs() {
         .stopped
         .expect("loop detected");
     assert_eq!(detection.kind, LoopDetectorKind::TurnToolCallLimit);
-    assert_terminal_turn(&events, StopReason::ToolUse, 1, 1);
+    assert_terminal_turn(&events, StopReason::Error, 1, 1);
     assert!(messages.iter().any(|message| {
         message
             .as_assistant()
@@ -1302,7 +1297,10 @@ async fn loop_guard_stop_emits_synthetic_results_and_resets_between_runs() {
     assert_eq!(ended_tool_results.len(), 1);
     assert!(ended_tool_results[0].is_error);
     let text = kiana_ai::utils::text::content_text_user(&ended_tool_results[0].content, "\n");
-    assert!(text.contains("loop guard stopped this run"), "{text}");
+    assert!(
+        text.contains("loop guard") && text.contains("loopDetected"),
+        "{text}"
+    );
 
     // 同一 guard 句柄的下一次 run：reset 之后正常完成。
     let second_script: Script = Arc::new(Mutex::new(VecDeque::from(vec![assistant(

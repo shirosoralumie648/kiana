@@ -232,34 +232,29 @@ fn suggests_shell_for_every_operation_without_dedicated_tools() {
 }
 
 #[test]
-fn instructs_models_to_resolve_kiana_docs_and_examples_under_absolute_base_paths() {
+fn points_kiana_questions_to_internal_docs_tool_without_a_docs_catalog() {
     let prompt = build_system_prompt(&BuildSystemPromptOptions {
         context_files: Some(Vec::new()),
         skills: Some(Vec::new()),
         ..options()
     })
     .expect("prompt");
-    assert!(prompt.contains(
-        "- When reading kiana docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory"
-    ));
-    assert!(prompt.contains(
-        "environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md)"
-    ));
-    let (prefix, dynamic) = prompt
-        .split_once(DYNAMIC_BOUNDARY)
-        .expect("dynamic boundary");
-    assert!(prefix.contains("<docs>"));
-    assert!(!prefix.contains("- Main documentation:"));
-    assert!(dynamic.contains("<docs_paths>"));
-    for path in [
-        kiana_core::config::get_readme_path(),
-        kiana_core::config::get_docs_path(),
-        kiana_core::config::get_examples_path(),
-    ] {
-        assert!(path.is_absolute());
-        assert!(!prefix.contains(path.to_string_lossy().as_ref()));
-        assert!(dynamic.contains(path.to_string_lossy().as_ref()));
-    }
+    assert!(prompt.contains("internal_docs"));
+    assert!(!prompt.contains("<docs_paths>"));
+    assert!(!prompt.contains("docs/mcp.md"));
+    assert!(!prompt.contains("- Main documentation:"));
+    let docs_open = prompt.find("<docs>\n").expect("<docs> opening tag") + "<docs>\n".len();
+    let docs_close = prompt[docs_open..]
+        .find("\n</docs>")
+        .expect("<docs> closing tag")
+        + docs_open;
+    let docs_body = &prompt[docs_open..docs_close];
+    assert!(docs_body.contains("internal_docs"));
+    assert!(
+        docs_body.len() < 300,
+        "docs body too long: {} chars",
+        docs_body.len()
+    );
 }
 
 #[test]

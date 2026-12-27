@@ -22,6 +22,7 @@ impl CheckResult {
             AcceptanceFamily::FileCsvColumns => "CSV 列名",
             AcceptanceFamily::FileWritten => "文件写入",
             AcceptanceFamily::TestsPassed => "测试命令",
+            AcceptanceFamily::RunAnswered => "执行并回答",
             AcceptanceFamily::Undecidable => "人工核对",
         };
         format!("  第 {number} 项 · {check} · {}", self.status.label())

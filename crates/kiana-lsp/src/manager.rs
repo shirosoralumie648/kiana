@@ -98,6 +98,8 @@ pub struct LspServerManager {
     config: Arc<LspConfig>,
     workspace_root: PathBuf,
     discovery_policy: DiscoveryPolicy,
+    project_env: IndexMap<String, String>,
+    removed_env: Vec<String>,
     policy: ServerLifecyclePolicy,
     servers: Arc<Mutex<IndexMap<ServerId, ActiveServer>>>,
     lifecycle: Arc<RwLock<()>>,
@@ -111,6 +113,8 @@ impl LspServerManager {
             config: Arc::new(config),
             workspace_root: std::path::absolute(&workspace_root).unwrap_or(workspace_root),
             discovery_policy: DiscoveryPolicy::SystemOnly,
+            project_env: IndexMap::new(),
+            removed_env: Vec::new(),
             policy: ServerLifecyclePolicy::default(),
             servers: Arc::new(Mutex::new(IndexMap::new())),
             lifecycle: Arc::new(RwLock::new(())),
@@ -305,14 +309,8 @@ impl LspServerManager {
                 .await,
         };
         let launch = match config {
-            Cow::Borrowed(config) => Launch::configured(config.clone()),
-            Cow::Owned(config) => Launch::discovered(
-                config,
-                name,
-                path,
-                self.discovery_policy,
-                Arc::clone(&self.config),
-            ),
+            Cow::Borrowed(config) => self.configured_launch(config.clone()),
+            Cow::Owned(config) => self.discovered_launch(config, name, path),
         };
         self.ensure_server(key, launch).await
     }
@@ -356,7 +354,7 @@ impl LspServerManager {
         if let Some((name, config)) = self.config.server_for_file(path) {
             return Some((name, Cow::Borrowed(config)));
         }
-        discovery::discover_all_for_file(
+        discovery::discover_all_for_file_on_path(
             path,
             &self.workspace_root,
             self.discovery_policy,
@@ -366,6 +364,7 @@ impl LspServerManager {
                     server.disabled && discovery::command_matches_name(&server.command, name)
                 })
             },
+            self.project_search_path(),
         )
         .await
         .into_iter()

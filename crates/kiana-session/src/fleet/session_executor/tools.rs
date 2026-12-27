@@ -267,15 +267,17 @@ fn scoped_policy(
         .then(|| std::fs::canonicalize(source).ok())
         .flatten();
     let inherit_unreadable = |scoped: SandboxPolicy| {
-        scoped.with_inherited_unreadable_paths(parent_policy, |path| {
-            remap_unreadable_path(
-                path,
-                policy.cwd(),
-                source,
-                canonical_source.as_deref(),
-                root,
-            )
-        })
+        scoped
+            .with_readable_paths(parent_policy.readable_paths().to_vec())
+            .with_inherited_unreadable_paths(parent_policy, |path| {
+                remap_unreadable_path(
+                    path,
+                    policy.cwd(),
+                    source,
+                    canonical_source.as_deref(),
+                    root,
+                )
+            })
     };
     let writable = match parent_policy.label() {
         "workspace-write" => {

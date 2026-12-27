@@ -1524,6 +1524,7 @@ where
             message,
             ..attempt.error
         })?;
+        options.notify_retry(status, &provider_error.message, retry_index + 1, delay_ms);
         let delay =
             crate::timers::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64));
         if let Some(signal) = options.signal.as_ref() {

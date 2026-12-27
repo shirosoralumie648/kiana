@@ -62,7 +62,11 @@ impl Pages {
         } else {
             ""
         };
-        let title = format!("完整输出已存档 · {total} 行{label}");
+        let title = if meta["complete"] == false {
+            format!("当前输出已存档（原文之前已截断） · {total} 行{label}")
+        } else {
+            format!("完整输出已存档 · {total} 行{label}")
+        };
         lines.push(format!(
             "   {}",
             t.ink(Hint, &clip(&title, w.saturating_sub(3)))

@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use indexmap::IndexMap;
 use kiana_config::settings::SettingsManager;
+use kiana_core::project_environment::ProjectEnvironment;
 use kiana_tools::lsp::{
     DiscoveryPolicy, LspConfig, LspServerManager, LspToolOptions, SharedLspBridge,
 };
@@ -13,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{AgentSession, Core, lock};
 
-type WorkspacePools = HashMap<(PathBuf, [u8; 32], bool), Weak<LspServerManager>>;
+type WorkspacePools = HashMap<(PathBuf, [u8; 32], bool, [u8; 32]), Weak<LspServerManager>>;
 
 static WORKSPACE_POOLS: OnceLock<Mutex<WorkspacePools>> = OnceLock::new();
 
@@ -74,6 +76,8 @@ fn workspace_lsp_options(
     options.discovery_policy = discovery_policy;
     let root = resolve_to_cwd(".", cwd);
     let root = root.canonicalize().unwrap_or(root);
+    let (project_env, removed_env) = project_lsp_environment(&root, trusted);
+    let environment_hash = environment_fingerprint(&project_env, &removed_env);
     // The order of server definitions matters when several servers handle the same file.
     let key = (
         root,
@@ -81,23 +85,92 @@ fn workspace_lsp_options(
             Sha256::digest(kiana_json::stringify_native(servers)).into()
         }),
         trusted,
+        environment_hash,
     );
 
     let mut pools = lock(WORKSPACE_POOLS.get_or_init(Mutex::default));
     pools.retain(|_, manager| manager.strong_count() > 0);
     options.manager = pools.get(&key).and_then(Weak::upgrade);
     if options.manager.is_none() {
-        if servers.is_none() {
-            options.manager = Some(Arc::new(
-                LspServerManager::new(LspConfig::default(), &key.0)
-                    .with_discovery_policy(discovery_policy),
-            ));
-        }
-        let bridge = options.shared_bridge(key.0.to_str().unwrap_or(cwd))?;
-        pools.insert(key, Arc::downgrade(bridge.manager()));
+        let config = if servers.is_some() {
+            lsp_config_from_options(&options)
+        } else {
+            LspConfig::default()
+        };
+        let manager = Arc::new(
+            LspServerManager::new(config, &key.0)
+                .with_discovery_policy(discovery_policy)
+                .with_project_environment(project_env, removed_env),
+        );
+        options.manager = Some(Arc::clone(&manager));
+        pools.insert(key, Arc::downgrade(&manager));
     }
     let bridge = options.shared_bridge(cwd)?;
     Some((options, bridge))
+}
+
+fn project_lsp_environment(
+    workspace: &Path,
+    trusted: bool,
+) -> (IndexMap<String, String>, Vec<String>) {
+    let project = ProjectEnvironment::resolve(workspace, workspace, trusted);
+    if !project.has_runtime() {
+        return (IndexMap::new(), Vec::new());
+    }
+    let mut env = IndexMap::new();
+    let inherited = std::env::var_os("PATH");
+    if let Ok(path) = project.path(inherited.as_deref()) {
+        env.insert("PATH".to_owned(), path.to_string_lossy().into_owned());
+    }
+    for (key, value) in project.env_overrides() {
+        env.insert(key, value);
+    }
+    let removed = project
+        .removed_env()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    (env, removed)
+}
+
+fn environment_fingerprint(env: &IndexMap<String, String>, removed: &[String]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for (key, value) in env {
+        hasher.update(key.as_bytes());
+        hasher.update([0]);
+        hasher.update(value.as_bytes());
+        hasher.update([0xff]);
+    }
+    hasher.update([0xfe]);
+    for key in removed {
+        hasher.update(key.as_bytes());
+        hasher.update([0]);
+    }
+    hasher.finalize().into()
+}
+
+fn lsp_config_from_options(options: &LspToolOptions) -> LspConfig {
+    LspConfig {
+        servers: options
+            .named_servers
+            .iter()
+            .map(|(name, server)| (name.clone(), server.clone()))
+            .chain(
+                options
+                    .servers
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, server)| (index.to_string(), server)),
+            )
+            .map(|(name, mut server)| {
+                if let Some(timeout) = options.request_timeout {
+                    server.request_timeout = timeout;
+                }
+                (name, server)
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]

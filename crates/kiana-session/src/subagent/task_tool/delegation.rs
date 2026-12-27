@@ -394,6 +394,7 @@ impl Assignment {
         let work_id = outcome.result.work_id;
         let run_id = outcome.result.run_id.clone();
         let worker_status = outcome.result.terminal.status().to_owned();
+        let retained_isolation = outcome.result.isolation.clone();
         let denied = matches!(
             &outcome.result.terminal,
             WorkTerminal::Failed { stop_reason: Some(reason), .. } if reason == "permission_denied"
@@ -407,6 +408,12 @@ impl Assignment {
             engagement.details(is_pm),
             outcome,
         );
+        crate::subagent::isolation::handoff::maybe_auto_apply(
+            session,
+            &mut report,
+            retained_isolation,
+        )
+        .await;
         if is_pm {
             report.content.push_str(&format!(
                 "\n\nWork {} · Run {} · {}",

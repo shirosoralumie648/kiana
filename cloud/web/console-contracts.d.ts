@@ -25,6 +25,9 @@ export interface RequestRow {
   cacheWriteTokens: number|null;
   reasoningTokens: number|null;
   costMicros: number|null;
+  searchRequested: number;
+  searchUses: number|null;
+  searchCostMicros: number|null;
   priceVersion: string|null;
 }
 export interface DeviceHistoryRow {
@@ -39,5 +42,7 @@ export interface DeviceHistoryRow {
   lastSeenAt: number|null;
   revokedAt: number|null;
   expiresSoon: boolean;
+  ready: boolean;
+  readyReason: string|null;
   canAccept: boolean;
 }

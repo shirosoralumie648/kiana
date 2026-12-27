@@ -60,6 +60,26 @@ fn fixture_repository(root: &Path) {
     fs::write(root.join("b.txt"), "base B\n").unwrap();
 }
 
+fn run_git(repo: &Path, args: &[&str]) -> String {
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
+        .env("GIT_CONFIG_SYSTEM", null_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git stdout")
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn wp20_git_runner_scrubs_env_enforces_timeout_cancel_and_output_cap() {
@@ -465,4 +485,94 @@ async fn wp20_git_diff_handles_working_staged_all_paths_and_byte_cap() {
     let unborn = diff(All, Some("b.txt"), None).await.unwrap();
     assert!(unborn.text.contains("--- /dev/null\n+++ b/b.txt"));
     assert!(unborn.text.contains("+working B"));
+}
+
+#[tokio::test]
+async fn wp20_git_diff_and_status_from_subdirectory_stay_inside_workspace() {
+    use GitDiffScope::{All, Staged, Working};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let allowed = root.join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    run_git(&root, &["init", "-q"]);
+    run_git(&root, &["config", "user.name", "Runtime Tester"]);
+    run_git(&root, &["config", "user.email", "runtime@example.invalid"]);
+    run_git(&root, &["config", "commit.gpgsign", "false"]);
+    fs::write(root.join("private.txt"), "base sibling\n").unwrap();
+    fs::write(allowed.join("keep.txt"), "base keep\n").unwrap();
+    fs::write(allowed.join("private.txt"), "base allowed private\n").unwrap();
+    run_git(
+        &root,
+        &[
+            "add",
+            "private.txt",
+            "allowed/keep.txt",
+            "allowed/private.txt",
+        ],
+    );
+    run_git(&root, &["commit", "-q", "-m", "base"]);
+
+    fs::write(root.join("private.txt"), "sibling secret changed\n").unwrap();
+    fs::write(allowed.join("keep.txt"), "allowed keep changed\n").unwrap();
+    fs::write(allowed.join("private.txt"), "allowed private changed\n").unwrap();
+
+    let runner = SystemGitRunner::default();
+    let cancel = CancellationToken::new();
+    let from_root = collect_git_diff(&runner, &root, Working, None, None, &cancel)
+        .await
+        .unwrap();
+    assert!(from_root.text.contains("sibling secret changed"));
+
+    let working = collect_git_diff(&runner, &allowed, Working, None, None, &cancel)
+        .await
+        .unwrap();
+    assert!(working.text.contains("allowed keep changed"));
+    assert!(working.text.contains("allowed private changed"));
+    assert!(!working.text.contains("sibling secret changed"));
+
+    let all = collect_git_diff(&runner, &allowed, All, None, None, &cancel)
+        .await
+        .unwrap();
+    assert!(all.text.contains("allowed keep changed"));
+    assert!(all.text.contains("allowed private changed"));
+    assert!(!all.text.contains("sibling secret changed"));
+
+    let filtered = collect_git_diff(&runner, &allowed, All, Some("private.txt"), None, &cancel)
+        .await
+        .unwrap();
+    assert!(filtered.text.contains("allowed private changed"));
+    assert!(!filtered.text.contains("allowed keep changed"));
+    assert!(!filtered.text.contains("sibling secret changed"));
+
+    run_git(&root, &["add", "private.txt", "allowed/private.txt"]);
+    let staged = collect_git_diff(&runner, &allowed, Staged, None, None, &cancel)
+        .await
+        .unwrap();
+    assert!(staged.text.contains("allowed private changed"));
+    assert!(!staged.text.contains("sibling secret changed"));
+
+    let settings = GitStatusContextSettings::default();
+    let snapshot = collect_git_status_snapshot(&runner, &allowed, &settings, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snapshot.status.contains("allowed/keep.txt"));
+    assert!(snapshot.status.contains("allowed/private.txt"));
+    assert!(
+        !snapshot
+            .status
+            .lines()
+            .any(|line| line.ends_with(" private.txt"))
+    );
+    let root_snapshot = collect_git_status_snapshot(&runner, &root, &settings, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        root_snapshot
+            .status
+            .lines()
+            .any(|line| line.ends_with(" private.txt"))
+    );
 }

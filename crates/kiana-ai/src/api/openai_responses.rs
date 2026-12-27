@@ -867,6 +867,7 @@ async fn run_responses_inner(
         super::upstream_gateway::provider_retry_limit(&options.base),
         options.base.max_retry_delay_ms,
         options.base.upstream_gateway.is_none(),
+        options.base.on_retry.clone(),
     )
     .await;
     let response = response.map_err(|error| ResponsesRunError {

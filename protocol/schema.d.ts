@@ -1455,6 +1455,24 @@ export type FocusResolution = {
   resolution: string;
 };
 
+export type SessionRecover = {
+  session_id: string;
+  action: string;
+  expected_focus_epoch: number;
+  expected_last_message: string;
+  idempotency_key: string;
+};
+
+export type SessionRecoverResult = {
+  accepted: boolean;
+  action: string;
+  has_images: boolean;
+  applied: boolean;
+  turn_id?: string;
+  draft?: string;
+  last_message?: string;
+};
+
 export interface ProtocolMethods {
   "work.header": { request: WorkReadParams; response: WorkHeaderResponse; };
   "plan.frontier": { request: WorkReadParams; response: PlanFrontierResponse; };
@@ -1556,6 +1574,7 @@ export interface ProtocolMethods {
   "list_checkpoints": { request: LegacyParams; response: LegacyResult; };
   "preview_checkpoint": { request: LegacyParams; response: LegacyResult; };
   "restore_checkpoint": { request: LegacyParams; response: LegacyResult; };
+  "session.recover": { request: SessionRecover; response: SessionRecoverResult; };
 }
 
 export interface ProtocolEvents {

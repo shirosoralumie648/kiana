@@ -51,6 +51,10 @@ pub struct ConfiguredSandboxPolicy {
     base: SandboxPolicy,
     unreadable_paths: Vec<PathBuf>,
     inherited_ambient_paths: Vec<PathBuf>,
+    /// 显式允许沙箱读取的宿主路径，例如超大 stdin 的临时文件。
+    ///
+    /// 只影响子进程沙箱的挂载/读取规则，不改变文件工具的权限判断。
+    readable_paths: Vec<PathBuf>,
     network_policy: Option<NetworkPolicy>,
     managed_proxy: Option<ManagedProxyConfig>,
     git_worktree_writes: bool,
@@ -250,6 +254,32 @@ impl SandboxPolicy {
         }
     }
 
+    /// 显式允许沙箱读取的宿主路径；`DangerFullAccess` 保持不变。
+    ///
+    /// 与可写根/只读子路径不同，这些路径不会让宿主临时目录整体可见：
+    /// bubblewrap 在私有 `/tmp` 之后逐个 `--ro-bind`，Seatbelt 只把它们加入
+    /// 宿主 scratch 读取拒绝的例外。敏感路径仍然优先于这里的读取授权。
+    pub fn with_readable_paths(self, paths: Vec<PathBuf>) -> Self {
+        if paths.is_empty() || !self.requires_sandbox() {
+            return self;
+        }
+        self.configure(|settings| {
+            for path in paths {
+                if !settings.readable_paths.contains(&path) {
+                    settings.readable_paths.push(path);
+                }
+            }
+        })
+    }
+
+    /// 显式允许沙箱读取的宿主路径。
+    pub fn readable_paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Configured(settings) => &settings.readable_paths,
+            _ => &[],
+        }
+    }
+
     /// 追加敏感路径；相对路径以执行策略的工作目录为基准。
     pub fn with_unreadable_paths(self, paths: Vec<PathBuf>) -> Self {
         if paths.is_empty() {
@@ -345,6 +375,7 @@ impl SandboxPolicy {
                 .unreadable_paths
                 .iter_mut()
                 .chain(&mut settings.inherited_ambient_paths)
+                .chain(&mut settings.readable_paths)
                 .filter(|path| path.is_relative())
             {
                 *path = std::path::absolute(cwd.join(&*path))?;
@@ -401,6 +432,7 @@ impl SandboxPolicy {
                 base,
                 unreadable_paths: Vec::new(),
                 inherited_ambient_paths: Vec::new(),
+                readable_paths: Vec::new(),
                 network_policy: None,
                 managed_proxy: None,
                 git_worktree_writes: false,

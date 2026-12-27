@@ -108,6 +108,14 @@ impl Core {
             turn.report_strip = true;
         }
         self.reset_retry_budget();
+        self.telemetry
+            .record_retry_event(&kiana_telemetry::error_class::RetryEvent {
+                attempt: switched.attempts,
+                reason: kiana_telemetry::error_class::classify_error(None, &switched.reason)
+                    .to_string(),
+                delay_ms: 0,
+                model_switched: true,
+            });
         self.emit(AgentSessionEvent::FallbackModelSwitched {
             from: switched.from,
             to: switched.to,

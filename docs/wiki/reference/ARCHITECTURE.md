@@ -427,8 +427,12 @@ JSONL 复用 `kiana_protocol::jsonl::serialize_json_line`，SDK 传给 `--json-s
 ### 4.4 日志
 
 `kiana`、`kiana-rpc` 和 `kiana-host` 在二进制入口调用 `kiana_core::tracing_init::init_stderr_tracing`。
-该实现默认关闭 tracing，读取 `KIANA_LOG`，在该变量不可用时读取 `RUST_LOG`。它只接受单个全局级别，例如 `warn` 或 `debug`。
-启用后，自定义 `tracing::Subscriber` 将级别、目标和事件字段写到 stderr。协议输出仍由 stdout 承载。 [stderr tracing](../../../crates/kiana-core/src/tracing_init.rs)
+代码统一用 `tracing` 宏打点；`kiana-core` 的全局 subscriber 把 Kiana 自己的 target（`kiana::*`、
+`kiana_*::*` 和少量稳定裸 target）交给 `kiana.log` 写入器，由 `kiana-config` 的滚动日志实现沿用格式、
+8 MiB × 5 轮转和只写元数据的规则。`KIANA_LOG` 控制 `kiana.log` 的级别，默认 `info`；第三方库日志默认不收。
+stderr 默认关闭，只有显式设置 `RUST_LOG=<级别>` 才镜像同样的事件，协议输出仍由 stdout 承载。
+Host 自己的 `--log` 诊断文件与 panic hook 保持独立。
+[tracing 与日志桥接](../../../crates/kiana-core/src/tracing_init.rs) · [滚动日志](../../../crates/kiana-config/src/logging_runtime.rs)
 
 VS Code 扩展负责转发 Agent 和 Work 命令到集成终端。Host 诊断与日志由 `kiana-host` 自身提供。[扩展入口](../../../desktop/extension.js) · [Host 实现](../../../crates/kiana-host/src/main.rs)
 
@@ -1295,6 +1299,8 @@ keybindings/key_id.rs        `KeyIdSchema` 的手写校验（ECMA 负向前瞻�
 keybindings/mod.rs           `core/{keybindings,keybindings-schema,key-id-schema}.ts`。
 keybindings/schema.rs        `KeybindingsSchema` 构建与迁移。
 lib.rs                       对应 ca-config-models 单元：settings / auth / models / trust / keybindings / cache。
+logging.rs                   日志路径、级别解析、单行格式与 8 MiB × 5 轮转原语。
+logging_runtime.rs           全局日志器、LogSink 桥接，以及接到 tracing 的 `kiana.log` 写入器。
 models/catalog_http.rs       `requestCatalog` / `readCatalog` / `parseCatalog`（基于 reqwest）。
 models/composer.rs           provider 四层合成（models.json → extension → OAuth modifyModels → modelOverrides）。
 models/config_file.rs        `ModelConfig` / `ModelsConfigSchema` / `strip_json_comments` / `format_validation_path`。

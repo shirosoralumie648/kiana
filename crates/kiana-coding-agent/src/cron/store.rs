@@ -184,7 +184,11 @@ pub struct CronJob {
     /// 时区（UTC/Local/±HH:MM）。
     #[serde(default = "default_timezone")]
     pub timezone: String,
-    /// 超过 `next_run_at + grace` 就记 missed。
+    /// 最晚允许启动余量（分钟）：超过 `next_run_at + grace` 才启动的槽位记 `missed`。
+    ///
+    /// 每次认领前都会重新读取当前时间判断，因此排在慢任务后面被拖过截止时间的槽位也会
+    /// 记 `missed`；已启动的执行不会因运行跨过截止时间被中止。`grace_minutes = 0` 表示
+    /// 严格按槽位，晚一秒启动就记 `missed`。
     #[serde(default)]
     pub grace_minutes: u64,
     /// 下一次计划时间（epoch 秒）。

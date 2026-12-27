@@ -326,8 +326,9 @@ fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             provider: Some("mock-provider".to_string()),
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "mock-1".to_string(),
-                // Leave room for the layered prompt and the existing tool declarations.
-                context_window: Some(6_800),
+                // Leave room for the layered prompt, the existing tool declarations and the
+                // 4096-token answer reserve (#433).
+                context_window: Some(9_600),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),

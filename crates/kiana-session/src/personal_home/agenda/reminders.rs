@@ -30,7 +30,7 @@ pub(super) struct Reminder {
     status: AgendaReminderStatus,
 }
 
-fn parse_local(value: &str) -> Option<NaiveDateTime> {
+pub(super) fn parse_local(value: &str) -> Option<NaiveDateTime> {
     if value.len() != 16 || !absolute(value.get(..10)?) {
         return None;
     }

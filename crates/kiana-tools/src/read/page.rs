@@ -20,6 +20,7 @@ struct Page {
     ends_in_newline: bool,
     text: String,
     source: Option<String>,
+    line_lengths: Vec<usize>,
 }
 
 impl Page {
@@ -32,6 +33,7 @@ impl Page {
             ends_in_newline: false,
             text: String::new(),
             source: crate::ast_truncate::supports_path(request.absolute_path).then(String::new),
+            line_lengths: Vec::new(),
         }
     }
 
@@ -49,7 +51,15 @@ impl Page {
             }
         }
         for segment in decoded.split_inclusive('\n') {
-            if self.lines >= self.from && self.lines - self.from <= DEFAULT_MAX_LINES {
+            let line_index = self.lines;
+            if line_index >= self.from && line_index - self.from < DEFAULT_MAX_LINES {
+                let slot = line_index - self.from;
+                if self.line_lengths.len() <= slot {
+                    self.line_lengths.resize(slot + 1, 0);
+                }
+                self.line_lengths[slot] += segment.len() - usize::from(segment.ends_with('\n'));
+            }
+            if line_index >= self.from && line_index - self.from <= DEFAULT_MAX_LINES {
                 let remaining = self.retain_bytes.saturating_sub(self.text.len());
                 let end = segment.floor_char_boundary(remaining.min(segment.len()));
                 self.text.push_str(&segment[..end]);
@@ -190,12 +200,18 @@ pub(super) async fn read_paged(
         || page.text.len() >= page.retain_bytes
             && selected_count > page.text.bytes().filter(|&b| b == b'\n').count();
     let max_bytes = request.output_bytes();
-    let options = TruncationOptions::new().with_max_bytes(max_bytes);
+    // The footer has to describe total lines and where to continue. Keep its
+    // bytes inside the advertised page limit instead of appending after a
+    // page that already consumed the whole limit.
+    let notice_reserve = 768.min(max_bytes / 4);
+    let content_bytes = max_bytes.saturating_sub(notice_reserve);
+    let options = TruncationOptions::new().with_max_bytes(content_bytes);
     let mut truncation = truncate_head_with_partial_first_line(&rendered, &options);
     if truncated_input || truncation.truncated {
-        if let Some(source) = page.source
+        if !truncation.last_line_partial
+            && let Some(source) = page.source.as_deref()
             && let Some((outline, ranges)) =
-                request.structured_preview(&source, selected.clone(), &truncation, version)
+                request.structured_preview(source, selected.clone(), &truncation, version, total)
         {
             return Ok(finish(
                 request,
@@ -218,25 +234,84 @@ pub(super) async fn read_paged(
         truncation
             .output_lines
             .saturating_sub(u64::from(truncation.last_line_partial))
-            .min(selected_count as u64)
+            .min(selected_count as u64) as usize
     } else {
-        selected_count as u64
+        selected_count
     };
-    let ranges = text::visible_range(selected.start, complete, total, implicit_last);
+    let ranges = text::visible_range(selected.start, complete as u64, total, implicit_last);
     if truncation.truncated {
         truncation.total_lines = selected_count as u64;
         rendered = truncation.content.clone();
     }
-    let next = selected.start + complete as usize + 1;
-    let notice = format!("\n\n[Use offset={next} to continue. {total} lines total.]");
-    if (truncation.truncated || !request.settings.line_numbers)
-        && next <= total
-        && rendered.len().saturating_add(notice.len()) <= max_bytes
+    let partial_line = truncation
+        .last_line_partial
+        .then_some(selected.start + truncation.output_lines as usize - 1);
+    let shown_end = partial_line.map_or(selected.start + complete, |line| line + 1);
+    let next = partial_line.map_or(selected.start + complete + 1, |line| line + 2);
+    let limit_note = truncation.truncated.then(|| {
+        format!(
+            " ({} limit)",
+            crate::truncate::format_size(max_bytes as u64)
+        )
+    });
+    let continue_note = if partial_line.is_some() {
+        format!("Read another byte slice of line {shown_end} before offset={next}.")
+    } else {
+        format!("Use offset={next} to continue.")
+    };
+    let mut notice = format!(
+        "\n\n[Showing lines {}-{} of {total}{}. {continue_note}]",
+        selected.start + 1,
+        shown_end,
+        limit_note.unwrap_or_default(),
+    );
+    if let Some(detail) = partial_line_notice(request, &truncation, partial_line, &page, max_bytes)
+    {
+        notice.push_str(&detail);
+    }
+    if (truncation.truncated || partial_line.is_some() || !request.settings.line_numbers)
+        && (next <= total || partial_line.is_some())
+        && (partial_line.is_some() || rendered.len().saturating_add(notice.len()) <= max_bytes)
     {
         rendered.push_str(&notice);
     }
+    if truncation.truncated {
+        truncation.max_bytes = max_bytes as u64;
+    }
     let details = truncation.truncated.then_some(truncation);
     Ok(finish(request, digest, encoding, rendered, details, ranges))
+}
+
+fn partial_line_notice(
+    request: &Request<'_>,
+    truncation: &TruncationResult,
+    partial_line: Option<usize>,
+    page: &Page,
+    max_bytes: usize,
+) -> Option<String> {
+    let line_index = partial_line?;
+    let line_bytes = *page.line_lengths.get(line_index.checked_sub(page.from)?)?;
+    let shown = truncation
+        .content
+        .rsplit('\n')
+        .next()
+        .map_or(truncation.content.len(), |line| {
+            if request.settings.line_numbers {
+                line.split_once('\t')
+                    .map_or(line.len(), |(_, body)| body.len())
+            } else {
+                line.len()
+            }
+        });
+    Some(format!(
+        "\n[Line {} is {} bytes and was only partially shown; this page showed its first {} bytes. Use bash with sed and byte offsets for another slice: sed -n '{}p' '{}' | tail -c +{} | head -c {max_bytes}]",
+        line_index + 1,
+        line_bytes,
+        shown,
+        line_index + 1,
+        request.path,
+        shown.saturating_add(1),
+    ))
 }
 
 fn finish(

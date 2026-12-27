@@ -71,6 +71,7 @@ const batch = ({ lanes = 2, files = n => [`file-${n}.rs`], change = () => undefi
   if (other !== undefined) return other
   const { label } = call
   if (label === '准备批次目录') return { ok: true, root: '/repo', head: 'abc', lanes }
+  if (/产品说明$/.test(label)) return { state: 'go', why: '好', visible: true, story: '按一下就撤回', acceptance: ['看得到撤回了什么'] }
   if (/定方案$/.test(label)) return { state: 'go', why: '好', plan: '改', acceptance: ['能用'], files: files(issueOf(label)), after: [] }
   if (/^写 #/.test(label)) return { summary: '写好了' }
   if (/反驳/.test(label)) return { verdicts: [] }
@@ -78,7 +79,7 @@ const batch = ({ lanes = 2, files = n => [`file-${n}.rs`], change = () => undefi
   if (/ 修第 /.test(label)) return { refused: [] }
   if (/^收 #/.test(label)) return { state: 'landed', commit: 'c1' }
   if (label === '收尾') return { ok: true, head: 'def', title: '标题', body: '正文' }
-  if (/毛病$/.test(label) || / \d$/.test(label)) return { problems: [] }
+  if (/毛病$|产品验收$/.test(label) || / \d$/.test(label)) return { problems: [] }
   return '查到的事实'
 }
 
@@ -155,6 +156,37 @@ test('a problem found with the real program goes back to a fix and a full review
   }))
   assert.equal(of(/^#1 修第 2 轮$/).length, 1)
   assert.equal(result.landed[0].rounds, 4)
+})
+
+test('the product manager says what the user will see first, and nothing lands before it works for the user', async () => {
+  let visits = 0
+  const { result, of } = await run('kiana-batch', { issues: [1], branch: 'fix/x' }, batch({
+    change: ({ label }) => (label === '#1 产品验收' && !visits++ ? { problems: [problem('不知道撤回了什么')] } : undefined),
+  }))
+  const [asked] = of(/^#1 产品说明$/)
+  for (const draft of of(/^#1 方案：/)) {
+    assert.ok(asked.end < draft.start)
+    assert.match(draft.prompt, /按一下就撤回/)
+  }
+  const tried = of(/^#1 用真程序试$/), accepted = of(/^#1 产品验收$/)
+  assert.deepEqual([tried.length, accepted.length], [2, 2])
+  assert.ok(tried[0].end < accepted[0].start, 'never two programs in one folder')
+  assert.match(accepted[0].prompt, /按一下就撤回/)
+  assert.match(of(/^#1 修第 2 轮$/)[0].prompt, /不知道撤回了什么/)
+  assert.ok(accepted[1].end < of(/^收 #1$/)[0].start)
+  assert.equal(result.landed[0].rounds, 4)
+  assert.equal(of(/^整批 产品验收$/).length, 1)
+})
+
+test('the product manager can send an issue to the user, and stays out of work that nobody sees', async () => {
+  const brief = more => ({ state: 'go', why: '好', visible: true, story: '说明', acceptance: [], ...more })
+  const { result, of } = await run('kiana-batch', { issues: [1, 2], branch: 'fix/x' }, batch({
+    change: ({ label }) => (label === '#1 产品说明' ? brief({ state: 'ask', why: '多一个入口更乱' }) : label === '#2 产品说明' ? brief({ visible: false }) : undefined),
+  }))
+  assert.deepEqual(result.needsUser.map(r => r.why), ['多一个入口更乱'])
+  assert.equal(of(/^#1 方案/).length, 0)
+  assert.deepEqual(result.landed.map(r => r.issue), [2])
+  assert.equal(of(/^#2 产品验收$/).length, 0)
 })
 
 test('a reviewer who never answers stops the issue instead of passing it', async () => {
@@ -236,12 +268,14 @@ test('a batch does not start with bad input or an unclean folder', async () => {
 
 const opened = (...rows) => ({ total: rows.length, doing: [], issues: rows.map(([number, ...labels]) => ({ number, labels })) })
 const verdict = (number, state = 'do') => ({ number, state, why: '理由', theme: '撤销', files: [], after: [], size: '小' })
+const nothing = { first: [], drop: [] }
 const group = label => label.prompt.match(/这几条 issue：([\d、]+)/)[1].split('、').map(Number)
 
 test('triage gives every issue one place, whatever the planner forgets or repeats', async () => {
   const rows = Array.from({ length: 30 }, (_, i) => [i + 1, i % 2 ? 'priority/P1' : 'priority/P0'])
   const { result } = await run('kiana-triage', undefined, call => {
     if (call.label === '读取 issue') return { ...opened(...rows, [90, 'research'], [91, 'epic'], [92]), doing: [92] }
+    if (call.phase === '产品经理') return nothing
     if (call.label === '排批次') return { batches: [{ branch: 'fix/a', about: '甲', issues: rows.slice(0, 20).map(r => r[0]) }, { branch: 'fix/a', about: '乙', issues: [1, 21, 999] }] }
     return { verdicts: group(call).map(n => verdict(n)) }
   })
@@ -255,6 +289,7 @@ test('triage keeps an issue when nobody confirms that it is finished', async () 
   for (const [review, expected] of [[{ wrong: [] }, 1], [{ wrong: [{ number: 1, why: '界面没有入口' }] }, 0], [null, 0]]) {
     const { result } = await run('kiana-triage', { issues: [1] }, call => {
       if (call.label === '读取 issue') return opened([1], [2])
+      if (call.phase === '产品经理') return nothing
       if (call.label === '排批次') return { batches: [] }
       return call.phase === '反驳' ? review : { verdicts: [verdict(1, 'done')] }
     })
@@ -266,12 +301,81 @@ test('triage keeps an issue when nobody confirms that it is finished', async () 
 test('triage looks again at issues without a verdict and names those it never read', async () => {
   const { result, of } = await run('kiana-triage', undefined, call => {
     if (call.label === '读取 issue') return opened([1], [2])
+    if (call.phase === '产品经理') return nothing
     if (call.label === '排批次') return { batches: [{ branch: 'fix/a', about: '甲', issues: [1] }] }
     return { verdicts: [verdict(1), verdict(77)] }
   })
   assert.equal(of(/^看 #/).length, 3)
   assert.deepEqual(result.unread, [2])
   await assert.rejects(run('kiana-triage', undefined, () => ({ ...opened([1]), total: 2 })), /应该有 2 条/)
+})
+
+test('triage puts what users feel first, and only the user can drop an issue', async () => {
+  const issues = [[1, 'priority/P0'], [2, 'priority/P1'], [3, 'priority/P1'], [4, 'priority/P2'], [5, 'priority/P2']]
+  const drop = [1, 2, 3, 4, 77].map(number => ({ number, why: '用不上' }))
+  const go = review => run('kiana-triage', undefined, call => {
+    if (call.label === '读取 issue') return opened(...issues)
+    if (call.phase === '产品经理') return { first: [{ number: 4, path: 'U3 第 1 步', better: '一步退回' }], drop }
+    if (call.label === '替用户说话') return review
+    if (call.label === '排批次') return { batches: [] }
+    return { verdicts: group(call).map(n => verdict(n)) }
+  })
+  const { result, of } = await go({ wrong: [{ number: 3, why: '有人在用' }] })
+  assert.deepEqual(result.suggestDrop.map(d => d.number), [2], 'not P0, not what users need, not what was contested')
+  assert.deepEqual(result.batches.flatMap(b => b.issues), [1, 3, 4, 5])
+  assert.match(of(/^排批次$/)[0].prompt, /"useful":\{"rank":1,"path":"U3 第 1 步"/)
+  const alone = await go(null)
+  assert.deepEqual(alone.result.suggestDrop, [])
+  assert.equal(alone.result.batches.flatMap(b => b.issues).length, 5)
+})
+
+test('triage goes on without the product manager', async () => {
+  const { result } = await run('kiana-triage', undefined, call => {
+    if (call.label === '读取 issue') return opened([1])
+    if (call.label === '排批次') return { batches: [] }
+    return call.phase === '产品经理' ? null : { verdicts: [verdict(1)] }
+  })
+  assert.deepEqual(result.batches.flatMap(b => b.issues), [1])
+})
+
+const road = id => ({ id, who: '写代码的人', goal: '退回去', finished: '文件回来了', target: '2 步' })
+const trip = (fewest, more) => ({ done: true, steps: Array(30).fill('按一下'), fewest, waits: [], words: [], stops: [], source: '真的用过', ...more })
+const wish = title => ({ title, path: 'U1 第 2 步', evidence: '原文', better: '一步', issues: [] })
+const trial = (change = () => undefined) => call => {
+  const other = change(call)
+  if (other !== undefined) return other
+  if (call.label === '编出最新的程序') return { ok: true, directory: '/repo', binary: '/repo/kiana', commit: 'abc', paths: [road('U1'), road('U2')] }
+  if (call.label === '定先改什么') return { summary: '还行', top: [wish('甲'), wish('乙'), wish('丙')], cut: [{ what: '旧入口', why: '重复', losers: '没有' }], keep: ['启动快'] }
+  return call.phase === '核对' ? { stands: true, why: '看到了' } : trip(3)
+}
+
+test('a trial walks every road with three people and counts by itself', async () => {
+  const { result, of } = await run('kiana-product', undefined, trial(({ label }) =>
+    label === 'U1 第一次用' ? trip(9, { waits: [{ what: '启动', seconds: 2.5 }, { what: '打开', seconds: 1 }], words: ['off'], stops: [{ where: '1', saw: 'a', wanted: 'b' }] })
+      : label === 'U1 用同类产品' ? trip(4) : label === 'U2 用同类产品' ? trip(-1, { done: false }) : label === 'U1 出点岔子' ? trip(9, { done: false }) : undefined))
+  assert.equal(of(/^U\d /).length, 6)
+  assert.deepEqual(result.scores[0], { id: 'U1', goal: '退回去', target: '2 步', done: false, steps: 9, bestElsewhere: 4, longestWait: 2.5, unknownWords: 1, stops: 1 })
+  assert.deepEqual([result.scores[1].done, result.scores[1].bestElsewhere], [true, -1])
+  assert.match(of(/^U1 第一次用$/)[0].prompt, /目标：2 步/)
+  assert.match(of(/^定先改什么$/)[0].prompt, /"steps":9,"bestElsewhere":4/)
+  assert.deepEqual([result.top.length, result.cut.length, result.unwalked, result.unchecked], [3, 1, [], []])
+  const one = await run('kiana-product', { paths: ['U2'] }, trial())
+  assert.deepEqual(one.result.scores.map(s => s.id), ['U2'])
+  await assert.rejects(run('kiana-product', { paths: ['X'] }, trial()), /U1、U2/)
+})
+
+test('a trial never counts a missing answer as good', async () => {
+  const { result } = await run('kiana-product', undefined, trial(({ label }) =>
+    label === 'U1 第一次用' || label === 'U2 用同类产品' || label === '核对：乙' ? null
+      : label === '核对：丙' || label === '核对：旧入口' ? { stands: false, why: '有人在用' } : undefined))
+  const [one, two] = result.scores
+  assert.deepEqual([one.done, one.steps, one.unknownWords, two.bestElsewhere], [false, -1, -1, -1])
+  assert.deepEqual(result.unwalked, ['U1 第一次用', 'U2 用同类产品'])
+  assert.deepEqual(result.top.map(t => t.title), ['甲'])
+  assert.deepEqual(result.cut, [])
+  assert.deepEqual(result.unchecked.map(t => t.title), ['乙'])
+  assert.equal(result.refuted.length, 2)
+  await assert.rejects(run('kiana-product', undefined, trial(({ label }) => (label === '定先改什么' ? null : undefined))), /没有结果/)
 })
 
 const polish = (answer, judge = () => ({ verdicts: [] })) => call =>

@@ -138,6 +138,58 @@ fn record(root: &Path, ticket: &Ticket, status: State, receipt: Option<Receipt>)
     })
 }
 
+/// 把执行失败归到固定原因类别。只返回固定类别，绝不把上游原始报错
+/// 写进回执或对话。
+fn classify_failure(error: &str, stop_reason: Option<&str>) -> Option<&'static str> {
+    use kiana_pm_core::reasons::{MODEL_AUTH_FAILED, NO_MODEL, SANDBOX_FAILED, TIMEOUT};
+    let lower = error.to_ascii_lowercase();
+    let hit = |words: &[&str]| {
+        words
+            .iter()
+            .any(|word| lower.contains(word) || error.contains(word))
+    };
+    if stop_reason == Some("time_capped") || hit(&["timed out", "timeout", "超时"]) {
+        return Some(TIMEOUT);
+    }
+    if hit(&[
+        "no available model",
+        "no model",
+        "model not found",
+        "unknown model",
+        "没有可用模型",
+        "模型不存在",
+        "未配置模型",
+    ]) {
+        return Some(NO_MODEL);
+    }
+    if hit(&["sandbox", "bubblewrap", "bwrap", "沙箱"]) {
+        return Some(SANDBOX_FAILED);
+    }
+    if hit(&[
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "invalid api key",
+        "api key",
+        "api_key",
+        "credential",
+        "oauth",
+        "invalid_grant",
+        "expired token",
+        "token expired",
+        "鉴权",
+        "认证",
+        "密钥",
+        "凭据",
+        "未授权",
+    ]) {
+        return Some(MODEL_AUTH_FAILED);
+    }
+    None
+}
+
 fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receipt {
     let report = session.project_report(work);
     let run = work.tip_run();
@@ -149,6 +201,18 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
                 && work.acceptance_criteria == ticket.acceptance_criteria
         })
         .and_then(|r| r.acceptance.as_ref());
+    let failure = result.and_then(|r| match &r.terminal {
+        crate::subagent::WorkTerminal::TimedOut { .. } => Some(kiana_pm_core::reasons::TIMEOUT),
+        crate::subagent::WorkTerminal::Failed { error, stop_reason } => {
+            classify_failure(error, stop_reason.as_deref())
+        }
+        _ => None,
+    });
+    let unverified = acceptance
+        .is_some_and(|a| a.report.status == crate::acceptance::AcceptanceStatus::Unverified);
+    let reason_code = failure
+        .or(unverified.then_some(kiana_pm_core::reasons::CHECKS_UNVERIFIABLE))
+        .map(str::to_owned);
     Receipt {
         work_id: work.work_id.0,
         work_uid: work.work_uid.clone(),
@@ -203,6 +267,7 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
             worker_tokens: result.map(|r| r.usage.total_tokens),
             tool_calls: result.map(|r| r.usage.tool_calls),
             operations: result.map(|r| activity::Operations::from_evidence(&r.evidence)),
+            reason_code,
         }),
     }
 }
@@ -375,6 +440,11 @@ async fn execute_claimed(
         return Err("The receiving Work changed ownership. Reconciliation required.".into());
     }
     let mut summary = receipt(session, &latest, ticket);
+    if let (Err(error), Some(progress)) = (&outcome, &mut summary.progress)
+        && let Some(code) = classify_failure(&error.to_string(), None)
+    {
+        progress.reason_code = Some(code.to_owned());
+    }
     if let Ok(outcome) = &outcome
         && let Some(run_id) = &summary.run_id
         && outcome.details["verification"]["runId"] == *run_id

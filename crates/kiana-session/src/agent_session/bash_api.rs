@@ -91,7 +91,19 @@ impl AgentSession {
                 //
                 // `SandboxManager::new` 可能触发 bubblewrap 探针（同步、最多 500ms），
                 // 放到 blocking 线程，避免卡住 current-thread 运行时。
-                let sandbox = self.core.sandbox_manager();
+                // Space 里的命令先用 Space 自己的沙箱；其他命令才看按网站放行的授权。
+                let sandbox = self
+                    .core
+                    .space_direct_shell_sandbox(&resolved_command, &cwd)
+                    .unwrap_or_else(|| {
+                        crate::agent_session::network_approval::session_grant_manager(
+                            &self.core,
+                            &resolved_command,
+                            &cwd,
+                        )
+                        .map(Arc::new)
+                        .or_else(|| self.core.sandbox_manager())
+                    });
                 let shell_path = shell_path.clone();
                 let operations = tokio::task::spawn_blocking(move || match sandbox {
                     Some(sandbox) => kiana_tools::bash::create_local_shell_operations_with_sandbox(

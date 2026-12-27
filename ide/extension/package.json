@@ -100,6 +100,12 @@
         "category": "Kiana"
       },
       {
+        "command": "kiana.projectEnvironment",
+        "title": "查看和选择项目环境",
+        "category": "Kiana",
+        "icon": "$(terminal)"
+      },
+      {
         "command": "kiana.undo",
         "title": "撤销最近的差异处理",
         "category": "Kiana"

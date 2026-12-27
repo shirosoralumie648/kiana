@@ -33,6 +33,37 @@ pub(super) struct ReadSelection {
 struct ReadStateEntry {
     record: ReadRecord,
     selection: Option<ReadSelection>,
+    /// 读取时的规范化文本（去 BOM、LF），供 edit 判断外部改动是否只发生在目标段之外。
+    baseline: Option<String>,
+}
+
+/// edit 用的基线：读取记录 + 当时看到的规范化文本（旧快照可能没有文本）。
+#[derive(Debug, Clone)]
+pub(crate) struct EditBaseline {
+    pub(crate) record: ReadRecord,
+    pub(crate) content: Option<String>,
+}
+
+/// edit 专用门禁结果：只看内容，不把 mtime/size 变化本身当成拒绝理由。
+#[derive(Debug, Clone)]
+pub(crate) enum EditPriorRead {
+    Ready(EditBaseline),
+    Missing,
+    Changed(String),
+    Unverifiable(String),
+    NotText,
+}
+
+impl EditPriorRead {
+    pub(crate) fn into_parts(self) -> (PriorReadStatus, Option<String>) {
+        match self {
+            EditPriorRead::Ready(b) => (PriorReadStatus::Fresh(b.record), b.content),
+            EditPriorRead::Missing => (PriorReadStatus::Missing, None),
+            EditPriorRead::Changed(reason) => (PriorReadStatus::Changed(reason), None),
+            EditPriorRead::Unverifiable(reason) => (PriorReadStatus::Unverifiable(reason), None),
+            EditPriorRead::NotText => (PriorReadStatus::NotText, None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,14 +251,12 @@ impl ReadScope {
     ) -> Option<(ReadRecord, bool)> {
         let content_hash = fingerprint_bytes(contents);
         let line_count = if text { count_lines(contents) } else { 0 };
-        self.store_digest(
-            absolute_path,
-            content_hash,
-            line_count,
-            ranges,
-            text,
+        let baseline = text.then(|| normalized_text_baseline(contents));
+        let meta = recording::DigestMeta {
             selection,
-        )
+            baseline,
+        };
+        self.store_digest_with_baseline(absolute_path, content_hash, line_count, ranges, text, meta)
     }
 
     /// 检查写入门禁。
@@ -322,6 +351,69 @@ impl ReadScope {
         PriorReadStatus::Fresh(record)
     }
 
+    /// edit 专用门禁：按内容基线找到上次读取，跳过 mtime/size 严格比较；文件只被
+    /// touch、或别处被改动但目标段仍在时由调用方继续判断，找不到记录仍 fail-closed。
+    pub(crate) fn edit_prior_read(&self, absolute_path: &Path) -> EditPriorRead {
+        let real_path = match kiana_sandbox::resolve_real_path(absolute_path) {
+            Ok(path) => path,
+            Err(error) => {
+                return EditPriorRead::Unverifiable(format!(
+                    "cannot resolve {}: {error}",
+                    absolute_path.display()
+                ));
+            }
+        };
+        let (metadata, (dev, ino)) = match metadata_with_identity(&real_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let gone = self.lock_state().by_path.contains_key(&real_path);
+                return if gone {
+                    EditPriorRead::Changed("the file disappeared after it was read".to_string())
+                } else {
+                    EditPriorRead::Missing
+                };
+            }
+            Err(error) => {
+                let reason = format!("cannot stat {}: {error}", real_path.display());
+                return EditPriorRead::Unverifiable(reason);
+            }
+        };
+        if !metadata.is_file() {
+            let reason = format!("{} is not a regular file", real_path.display());
+            return EditPriorRead::Unverifiable(reason);
+        }
+        if ino == 0 {
+            let reason = format!(
+                "{} does not expose a verifiable inode identity",
+                real_path.display()
+            );
+            return EditPriorRead::Unverifiable(reason);
+        }
+        let identity = FileIdentity { dev, ino };
+        let map = self.lock_state();
+        let entry = map.by_identity.get(&identity).or_else(|| {
+            map.by_path
+                .get(&real_path)
+                .and_then(|identity| map.by_identity.get(identity))
+        });
+        let Some(entry) = entry else {
+            return if map.by_path.contains_key(&real_path) {
+                EditPriorRead::Changed(
+                    "the file was replaced since it was read (inode changed)".to_string(),
+                )
+            } else {
+                EditPriorRead::Missing
+            };
+        };
+        if !entry.record.text {
+            return EditPriorRead::NotText;
+        }
+        EditPriorRead::Ready(EditBaseline {
+            record: entry.record.clone(),
+            content: entry.baseline.clone(),
+        })
+    }
+
     /// 让某个路径的读记录失效（成功写入、压缩删除 read 结果、外部删除时调用）。
     pub fn invalidate(&self, absolute_path: &Path) {
         if self.remote {
@@ -391,6 +483,13 @@ impl ReadScope {
 
 /// 快照预览最多读取的前缀字节数（`content_excerpt` 只需要几千字符）。
 const SNAPSHOT_PREFIX_BYTES: usize = 64 * 1024;
+
+/// 把原始文本字节规范成 edit 使用的基线（去 BOM、统一 LF）。
+fn normalized_text_baseline(contents: &[u8]) -> String {
+    let decoded = crate::edit_diff::decode_utf8(contents);
+    let split = kiana_core::text::split_bom(&decoded);
+    crate::edit_diff::normalize_to_lf(&split.text)
+}
 
 /// 读取文件前 `limit` 个字节（不足则读取全部）。
 fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {

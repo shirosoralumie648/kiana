@@ -790,3 +790,37 @@ async fn executable_mode_survives_move_and_rollback() {
         }
     }
 }
+
+#[tokio::test]
+async fn apply_patch_rejects_placeholder_additions_atomically() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("a.py");
+    let original = "def a():\n    return 1\n\ndef b():\n    return 2\n";
+    fs::write(&file, original).expect("seed");
+
+    let def = definition(temp.path(), None);
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-def b():\n-    return 2\n+# ... rest of code unchanged ...\n*** End Patch";
+    let err = execute(
+        &def,
+        json!({ "patch": patch }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect_err("apply_patch placeholder must fail");
+    assert!(err.message.contains("placeholder"), "{}", err.message);
+    assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+
+    // 中文占位在另一个文件触发时，整批补丁零落盘（其它文件也不改）。
+    let other = temp.path().join("other.py");
+    fs::write(&other, "x = 1\n").expect("seed other");
+    let patch2 =
+        "*** Begin Patch\n*** Update File: other.py\n@@\n-x = 1\n+# 其余代码不变\n*** End Patch";
+    execute(
+        &def,
+        json!({ "patch": patch2 }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect_err("zh placeholder must fail");
+    assert_eq!(fs::read(&other).unwrap(), b"x = 1\n");
+}

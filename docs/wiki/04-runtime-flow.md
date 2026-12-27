@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | CLI 启动、运行时组装、模式分发、Agent 请求、事件流和关闭清理 |
 | 负责维护者 | `kiana-coding-agent`、`kiana-session`、`kiana-server` 模块维护者 |
-| 最后核对 | 2026-12-23，核对合一终端的模式分发 |
+| 最后核对 | 2026-12-26，核对定时任务的会话上下文报告 |
 | 权威性 | 本页以当前 Rust 调用链为准；具体 CLI flags 以参数定义和 `kiana --help` 为准 |
 
 ## 进程入口
@@ -84,6 +84,12 @@ sequenceDiagram
 `AgentSession` 是执行门面，连接 `Agent`、`ModelRuntime`、`SessionManager`、资源、工具和监听器。`Agent` 拥有模型循环和内存中的事件状态。`SessionManager` 负责写入及恢复本地会话记录。Work 的持久工作状态由 Work Engine 管理，与会话聊天历史不是同一数据表或同一标识。
 
 上下文被转换为模型可用消息前，可能经过资源提示组装、上下文变换、压缩和工具可见性计算。模型不能直接决定 UI 权限；工具执行必须回到 session 的策略与授权链。
+
+## 定时任务的会话上下文
+
+定时任务通过 `contextFrom` 引用最多 8 个会话（会话 ID 或 `.jsonl` 文件名），每次触发的上下文总预算为 64 KiB，结构化报告、提示和会话正文都计入预算。来源先按 ID 排序，再分配预算，因此交换 `contextFrom` 顺序不会改变结果。每个来源最多保留最近 50 条记录；分配预算时先给所有来源保留最新的一条完整记录，再用余量放置更早的记录。放不下的超大单条不会输出半截 JSON，而是输出带 `incomplete: true` 的 `cron_context_incomplete_record` 标记（含来源、记录编号、总条数、原字节数和截断预览）。
+
+提示词中的 `<cron-session-context>` 以 `cron-context` 报告开头：逐来源标明 `included`、`empty`、`read_failed` 或 `not_selected`，选中的记录范围（如 `records=2-51/51`），完整与不完整条数，以及因条数或字节上限省略的数量。空会话、读取失败（只给出不含路径的错误类别）和读取成功但未选入分别表示；报告本身不写入本机路径或私聊正文。任一来源未选入、有省略或有不完整记录时，报告标为 `material_incomplete`（材料不全），提示模型仍可生成普通摘要，但不能把缺失材料说成“没有变化”，并给出用 `kiana sessions list --all --json` 回看、调整 `contextFrom` 后重跑的入口。来源完整时报告标为 `material_complete=true`。运行详情的持久化与界面展示尚未接入这份结构化报告。
 
 ## 流式和结束语义
 

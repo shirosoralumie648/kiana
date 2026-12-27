@@ -14,6 +14,7 @@ const ABSOLUTE_TTL: u64 = 7 * 24 * 60 * 60;
 const RECENT_MS: u64 = 10 * 60_000;
 const PROVIDER_ERROR: Fault = Fault(502, "github_login_failed");
 pub const COOKIE: &str = "kiana_session";
+pub(super) const PUSH_COOKIE: &str = "kiana_push";
 
 #[derive(Deserialize)]
 pub struct Principal {
@@ -67,17 +68,34 @@ pub async fn identify(
     if req.method() != Method::Get && !is_same_origin(req, origin)? {
         return Err(DENIED);
     }
-    let token = cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?;
-    let token_digest = digest(&token);
     let at = now();
-    let user = session(db, &token_digest, at).await?.ok_or(UNAUTHORIZED)?;
-    if one::<serde_json::Value>(db,
-        "SELECT 1 AS present FROM browser_sessions WHERE digest=?1 AND coalesce(last_used_at,0) <= ?2",
-        &[token_digest.as_str().into(),ms(at.saturating_sub(300_000))]).await?.is_some() {
-        renew(db,&token_digest,at).await?;
-        return session(db,&token_digest,at).await?.ok_or(UNAUTHORIZED);
+    if let Some(token) = cookie(req, COOKIE)? {
+        let token_digest = digest(&token);
+        if let Some(user) = session(db, &token_digest, at).await? {
+            if one::<serde_json::Value>(db,
+                "SELECT 1 AS present FROM browser_sessions WHERE digest=?1 AND coalesce(last_used_at,0) <= ?2",
+                &[token_digest.as_str().into(),ms(at.saturating_sub(300_000))]).await?.is_some() {
+                renew(db,&token_digest,at).await?;
+                return session(db,&token_digest,at).await?.ok_or(UNAUTHORIZED);
+            }
+            return Ok(user);
+        }
     }
-    Ok(user)
+    if req.method() == Method::Get
+        && req.path() == "/api/pm/push"
+        && let Some(token) = cookie(req, PUSH_COOKIE)?
+    {
+        let user: Option<Principal> = one(db,
+            "SELECT account_id,'push:'||id AS device_id,expires_at,1 AS persistent FROM pm_push_device
+            WHERE session_digest=?1 AND expires_at>?2
+            AND NOT EXISTS(SELECT 1 FROM admin_account_controls WHERE account_id=pm_push_device.account_id AND disabled=1)
+            AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=pm_push_device.account_id AND started_at IS NOT NULL)",
+            &[digest(&token).into(),ms(at)]).await?;
+        if let Some(user) = user {
+            return Ok(user);
+        }
+    }
+    Err(UNAUTHORIZED)
 }
 
 async fn session(db: &D1Database, digest: &str, at: u64) -> Api<Option<Principal>> {
@@ -304,6 +322,7 @@ fn console_return(raw: &str) -> Option<&str> {
                 | "/keys"
                 | "/account"
                 | "/pair"
+                | "/ticket"
         )
     {
         return None;
@@ -437,8 +456,17 @@ pub async fn logout(req: &Request, db: &D1Database, origin: &str, account: &Prin
         &[digest(&token).into()],
     )
     .await?;
+    if let Some(push) = cookie(req, PUSH_COOKIE)? {
+        run(
+            db,
+            "DELETE FROM pm_push_device WHERE session_digest=? AND account_id=?",
+            &[digest(&push).into(), account.account_id.as_str().into()],
+        )
+        .await?;
+    }
     let mut reply = Response::empty()?.with_status(204);
     set_cookie(&mut reply, origin, COOKIE, "", 0)?;
+    set_cookie(&mut reply, origin, PUSH_COOKIE, "", 0)?;
     Ok(reply)
 }
 
@@ -448,7 +476,13 @@ mod console_redirect_tests {
 
     #[test]
     fn console_oauth_returns_only_to_known_local_paths() {
-        for valid in ["/", "/usage?period=7d#details", "/pm#needs", "/pair"] {
+        for valid in [
+            "/",
+            "/usage?period=7d#details",
+            "/pm#needs",
+            "/pair",
+            "/ticket?id=task-1",
+        ] {
             assert_eq!(console_return(valid), Some(valid));
         }
         for bad in [

@@ -200,6 +200,7 @@ pub fn build_base_options(
         fetch: base.and_then(|base| base.fetch.clone()),
         upstream_gateway: base.and_then(|base| base.upstream_gateway.clone()),
         telemetry: base.and_then(|base| base.telemetry.clone()),
+        on_retry: base.and_then(|base| base.on_retry.clone()),
     }
 }
 

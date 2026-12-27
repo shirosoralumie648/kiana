@@ -86,6 +86,8 @@ async fn large_source_outline_returns_signatures_without_authorizing_folded_line
     assert!(content.contains("pub fn hidden()"));
     assert!(content.contains("pub fn target()"));
     assert!(content.contains("lines omitted"));
+    assert!(content.contains("Source outline of "));
+    assert!(content.contains("lines. Use offset=1 and limit=2000 to read a continuous page."));
     assert!(!content.contains("_hidden_value"));
     let PriorReadStatus::Fresh(record) = registry.check_prior_read(&path) else {
         panic!("an AST preview must retain a verified digest");
@@ -274,4 +276,307 @@ async fn folded_preview_patch_replay_compares_location_and_verified_bytes() {
         assert_eq!(wrong_edit, !with_hint);
         assert_eq!(passed, with_hint);
     }
+}
+
+#[tokio::test]
+async fn read_page_is_not_rearchived_into_a_head_tail_preview() {
+    use kiana_core::artifact_store::ArtifactStore;
+    use kiana_tools::definition::archive::{ArchiveProvider, OutputArchive, wrap};
+    use kiana_tools::definition::{create_tool_definition_from_agent_tool, wrap_tool_definition};
+
+    let directory = TempDir::new().unwrap();
+    let log: String = (1..=1200)
+        .map(|line| format!("row {line:04} abcdefghijklmnopqrstuvwxyz01\n"))
+        .collect();
+    assert!(log.len() > 44_000 && log.len() < 47_000);
+    fs::write(directory.path().join("page.log"), log).unwrap();
+
+    let store = Arc::new(ArtifactStore::new(&directory.path().join("store"), "session").unwrap());
+    let archive = OutputArchive::new(store, "scope".into(), 1000);
+    let provider: ArchiveProvider = Arc::new(move || Some(archive.clone()));
+    let read = wrap(
+        wrap_tool_definition(
+            create_read_tool_definition(
+                directory.path().to_string_lossy(),
+                Some(ReadToolOptions::default()),
+            ),
+            None,
+        ),
+        true,
+        provider,
+        None,
+    );
+    let read = create_tool_definition_from_agent_tool(read);
+    let context = TestContext::new(directory.path());
+    let result = execute(&read, json!({"path": "page.log"}), &context)
+        .await
+        .unwrap();
+    let content = text_output(&result);
+
+    assert!(content.contains("1\trow 0001 abcdefghijklmnopqrstuvwxyz01"));
+    assert!(content.contains("1200\trow 1200 abcdefghijklmnopqrstuvwxyz01"));
+    assert_eq!(content.lines().count(), 1200);
+    assert!(!content.contains("完整输出已存档"));
+    assert!(result.details["outputArchive"].is_null());
+}
+
+#[tokio::test]
+async fn large_log_page_reports_total_range_and_next_offset() {
+    let directory = TempDir::new().unwrap();
+    let log: String = (1..=40_000).map(|line| format!("{line:05} x\n")).collect();
+    assert!(log.len() > 256 * 1024);
+    fs::write(directory.path().join("large.log"), log.clone()).unwrap();
+    let read = create_read_tool_definition(
+        directory.path().to_string_lossy(),
+        Some(ReadToolOptions::default()),
+    );
+    let context = TestContext::new(directory.path());
+    let mut offset = 1;
+    let mut pages = 0;
+    let mut assembled = String::new();
+
+    loop {
+        let result = execute(
+            &read,
+            json!({"path": "large.log", "offset": offset}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(!text_output(&result).contains("完整输出已存档"));
+        let content = text_output(&result);
+        let (body, footer) = content
+            .split_once("\n\n[Showing lines ")
+            .map_or((content.as_str(), None), |(body, rest)| (body, Some(rest)));
+        for row in body.lines() {
+            let (_, text) = row.split_once('\t').expect("numbered row");
+            assembled.push_str(text);
+            assembled.push('\n');
+        }
+        pages += 1;
+        let Some(footer) = footer else { break };
+        let first_line = body.lines().next().expect("first numbered row");
+        let last_line = body.lines().last().expect("last numbered row");
+        let first_number = first_line.split_once('\t').expect("first row number").0;
+        let last_number = last_line.split_once('\t').expect("last row number").0;
+        let range = footer.split_once(" of 40000").expect("total line count").0;
+        assert_eq!(range, format!("{first_number}-{last_number}"));
+        if pages == 1 {
+            assert!(footer.starts_with("1-"));
+            assert!(footer.contains(" of 40000 (50.0KB limit). Use offset="));
+        }
+        offset = footer
+            .split_once("Use offset=")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .and_then(|(value, _)| value.parse().ok())
+            .expect("next offset");
+    }
+
+    assert!(pages > 1);
+    let mismatch = assembled
+        .bytes()
+        .zip(log.bytes())
+        .position(|(left, right)| left != right);
+    assert_eq!(
+        mismatch,
+        None,
+        "byte mismatch: assembled={} expected={} page_end={:?} expected_around={:?}",
+        assembled.len(),
+        log.len(),
+        mismatch.map(|at| &assembled[at.saturating_sub(40)..(at + 40).min(assembled.len())]),
+        mismatch.map(|at| &log[at.saturating_sub(40)..(at + 40).min(log.len())]),
+    );
+}
+
+#[tokio::test]
+async fn byte_limit_on_a_complete_line_boundary_reports_the_last_shown_line() {
+    let directory = TempDir::new().unwrap();
+    let log: String = (1..=4).map(|_| format!("{}\n", "x".repeat(118))).collect();
+    fs::write(directory.path().join("boundary.log"), log).unwrap();
+    let read = create_read_tool_definition(
+        directory.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text: ReadTextSettings {
+                max_output_bytes: 482,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    let context = TestContext::new(directory.path());
+    let result = execute(&read, json!({"path": "boundary.log"}), &context)
+        .await
+        .unwrap();
+    let content = text_output(&result);
+
+    assert!(content.len() <= 482);
+    assert!(
+        content.contains("\n\n[Showing lines 1-3 of 4 (482B limit). Use offset=4 to continue.]")
+    );
+    assert!(!content.contains("Showing lines 1-4"));
+}
+
+#[tokio::test]
+async fn oversized_single_line_reports_its_size_and_byte_slice_guidance() {
+    let directory = TempDir::new().unwrap();
+    fs::write(directory.path().join("minified.js"), "x".repeat(100_000)).unwrap();
+    let read = create_read_tool_definition(
+        directory.path().to_string_lossy(),
+        Some(ReadToolOptions::default()),
+    );
+    let context = TestContext::new(directory.path());
+    let result = execute(&read, json!({"path": "minified.js"}), &context)
+        .await
+        .unwrap();
+    let content = text_output(&result);
+
+    assert!(content.starts_with("1\txxxxxxxx"));
+    assert!(content.contains("Showing lines 1-1 of 1 (50.0KB limit)."));
+    assert!(content.contains("Read another byte slice of line 1 before offset=2."));
+    assert!(content.contains("Line 1 is 97.7KB. This page showed its first 51198 bytes"));
+    assert!(content.contains("bash with sed and byte offsets"));
+}
+
+#[tokio::test]
+async fn offset_hints_reassemble_a_large_text_without_gaps_or_duplicates() {
+    let directory = TempDir::new().unwrap();
+    let source = (1..=200)
+        .map(|line| format!("line {line:03} abcdefghijklmnopqrstuvwxyz 0123456789"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(directory.path().join("pages.txt"), &source).unwrap();
+    let read = create_read_tool_definition(
+        directory.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text: ReadTextSettings {
+                max_output_bytes: 2048,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    let context = TestContext::new(directory.path());
+    let mut offset = 1;
+    let mut pages = 0;
+    let mut assembled = Vec::new();
+
+    loop {
+        let result = execute(
+            &read,
+            json!({"path": "pages.txt", "offset": offset}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, None);
+        let text = text_output(&result);
+        let (body, footer) = text
+            .split_once("\n\n[Showing lines ")
+            .map_or((text.as_str(), None), |(body, rest)| (body, Some(rest)));
+        for row in body.lines() {
+            let (number, content) = row.split_once('\t').expect("numbered row");
+            assert_eq!(number.parse::<usize>().unwrap(), assembled.len() + 1);
+            assembled.push(content.to_owned());
+        }
+        pages += 1;
+        let Some(footer) = footer else { break };
+        assert!(footer.contains(" of 200 "), "{footer}");
+        offset = footer
+            .split_once("Use offset=")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .and_then(|(value, _)| value.parse().ok())
+            .expect("next offset");
+    }
+
+    assert!(pages > 1);
+    assert_eq!(assembled.join("\n"), source);
+}
+
+async fn read_all_pages(
+    read: &kiana_ext_api::tool_types::ToolDefinition,
+    context: &Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
+    name: &str,
+) -> (usize, Vec<String>, String) {
+    let mut offset = 1;
+    let mut pages = 0;
+    let mut lines = Vec::new();
+    let mut first_page = String::new();
+    loop {
+        let result = execute(read, json!({"path": name, "offset": offset}), context)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, None, "{:?}", result.details);
+        let content = text_output(&result);
+        if pages == 0 {
+            first_page = content.clone();
+        }
+        let (body, footer) = content
+            .split_once("\n\n[Showing lines ")
+            .map_or((content.as_str(), None), |(body, rest)| (body, Some(rest)));
+        for row in body.lines() {
+            let (number, text) = row.split_once('\t').expect("numbered row");
+            assert_eq!(number.parse::<usize>().unwrap(), lines.len() + 1);
+            lines.push(text.to_owned());
+        }
+        pages += 1;
+        let Some(footer) = footer else { break };
+        offset = footer
+            .split_once("Use offset=")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .and_then(|(value, _)| value.parse().ok())
+            .expect("next offset");
+    }
+    (pages, lines, first_page)
+}
+
+#[tokio::test]
+async fn continuous_pages_reassemble_across_file_shapes() {
+    let directory = TempDir::new().unwrap();
+    let context = TestContext::new(directory.path());
+    let read = create_read_tool_definition(
+        directory.path().to_string_lossy(),
+        Some(ReadToolOptions::default()),
+    );
+
+    let source = (1..=1800)
+        .map(|line| format!("let x_{line:04} = {line};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(source.len() < 50_000);
+    fs::write(directory.path().join("small.rs"), &source).unwrap();
+    let (pages, lines, _) = read_all_pages(&read, &context, "small.rs").await;
+    assert_eq!(pages, 1);
+    assert_eq!(lines.join("\n"), source);
+
+    let markdown = (1..=500)
+        .map(|line| format!("- item {line:03} {}", "word ".repeat(20)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(directory.path().join("notes.md"), &markdown).unwrap();
+    let (pages, lines, _) = read_all_pages(&read, &context, "notes.md").await;
+    assert!(pages > 1);
+    assert_eq!(lines.join("\n"), markdown);
+
+    let longer = (1..=900)
+        .map(|line| format!("- item {line:03} {}", "word ".repeat(12)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(directory.path().join("long.md"), &longer).unwrap();
+    let (pages, lines, _) = read_all_pages(&read, &context, "long.md").await;
+    assert!(pages > 1);
+    assert_eq!(lines.join("\n"), longer);
+
+    let short = (1..=5000)
+        .map(|line| format!("{line:04} xyz"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(directory.path().join("short.log"), &short).unwrap();
+    // 首页脚注直接取自分页结果的第一页：对同一 offset 再读一次会拿到 FILE_UNCHANGED_STUB。
+    let (pages, lines, first) = read_all_pages(&read, &context, "short.log").await;
+    assert!(
+        first.contains("\n\n[Showing lines 1-2000 of 5000. Use offset=2001 to continue.]"),
+        "{first}"
+    );
+    assert!(pages > 1);
+    assert_eq!(lines.join("\n"), short);
 }

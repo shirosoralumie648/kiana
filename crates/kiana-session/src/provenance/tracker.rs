@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use kiana_config::logging::{LogLevel::Warn, log};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -424,11 +423,7 @@ impl WorkspaceProvenanceTracker {
         ledger
             .append(record)
             .inspect_err(|error| {
-                log(
-                    Warn,
-                    "provenance",
-                    &format!("failed to record external change: {error}"),
-                )
+                kiana_core::tracing::warn!(target: "provenance", "failed to record external change: {error}")
             })
             .ok()
     }

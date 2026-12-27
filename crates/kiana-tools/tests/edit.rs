@@ -536,7 +536,7 @@ async fn matches_unicode_dashes_and_nbsp() {
     )
     .await
     .expect("fuzzy dashes");
-    assert!(read(&dashes).contains("10-50"));
+    assert!(read(&dashes).contains("10\u{2013}50"));
 
     let nbsp = temp.path().join("nbsp.txt");
     write(&nbsp, "hello\u{00a0}world\n");
@@ -709,7 +709,10 @@ async fn supports_fuzzy_matching_in_multi_edit_mode() {
     )
     .await
     .expect("fuzzy multi");
-    assert_eq!(read(&file), "console.log('world');\nhello universe\n");
+    assert_eq!(
+        read(&file),
+        "console.log(\u{2018}world\u{2019});\nhello universe\n"
+    );
 }
 
 #[tokio::test]
@@ -1475,4 +1478,54 @@ async fn file_changed_since_read_uses_file_changed_error() {
     );
     assert!(error.message.contains("do not resend"), "{}", error.message);
     assert_eq!(read(&file), "modified externally\n");
+}
+
+#[tokio::test]
+async fn edit_rejects_placeholder_omission_and_preserves_file_bytes() {
+    let temp = TempDir::new().expect("temp");
+    let file = temp.path().join("a.py");
+    let original = "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n";
+    write(&file, original);
+
+    let err = edit(
+        temp.path(),
+        &file,
+        vec![replace("def b():\n    return 2", "# ... existing code ...")],
+    )
+    .await
+    .expect_err("placeholder edit must fail");
+    assert!(err.message.contains("placeholder"), "{}", err.message);
+    assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+
+    // 中文占位和英文省略号也拒绝。
+    for placeholder in [
+        "# 其余不变",
+        "// ... rest of code unchanged ...",
+        "<!-- ... existing code ... -->",
+    ] {
+        let err = edit(
+            temp.path(),
+            &file,
+            vec![replace("def b():\n    return 2", placeholder)],
+        )
+        .await
+        .expect_err("placeholder edit variant must fail");
+        assert!(err.message.contains("placeholder"), "{}", err.message);
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+    }
+
+    // 原文件本来就有该行时照常能改；散文句不会被拦。
+    let with_ellipsis = temp.path().join("keep.rs");
+    write(&with_ellipsis, "fn a() {}\n// ...\nfn b() {}\n");
+    edit(
+        temp.path(),
+        &with_ellipsis,
+        vec![replace("fn a() {}", "fn a() { let x = 1; }")],
+    )
+    .await
+    .expect("existing // ... unaffected");
+    assert_eq!(
+        read(&with_ellipsis),
+        "fn a() { let x = 1; }\n// ...\nfn b() {}\n"
+    );
 }

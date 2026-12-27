@@ -258,6 +258,10 @@ pub struct Args {
     pub thinking: Option<ThinkingLevel>,
     /// `--continue` / `-c`。
     pub r#continue: bool,
+    /// Explicit interrupted-task recovery action (`continue` or `discard`).
+    pub recover: Option<String>,
+    /// Whether `--recover` had a missing, invalid, or duplicate value.
+    pub recover_usage_error: bool,
     /// `--resume` / `-r`。
     pub resume: bool,
     /// `--help` / `-h`。
@@ -424,6 +428,7 @@ impl Args {
             || self.json_schema.is_some()
             || self.permission_prompt_tool.is_some()
             || self.output_last_message.is_some()
+            || self.recover.is_some()
     }
 
     /// Sandbox settings supplied by dedicated flags for this invocation.
@@ -857,6 +862,23 @@ pub(crate) fn first_command_word(args: &[String]) -> Option<usize> {
     parse_with_position(args).1
 }
 
+fn parse_recover_flag(
+    result: &mut Args,
+    inline_value: Option<&str>,
+    args: &[String],
+    i: &mut usize,
+) {
+    let value = option_value(inline_value, args, i);
+    if result.recover.is_some() || result.recover_usage_error {
+        result.recover_usage_error = true;
+        return;
+    }
+    match value {
+        Some("continue") | Some("discard") => result.recover = value.map(str::to_owned),
+        _ => result.recover_usage_error = true,
+    }
+}
+
 fn parse_with_position(args: &[String]) -> (Args, Option<usize>) {
     let mut result = Args::default();
     let mut first_word = None;
@@ -1217,6 +1239,7 @@ fn parse_with_position(args: &[String]) -> (Args, Option<usize>) {
                 .map_or((arg, None), |(name, value)| (name, Some(value)));
             let name = flag.strip_prefix("--").unwrap_or("output-last-message");
             match name {
+                "recover" => parse_recover_flag(&mut result, inline_value, args, &mut i),
                 "output-format" => match option_value(inline_value, args, &mut i) {
                     Some("text") => result.output_format = Some(OutputFormat::Text),
                     Some("json") => result.output_format = Some(OutputFormat::Json),

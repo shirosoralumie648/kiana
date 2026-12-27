@@ -23,6 +23,7 @@ use kiana_agent_core::types::{
 use kiana_ai::types::JsonValue;
 use tokio_util::sync::CancellationToken;
 
+use super::closeout::{self, ChargeSource};
 use super::{
     BackgroundTaskContext, BackgroundTaskManager, BackgroundTaskSpec, TaskOutcome, TaskUsage,
 };
@@ -128,7 +129,20 @@ impl AgentToolExecute for BashBackgroundExecute {
             if let Some(object) = params.as_object_mut() {
                 object.remove("background");
             }
-            let spec = self.task_spec(tool_call_id, &params);
+            let command = params
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let charge_source = closeout::classify_command(command);
+            // 收尾策略在受管入口先拦一次，失败时不创建任务、不写输出文件。
+            if let Err(error) = manager.admit_launch(
+                &self.parent_session_id,
+                charge_source,
+                closeout::now_millis(),
+            ) {
+                return Err(super::worker::launch_error(error));
+            }
+            let spec = self.task_spec(tool_call_id, &params, charge_source);
             let executor = Arc::clone(&self.inner);
             let call_id = tool_call_id.to_string();
             let initial_update = on_update.clone();
@@ -152,32 +166,55 @@ impl AgentToolExecute for BashBackgroundExecute {
                 .map_err(super::worker::launch_error)?;
             super::worker::track(worker, manager, &handle).await;
             let output_path = handle.output_path.to_string_lossy().into_owned();
-            Ok(AgentToolResult {
-                content: vec![kiana_ai::types::UserContentBlock::Text(
-                    kiana_ai::types::TextContent {
-                        kind_text: kiana_ai::types::TextKind::Text,
-                        text: format!(
-                            "Background task started: {}\nOutput file: {output_path}\nThe task continues after this turn; its terminal status is delivered to this session.",
-                            handle.task_id
-                        ),
-                        text_signature: None,
-                    },
-                )],
-                details: serde_json::json!({
-                    "taskId": handle.task_id,
-                    "outputPath": output_path,
-                }),
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            })
+            Ok(started_result(handle.task_id, output_path, charge_source))
         })
     }
 }
 
+fn started_result(
+    task_id: String,
+    output_path: String,
+    charge_source: ChargeSource,
+) -> AgentToolResult<JsonValue> {
+    let startup_notice = charge_source.startup_notice();
+    let mut text = format!(
+        "Background task started: {task_id}\nOutput file: {output_path}\nThe task continues after this turn; its terminal status is delivered to this session."
+    );
+    if let Some(notice) = startup_notice.as_deref() {
+        text.push('\n');
+        text.push_str(notice);
+    }
+    AgentToolResult {
+        content: vec![kiana_ai::types::UserContentBlock::Text(
+            kiana_ai::types::TextContent {
+                kind_text: kiana_ai::types::TextKind::Text,
+                text,
+                text_signature: None,
+            },
+        )],
+        details: serde_json::json!({
+            "taskId": task_id,
+            "outputPath": output_path,
+            "chargeSource": charge_source.as_str(),
+            "mayIncurCharges": charge_source.may_incur_charges(),
+            "observable": charge_source.observable(),
+            "constrainable": charge_source.constrainable(),
+            "startupNotice": startup_notice,
+        }),
+        structured_content: None,
+        usage: None,
+        is_error: None,
+        terminate: None,
+    }
+}
+
 impl BashBackgroundExecute {
-    fn task_spec(&self, tool_call_id: &str, params: &JsonValue) -> BackgroundTaskSpec {
+    fn task_spec(
+        &self,
+        tool_call_id: &str,
+        params: &JsonValue,
+        charge_source: ChargeSource,
+    ) -> BackgroundTaskSpec {
         let command = params
             .get("command")
             .and_then(JsonValue::as_str)
@@ -201,6 +238,7 @@ impl BashBackgroundExecute {
         )
         .with_description(description)
         .with_work_scope(scope_work_id, scope_work_uid)
+        .with_charge_source(charge_source)
     }
 }
 

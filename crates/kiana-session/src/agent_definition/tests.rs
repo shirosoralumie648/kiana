@@ -425,10 +425,82 @@ fn builtins_exist() {
     // review stage 的缺省 owner 必须只读（ADR-009）。
     let reviewer = report.get(REVIEWER_AGENT_NAME).expect("reviewer");
     assert_eq!(reviewer.permission_mode, Some(PermissionMode::ReadOnly));
-    assert!(reviewer.omit_claude_md);
+    assert!(!reviewer.omit_claude_md);
     assert!(reviewer.allows_tool(&CanonicalToolId::parse("read"), "read"));
+    assert!(reviewer.allows_tool(&CanonicalToolId::parse("git_diff"), "git_diff"));
+    assert!(reviewer.allows_tool(&CanonicalToolId::parse("git_status"), "git_status"));
     assert!(!reviewer.allows_tool(&CanonicalToolId::parse("write"), "write"));
+    assert!(!reviewer.allows_tool(&CanonicalToolId::parse("edit"), "edit"));
     assert!(!reviewer.allows_tool(&CanonicalToolId::parse("bash"), "bash"));
+    assert_eq!(explore.tools, reviewer_tools_without_git());
+}
+
+fn reviewer_tools_without_git() -> Option<ToolSelection> {
+    Some(ToolSelection::from_items(
+        ["read", "ls", "grep", "find"].map(str::to_string),
+    ))
+}
+
+#[test]
+fn builtin_prompts_specify_role_boundaries_result_format_and_shared_review_and_plan_rules() {
+    let report = AgentDefinitionLoader::new().load();
+    for name in ["general-purpose", "explore", "plan", "reviewer"] {
+        let definition = report.get(name).expect("builtin definition");
+        assert!(definition.prompt.len() > 400, "{name} prompt too short");
+        for needle in [
+            "What to do:",
+            "What not to do:",
+            "How far to check",
+            "Conclusion first:",
+            "`file:line`",
+            "Not found / uncertain:",
+        ] {
+            assert!(
+                definition.prompt.contains(needle),
+                "{name} missing `{needle}`"
+            );
+        }
+        assert!(definition.description.contains("subagent"));
+    }
+
+    let explore = &report.get("explore").unwrap().prompt;
+    for level in [
+        "quick",
+        "medium",
+        "thorough",
+        "快速",
+        "中等",
+        "彻底",
+        "Thoroughness",
+    ] {
+        assert!(
+            explore.contains(level),
+            "explore missing thoroughness `{level}`"
+        );
+    }
+
+    let plan = &report.get("plan").unwrap().prompt;
+    assert!(plan.contains(crate::agent_definition::builtin_prompts::PLAN_DRAFT_REQUIREMENTS));
+    for needle in [
+        "files to change",
+        "how to verify",
+        "Goal and scope",
+        "Ordered steps",
+        "Risks",
+    ] {
+        assert!(plan.contains(needle), "plan missing `{needle}`");
+    }
+
+    let reviewer = &report.get("reviewer").unwrap().prompt;
+    for needle in [
+        crate::integrations::review::prompt::GENERAL_RUBRIC,
+        crate::integrations::review::prompt::REVIEW_FOCUS_AND_SEVERITY,
+        crate::integrations::review::prompt::REVIEW_JSON_CONTRACT,
+        "git_status",
+        "git_diff",
+    ] {
+        assert!(reviewer.contains(needle), "reviewer missing shared rule");
+    }
 }
 
 #[test]

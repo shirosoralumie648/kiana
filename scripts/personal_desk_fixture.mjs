@@ -23,7 +23,7 @@ const setAnswer = (content, action) => ({
   usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
 });
 
-export async function fixture(t, reply, protocolEvents) {
+export async function fixture(t, reply, protocolEvents, extraModels = [], extraProviders = {}) {
   const bytesReceived = [];
   const requests = [];
   const server = createServer(async (req, res) => {
@@ -89,9 +89,9 @@ export async function fixture(t, reply, protocolEvents) {
   };
   const provider = {
     api: 'openai-completions', baseUrl:'http://127.0.0.1:' + server.address().port + '/v1',
-    apiKey:'DUMMY_SECRET', models:[{id:'pm-test', name:'PM', contextWindow:64000,maxTokens:2048,input:['text']}],
+    apiKey:'DUMMY_SECRET', models:[{id:'pm-test', name:'PM', contextWindow:64000,maxTokens:2048,input:['text']}, ...extraModels],
   };
-  await writeFile(join(agent,'models.json'),JSON.stringify({providers:{fixture:provider}}));
+  await writeFile(join(agent,'models.json'),JSON.stringify({providers:{fixture:provider, ...extraProviders}}));
   await writeFile(join(agent,'settings.json'),JSON.stringify({defaultProvider:'fixture',defaultModel:'pm-test'}));
   const cli = async (...args) => {
     const pending = exec(binary,['--offline','work',...args],{cwd,env,timeout:30000});

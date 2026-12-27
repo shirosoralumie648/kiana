@@ -91,7 +91,9 @@ impl Core {
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
         }
-        let engine = lock(&self.permissions).clone()?;
+        let Some(engine) = lock(&self.permissions).clone() else {
+            return self.space_no_engine_refusal(&request);
+        };
         self.refusal_for(&engine, &request, hook_allowed, None, None)
             .await
     }

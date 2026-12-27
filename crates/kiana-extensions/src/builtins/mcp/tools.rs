@@ -113,6 +113,7 @@ mod execution;
 mod output;
 mod output_schema;
 pub(super) mod recovery;
+pub mod report_basis;
 mod tool_definition_schema;
 use conversion::convert_mcp_result_with_schema;
 use execution::McpToolExecutable;

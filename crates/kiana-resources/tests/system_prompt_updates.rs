@@ -136,8 +136,7 @@ fn declares_default_sections_in_order() {
             "tools",
             "rules",
             DYNAMIC_BOUNDARY,
-            "cwd",
-            "docs_paths"
+            "cwd"
         ]
     );
     assert_eq!(
@@ -162,7 +161,6 @@ fn declares_default_sections_in_order() {
             Some(CacheTier::SessionStatic),
             Some(CacheTier::SessionStatic),
             None,
-            Some(CacheTier::Dynamic),
             Some(CacheTier::Dynamic),
         ]
     );

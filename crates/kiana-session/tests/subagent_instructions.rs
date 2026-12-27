@@ -67,9 +67,10 @@ async fn subagent_system_prompt_includes_parent_project_context() {
 async fn omit_claude_md_subagents_exclude_project_context() {
     run(async {
         let harness = create_harness(parent_with_instructions()).await;
-        let builtins = ["explore", "plan", "reviewer"]
+        // 审查要对照项目规则，所以 reviewer 会带上项目指令（#395）。
+        let builtins = [("explore", true), ("plan", true), ("reviewer", false)]
             .into_iter()
-            .map(|name| (builtin(name), true));
+            .map(|(name, omit)| (builtin(name), omit));
         let custom = [false, true].into_iter().map(|omit| {
             let definition = parse_markdown_definition(
                 &format!(

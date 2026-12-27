@@ -115,6 +115,7 @@ struct Ui {
     // Computing a projection can traverse the entire session branch.
     context_percent: std::cell::OnceCell<Option<(String, bool)>>,
     dialogs: VecDeque<Dialog>,
+    last_typed: Option<Instant>,
     draft: Editor,
     wrap: Option<usize>,
     queue: Queue,
@@ -123,6 +124,7 @@ struct Ui {
     compaction: Option<compact::Pending>,
     context_review: Option<context_review::Review>,
     interruption: Option<interruption::Pending>,
+    restart_draft: bool,
     restore: rewind::Restore,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
@@ -203,6 +205,7 @@ impl Ui {
             context_percent: Default::default(),
             feed,
             dialogs: VecDeque::new(),
+            last_typed: None,
             draft: Editor::new(opts.messages.join("\n")),
             wrap: None,
             queue: Queue::default(),
@@ -211,6 +214,7 @@ impl Ui {
             compaction: None,
             context_review: None,
             interruption: None,
+            restart_draft: false,
             restore: Default::default(),
             picker: None,
             picker_rows: Vec::new(),
@@ -387,7 +391,7 @@ impl Ui {
         let screen = screen.unwrap_or_else(|| Screen::open(inline));
         ui.nav.link = screen.configure_input(&ui.session);
         ui.locale = screen.locale();
-        if initial && ui.interruption.is_none() {
+        if initial && ui.interruption.is_none() && !ui.restart_draft {
             ui.submit_initial(rpc, screen.size().1).await;
         }
         Ok((ui, screen))

@@ -1,6 +1,18 @@
 //! 在 Worker 自己的执行作用域内运行工具，并将未能完成的审批反馈给所属请求。
 
 use super::*;
+use crate::subagent::canonical_tool::CanonicalToolId;
+
+/// 工具是否可按内置能力分类：基础内建工具，或确认来自内置扩展的 `internal_docs`。
+pub(super) fn tool_is_builtin(parent: &SubagentParentContext, tool_name: &str) -> bool {
+    (CanonicalToolId::parse(tool_name).is_builtin()
+        && !parent.custom_tools.iter().any(|name| name == tool_name))
+        || (tool_name == "internal_docs"
+            && parent
+                .bundled_extension_tools
+                .iter()
+                .any(|name| name == tool_name))
+}
 
 impl SubagentRuntime {
     /// Approval callbacks can finish a worker before dispatch returns. Record
@@ -32,6 +44,13 @@ impl SubagentRuntime {
                 self.parent.custom_tools.iter().cloned().collect(),
                 self.parent.shell_command_prefix.clone(),
                 Arc::clone(&self.scope_active),
+            )
+            .with_bundled_extension_tools(
+                self.parent
+                    .bundled_extension_tools
+                    .iter()
+                    .cloned()
+                    .collect(),
             )
             .with_hooks(self.tool_hooks.clone(), approval)
             .with_worker_tools(self.worker_tools.clone()),

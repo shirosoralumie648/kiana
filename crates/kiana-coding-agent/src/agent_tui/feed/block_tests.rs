@@ -139,3 +139,34 @@ fn redacted_replay_does_not_reach_the_screen_or_clipboard() {
     assert!(feed.block_text(0).is_none());
     assert!(feed.block_text(1).is_none());
 }
+
+#[test]
+fn replayed_provider_errors_redact_secrets_and_live_tips_keep_tui_commands() {
+    let mut feed = Feed::default();
+    feed.provider_failure(&json!("401 Unauthorized: bad key sk-LIVESECRET"));
+    let live = screen(&mut feed);
+    assert!(
+        live.contains("密钥无效或没有权限") && live.contains("/login"),
+        "{live}"
+    );
+
+    let mut feed = Feed::default();
+    feed.update("turn/completed", &json!({"turn":{"status":"failed","error":{"message":"weird boom api_key=sk-replaySecret42 failed"}}}));
+    feed.provider_failure(&json!("weird boom api_key=sk-replaySecret42 failed"));
+    let replayed = screen(&mut feed);
+    assert!(!replayed.contains("sk-replaySecret42"), "{replayed}");
+    for entry in &feed.rows {
+        if let Entry::Tool(item) = entry {
+            let d = item["detail"].as_str().unwrap_or("");
+            assert!(!d.contains("sk-replaySecret42"), "{d}");
+        }
+    }
+
+    let mut feed = Feed::default();
+    feed.provider_failure(&json!("Kiana Cloud weekly quota reached (HTTP 429)"));
+    let quota = screen(&mut feed);
+    assert!(
+        quota.contains("本周") && quota.contains("kiana devices usage"),
+        "{quota}"
+    );
+}

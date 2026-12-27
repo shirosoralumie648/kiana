@@ -482,12 +482,12 @@
         67
       ]
     ],
-    "output": "AB\tC",
+    "output": "Binary output (6B) was not shown as text. Full output was saved to <full-output-path>; open that file to inspect it.",
     "streamed": "AB\tC",
     "exitCode": 2,
     "cancelled": false,
     "truncated": false,
-    "hasFullOutputPath": false
+    "hasFullOutputPath": true
   },
   {
     "name": "utf8_split",

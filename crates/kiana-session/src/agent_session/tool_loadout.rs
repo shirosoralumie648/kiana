@@ -330,7 +330,7 @@ impl Core {
     ///
     /// 必须在 `Arc<Core>` 建立后调用（模型 getter 通过 `Weak<Core>` 读取会话当前模型）。
     pub(super) fn initialize_memory_runtime(self: &Arc<Self>) {
-        let Some(memory) = self.memory.clone() else {
+        let Some(memory) = self.active_memory() else {
             return;
         };
         let weak = Arc::downgrade(self);
@@ -380,7 +380,7 @@ impl Core {
     /// 由压缩成功或显式刷新触发。快照变化时同时重建 base/run options，下一次
     /// `prepareNextTurn` 的 `diff_system_prompt_sections` 会把新的 `memory` section 推给模型。
     pub(super) fn refresh_memory_after_compaction(&self) -> bool {
-        let Some(memory) = &self.memory else {
+        let Some(memory) = self.active_memory() else {
             return false;
         };
         if let Ok(change) = memory.after_compaction()

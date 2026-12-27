@@ -189,14 +189,14 @@ impl AgentSession {
                 },
             )
             .await
-            .map_err(|_| "本次请求未完成，请检查本机模型和会话。")?;
+            .map_err(|err| {
+                kiana_core::provider_diagnostic::explain_request_failure(&err.to_string())
+            })?;
         if session != self.session_id() || before != self.client_desk()? {
             return Err("工作台已切换，请重新连接。".into());
         }
         self.core
-            .with_session(|m| history::final_text(m, anchor.as_deref()))
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| "没有收到完整答复，请核对当前派工和本机模型。".into())
+            .with_session(|m| history::desk_reply(m, anchor.as_deref()))
     }
 }
 

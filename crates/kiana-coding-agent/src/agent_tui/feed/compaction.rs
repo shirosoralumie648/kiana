@@ -49,8 +49,20 @@ impl Feed {
 
     fn end_compaction(&mut self) {
         self.mark_changed();
-        if matches!(self.rows.last(), Some(Entry::Notice(false, value)) if value == PROGRESS) {
-            self.rows.pop();
+        let Some(index) = self
+            .rows
+            .iter()
+            .rposition(|row| matches!(row, Entry::Notice(false, value) if value == PROGRESS))
+        else {
+            return;
+        };
+        // 压缩期间钩子失败或扩展提醒可能排在进度行后面；它们不是对话步骤，
+        // 结束压缩时仍要清掉进度行，否则“正在压缩上下文…”会一直留在对话流里。
+        if self.rows[index + 1..]
+            .iter()
+            .all(|row| matches!(row, Entry::HookNotice { .. } | Entry::Notice(..)))
+        {
+            self.rows.remove(index);
         }
     }
 
@@ -115,5 +127,55 @@ mod tests {
         let view = feed.viewport(Theme::Plain, 52, 8, &mut earlier);
         assert_eq!(view.lines, previous.lines);
         assert!(view.lines.join("").contains("前文"));
+    }
+
+    #[test]
+    fn hook_warning_during_compaction_still_clears_progress_on_success() {
+        let mut feed = Feed::default();
+        feed.compaction_event(&json!({"type": "compaction_start"}));
+        let warning = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "PostCompact",
+            "level": "warning",
+            "message": "project command hook `sh missing.sh` exited with status 127: No such file"
+        }));
+        assert_eq!(warning, Some(1));
+        feed.compaction_event(&json!({
+            "type": "compaction_end",
+            "result": {"tokensBefore": 1200, "estimatedTokensAfter": 400, "summary": "## Goal\n摘要"}
+        }));
+        assert_eq!(feed.rows.len(), 2);
+        assert!(matches!(&feed.rows[0], Entry::HookNotice { count: 1, .. }));
+        assert!(matches!(&feed.rows[1], Entry::Tool(item) if item["type"] == "compaction"));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(!screen.contains(PROGRESS), "{screen}");
+        assert!(screen.contains("已压缩"), "{screen}");
+        assert!(screen.contains("钩子 PostCompact"), "{screen}");
+    }
+
+    #[test]
+    fn hook_warning_during_compaction_still_clears_progress_on_abort() {
+        let mut feed = Feed::default();
+        feed.compaction_event(&json!({"type": "compaction_start"}));
+        feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "PreCompact",
+            "level": "warning",
+            "message": "project command hook `sh missing.sh` exited with status 127: No such file"
+        }));
+        feed.compaction_event(&json!({"type": "compaction_end", "aborted": true}));
+        assert_eq!(feed.rows.len(), 2);
+        assert!(matches!(&feed.rows[0], Entry::HookNotice { count: 1, .. }));
+        assert!(matches!(&feed.rows[1], Entry::Notice(false, body) if body == "已取消压缩。"));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(!screen.contains(PROGRESS), "{screen}");
+        assert!(screen.contains("已取消压缩"), "{screen}");
+        assert!(screen.contains("钩子 PreCompact"), "{screen}");
     }
 }

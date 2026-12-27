@@ -188,13 +188,17 @@ cargo test -p kiana-ai --tests -- <相关测试>:: --nocapture
   所以一次 panic 不会让后续锁全部失败，但状态可能不一致；
 - 不要在持锁时调用可能重入的用户回调。
 
-### 10.4 看不到 `tracing` 日志
+### 10.4 看不到日志
 
-CLI、RPC 与 Host 二进制都安装了 Kiana 的 stderr subscriber。默认级别为关闭。设置 `KIANA_LOG=warn`、
-`KIANA_LOG=info` 或 `KIANA_LOG=debug` 可以开启单一全局级别。若 `KIANA_LOG` 未设置，程序会读取
-`RUST_LOG`；仍未设置或值不合法时保持关闭。协议 stdout 与诊断 stderr 分开。实现见
-`crates/kiana-core/src/tracing_init.rs`、`crates/kiana-coding-agent/src/main.rs` 和
-`crates/kiana-host/src/main.rs`。
+代码只用 `tracing` 打点。进程启动后，`kiana.log` 是 tracing 的默认输出：警告和错误不设环境变量
+就会写进 `<agentDir>/logs/kiana.log`，格式仍是 `<时间> <级别> <target>: <消息>`，沿用 8 MiB × 5 份
+轮转和只写元数据的隐私规则。`KIANA_LOG` 只控制这个文件的级别（`off`/`error`/`warn`/`info`/`debug`/`trace`，
+默认 `info`；别名与非法值回退见 `kiana_config::logging`）。第三方库的 target 默认不收。
+
+终端界面运行时日志不往 stderr 写；只有显式设置 `RUST_LOG=<级别>` 才把同样的事件镜像到 stderr，
+协议 stdout 与诊断 stderr 仍分开。Host 自己的 `--log` 诊断文件与 panic hook 保持独立。实现见
+`crates/kiana-core/src/tracing_init.rs`、`crates/kiana-config/src/logging_runtime.rs` 和
+`crates/kiana-coding-agent/src/main.rs`。
 
 ---
 

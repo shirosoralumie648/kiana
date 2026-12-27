@@ -141,6 +141,7 @@ use crate::types::{
     TransformContextFn,
 };
 
+pub mod custom_projection;
 mod run;
 
 // TS: `export type { QueueMode } from "./types.ts";`
@@ -232,21 +233,7 @@ pub(crate) fn custom_message_projection(object: &crate::types::JsonObject) -> Op
     let role = object.get("role").and_then(serde_json::Value::as_str)?;
     match role {
         "system" => Some(Message::System(custom_system_projection(object))),
-        "user" => {
-            let content = object
-                .get("content")
-                .and_then(|value| serde_json::from_value::<UserContent>(value.clone()).ok())
-                .unwrap_or_default();
-            let timestamp = object
-                .get("timestamp")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            Some(Message::User(UserMessage {
-                role: UserRole::User,
-                content,
-                timestamp,
-            }))
-        }
+        "user" => custom_projection::user_message(object),
         "assistant" => serde_json::from_value(JsonValue::Object(
             object
                 .iter()
@@ -255,14 +242,7 @@ pub(crate) fn custom_message_projection(object: &crate::types::JsonObject) -> Op
         ))
         .ok()
         .map(Message::Assistant),
-        "toolResult" => serde_json::from_value(JsonValue::Object(
-            object
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        ))
-        .ok()
-        .map(Message::ToolResult),
+        "toolResult" => custom_projection::tool_result(object),
         _ => None,
     }
 }

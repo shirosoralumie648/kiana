@@ -38,7 +38,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+pub(super) fn log_startup_step(step: &str, started: std::time::Instant) {
+    kiana_core::tracing::info!(
+        target: "kiana::app",
+        "startup_step={step} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
 pub(super) fn run_startup_migrations(cwd: &str, no_config: bool) -> MigrationResult {
+    let started = std::time::Instant::now();
     // 17. 迁移。
     //
     // 全局迁移在设置与会话创建前运行；项目迁移延至运行期信任确定后、资源扫描前。
@@ -56,6 +65,7 @@ pub(super) fn run_startup_migrations(cwd: &str, no_config: bool) -> MigrationRes
         run_migrations_with_project(Path::new(cwd), false)
     };
     time("runMigrations", TimingLabel::Main);
+    log_startup_step("runMigrations", started);
     migrations
 }
 
@@ -100,6 +110,7 @@ pub(super) struct StartupSettingsOptions<'a> {
 pub(super) async fn load_startup_settings(
     options: StartupSettingsOptions<'_>,
 ) -> CliResult<StartupSettings> {
+    let started = std::time::Instant::now();
     let StartupSettingsOptions {
         parsed,
         cwd,
@@ -163,18 +174,12 @@ pub(super) async fn load_startup_settings(
     }
     let startup_settings_diagnostics =
         settings_diagnostics_to_runtime(collect_settings_diagnostics(&startup_settings_manager));
-    kiana_config::logging::log(
-        if startup_settings_diagnostics.is_empty() {
-            kiana_config::logging::LogLevel::Info
-        } else {
-            kiana_config::logging::LogLevel::Warn
-        },
-        "kiana::app",
-        &format!(
-            "settings_diagnostics={}",
-            startup_settings_diagnostics.len()
-        ),
-    );
+    let diagnostics = startup_settings_diagnostics.len();
+    if diagnostics == 0 {
+        kiana_core::tracing::info!(target: "kiana::app", "settings_diagnostics={diagnostics}");
+    } else {
+        kiana_core::tracing::warn!(target: "kiana::app", "settings_diagnostics={diagnostics}");
+    }
 
     configure_startup_http(
         &startup_settings_manager,
@@ -195,6 +200,7 @@ pub(super) async fn load_startup_settings(
         startup_settings_manager.push_session_layer(serde_json::json!({ "theme": theme }));
     }
 
+    log_startup_step("loadSettings", started);
     Ok(StartupSettings {
         startup_settings_manager,
         profile_selector,
@@ -210,6 +216,7 @@ pub(super) async fn open_startup_session(
     startup_settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
+    let started = std::time::Instant::now();
     // 21. sessionDir 优先级：`--session-dir` > 环境变量 > 设置。
     //
     // TS: `const envSessionDir = process.env[ENV_SESSION_DIR]; ... (envSessionDir ? ... : undefined)`
@@ -260,6 +267,7 @@ pub(super) async fn open_startup_session(
         }
     }
     time("createSessionManager", TimingLabel::Main);
+    log_startup_step("createSessionManager", started);
     Ok(session_manager)
 }
 
@@ -317,12 +325,14 @@ pub(super) async fn build_startup_runtime(
     options: StartupRuntimeOptions<'_>,
     session_manager: SessionManager,
 ) -> CliResult<StartupRuntime> {
+    let started = std::time::Instant::now();
     let session_cwd = session_manager.get_cwd().to_string();
     let agent_dir = options.agent_dir;
     let output = options.output;
     let ide_runtimes = IdeRuntimes::default();
     let create_runtime = create_startup_factory(options, Arc::clone(&ide_runtimes));
     let runtime = instantiate_runtime(create_runtime, session_manager, agent_dir, output).await?;
+    log_startup_step("buildRuntime", started);
     Ok(StartupRuntime {
         runtime,
         session_cwd,

@@ -60,7 +60,7 @@ async fn acknowledge_wake(req: &Request, db: &D1Database, account: &str) -> Api 
         &[session.into(),account.into()]).await?;
     let pending = found
         .and_then(|row| row["at_ms"].as_u64())
-        .is_some_and(|at| now().saturating_sub(at) < 2 * 60 * 60_000);
+        .is_some_and(|at| now().saturating_sub(at) < super::push::NOTICE_WAKE_MS);
     json(json!({"notification":pending}))
 }
 

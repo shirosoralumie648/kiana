@@ -16,6 +16,7 @@ use crate::subagent::work::{SystemWorkClock, WorkClock};
 pub mod commit;
 pub mod ide;
 pub mod pr;
+pub(crate) mod pr_checks;
 pub mod review;
 pub mod security_review;
 pub mod worktree;

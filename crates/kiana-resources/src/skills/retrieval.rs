@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::definition::{SkillDefinition, skill_visible_for_model_in};
-use super::prompt::{MAX_SKILL_DESCRIPTION_CHARS, SkillReader, render_definitions};
+use super::prompt::{MAX_SKILL_DESCRIPTION_CHARS, SkillReader, render_definitions_with_missing};
 
 const MAX_MATCHES: usize = 3;
 const MAX_QUERY_CHARS: usize = 512;
@@ -47,11 +47,34 @@ pub fn build_skill_index(
     cwd: Option<&Path>,
     can_read: impl Fn(&SkillDefinition) -> bool,
 ) -> OmittedSkillIndex {
+    build_skill_index_with_missing(
+        definitions,
+        reader,
+        budget_chars,
+        touched,
+        cwd,
+        can_read,
+        |_| Vec::new(),
+    )
+}
+
+/// [`build_skill_index`] 的依赖标注版本：`missing_for` 返回非空时，该技能仍出现在
+/// 索引里但带 `<missing>` 标注，让模型知道缺什么。
+pub fn build_skill_index_with_missing(
+    definitions: &[SkillDefinition],
+    reader: SkillReader,
+    budget_chars: usize,
+    touched: &[PathBuf],
+    cwd: Option<&Path>,
+    can_read: impl Fn(&SkillDefinition) -> bool,
+    missing_for: impl Fn(&SkillDefinition) -> Vec<String>,
+) -> OmittedSkillIndex {
     let visible: Vec<_> = definitions
         .iter()
         .filter(|d| eligible(d, touched, cwd) && can_read(d))
         .collect();
-    let (prompt, omitted) = render_definitions(&visible, reader, budget_chars);
+    let (prompt, omitted) =
+        render_definitions_with_missing(&visible, reader, budget_chars, missing_for);
     let omitted = omitted
         .into_iter()
         .map(|i| Key {

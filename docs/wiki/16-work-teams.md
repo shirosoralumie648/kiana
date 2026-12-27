@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 私人管家、团队助理、角色协作、流程执行、项目验收和本机邀请 |
 | 维护模块 | `kiana-session/src/personal_home/team`、`kiana-coding-agent/src/app/work_tui`、`kiana-server/src/daemon/desk` |
-| 最后核对 | 2026-12-16 |
+| 最后核对 | 2026-12-26 |
 | 使用入口 | [组队和交付指南](user/work-teams.md) · [终端](09-terminal-ui.md) · [本机网页](user/personal-desk-web.md) |
 
 ## 产品决定
@@ -144,6 +144,20 @@ flowchart TD
 
 [用产物继续](../../crates/kiana-session/src/personal_home/team/follow_up.rs)只接受来源任务、步骤、尝试号和目标成员或流程。宿主查找同团队已完成任务的当前交付版本，优先取编辑后的确认稿，复制原文并保留出处。只支持同团队的纯文字工作。删除原任务后，已复制到其他任务的内容会保留。删除相关任务才能去掉这些副本。
 
+## 主对话与后台工作分开显示
+
+主对话能否继续聊，和下层是否还有助手在跑，是两件事。会话投影层的 `BackgroundProjection`（[类型](../../crates/kiana-session/src/projections/types/background.rs)、[构建](../../crates/kiana-session/src/projections/builders/background.rs)）分别记录两者：
+
+- `can_continue` 只由主对话当前轮是否结束决定；`main_turn_active` 与后台计数互不替代。
+- 从 Fleet 的父子树逐层汇总仍在运行或等待确认的 Agent，按 `agent_id` 去重，单个等待项沿多级只计一次。已完成、失败、取消、交接等终态不计数：完成后数字下降，拒绝审批、重试或取消后不留下幽灵计数。
+- 只有当前对话可见且未脱离本次委托的 Work 参与汇总。`detached`、`reference_only`、属于其他会话的 Work，以及独立运行的订阅或服务不拖住父会话。Agent 模式下无 Work 归属的 Agent 按当前对话可见性决定。
+- 每条 `BackgroundWorkItem` 带 `agent_id`、`parent_id`、`task_id`、`work_uid` 和层级，客户端可直达对应任务。
+- Fleet 或 Work 列表读取失败时 `knowledge` 为 `unknown`，`running` 与 `waiting_approval` 为 `null` 而不是 0，保留 `last_confirmed_at_ms`；`summary` 显示“后台状态未知 · 最后确认 …”或“尚未确认”。
+- `summary` 给出“可继续聊 · 2 个助手在跑 · 1 个等你确认”这样的文案。最后一个助手结束时只说明没有后台任务，不替代原有验收与交付结论。
+- `keep_in_list` 表示父会话是否应留在有活动的列表：主对话进行中、后台仍有运行或等待项、或状态未知时为真。
+
+当前 `fleet_api` 在变更后观测并缓存最后确认时间（[观测缓存](../../crates/kiana-server/src/daemon/ide/fleet_api/control.rs)），但 HTTP/WS 协议 schema 和终端/桌面列表尚未接入该投影，用户界面入口待后续接线。
+
 ## 从目标到可验收的交付
 
 1. [定义校验](../../crates/kiana-session/src/personal_home/team/definition.rs)检查标识、角色、项目、工具、验收条件、触发器、前置依赖及返工目标。依赖必须无环，返工指向已有上游。每个流程 1 到 16 步，每步最多八个直接上游。定义可修改，运行时冻结参与角色、流程、目标和项目绑定。
@@ -175,6 +189,7 @@ flowchart TD
 | 检查 | 覆盖范围 |
 | --- | --- |
 | [状态机单测](../../crates/kiana-session/src/personal_home/team/tests.rs) | 图校验、并行汇合、返工、尝试上限、绑定、恢复、快照、资料隔离及容量保护 |
+| [后台投影单测](../../crates/kiana-session/src/projections/builders/background/tests.rs)和 [fleet_api 观测单测](../../crates/kiana-server/src/daemon/ide/fleet_api/control.rs) | 主对话可继续时下层运行/等待计数、多级去重、完成/拒绝/取消无幽灵计数、独立或脱离 Work 不拖忙、断线未知态与最后确认时间 |
 | [分工单测](../../crates/kiana-session/src/personal_home/team/staffing_tests.rs)和[端到端](../../scripts/test_work_team_pmp.mjs) | 责任唯一、交接和返工范围、简报只读、过期与撤销、旧档案迁移、无模型手动入口 |
 | [本机端到端](../../scripts/test_work_team.mjs) | 本机流式模型、真实派工、临时 Git 项目改文件、检查回执、事件去重、角色权限、受限邀请、产物复用与重启 |
 | [浏览器](../../scripts/test_work_team_browser.mjs) | 中文操作、桌面和窄屏、编辑流程、消息和带教、人工确认、多端同时修改时保护草稿、产物下载与协作 |

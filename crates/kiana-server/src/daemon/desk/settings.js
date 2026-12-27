@@ -72,7 +72,8 @@ function setupSettings({$, node, request, refresh, disconnect, draft, composing}
     const report = {offline:'离线跳过',disabled:'已关闭',no_endpoint:'未配置服务地址',allowed:'允许上报'};
     const attribution = telemetry.attributionSource === 'environment' ? '环境变量' : '本机设置';
     table('遥测与隐私', [
-      ['OTLP 导出',telemetry.exportSignals.join('、') || '关闭'],['内容采集',telemetry.contentCapture],
+      ['OTLP 导出',telemetry.exportSignals.join('、') || '关闭'],
+      ['内容采集',(telemetry.contentCapture ? '开' : '关') + '（上限 ' + telemetry.contentCaptureMaxChars + ' 字符）'],
       ['日志桥接',telemetry.logBridge],['安装统计偏好',telemetry.installPreference],
       ['安装上报策略',report[telemetry.installReportPolicy]],
       ['模型请求归因',(telemetry.attributionEnabled ? '开' : '关') + '（' + attribution + '）'],

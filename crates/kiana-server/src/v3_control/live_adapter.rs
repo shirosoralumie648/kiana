@@ -8,6 +8,7 @@ mod inbox;
 mod plan;
 mod projections;
 mod read_partitions;
+mod recovery;
 use projections::WorkProjections;
 mod settings;
 mod work_commands;
@@ -757,6 +758,7 @@ impl ForegroundSource for LiveAdapter {
             |id| json!({"turn_id":id,"conversation_scope":session.marked_conversation()}),
         );
         snapshot["active_work_id"] = json!(session.active_work().map(|id| id.0));
+        snapshot["interruption"] = recovery::interruption_projection(&session);
         let entries = session.session_manager().get_branch(None);
         snapshot["approvals"] = Value::Array(
             fold_approvals(&entries, self.clock.now_ms())
@@ -1355,6 +1357,7 @@ impl WorkCommandSink for LiveAdapter {
             "session.interrupt",
             "session.compact",
             "session.handoff",
+            "session.recover",
             "session.events",
             "approval.scoped_once",
             "approval.revoke_grant",
@@ -1379,6 +1382,7 @@ impl WorkCommandSink for LiveAdapter {
         check_cancelled(context.cancellation)?;
         match request.method.as_str() {
             "config.set" => self.set_config(params(request)?, context),
+            "session.recover" => self.recover_command(request, context, fanout).await,
             "session.interrupt" => {
                 self.turns
                     .interrupt(self.session()?, params(request)?, context, fanout)

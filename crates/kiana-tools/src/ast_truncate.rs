@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tree_sitter::Node;
 
+mod selection;
 mod syntax;
 
 use syntax::{Syntax, body_of};
@@ -89,7 +90,7 @@ fn truncate_source_with_time_limit(
         // Excerpts charge one newline per line, including the final line.
         bytes: max_bytes.saturating_add(1),
     };
-    let (excerpt, _) = source.select(tree.root_node(), budget, 0);
+    let (excerpt, _) = source.select_outline(tree.root_node(), budget);
     (excerpt.lines > 0).then_some(AstTruncation {
         content: excerpt.text,
         complete_lines: excerpt.complete_lines,
@@ -124,6 +125,7 @@ impl Budget {
 struct Excerpt {
     text: String,
     lines: usize,
+    complete: bool,
     complete_lines: Vec<Range<usize>>,
     folded: Vec<FoldedRange>,
 }
@@ -204,7 +206,7 @@ impl Source<'_> {
             && self.row(span.end.saturating_sub(1)) >= self.target.start
     }
 
-    fn select(&self, parent: Node<'_>, mut budget: Budget, depth: usize) -> (Excerpt, usize) {
+    fn select(&self, parent: Node<'_>, mut remaining: Budget, depth: usize) -> (Excerpt, usize) {
         let mut cursor = parent.walk();
         let mut candidates: Vec<_> = parent
             .named_children(&mut cursor)
@@ -225,27 +227,51 @@ impl Source<'_> {
             )
         });
         let mut selected = Vec::new();
+        let mut omitted_rows = 0usize;
+        let mut omitted_indent = None;
         for (node, span, targeted) in candidates {
-            if budget.lines == 0 || budget.bytes == 0 {
-                break;
-            }
-            if let Some(excerpt) = self.render_node(node, &span, targeted, budget, depth) {
-                budget
+            if let Some(excerpt) = self.render_node(node, &span, targeted, remaining, depth) {
+                remaining
                     .consume_excerpt(&excerpt)
                     .expect("excerpt fits its rendering budget");
-                selected.push((span, excerpt));
+                selected.push((span, excerpt, targeted));
+            } else {
+                let rows = self.touched_rows(span);
+                if !rows.is_empty() {
+                    omitted_rows += rows.len();
+                    omitted_indent.get_or_insert(self.line_indent_at(node.start_byte()));
+                }
             }
         }
-        selected.sort_by_key(|(span, _)| span.start);
+
+        let marker = if omitted_rows > 0 {
+            let (rows, marker) = self.omission_marker(
+                &mut selected,
+                omitted_rows,
+                &mut remaining,
+                omitted_indent.unwrap_or(""),
+            );
+            omitted_rows = rows;
+            marker
+        } else {
+            None
+        };
+
+        selected.sort_by_key(|(span, _, _)| span.start);
         let mut result = Excerpt::default();
         let mut covered_rows = 0;
         let mut end = 0;
-        for (span, excerpt) in selected {
+        for (span, excerpt, _) in selected {
             let rows = self.touched_rows(span);
             covered_rows += rows.end.saturating_sub(end.max(rows.start));
             end = end.max(rows.end);
             result.append(excerpt);
         }
+        if let Some(marker) = marker {
+            result.append(marker);
+            covered_rows += omitted_rows;
+        }
+        result.complete = omitted_rows == 0;
         (result, covered_rows)
     }
 
@@ -548,6 +574,7 @@ impl Source<'_> {
     }
 }
 
+#[derive(Clone)]
 struct BodyParts {
     header: Range<usize>,
     inner: Range<usize>,

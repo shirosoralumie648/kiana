@@ -55,6 +55,8 @@ kiana --no-builtin-tools
 
 `web_fetch` 与 `web_search` 不是内建工具，而是由 `web-tools` 内联扩展注册的扩展工具，默认激活规则见[Web 工具](#web-工具)。
 
+`internal_docs` 由内置的 `internal-docs` 内联扩展注册，默认激活，用于离线查询编译进程序的用户文档（与当前程序版本一致）。参数有 `topic`（主题名，如 `mcp`、`keybindings`、`permissions`，可带 `.md`）、`query`（关键词或问题，不传 `topic` 时按内容搜索）、`offset` 和 `max_chars`（长文分页）；`topic` 和 `query` 都不传时列出全部可查阅的主题。它只读内存里的内置文档、不访问磁盘也不联网。只有这个内置实现按只读工具放行；SDK 或其它扩展注册的同名 `internal_docs` 工具不获得该权限分类。
+
 ### 工具名与匹配规则
 
 - 本地工具按注册名精确匹配，区分大小写。基础工具名为小写，会话工具保留注册时的拼写，例如 `AskUserQuestion`。
@@ -121,6 +123,12 @@ kiana --tools +find,-bash
 - `defaultTools` 的普通名单决定初始激活集合：列出的内建工具会替换内建默认集合，列出的扩展工具名也会被点名激活。没有列出的扩展工具是否激活仍由扩展自己的 `default_active` 决定（例如 `web_fetch` 在默认情况下仍会激活）。要一并关闭扩展工具，使用 `--exclude-tools` 或 `--no-tools`。
 - 例外：只要对应 MCP 服务器启用，且 `codemode`/`tool_search` 没有被工具过滤排除，内置 MCP 扩展会自动激活它们（前者可用 `mcp.json` 顶层 `autoEnableCodemode: false` 关闭），见 [MCP 服务器](mcp.md)。
 
+### `tool_search` 的可信字段前置提示
+
+宿主通过 SDK 提供可信输入/输出字段约定（`trusted_search_context`）时，`tool_search` 会在候选上限较小、首名工具缺少必填字段的情况下，尝试用最后一个候选位换入能直接产出缺失字段的前置工具（例如用 `build_list` 换掉缺 `run_id` 的 `build_log`）。宿主未提供可信字段（默认实现返回 `None`）时保持原 BM25 顺序，工具描述不参与字段推断。
+
+判断是否成环时，只检查从这次首名工具出发沿输入字段反查能到达的工具依赖链：命名空间内其他无关工具之间成环（例如一对互相依赖的标签工具）不会挤掉原本可用的前置工具。首名工具自身依赖链成环、字段名/类型不一致、工具名重名有歧义或目录过大时，仍回退到原 BM25 顺序。
+
 设置文件位置与信任规则见[配置与设置](settings.md)：全局为 `<agentDir>/settings.json`（默认 `~/.kiana/agent/settings.json`），项目为 `<cwd>/.kiana/settings.json`，项目文件只在项目受信任时读取。
 
 ### 组合优先级
@@ -162,7 +170,8 @@ kiana --tools +find,-bash
 
 - `offset` 从 1 开始。标准会话默认在文本正文的每行前加上原文件行号和一个制表符，例如 `12<TAB>内容`。行号只用于定位，复制或修改原文时应保留首个制表符之后的内容。工具说明会随行号开关和文本输出字节上限更新。
 - 文本和 Notebook 的默认文件大小上限为 256 KiB。超过上限会报 `file_too_large`，文本分段也受此上限约束。
-- 文本选区默认最多输出 2000 行或 50 KiB，先到者触发截断。截断时会给出续读范围或截断标记。
+- 文本选区默认最多输出 2000 行或 50 KiB，先到者触发截断。一次读取始终从请求位置连续给出，不把首尾拼在一起；没读完时写明当前行范围、文件总行数和下一次 `offset`。源码大纲放不下时按语法层级收起，并保留省略行数标记，不静默丢掉中段。
+- `read` 的每次文本结果已经是按上述上限形成的一页，进入历史时不再被通用输出存档二次截成首尾预览；按 `artifact://` 引用读取存档时仍按行分页。
 - 普通文本选区按 UTF-8 字节数除以 4 并向上取整估算 token。上限优先取 `tools.read.maxOutputTokens`，其次取 `KIANA_FILE_READ_MAX_OUTPUT_TOKENS`，缺省为 25,000。超过上限时用 `offset` 和 `limit` 缩小选区。支持语法分析的源码还可按结构提供截断预览。
 - 默认 `auto` 编码会探测 UTF-8、UTF-16LE 或 UTF-16BE 的 BOM，无 BOM 时按 UTF-8 严格解码。无效字节和被识别为二进制的文本输入会报错。
 - 会话内重复读取同一文件和选区时，若路径、文件标识、mtime、大小及内容指纹均匹配，文本或 Notebook 读会返回 `File unchanged since last read.` 开头的占位符。
@@ -179,7 +188,7 @@ kiana --tools +find,-bash
 
 SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create_read_tool_definition(cwd, None)` 默认不显示行号。用 `encoding_rs` 支持的 `gbk` 可读取无 BOM 文本，未知编码标签会产生诊断并回退 UTF-8。
 
-PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdftoppm` 把选中页渲染成 PNG 附件。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。缺少任一程序时，错误会提示安装 Poppler，例如 Debian/Ubuntu 的 `poppler-utils`。
+PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先用 `pdftotext -layout` 提取文字，只对连续无文字/乱码页区间（含纯页码或短图注不足 20 个非空白字符的图表页）调用 `pdftoppm` 渲染 PNG 附件，并按页码交错排列文字块与图片；整份都没有可用文字时渲染全部选中页。文字与混排输出共用 120,000 字符预算（混排先为标题行留出 128 字符，纯文字的标题和截断提示另计）：预算耗尽或某页未写全时停止输出后续页，后续无字页也不再附加图片；纯文字标题为 `Read PDF pages 起-止 of 总页数 as text (已写入页数 pages).`，混排未截断时标题为 `Read PDF pages 起-止 of 总页数.`，截断时改为实际写入范围 `Read PDF pages 起-止 of 总页数 (已写入页数 pages).`；截断时另附提示「…(已截断，请用 pages 参数分段读取)」（纯文字附在末尾，混排紧跟标题）。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。`pdfinfo` 或 `pdftotext` 因密码失败时返回中文密码提示且不渲染图片；只缺 `pdftotext` 时回退整段渲染图片，只缺 `pdftoppm` 时纯文字 PDF 仍返回文字、遇到无字页才返回 Poppler 安装提示（Debian/Ubuntu 的 `poppler-utils`）。
 
 `.ipynb` 分支读取 UTF-8 Notebook JSON，返回带 ID 的单元格源码、保存的文本输出、错误输出和 PNG 附件。缺失 ID 的单元格显示为从 0 开始的 `cell-N`。过长的单元格输出以提示代替。
 
@@ -187,7 +196,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 
 - 对已存在的普通文件，`edit` 要求本会话读过该文件，并且只能修改实际看到过的行。
 - `write` 要求本会话完整读过已存在的普通文件；新建文件不需要预先读取。
-- 读取后文件被外部修改（内容哈希不一致）时，`edit`/`write` 会拒绝并要求重新读取。
+- `edit` 判断文件是否变过以内容为准，不只比较 mtime：只被 touch 过（内容未变）的文件可以直接修改；文件别处被外部改动、但待修改的那段仍唯一匹配且内容未变时，`edit` 会直接修改并在结果里说明文件在外面变过，外部改动会保留；要修改的那段本身被改过时仍然拒绝并要求重新读取。
+- `write` 和 `notebook_edit` 整份覆盖时仍要求重新读取：读取后只要 mtime 或内容变化就会拒绝。
 
 ### notebook_edit
 
@@ -221,6 +231,17 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 
 `background: true` 需要 continuity 开启（`continuity` 设置或 `KIANA_CONTINUITY=1`）。未开启时工具返回明确错误，不会静默改成前台执行；开启时立即返回 task id，任务在父 turn 结束后继续运行，终态输出随后投递回父会话。
 
+### 防死循环保护与等待长任务
+
+默认开启的 loop guard 会观察重复的工具调用与结果（可用 `--no-loop-guard` 关闭、`--loop-guard-stop` 改为首次检测到就立即停止）：
+
+- **先提醒再停止**：普通阈值会先提醒模型换办法；到达停止线时，大多数工具类检测会先给一次“下次重复必停”的最终提醒，再重复才硬停。文本复读与工具调用数预算仍会直接触发。
+- **停下时写明原因和次数**：硬停消息带 `loopDetected`、触发动作摘要（命令或路径）与重复次数，写入会话消息、终端界面、`loopDetected` 结果、IDE 展示和 ACP 错误详情。`-p` 退出码非 0（通常为 1），`--json` / `--json-result` 输出的 `subtype` 为 `error_during_execution`、`stop_reason` 为 `error`、`result` 带具体原因，不会写成成功。
+- **改文件后重新计数**：`edit` / `write` / `apply_patch` / `multi_edit` / `notebook_edit` 实际修改文件成功后，累计的重复次数从 0 重新算（`no changes`、`No files were modified.` 或报错不算），所以“改代码再跑同一条测试”的正常迭代不会被当成死循环。
+- **CI 与巡检宽免**：工具输出出现 `status: "in_progress"`、`queued`、`pending` 等仍在进行的信号时，该动作开始一轮轮询并获得 20 次宽免查询额度；额度只在轮询开始时发一次，不会每次 pending 都补回满额，拿到完成或报错结果后本轮结束、下次 pending 重新计算。同时提醒改用 `bash` 的 `background: true`（需开启 continuity）或带 `sleep` 与超时的 shell 循环一次等到底；宽免用完后仍密集快查同一条命令才会按普通重复处理。同一动作两次调用间隔达到 60 秒时也不计入连续重复。验收里前 10 次返回 `in_progress`、第 11 次成功的 CI 轮询可以正常走完。
+- **误停后输入“继续”**：在交互会话里回复“继续”（或任意下一条用户消息开始新一轮）后，刚触发硬停的那个动作在接下来 8 次重复动作内会被放行（同一次动作的调用检测和结果检测合计只扣一次额度），不会一上来又被停；历史里的硬停消息和工具结果会成对保留，模型能接着看之前的输出。若确实还想终止，可再改配置或用 `--no-loop-guard` 排查。
+- **子助手限制**：子助手内部暂未接入这一层保护（见 #427）。
+
 ### powershell
 
 与 `bash` 共用参数 schema、超时、输出截断、临时文件和结构化输出，只是可执行文件与调用行前缀（`PS>`）不同。默认操作会在命令前注入 UTF-8 输出编码设置。
@@ -238,9 +259,13 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 
 规则：
 
-- 每个 `oldText` 必须在**原始文件**中唯一匹配，且多个 `edits` 之间不能重叠或嵌套。
+- 每个 `oldText` 必须在**原始文件**中唯一匹配，且多个 `edits` 之间不能重叠或嵌套。精确匹配失败时先尝试把弯引号/直引号归一化后匹配，再按整行做宽松匹配（同时归一化破折号、特殊空格和行尾空白）。
+- 宽松匹配不会改写原文里没要求改的引号、破折号和空格：只替换目标词，原文的弯引号、直引号、破折号保持原样。
+- 宽松匹配时会按文件实际的缩进单位（Tab 或空格宽度）换算 `newText` 的缩进，例如 Tab 文件配空格写法、4 格文件配 2 格写法，改完缩进和全文一致。缩进单位无法确定或风格混用时不会写盘，返回最接近的原文供参考。
+- 成功结果若用了宽松匹配，会注明“不是精确匹配”（`Note: matched loosely, not an exact match`）并列出改完的那几行；`details` 中带 `exactMatch: false`。
+- `oldText` 与 `newText` 内容相同时不改文件，直接提示“两段内容相同，没有改动”。
 - 同一文件的多处修改应放在一次 `edit` 调用里；相近的改动应合并成一个 edit，而不是拆成多条。
-- 已存在的普通文件必须先被本会话读取；截断读取只能修改实际看到过的行。读取后文件被外部改动会报错。
+- 已存在的普通文件必须先被本会话读取；截断读取只能修改实际看到过的行。只被 touch 过（内容未变）的文件可以直接改；文件别处被外部改动但目标段仍唯一匹配时会保留外部改动并提示“文件在外面变过”（`details` 带 `externalChange: true`）；目标段本身被改过则报错。
 - 写回时保留原文件的 BOM 与检测到的行尾风格；`details` 中包含 diff/patch，成功文本为 `Successfully replaced <N> block(s) in <path>.`
 - 同一真实路径的编辑通过文件变更队列串行执行，避免并发写互相覆盖。
 
@@ -257,7 +282,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 
 - 自动递归创建父目录；目标已存在时直接覆盖。
 - 已存在的普通文件必须在本会话中被完整读取过；新文件没有这个要求。
-- 成功文本为 `Successfully wrote to <path>`；没有 `structuredContent`。
+- 成功文本为 `Successfully wrote to <path>`；没有 `structuredContent`。若覆盖后行数比原文件减少超过一半（或净减少 ≥20 行且减少达到 30%），成功文本末尾会附上 `(original X lines, now Y lines；原文件 X 行，现写入 Y 行)` 提醒行数大减。
+- 占位省略保护（`write`、`edit`、`apply_patch` 共用）：写盘前若发现新内容里有原文件没有的**整行占位省略行**（如 `# ... rest of code unchanged ...`、`// ... existing code ...`、`// 其余代码不变`、`<!-- ... rest unchanged ... -->`），工具直接报错且不写盘（原文件保持原字节），提示模型给出完整内容或改用 `edit` 精确替换。原文件本来就有该行（包括单独一行 `// ...`）时照常放行；Markdown 等文档里的散文句（如“这里的规则是其余不变即可”）不算整行占位，不会被拦。代码文件覆盖后行数减少超过一半时，新写入的整行省略号（如单独一行 `...`、`…`、`// ...`、`<!-- ... -->`）同样会被拦（Markdown 等文档不拦）。确实要写入占位文本本身时，原文件已有该行照常放行；新写入的行被拒后，把同一调用原样再提交一次即可确认写入（仅放行一次）。
 - 与 `edit` 共用同一套执行策略与文件变更队列。
 
 ### grep
@@ -275,7 +301,9 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 | `limit` | number | 最多返回的匹配数；默认 100 |
 
 - 遵守 `.gitignore`（Git 仓库外同样生效）。
-- 输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
+- 结果按文件路径固定排序（传给 `rg --sort=path`），同一搜索多次运行的结果和顺序一致。输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
+- 达到匹配数 `limit` 后继续统计剩余匹配：能确认总数时，通知末尾会写明还有多少条没给出（例如 `; 12 more matches not shown`）；远端搜索提前停止、总数未知时保持原提示。
+- 正则写错（如未闭合分组）时，错误里给出 `rg` 的具体原因和改法：搜字面文本设 `literal: true`；不支持前后查找（look-around）时提示改写模式并配合 `read` 核对；匹配跨行换行符时报按行搜索的限制，并提示先搜其中一行再用 `read` 读相邻行。被路径规则隐藏的文件名不会出现在任何错误里；非正则错误在启用路径过滤时只报错误类别（如 glob 无效、权限不足、路径不存在），文件名里伪造的 `error:` 或 `rg: regex parse error:` 行不会被当作正则诊断回显。
 - 默认实现调用 `rg`（ripgrep）。本地找不到时会尝试下载；仍不可用则报 `ripgrep (rg) is not available and could not be downloaded`。
 
 ### find
@@ -292,7 +320,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 - 默认按修改时间倒序返回，mtime 相同时按路径排序。`tools.find.sort` 支持 `mtime`（默认）和 `path`（路径顺序）。
 - `tools.find.maxScanEntries` 默认是 10000，用于限制 mtime 排序前收集的匹配项。超过阈值时退回按路径排序并给出提示。提高调用的 `limit` 可扩大候选收集范围。
 - 排序后应用 `limit`（默认 1000），文本输出另受 50 KiB 上限限制。
-- 默认实现调用 `fd`。本地找不到时会尝试下载；仍不可用则报 `fd is not available and could not be downloaded`。
+- 默认实现优先调用 `fd`（本地找不到时尝试下载）。没有 `fd` 时自动改用 `rg`（ripgrep）列文件（`rg --files`，遵守 `.gitignore` 并排除 `.git` 内部文件），再按文件名 glob 匹配，忽略规则与排序、截断结果同 `fd` 一致；大小写规则也与 `fd` 默认一致（模式不含大写字母时大小写不敏感，含大写字母时大小写敏感）；以 `/` 开头的绝对 glob 按完整路径匹配，以 `!` 或 `#` 开头的模式按字面文件名匹配；回退会补上 `rg --files` 不列出的符号链接条目，但不会进入符号链接目录；没有匹配文件时返回 `No files found matching pattern`（`rg` 此时退出码为 1、stderr 为空，不当作错误）。有 `fd` 和只有 `rg` 两种环境下同一 glob 的结果相同。
+- `fd` 和 `rg` 都没有（且无法下载）时，错误里给出安装方法（如 `apt install fd-find ripgrep`、`brew install fd ripgrep`、`cargo install fd-find ripgrep`）并提示可以先使用 `ls` 工具列目录。
 
 **迁移**　旧脚本若依赖路径顺序，设置 `"tools": {"find": {"sort": "path"}}`。默认改为 mtime 倒序后，即使 glob 和 `limit` 相同，第一页也可能含不同文件。
 
@@ -474,7 +503,7 @@ Linux 自动选择优先使用 bubblewrap，不可用时选择 `Backend::Landloc
 | `--tools` 报 `tool names cannot be mixed with +name or -name entries` | 普通名单与 `+/-` 不能混用，拆成一种写法 |
 | `--tools +foo*` 报 `+name and -name entries take exact tool names, not patterns` | 修饰符只接受精确名字；模式请用普通名单或 `--exclude-tools` |
 | 工具明明写了却不可用 | 检查是否被 `--exclude-tools` 删除；检查 `--no-tools`、`--no-builtin-tools` 的默认起点；检查普通 allowlist 是否漏掉该工具 |
-| `grep`/`find` 报 `... is not available and could not be downloaded` | 默认分别需要 `rg`、`fd`；安装对应工具或允许启动期下载 |
+| `grep` 报 `ripgrep (rg) is not available...`，或 `find` 报 `Neither fd nor ripgrep (rg) is available...` | `grep` 需要 `rg`；`find` 优先用 `fd`，没有 `fd` 时回退用 `rg`。安装 `rg`（以及可选的 `fd`）或允许启动期下载；都没有时 `find` 报错并建议先用 `ls` |
 | `bash` 报 `BackendUnavailable` 或沙箱启动失败 | 沙箱策略要求隔离但后端不可用；安装 bubblewrap，或显式设置 `KIANA_SANDBOX=none` 接受无沙箱 |
 | `read-only` 模式下 `edit`/`write`/`bash` 被拒 | 只读模式拒绝写入。内建 Bash 还须通过路径检查和只读分类，显式 `allow` 不会覆盖这道门禁 |
 | `workspace-write` 下写 `.git`/`.kiana` 被拒 | 执行策略默认保护这些目录；这不是审批问题，改写到工作区其它位置 |

@@ -83,10 +83,13 @@ pub(super) async fn start_session_jobs(
     args: &Args,
     output: &Output,
 ) -> Option<tokio::sync::watch::Sender<bool>> {
-    if matches!(app_mode, AppMode::Print | AppMode::Json) && session.interrupted_task().is_some() {
+    if matches!(app_mode, AppMode::Print | AppMode::Json)
+        && session.interrupted_task().is_some()
+        && args.recover.is_none()
+    {
         output.write_line_stderr("Previous task was interrupted. No automatic replay. Open the interactive session to review it.");
     }
-    if app_mode == AppMode::Rpc || args.ephemeral {
+    if app_mode == AppMode::Rpc || args.ephemeral || args.recover.is_some() {
         return None;
     }
     let (root, interval) = cron_startup_config(&services.settings_manager)?;

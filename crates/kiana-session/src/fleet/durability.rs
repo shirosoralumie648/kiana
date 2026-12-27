@@ -11,7 +11,8 @@ use super::authority::agent_authority;
 use super::*;
 
 const NODE: &str = "fleet-state";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const SUPPORTED_VERSION_MIN: u32 = 1;
 
 pub(super) struct Durability {
     store: WorkflowCheckpointStore,
@@ -28,6 +29,8 @@ struct Checkpoint {
     agents: Vec<SavedAgent>,
     tasks: Vec<FleetTask>,
     audit: Vec<FleetAuditEvent>,
+    #[serde(default)]
+    deliveries: super::delivery::DeliveryLog,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,7 +68,9 @@ impl Fleet {
         };
         let checkpoint: Checkpoint =
             serde_json::from_value(record.artifact).map_err(durable_error)?;
-        if checkpoint.version != VERSION || checkpoint.workspace != workspace {
+        if !(SUPPORTED_VERSION_MIN..=VERSION).contains(&checkpoint.version)
+            || checkpoint.workspace != workspace
+        {
             return Err(durable_error(
                 "checkpoint version or owning workspace does not match",
             ));
@@ -169,6 +174,7 @@ impl Fleet {
                 .collect(),
             tasks: self.0.tasks.list(),
             audit: self.audit(),
+            deliveries: self.0.deliveries.borrow().clone(),
         };
         let artifact = serde_json::to_value(checkpoint).map_err(durable_error)?;
         durability
@@ -181,19 +187,29 @@ impl Fleet {
 
     fn restore(&self, checkpoint: Checkpoint) -> Result<(), FleetError> {
         let workspace = fs::canonicalize(&self.0.workspace)?;
-        if checkpoint.version != VERSION || checkpoint.workspace != workspace {
+        if !(SUPPORTED_VERSION_MIN..=VERSION).contains(&checkpoint.version)
+            || checkpoint.workspace != workspace
+        {
             return Err(durable_error(
                 "checkpoint version or owning workspace does not match",
             ));
         }
         validate_ancestry(&checkpoint.agents)?;
+        let Checkpoint {
+            agents,
+            tasks,
+            audit,
+            mut deliveries,
+            ..
+        } = checkpoint;
         let mut entries = BTreeMap::new();
-        for agent in checkpoint.agents {
+        for agent in agents {
             let fallback = agent.restore(&workspace, &self.0.authority)?;
             let id = fallback.state.borrow().id;
             entries.insert(id, fallback);
         }
-        self.0.tasks.replace(checkpoint.tasks);
+        deliveries.reconcile_restored(&mut entries, crate::approval_broker::now_ms());
+        self.0.tasks.replace(tasks);
         for entry in entries.values() {
             let state = entry.state.borrow();
             if state.status.is_terminal() {
@@ -201,7 +217,21 @@ impl Fleet {
             }
         }
         *self.0.entries.borrow_mut() = entries;
-        *self.0.audit.borrow_mut() = checkpoint.audit;
+        *self.0.audit.borrow_mut() = audit;
+        *self.0.deliveries.borrow_mut() = deliveries;
+        let terminal: Vec<AgentId> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .filter_map(|entry| {
+                let state = entry.state.borrow();
+                state.status.is_terminal().then_some(state.id)
+            })
+            .collect();
+        for agent in terminal {
+            self.settle_terminal(agent);
+        }
         Ok(())
     }
 }

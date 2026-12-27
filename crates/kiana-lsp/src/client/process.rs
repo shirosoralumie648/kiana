@@ -36,6 +36,7 @@ impl LspClient {
         document_root: &Path,
         cancellation: &CancellationToken,
         progress: Arc<ProgressTracker>,
+        removed_env: &[String],
     ) -> Result<Self, LspError> {
         if cancellation.is_cancelled() {
             return Err(LspError::Cancelled);
@@ -56,7 +57,8 @@ impl LspClient {
                 name.to_string_lossy().into_owned()
             }),
         }]);
-        let connection = Connection::spawn(&config, &root, workspace_folders, progress)?;
+        let connection =
+            Connection::spawn(&config, &root, workspace_folders, progress, removed_env)?;
         let mut client = Self {
             inner: Arc::new(ClientInner {
                 config,
@@ -90,9 +92,10 @@ impl Connection {
         root: &Path,
         workspace_folders: Value,
         progress: Arc<ProgressTracker>,
+        removed_env: &[String],
     ) -> Result<Arc<Self>, LspError> {
         let mut command = Command::new(&config.command);
-        environment::configure(&mut command, &config.env);
+        environment::configure(&mut command, &config.env, removed_env);
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command

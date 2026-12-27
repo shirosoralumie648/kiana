@@ -72,6 +72,19 @@ fn diff(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
     }
 }
 
+/// The last lines the command itself printed. Blank lines and the elapsed-time
+/// note added for the model would push them out; the title already has the time.
+fn shell_tail(output: &str, count: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines
+        .last()
+        .is_some_and(|l| l.starts_with("Command took ") && l.ends_with(" seconds"))
+    {
+        lines.pop();
+    }
+    lines.split_off(lines.len().saturating_sub(count))
+}
+
 pub(super) fn append(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
     let width = width.saturating_sub(3);
     if width == 0 {
@@ -80,12 +93,7 @@ pub(super) fn append(item: &Value, t: Theme, width: usize, lines: &mut Vec<Strin
     let mut push = |s: &str| lines.push(format!("   {}", t.ink(Hint, &clip(s, width))));
     if item["type"] == "commandExecution" {
         let count = if item["status"] == "completed" { 3 } else { 5 };
-        let tail = text(&item["aggregatedOutput"])
-            .lines()
-            .rev()
-            .take(count)
-            .collect::<Vec<_>>();
-        for line in tail.into_iter().rev() {
+        for line in shell_tail(text(&item["aggregatedOutput"]), count) {
             push(&literal(line));
         }
     } else if item["status"] == "completed" {

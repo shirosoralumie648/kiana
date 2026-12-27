@@ -249,6 +249,11 @@ impl HookOutcome {
         self.decision.is_denied()
     }
 
+    /// 是否因钩子执行失败且配置了失败阻断（`onFailure: "block"`）而拒绝。
+    pub fn is_failure_blocked(&self) -> bool {
+        self.enforced_denial
+    }
+
     /// 是否要求询问用户。
     pub fn is_asking(&self) -> bool {
         self.decision == HookDecision::Ask

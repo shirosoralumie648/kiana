@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use super::result::sha256_hex;
 use crate::process_identity::{current_process_start_token, process_is_alive};
 
+pub(crate) mod handoff;
 mod ownership_claim;
 mod snapshot_index;
 pub use ownership_claim::claim_workspace_ownership;
@@ -2270,6 +2271,9 @@ fn reject_symlinked_state_path(root: &Path, state_dir: &Path) -> Result<(), Isol
             )
             .into());
         }
+    }
+    if state_dir.ends_with(".kiana/subagents") {
+        handoff::ensure_subagents_excluded(root);
     }
     Ok(())
 }

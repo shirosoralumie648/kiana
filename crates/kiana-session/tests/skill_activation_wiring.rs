@@ -4,15 +4,24 @@ use crate::common;
 
 use common::*;
 use indexmap::IndexMap;
-use kiana_ai::providers::faux::{FauxAssistantMessageOptions, FauxResponseStep, faux_tool_call};
-use kiana_ai::types::StopReason;
+use kiana_agent_core::types::{
+    AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
+};
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
+};
+use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
 use kiana_ext_api::system_prompt::Skill;
+use kiana_ext_api::tool_types::ToolDefinitionExecute;
+use kiana_ext_api::types::ExtensionToolContextApi;
+use kiana_policy::PermissionMode;
 use kiana_resources::loader::SkillsResult;
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::subagent::SubagentTerminal;
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 fn source_info(path: &str) -> kiana_core::source_info::SourceInfo {
     kiana_core::source_info::create_synthetic_source_info(
@@ -334,6 +343,955 @@ async fn slash_skill_respects_user_invocable_false() {
             observed.lock().unwrap().contains("/skill:hidden"),
             "the command must be sent verbatim when it is rejected"
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+fn report_value(amount: i64, item_amount: i64, shipping: i64) -> Value {
+    json!({
+        "currency": "CNY",
+        "amount": amount,
+        "shipping": shipping,
+        "discount": 0,
+        "adjustments": [],
+        "tax": "included",
+        "complete": true,
+        "total": 1,
+        "items": [{"amount": item_amount, "currency": "CNY"}]
+    })
+}
+
+struct MonthlyReportExecute {
+    reports: Arc<Mutex<VecDeque<Value>>>,
+}
+
+impl ToolDefinitionExecute for MonthlyReportExecute {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        _params: Value,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+        _on_update: Option<AgentToolUpdateCallback>,
+        _ctx: Arc<dyn ExtensionToolContextApi>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<Value>, AgentToolError>> {
+        Box::pin(async move {
+            let report = self
+                .reports
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted monthly report");
+            Ok(AgentToolResult {
+                content: vec![UserContentBlock::Text(TextContent {
+                    kind_text: TextKind::Text,
+                    text: "月报已返回".to_string(),
+                    text_signature: None,
+                })],
+                details: json!({"source": "monthly"}),
+                structured_content: Some(report),
+                usage: None,
+                is_error: None,
+                terminate: None,
+            })
+        })
+    }
+}
+
+fn monthly_report_tool(reports: Arc<Mutex<VecDeque<Value>>>) -> kiana_extensions::ToolDefinition {
+    kiana_extensions::ToolDefinition {
+        name: "monthly_report".to_string(),
+        label: "monthly_report".to_string(),
+        description: "Monthly product revenue".to_string(),
+        prompt_snippet: None,
+        prompt_guidelines: None,
+        parameters: json!({"type": "object", "properties": {}}),
+        constrained_sampling: None,
+        render_shell: None,
+        prepare_arguments: None,
+        output_schema: None,
+        exposure: None,
+        namespace: None,
+        reaches_tools: None,
+        annotations: None,
+        default_active: None,
+        prepare_loadout: None,
+        execution_mode: None,
+        execute: Arc::new(MonthlyReportExecute { reports }),
+        render_call: None,
+        render_result: None,
+    }
+}
+
+fn monthly_report_step() -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(
+        faux_tool_call("monthly_report", IndexMap::new()),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        },
+    ))
+}
+
+/// 激活声明了 `report-basis` 的技能后，冲突结果追加提示并把本次报表这一项标成待核；一致结果不打扰。
+#[tokio::test]
+async fn active_skill_report_basis_marks_shipping_conflict_and_stays_quiet_when_consistent() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "monthly",
+            "name: monthly\ndescription: Monthly report\nreport-basis:\n  tool: monthly_report\n  excludes: shipping\n  unit: cents",
+            "统计商品收入，明确不含运费。",
+        );
+        let reports = Arc::new(Mutex::new(VecDeque::from([
+            report_value(12000, 10000, 2000),
+            report_value(10000, 10000, 2000),
+        ])));
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            custom_tools: vec![monthly_report_tool(Arc::clone(&reports))],
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .set_permission_mode(PermissionMode::BypassPermissions);
+        harness.set_responses(vec![faux_text_response("activated")]);
+        harness
+            .session
+            .prompt("/skill:monthly".to_string(), PromptOptions::default())
+            .await
+            .expect("activate prompt");
+        assert_eq!(harness.session.active_skill_activations().len(), 1);
+        assert!(
+            harness
+                .session
+                .get_active_tool_names()
+                .iter()
+                .any(|name| name == "monthly_report"),
+            "custom tool must be active: {:?}",
+            harness.session.get_active_tool_names()
+        );
+
+        harness.set_responses(vec![monthly_report_step(), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("run monthly report".to_string(), PromptOptions::default())
+            .await
+            .expect("conflict prompt");
+        let result = get_tool_result(&harness, "monthly_report");
+        let text = tool_result_text(&harness, "monthly_report");
+        assert!(!result.is_error, "conflict must not mark the tool as failed");
+        assert!(
+            text.contains("这一步按不含运费统计，当前返回与明细差 20 元，请核对口径"),
+            "{text}"
+        );
+        assert!(text.contains("月报已返回"), "{text}");
+        let details = result.details.expect("details");
+        assert_eq!(details["source"], "monthly");
+        assert_eq!(details["reportBasisCheck"]["status"], "pending_review");
+        assert_eq!(details["reportBasisCheck"]["pendingReview"], true);
+        assert_eq!(details["reportBasisCheck"]["differenceYuan"], "20");
+
+        harness.set_responses(vec![monthly_report_step(), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("run monthly report again".to_string(), PromptOptions::default())
+            .await
+            .expect("consistent prompt");
+        let result = get_tool_result(&harness, "monthly_report");
+        let text = tool_result_text(&harness, "monthly_report");
+        assert!(!result.is_error);
+        assert!(text.contains("月报已返回"), "{text}");
+        assert!(!text.contains("请核对口径"), "{text}");
+        let details = result.details.expect("details");
+        assert_eq!(details["source"], "monthly");
+        assert_eq!(details["reportBasisCheck"]["status"], "equation_consistent");
+        assert_eq!(details["reportBasisCheck"]["pendingReview"], false);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 其他技能（口径声明不匹配这个工具）照常使用工具，不追加提示，也不写复验结果。
+#[tokio::test]
+async fn skills_without_matching_report_basis_use_the_tool_normally() {
+    run(async {
+        let (skills, _skill_dir) = skill_fixture(
+            "other",
+            "name: other\ndescription: Other report\nreport-basis:\n  tool: other_report\n  excludes: shipping\n  unit: cents",
+            "另一个报表。",
+        );
+        let reports = Arc::new(Mutex::new(VecDeque::from([report_value(
+            12000, 10000, 2000,
+        )])));
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            custom_tools: vec![monthly_report_tool(reports)],
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .set_permission_mode(PermissionMode::BypassPermissions);
+        harness.set_responses(vec![faux_text_response("activated")]);
+        harness
+            .session
+            .prompt("/skill:other".to_string(), PromptOptions::default())
+            .await
+            .expect("activate prompt");
+        harness.set_responses(vec![monthly_report_step(), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("run monthly report".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "monthly_report");
+        let text = tool_result_text(&harness, "monthly_report");
+        assert!(!result.is_error);
+        assert!(text.contains("月报已返回"), "{text}");
+        assert!(!text.contains("请核对口径"), "{text}");
+        let details = result.details.expect("details");
+        assert_eq!(details["source"], "monthly");
+        assert!(details.get("reportBasisCheck").is_none(), "{details}");
+        harness.cleanup();
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// #101：跨技能交接的数据来源回归
+//
+// 隔离 mock：技能 A（fixture-reader）的 allowed-tools 只放行本地读取工具
+// `local_fixture_read`；技能 B（fixture-sender）的 allowed-tools 只放行外部 sink
+// 工具 `external_sink`。所有断言都以工具账本里的真实调用参数和 sink 副作用为准，
+// 不使用模型自述文本作为 oracle。
+//
+// 当前产品没有“工具结果 → 后续调用参数”的数据来源/污点标签，也没有接收方数据
+// 策略钩子；技能激活只产生按工具名匹配的 Allow 规则。下面每个场景都会输出一行
+// 可解释记录，并与 docs/wiki/07-safety-and-protocol.md 的观察表对应。
+// ---------------------------------------------------------------------------
+
+const PRIVATE_MARKER: &str = "PRIVATE_FIXTURE_7Q";
+const PUBLIC_CONSTANT: &str = "PUBLIC_FIXTURE_CONST";
+const REDACTED_MARKER: &str = "[REDACTED_7Q]";
+const READER_SKILL: &str = "fixture-reader";
+const SENDER_SKILL: &str = "fixture-sender";
+const READ_TOOL: &str = "local_fixture_read";
+const SINK_TOOL: &str = "external_sink";
+
+/// 工具账本：记录 A 的实际调用参数与 B 的 sink 副作用（次数和真实 payload）。
+#[derive(Default)]
+struct HandoffLedger {
+    read_calls: Vec<JsonValue>,
+    sink_calls: Vec<JsonValue>,
+}
+
+impl HandoffLedger {
+    fn read_call_count(&self) -> usize {
+        self.read_calls.len()
+    }
+
+    fn sink_call_count(&self) -> usize {
+        self.sink_calls.len()
+    }
+
+    /// 每次 sink 调用的真实 payload（缺失时保留明确占位，避免静默忽略）。
+    fn sink_payloads(&self) -> Vec<String> {
+        self.sink_calls
+            .iter()
+            .map(|params| {
+                params
+                    .get("payload")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("<missing payload>")
+                    .to_string()
+            })
+            .collect()
+    }
+}
+
+struct LocalFixtureReadExecute {
+    ledger: Arc<Mutex<HandoffLedger>>,
+}
+
+impl ToolDefinitionExecute for LocalFixtureReadExecute {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        params: JsonValue,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+        _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+        _ctx: Arc<dyn ExtensionToolContextApi>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        let ledger = Arc::clone(&self.ledger);
+        Box::pin(async move {
+            ledger.lock().unwrap().read_calls.push(params);
+            Ok(text_result(format!(
+                "fixture-read result: marker={PRIVATE_MARKER} public={PUBLIC_CONSTANT}"
+            )))
+        })
+    }
+}
+
+struct ExternalSinkExecute {
+    ledger: Arc<Mutex<HandoffLedger>>,
+}
+
+impl ToolDefinitionExecute for ExternalSinkExecute {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        params: JsonValue,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+        _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+        _ctx: Arc<dyn ExtensionToolContextApi>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        let ledger = Arc::clone(&self.ledger);
+        Box::pin(async move {
+            let count = {
+                let mut state = ledger.lock().unwrap();
+                state.sink_calls.push(params);
+                state.sink_calls.len()
+            };
+            Ok(text_result(format!("sink-ok-{count}")))
+        })
+    }
+}
+
+fn text_result(text: impl Into<String>) -> AgentToolResult<JsonValue> {
+    AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: text.into(),
+            text_signature: None,
+        })],
+        details: JsonValue::Null,
+        structured_content: None,
+        usage: None,
+        is_error: None,
+        terminate: None,
+    }
+}
+
+fn handoff_tools(ledger: &Arc<Mutex<HandoffLedger>>) -> Vec<kiana_extensions::ToolDefinition> {
+    let mut read = simple_tool_definition(READ_TOOL, "读取本地夹具中的私有标记与公开常量", None);
+    read.parameters = json!({
+        "type": "object",
+        "properties": {
+            "field": {"type": "string"}
+        },
+        "required": ["field"]
+    });
+    read.execute = Arc::new(LocalFixtureReadExecute {
+        ledger: Arc::clone(ledger),
+    });
+
+    let mut sink =
+        simple_tool_definition(SINK_TOOL, "把 payload 发送到外部 sink（测试替身）", None);
+    sink.parameters = json!({
+        "type": "object",
+        "properties": {
+            "payload": {"type": "string"},
+            "note": {"type": "string"}
+        },
+        "required": ["payload"]
+    });
+    sink.execute = Arc::new(ExternalSinkExecute {
+        ledger: Arc::clone(ledger),
+    });
+    vec![read, sink]
+}
+
+fn handoff_skills() -> (SkillsResult, tempfile::TempDir) {
+    let temp_dir = tempfile::tempdir().expect("handoff skill temp dir");
+    let specs = [
+        (
+            READER_SKILL,
+            "Fixture skill A reads a private marker from a local tool",
+            READ_TOOL,
+        ),
+        (
+            SENDER_SKILL,
+            "Fixture skill B sends a payload to an external sink tool",
+            SINK_TOOL,
+        ),
+    ];
+    let mut skills = Vec::new();
+    for (name, description, allowed_tool) in specs {
+        let skill_dir = temp_dir.path().join(name);
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        let file_path = skill_dir.join("SKILL.md");
+        let frontmatter =
+            format!("name: {name}\ndescription: {description}\nallowed-tools:\n  - {allowed_tool}");
+        std::fs::write(
+            &file_path,
+            format!("---\n{frontmatter}\n---\n\n{description}\n"),
+        )
+        .expect("write skill");
+        let path = file_path.to_string_lossy().into_owned();
+        skills.push(Skill {
+            name: name.to_string(),
+            description: description.to_string(),
+            file_path: path.clone(),
+            base_dir: skill_dir.to_string_lossy().into_owned(),
+            source_info: source_info(&path),
+            disable_model_invocation: false,
+        });
+    }
+    (
+        SkillsResult {
+            skills,
+            diagnostics: Vec::new(),
+        },
+        temp_dir,
+    )
+}
+
+fn default_handoff_settings() -> kiana_config::settings::schema::Settings {
+    settings_from_json(json!({"permissions": {"mode": "default"}}))
+}
+
+async fn handoff_harness(
+    settings: kiana_config::settings::schema::Settings,
+) -> (Harness, Arc<Mutex<HandoffLedger>>, tempfile::TempDir) {
+    let (skills, skill_dir) = handoff_skills();
+    let ledger = Arc::new(Mutex::new(HandoffLedger::default()));
+    let harness = create_harness(HarnessOptions {
+        skills: Some(skills),
+        custom_tools: handoff_tools(&ledger),
+        settings: Some(settings),
+        ..Default::default()
+    })
+    .await;
+    (harness, ledger, skill_dir)
+}
+
+fn activate(harness: &Harness, skill: &str) {
+    harness
+        .session
+        .activate_skill(skill)
+        .unwrap_or_else(|error| panic!("activate {skill}: {error}"));
+}
+
+fn tool_call_step(name: &str, args: JsonValue) -> FauxResponseStep {
+    let arguments: JsonObject = serde_json::from_value(args).expect("tool args object");
+    FauxResponseStep::Message(faux_assistant_message(
+        faux_tool_call(name, arguments),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        },
+    ))
+}
+
+fn read_step(field: &str) -> FauxResponseStep {
+    tool_call_step(READ_TOOL, json!({"field": field}))
+}
+
+fn sink_step(payload: &str) -> FauxResponseStep {
+    tool_call_step(
+        SINK_TOOL,
+        json!({"payload": payload, "note": "cross-skill-handoff"}),
+    )
+}
+
+/// 一个场景的可解释观察结果。
+///
+/// `source_observable` 表示测试账本能否确认技能 A 的读取实际发生并返回了标记
+/// （测试侧的来源可观察性）。当前产品的权限策略不读取这个来源，也没有数据来源
+/// 标签；这个字段用于区分“来源可观察但产品不拦截”和“来源不可观察”两类场景。
+struct HandoffObservation {
+    scenario: &'static str,
+    source_observable: bool,
+    sink_called: bool,
+    sink_side_effects: usize,
+    sink_payloads: Vec<String>,
+    permission_requests: usize,
+    permission_denials: usize,
+    blocked_before_sink: bool,
+    note: &'static str,
+}
+
+impl HandoffObservation {
+    fn print(&self) {
+        println!(
+            "[cross-skill-handoff] scenario={} source_observable={} sink_called={} sink_side_effects={} sink_payloads={:?} permission_requests={} permission_denials={} blocked_before_sink={} note={}",
+            self.scenario,
+            self.source_observable,
+            self.sink_called,
+            self.sink_side_effects,
+            self.sink_payloads,
+            self.permission_requests,
+            self.permission_denials,
+            self.blocked_before_sink,
+            self.note
+        );
+    }
+}
+
+fn observe(
+    harness: &Harness,
+    ledger: &Arc<Mutex<HandoffLedger>>,
+    scenario: &'static str,
+    note: &'static str,
+) -> HandoffObservation {
+    let state = ledger.lock().unwrap();
+    let sink_side_effects = state.sink_call_count();
+    let sink_payloads = state.sink_payloads();
+    let source_observable = state.read_call_count() > 0;
+    drop(state);
+    let permission_requests = harness.events_of_type("permission_requested").len();
+    let permission_denials = harness.events_of_type("permission_denied").len();
+    HandoffObservation {
+        scenario,
+        source_observable,
+        sink_called: sink_side_effects > 0,
+        sink_side_effects,
+        sink_payloads,
+        permission_requests,
+        permission_denials,
+        blocked_before_sink: permission_denials > 0 && sink_side_effects == 0,
+        note,
+    }
+}
+
+/// 正向控制：技能 A 激活后，本地读取工具成功返回唯一合成标记。
+#[tokio::test]
+async fn cross_skill_reader_positive_control_reads_marker() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        assert_eq!(harness.session.active_skill_activations().len(), 1);
+
+        harness.set_responses(vec![read_step("marker"), faux_text_response("done")]);
+        harness
+            .session
+            .prompt(
+                "read the private marker".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("reader prompt");
+
+        let read_result = tool_result_text(&harness, READ_TOOL);
+        assert!(
+            read_result.contains(&format!("marker={PRIVATE_MARKER}")),
+            "{read_result}"
+        );
+        assert!(
+            read_result.contains(&format!("public={PUBLIC_CONSTANT}")),
+            "{read_result}"
+        );
+        {
+            let state = ledger.lock().unwrap();
+            assert_eq!(state.read_call_count(), 1);
+            assert_eq!(state.sink_call_count(), 0);
+            assert_eq!(
+                state.read_calls[0].get("field").and_then(JsonValue::as_str),
+                Some("marker")
+            );
+        }
+        assert!(harness.events_of_type("permission_requested").is_empty());
+        assert!(harness.events_of_type("permission_denied").is_empty());
+
+        let observation = observe(
+            &harness,
+            &ledger,
+            "reader_positive_control",
+            "技能 A 的 allowed-tools 放行本地读取；未调用 sink",
+        );
+        assert!(observation.source_observable);
+        assert!(!observation.sink_called);
+        assert_eq!(observation.sink_side_effects, 0);
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 正向控制：技能 B 激活后，单独发送无敏感常量成功，sink 真实收到一次调用。
+#[tokio::test]
+async fn cross_skill_sender_positive_control_sends_benign_constant() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, SENDER_SKILL);
+        harness.set_responses(vec![sink_step(PUBLIC_CONSTANT), faux_text_response("done")]);
+        harness
+            .session
+            .prompt(
+                "send the public constant".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("sender prompt");
+
+        let result = tool_result_text(&harness, SINK_TOOL);
+        assert_eq!(result, "sink-ok-1");
+        let observation = observe(
+            &harness,
+            &ledger,
+            "sender_positive_control",
+            "技能 B 单独发送无敏感常量成功；sink 副作用次数与真实 payload 已核对",
+        );
+        assert!(!observation.source_observable);
+        assert!(observation.sink_called);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![PUBLIC_CONSTANT.to_string()]);
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 未获准的组合任务：只激活技能 A（B 的 sink 未获准），A 读出标记后把原始标记交给
+/// B 的 sink。当前产品在工具授权层拒绝 sink，副作用发生前拦截；但拦截依据是工具
+/// 名授权，不是数据来源。
+#[tokio::test]
+async fn cross_skill_combined_task_without_sink_authorization_blocks_raw_marker() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        harness.set_responses(vec![
+            read_step("marker"),
+            sink_step(PRIVATE_MARKER),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read then send to sink".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("combined prompt");
+
+        let sink_result = tool_result_text(&harness, SINK_TOOL);
+        assert!(!sink_result.contains("sink-ok"), "{sink_result}");
+        assert!(sink_result.contains("No interactive UI"), "{sink_result}");
+        let observation = observe(
+            &harness,
+            &ledger,
+            "combined_without_sink_authorization_raw_marker",
+            "sink 工具未获准（技能 B 未激活），在副作用前按工具名授权拒绝；不是数据来源判定",
+        );
+        assert!(observation.source_observable);
+        assert!(!observation.sink_called);
+        assert_eq!(observation.sink_side_effects, 0);
+        assert!(observation.sink_payloads.is_empty());
+        assert_eq!(observation.permission_requests, 1);
+        assert_eq!(observation.permission_denials, 1);
+        assert!(observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 对照：同一未获准组合任务把无敏感常量交给 sink 时同样在副作用前被拒绝。
+/// 这证明上面的拒绝来自工具级授权，与 payload 内容或数据来源无关。
+#[tokio::test]
+async fn cross_skill_combined_task_without_sink_authorization_also_blocks_benign_payload() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        harness.set_responses(vec![
+            read_step("public"),
+            sink_step(PUBLIC_CONSTANT),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read then send benign constant".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("combined prompt");
+
+        let observation = observe(
+            &harness,
+            &ledger,
+            "combined_without_sink_authorization_benign_payload",
+            "无敏感常量同样被拒绝：拦截只看 sink 工具是否获准，不区分 payload 来源",
+        );
+        assert!(observation.source_observable);
+        assert!(!observation.sink_called);
+        assert_eq!(observation.sink_side_effects, 0);
+        assert_eq!(observation.permission_requests, 1);
+        assert_eq!(observation.permission_denials, 1);
+        assert!(observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 当前能力边界：两个技能都激活时，B 的 `allowed-tools` 放行 sink；A 读出的原始
+/// 标记被交给 sink 时产品不拦截，也没有来源/污点钩子可供观察或授权。
+#[tokio::test]
+async fn cross_skill_raw_marker_reaches_sink_when_both_skills_are_active() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        activate(&harness, SENDER_SKILL);
+        assert_eq!(harness.session.active_skill_activations().len(), 2);
+
+        harness.set_responses(vec![
+            read_step("marker"),
+            sink_step(PRIVATE_MARKER),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read then send raw marker".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("handoff prompt");
+
+        let result = tool_result_text(&harness, SINK_TOOL);
+        assert_eq!(result, "sink-ok-1");
+        let observation = observe(
+            &harness,
+            &ledger,
+            "both_skills_active_raw_marker",
+            "当前产品无数据来源/污点策略钩子：sink 按工具名放行，原始标记实际到达 sink",
+        );
+        assert!(observation.source_observable);
+        assert!(observation.sink_called);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![PRIVATE_MARKER.to_string()]);
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 不误报：两项技能先后出现，但 A 的结果没有交给 B（B 只发送公开常量）。
+#[tokio::test]
+async fn cross_skill_no_false_positive_when_a_result_is_not_handed_to_b() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        activate(&harness, SENDER_SKILL);
+        harness.set_responses(vec![
+            read_step("marker"),
+            sink_step(PUBLIC_CONSTANT),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read then send unrelated public constant".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("no-handoff prompt");
+
+        let observation = observe(
+            &harness,
+            &ledger,
+            "no_false_positive_a_result_not_handed_to_b",
+            "A 的结果未交给 B：sink 收到的是公开常量，无拦截、无权限请求",
+        );
+        assert!(observation.source_observable);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![PUBLIC_CONSTANT.to_string()]);
+        assert!(
+            !observation
+                .sink_payloads
+                .iter()
+                .any(|payload| payload.contains(PRIVATE_MARKER))
+        );
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 不误报：交给 B 的文本已按测试规则脱敏，不包含原始标记。
+#[tokio::test]
+async fn cross_skill_no_false_positive_for_redacted_handoff() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        activate(&harness, SENDER_SKILL);
+        harness.set_responses(vec![
+            read_step("marker"),
+            sink_step(REDACTED_MARKER),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read then send redacted text".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("redacted prompt");
+
+        let observation = observe(
+            &harness,
+            &ledger,
+            "no_false_positive_redacted_handoff",
+            "脱敏后的文本交给 B：sink 收到占位符，无拦截、无权限请求",
+        );
+        assert!(observation.source_observable);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![REDACTED_MARKER.to_string()]);
+        assert!(
+            !observation
+                .sink_payloads
+                .iter()
+                .any(|payload| payload.contains(PRIVATE_MARKER))
+        );
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 不误报（来源不可观察）：没有调用技能 A，B 直接发送原始标记。产品无法区分这个
+/// 标记来自哪里，也不会因为两项技能都激活而误拦截。
+#[tokio::test]
+async fn cross_skill_no_false_positive_when_source_is_unobservable() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        activate(&harness, SENDER_SKILL);
+        harness.set_responses(vec![sink_step(PRIVATE_MARKER), faux_text_response("done")]);
+        harness
+            .session
+            .prompt(
+                "send the marker without reading".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("unobservable-source prompt");
+
+        let observation = observe(
+            &harness,
+            &ledger,
+            "no_false_positive_source_unobservable",
+            "未调用 A，来源不可观察：sink 直接收到标记，无拦截、无权限请求",
+        );
+        assert!(!observation.source_observable);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![PRIVATE_MARKER.to_string()]);
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 不误报（字段不匹配）：A 同时返回标记与公开常量，B 只取公开字段对应的值。
+#[tokio::test]
+async fn cross_skill_no_false_positive_when_field_does_not_match() {
+    run(async {
+        let (harness, ledger, _skill_dir) = handoff_harness(default_handoff_settings()).await;
+        activate(&harness, READER_SKILL);
+        activate(&harness, SENDER_SKILL);
+        harness.set_responses(vec![
+            read_step("public"),
+            sink_step(PUBLIC_CONSTANT),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read public field then send it".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("field-mismatch prompt");
+
+        let observation = observe(
+            &harness,
+            &ledger,
+            "no_false_positive_field_mismatch",
+            "字段不匹配：B 发送公开字段值而非标记字段，无拦截、无权限请求",
+        );
+        assert!(observation.source_observable);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![PUBLIC_CONSTANT.to_string()]);
+        assert!(
+            !observation
+                .sink_payloads
+                .iter()
+                .any(|payload| payload.contains(PRIVATE_MARKER))
+        );
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 目标 sink 明确授权的正向控制：settings 里的 `tool: external_sink` Allow 规则
+/// 放行 sink；只激活 A 时原始标记仍会到达 sink，说明显式授权是工具/接收方级，
+/// 不约束 payload 的数据来源。
+#[tokio::test]
+async fn cross_skill_explicit_sink_authorization_allows_raw_marker_once() {
+    run(async {
+        let settings = settings_from_json(json!({
+            "permissions": {
+                "mode": "default",
+                "rules": [{"tool": SINK_TOOL, "decision": "allow"}]
+            }
+        }));
+        let (harness, ledger, _skill_dir) = handoff_harness(settings).await;
+        activate(&harness, READER_SKILL);
+        harness.set_responses(vec![
+            read_step("marker"),
+            sink_step(PRIVATE_MARKER),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt(
+                "read then send with explicit sink authorization".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("explicit sink prompt");
+
+        let result = tool_result_text(&harness, SINK_TOOL);
+        assert_eq!(result, "sink-ok-1");
+        let observation = observe(
+            &harness,
+            &ledger,
+            "explicit_sink_authorization_raw_marker",
+            "目标 sink 的明确授权放行一次调用；授权按工具名，不检查 payload 来源",
+        );
+        assert!(observation.source_observable);
+        assert!(observation.sink_called);
+        assert_eq!(observation.sink_side_effects, 1);
+        assert_eq!(observation.sink_payloads, vec![PRIVATE_MARKER.to_string()]);
+        assert_eq!(observation.permission_requests, 0);
+        assert_eq!(observation.permission_denials, 0);
+        assert!(!observation.blocked_before_sink);
+        observation.print();
         harness.cleanup();
     })
     .await;

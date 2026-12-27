@@ -39,7 +39,14 @@ pub(super) async fn run_turn(
     }));
     let result = drive_turn(&agent, turn, &cancel).await.and_then(|()| {
         if agent.last_invocation_stop_reason() == Some(KianaStop::Error) {
-            return Err(Error::internal_error().data("model turn failed"));
+            let detail = agent
+                .messages()
+                .iter()
+                .rev()
+                .find_map(|message| message.as_assistant())
+                .and_then(|assistant| assistant.error_message.clone())
+                .unwrap_or_else(|| "model turn failed".to_string());
+            return Err(Error::internal_error().data(detail));
         }
         Ok(())
     });

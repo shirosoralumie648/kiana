@@ -3,13 +3,13 @@
 use super::mcp_permissions::McpPermissionSession;
 use super::permissions::apply_planning_overrides;
 use super::support::js_truthy;
-use crate::cli::args::Args;
 use crate::cli::args::DiagnosticKind as ArgsDiagnosticKind;
 use crate::cli::args::Mode;
 use crate::cli::args::OutputFormat;
 use crate::cli::args::PLAN_ALIAS_DEPRECATION;
 use crate::cli::args::parse_args;
 use crate::cli::args::settings_stdin_policy;
+use crate::cli::args::{Args, InputFormat};
 use crate::cli::json_schema::load_and_validate_json_schema;
 use crate::cli::setup::CliExit;
 use crate::cli::setup::CliResult;
@@ -51,6 +51,7 @@ pub(super) fn parse_startup_args(
             .write_line_stderr("Usage: kiana --fallback-model <provider/model> (requires a value)");
         return Err(CliExit::new(2));
     }
+    validate_recover_args(&parsed, output)?;
     if !parsed.diagnostics.is_empty() {
         let style = Style::detect();
         for diagnostic in &parsed.diagnostics {
@@ -141,6 +142,74 @@ pub(super) fn parse_startup_args(
         cli_layer,
         settings_from_stdin,
     })
+}
+
+fn recover_conflict(parsed: &Args) -> Option<&'static str> {
+    if parsed.recover_usage_error {
+        return Some("取值只能是 continue 或 discard，且不能重复或缺省取值");
+    }
+    if !parsed.r#continue {
+        return Some("必须与 --continue（或 -c）一起使用");
+    }
+    if parsed.resume {
+        return Some("不能与 --resume/-r 同用");
+    }
+    if parsed.session.is_some() || parsed.session_id.is_some() {
+        return Some("不能与 --session/--session-id 同用");
+    }
+    if parsed.fork.is_some() {
+        return Some("不能与 --fork 同用");
+    }
+    if parsed.worktree.is_some() || parsed.worktree_usage_error {
+        return Some("不能与 --worktree 同用");
+    }
+    if parsed.ephemeral {
+        return Some("不能与 --ephemeral 同用");
+    }
+    if parsed.serve
+        || parsed.serve_control
+        || parsed.pm_web
+        || parsed.pm_desk
+        || parsed.pm_classic
+        || parsed.pm_handoff.is_some()
+    {
+        return Some("不能与 --serve/--serve-control/--pm-web/--pm-desk 等服务模式同用");
+    }
+    if !parsed.file_args.is_empty() {
+        return Some("不能与 @文件 参数同用");
+    }
+    if !parsed.messages.is_empty() {
+        return Some("不能与位置提示词同用");
+    }
+    if matches!(parsed.input_format, Some(InputFormat::StreamJson)) {
+        return Some("不能与 --input-format stream-json 同用");
+    }
+    if matches!(parsed.mode, Some(Mode::Rpc | Mode::Acp)) {
+        return Some("不能与 --mode rpc/--mode acp（含 --acp）同用");
+    }
+    if parsed
+        .config_assignments
+        .iter()
+        .any(|input| input.reads_stdin())
+        || parsed.api_key_stdin
+    {
+        return Some("不能与从 stdin 读取的配置（如 --settings -、--api-key-stdin）同用");
+    }
+    None
+}
+
+fn validate_recover_args(parsed: &Args, output: &Output) -> CliResult<()> {
+    if parsed.recover.is_none() && !parsed.recover_usage_error {
+        return Ok(());
+    }
+    if (parsed.help || parsed.version) && !parsed.recover_usage_error {
+        return Ok(());
+    }
+    if let Some(reason) = recover_conflict(parsed) {
+        output.write_line_stderr(&format!("Error: --recover {reason}"));
+        return Err(CliExit::new(2));
+    }
+    Ok(())
 }
 
 fn validate_ephemeral_args(parsed: &mut Args, output: &Output) -> CliResult<()> {
@@ -254,8 +323,9 @@ pub(super) fn prepare_startup_mode(
         && parsed.list_models.is_none()
         && (app_mode != AppMode::Interactive || parsed.serve);
     let cli_layer = apply_planning_overrides(parsed, cli_layer, headless_plan);
-    let should_take_over_stdout =
-        app_mode != AppMode::Interactive && !is_plain_runtime_metadata_command(parsed);
+    let should_take_over_stdout = app_mode != AppMode::Interactive
+        && !is_plain_runtime_metadata_command(parsed)
+        && !(parsed.help && parsed.recover.is_some());
     if should_take_over_stdout {
         output_guard::take_over_stdout();
     }

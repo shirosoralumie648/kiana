@@ -1,0 +1,20 @@
+{
+  "version": "0.1.0",
+  "description": "Kiana terminal coding agent CLI",
+  "homepage": "https://github.com/shirosoralumie648/kiana",
+  "license": {
+    "identifier": "MIT",
+    "url": "https://github.com/shirosoralumie648/kiana/blob/master/LICENSE"
+  },
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/shirosoralumie648/kiana/releases/download/v0.1.0/kiana-v0.1.0-windows-x86_64.zip",
+      "hash": "1d48b45362f20098f98c8a9211412fa86e315c40e6a7e2499aed3d2e78020b2a"
+    }
+  },
+  "bin": [
+    "kiana-v0.1.0-windows-x86_64\\kiana.exe",
+    "kiana-v0.1.0-windows-x86_64\\kiana-rpc.exe",
+    "kiana-v0.1.0-windows-x86_64\\kiana-host.exe"
+  ]
+}

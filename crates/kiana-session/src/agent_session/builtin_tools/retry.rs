@@ -18,8 +18,19 @@ impl ToolDefinitionExecute for SessionBashExecute {
         ctx: Arc<dyn ExtensionToolContextApi>,
     ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
         let core = self.core.upgrade();
+        let space_execute = core
+            .as_ref()
+            .and_then(|core| core.space_command_bash_execute(&params));
         let snapshot = core.as_ref().and_then(|c| Snapshot::capture(c, &params));
         let replacement = core.as_ref().and_then(|core| {
+            if let Some(manager) = crate::agent_session::network_approval::network_grant_manager(
+                core,
+                tool_call_id,
+                &params,
+                signal,
+            ) {
+                return Some(scoped_tool(core, manager));
+            }
             if let Some(s) = &snapshot
                 && s.request.simple_shell_network()
                 && s.engine.shell_network_allowed(&s.request.cwd)
@@ -38,6 +49,12 @@ impl ToolDefinitionExecute for SessionBashExecute {
             })
         });
         Box::pin(async move {
+            if let Some(execute) = space_execute {
+                // Space 未知范围命令固定用项目根沙箱跑，不进入放宽目录/联网的 retry。
+                return execute
+                    .execute(tool_call_id, params, signal, on_update, ctx)
+                    .await;
+            }
             let execute = replacement.as_ref().unwrap_or(&self.inner);
             let mut result = execute
                 .execute(
@@ -70,7 +87,9 @@ impl ToolDefinitionExecute for SessionBashExecute {
             }
             // Recheck the directory (including symlinks) after the user answers.
             let manager = match retry {
-                Retry::Network => s.manager.approved_network_retry(),
+                Retry::Network => crate::agent_session::network_approval::network_retry_manager(
+                    &s.manager, &s.engine, &s.request,
+                ),
                 Retry::Write(Some(dir)) => s.manager.approved_directory_retry(&dir),
                 Retry::Write(None) => return Ok(result),
             };
@@ -170,15 +189,19 @@ impl Snapshot {
                     });
             return Some(Retry::Write(dir));
         }
-        if !self.request.network
-            || self.engine.shell_network_allowed(&self.request.cwd)
-            || !matches!(
-                self.manager.policy().network_policy(),
-                NetworkPolicy::Disabled
-            )
-        {
+        if self.engine.shell_network_allowed(&self.request.cwd) {
             return None;
         }
+        let network_request = self.request.network
+            || !self.request.hosts.is_empty()
+            || kiana_policy::suggest_network_domains(&self.request).is_some();
+        if !network_request {
+            return None;
+        }
+        let disabled = matches!(
+            self.manager.policy().network_policy(),
+            NetworkPolicy::Disabled
+        );
         // curl -s omits the diagnostic. Exit 6/7 is useful only in an
         // isolated network namespace and with a single known curl command.
         let curl = self.request.simple_command
@@ -189,15 +212,37 @@ impl Snapshot {
                 .first()
                 .and_then(|s| std::path::Path::new(s).file_name())
                 .is_some_and(|n| n == "curl");
-        (curl
+        let network_denied = curl
             || violation
-                .is_some_and(|v| matches!(v.kind, SandboxViolationKind::NetworkDisabled { .. })))
-        .then_some(Retry::Network)
+                .is_some_and(|v| matches!(v.kind, SandboxViolationKind::NetworkDisabled { .. }));
+        if crate::agent_session::network_approval::network_retry_is_per_domain(
+            &self.manager,
+            &self.request,
+        ) {
+            let active = self.engine.all_network_domain_patterns();
+            let adds_new =
+                kiana_policy::suggest_network_domains(&self.request).is_some_and(|suggestion| {
+                    suggestion
+                        .patterns
+                        .iter()
+                        .any(|pattern| !active.iter().any(|a| a.eq_ignore_ascii_case(pattern)))
+                });
+            let failure =
+                (disabled && network_denied) || kiana_policy::looks_like_network_failure(text);
+            return (adds_new && failure).then_some(Retry::Network);
+        }
+        if !disabled {
+            return None;
+        }
+        network_denied.then_some(Retry::Network)
     }
 
     fn can_retry(&self, retry: &Retry) -> bool {
         match retry {
-            Retry::Network => self.manager.approved_network_retry().is_ok(),
+            Retry::Network => crate::agent_session::network_approval::can_retry_network(
+                &self.manager,
+                &self.request,
+            ),
             Retry::Write(Some(dir)) => self.manager.approved_directory_retry(dir).is_ok(),
             Retry::Write(None) => false,
         }
@@ -214,7 +259,12 @@ impl Snapshot {
                 || self.shell_dir == self.request.cwd)
             && lock(&core.external_permission_handler).is_none()
             && !self.request.analysis_incomplete
-            && self.request.simple_command
+            && (self.request.simple_command
+                || (network
+                    && crate::agent_session::network_approval::network_retry_is_per_domain(
+                        &self.manager,
+                        &self.request,
+                    )))
             && !self.request.is_dangerous()
             && !matches!(
                 self.mode,
@@ -247,13 +297,27 @@ impl Snapshot {
         else {
             return false;
         };
-        let session = network && self.request.simple_shell_network();
+        let per_domain = network
+            && crate::agent_session::network_approval::network_retry_is_per_domain(
+                &self.manager,
+                &self.request,
+            );
+        let session = (network && self.request.simple_shell_network())
+            || (per_domain && kiana_policy::suggest_network_domains(&self.request).is_some());
         let scopes = if session {
             vec![PermissionScopeKind::Session]
         } else {
             vec![]
         };
-        let reason = format!("{reason} 重跑可能重复之前的操作。");
+        let reason = if network {
+            let note = crate::agent_session::network_approval::network_retry_scope_note(
+                &self.manager,
+                &self.request,
+            );
+            format!("{reason} {note}重跑可能重复之前的操作。")
+        } else {
+            format!("{reason} 重跑可能重复之前的操作。")
+        };
         let card = build_permission_card_request(&self.request, reason.clone(), scopes);
         let target = self.request.target_summary();
         core.emit(AgentSessionEvent::PermissionRequested {
@@ -287,7 +351,17 @@ impl Snapshot {
             Some(PermissionCardChoice::AllowAlways(PermissionScopeKind::Session))
                 if session && self.valid(core, signal, network) =>
             {
-                self.engine.record_shell_network(&self.request.cwd);
+                if per_domain
+                    && let Some(suggestion) = kiana_policy::suggest_network_domains(&self.request)
+                {
+                    self.engine.record_session_network_domains(
+                        suggestion.patterns,
+                        suggestion.summary,
+                        crate::agent_session::network_approval::current_ms(),
+                    );
+                } else {
+                    self.engine.record_shell_network(&self.request.cwd);
+                }
                 ApprovalDecision::AllowAlways {
                     scope: ApprovalScope::Session,
                 }

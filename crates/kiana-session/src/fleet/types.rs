@@ -197,6 +197,74 @@ pub struct FleetMessage {
     pub hop: u8,
 }
 
+/// Delivery progress of one Fleet message. `SentWithRequest` only confirms the
+/// message was included in a request; it does not mean the model understood or acted on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryState {
+    Queued,
+    AgentQueued,
+    SentWithRequest,
+    ConnectionInterrupted,
+    AgentEnded,
+    MailboxFull,
+}
+
+impl MessageDeliveryState {
+    /// Returns whether the message is still waiting for its next request.
+    pub fn is_waiting(self) -> bool {
+        matches!(self, Self::Queued | Self::AgentQueued)
+    }
+}
+
+/// Explicit reply associated with a message when a completed turn answered it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDeliveryReply {
+    pub turn: u32,
+    pub excerpt: String,
+    pub replied_at_ms: u64,
+}
+
+/// Queryable delivery status keyed by the original message id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDeliveryStatus {
+    #[serde(with = "uuid_wire")]
+    pub message_id: uuid::Uuid,
+    #[serde(default, with = "uuid_wire::optional")]
+    pub from: Option<AgentId>,
+    #[serde(with = "uuid_wire")]
+    pub to: AgentId,
+    pub kind: MessageKind,
+    pub state: MessageDeliveryState,
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at_ms: Option<u64>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_queued_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_turn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<MessageDeliveryReply>,
+}
+
+/// Count and earliest wait of messages that have not been sent with a request yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageWaitSummary {
+    #[serde(with = "uuid_wire")]
+    pub agent_id: AgentId,
+    pub waiting: usize,
+    pub queued: usize,
+    pub agent_queued: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_queued_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_waiting_ms: Option<u64>,
+}
+
 /// Fleet operation recorded in the audit trail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,6 +308,17 @@ pub enum FleetEvent {
         #[serde(with = "uuid_wire")]
         message_id: uuid::Uuid,
         message_kind: MessageKind,
+    },
+    MessageDeliveryUpdated {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        #[serde(with = "uuid_wire")]
+        message_id: uuid::Uuid,
+        message_kind: MessageKind,
+        state: MessageDeliveryState,
+        waiting: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oldest_waiting_ms: Option<u64>,
     },
     PatchRequested {
         #[serde(with = "uuid_wire")]

@@ -32,6 +32,7 @@
 | [产品模式与边界](02-product-modes.md) | Agent、个人 PM、Work 的产品职责及实现状态 | `kiana-coding-agent`、`kiana-session` |
 | [Personal PM 与 Work 产品架构](15-personal-pm-and-work-architecture.md) | 账号级 Personal PM、Project PM、Worker、路由、记忆和跨设备边界 | `kiana-session`、continuity、Work Engine、客户端集成 |
 | [使用浏览器工作台](user/personal-desk-web.md) | 打开个人对话，查看章程、确认委托、读取答复与检查版本 | Work 用户和客户端维护者 |
+| [给谁用，怎样算好用](product/users-and-experience.md) | 两类用户、他们要走的几条路、好用的标准和取舍的原则 | 产品方向由用户定，仓库维护者更新 |
 | [Personal Agent 管理多个项目](product/personal-agent-operating-model.md) | 角色、工作台、任务与交接流程 | Personal PM 与 Work Engine 维护者 |
 | [个人管家与执行 Agent 的本地模型试验](reference/desk-model-probe.md) | 检查真实工具调用、回执误报、个人话题和项目切换 | Agent、Work 和评估维护者 |
 | [独立 Agent 能力对照](reference/agent-capability-matrix.md) | 参考工具的用户行为、Kiana 的实现与差距 | Agent、工具与 CLI 维护者 |

@@ -239,6 +239,32 @@ pub struct SessionCompact {
     pub custom_instructions: Option<String>,
 }
 
+/// Explicit recovery choice for an interrupted chat task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRecover {
+    pub session_id: String,
+    pub action: String,
+    pub expected_focus_epoch: u64,
+    pub expected_last_message: String,
+    pub idempotency_key: String,
+}
+
+/// Outcome of an explicit recovery choice (`session.recover`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecoverResult {
+    pub accepted: bool,
+    pub action: String,
+    pub has_images: bool,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+}
+
 /// Result of a committed manual compaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCompacted {

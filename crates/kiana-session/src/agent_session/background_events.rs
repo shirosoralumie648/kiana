@@ -200,8 +200,15 @@ impl Core {
                 };
                 let pm_report = self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm
                     && notification.work_id.is_some() && notification.run_id.is_some();
-                let content = if let (Some(work), Some(run)) = (notification.work_id, &notification.run_id)
-                    && pm_report {
+                let charge_source = continuity
+                    .background_manager()
+                    .and_then(|manager| manager.charge_source_for_task(&notification.task_id));
+                let completion_notice = charge_source
+                    .and_then(|source| source.completion_notice(notification.status));
+                let mut content = if let (Some(work), Some(run)) =
+                    (notification.work_id, &notification.run_id)
+                    && pm_report
+                {
                     // Never promote free-form error output into an instruction
                     // for the PM. The evidence panel carries the full receipt.
                     let verification = notification.verification
@@ -212,6 +219,10 @@ impl Core {
                     "Background task {} finished: status={status}, summary={summary}, output={} ({} bytes{truncated}).",
                     notification.task_id, notification.output_path, notification.output_bytes,
                 ) };
+                if let Some(notice) = completion_notice.as_deref() {
+                    content.push('\n');
+                    content.push_str(notice);
+                }
                 hook_inputs.push(self.hook_input(HookEvent::Notification).with_notification(
                     "background_task_completed",
                     content.clone(),
@@ -243,6 +254,8 @@ impl Core {
                         "acceptanceStatus": notification.acceptance.as_ref().map(|a| a.status.as_str()),
                         "scopeWorkId": notification.scope_work_id,
                         "scopeWorkUid": notification.scope_work_uid,
+                        "chargeSource": charge_source.map(|source| source.as_str()),
+                        "completionNotice": completion_notice,
                     })),
                     timestamp: now_ms() as f64,
                 }
@@ -409,5 +422,31 @@ impl Core {
         if let Some(continuity) = self.continuity.as_ref() {
             continuity.ack_background_notification(task_id, terminal_seq);
         }
+    }
+}
+
+impl AgentSession {
+    /// Ends when the session closes.
+    pub(crate) fn lifetime(&self) -> CancellationToken {
+        self.core.config_watch_cancel.child_token()
+    }
+
+    /// Run something the user started without holding the conversation, and
+    /// say how it ended once it is done. `task` returns the text and level.
+    pub(crate) fn run_beside_conversation<F>(&self, event: &'static str, task: F)
+    where
+        F: Future<Output = (String, &'static str)> + 'static,
+    {
+        let core = lock(&self.core.self_ref).clone();
+        spawn_on_session_thread(async move {
+            let (message, level) = task.await;
+            if let Some(core) = core.upgrade() {
+                core.emit(AgentSessionEvent::HookNotification {
+                    message,
+                    level: level.to_owned(),
+                    hook_event: event.to_owned(),
+                });
+            }
+        });
     }
 }

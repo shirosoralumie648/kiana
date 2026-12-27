@@ -50,7 +50,8 @@ async fn binding_respects_read_permissions_and_separates_worker_archives() {
     let child_b = transcript(cwd, "worker-b", "side-b");
 
     // Exercise the same ToolPool filter used by runtime before bind.
-    let denied = ToolPermissionSet::from_ids(std::iter::empty::<CanonicalToolId>());
+    let denied =
+        ToolPermissionSet::from_ids(std::iter::empty::<crate::subagent::CanonicalToolId>());
     let filtered = original_pool.filter(&denied, &[]);
     assert!(filtered.get("read").is_none());
     let mut disabled = SubagentParentContext::new("parent-session", cwd, original_pool.clone());

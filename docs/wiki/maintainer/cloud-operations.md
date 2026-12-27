@@ -21,7 +21,9 @@
 
 ## 预览环境
 
-配置独立 Cloudflare Pages 账号或项目，项目名以 `kiana-preview-` 开头，使用独立 DNS，预览项目保持无秘密、无数据和无服务绑定。GitHub `cloud-preview` environment 设审核规则，部署 Token 只允许该隔离账号的 Pages 操作。设置 `KIANA_PREVIEW_PROJECT`、`KIANA_PREVIEW_ACCOUNT_ID` 和 environment secret `KIANA_PREVIEW_TOKEN`。同仓库 PR 自动更新专属分支 `pr-N`，关闭后移除该分支对应的预览部署。可信基线脚本只提取候选的静态资源，并加上只读假登录和固定模型响应。来自 fork 的 PR 在无秘密的常规 CI 里运行真实本地 Worker 和合成服务。预览站只供验证界面，不录入真实账号、密钥或对话。
+`cloud-preview.yml` 用 `pull_request` 事件（`opened`、`synchronize`、`reopened`、`closed`）触发。不能改回 `pull_request_target`：这是公开仓库，GitHub 默认策略直接拒绝该事件，任务开始前就失败，历史运行全部是 `startup_failure`。工作流先运行不需要任何密钥的 `guard` 任务，再决定是否运行带 `cloud-preview` environment 的 `deploy` 任务。`guard` 检查仓库变量 `KIANA_PREVIEW_PROJECT`（必须匹配 `kiana-preview-[a-z0-9-]+`）和 `KIANA_PREVIEW_ACCOUNT_ID`（32 位小写十六进制）；任一缺失或不合规时在运行摘要写“没配置，未发布预览”并以成功结束，`deploy` 显示为跳过而不是失败。`KIANA_PREVIEW_PROJECT` 必须是独立 Cloudflare Pages 预览账号下的项目，不能是生产项目；预览项目使用独立 DNS，保持无秘密、无数据和无服务绑定。GitHub `cloud-preview` environment 设审核规则，部署 Token 只允许该隔离账号的 Pages 操作，secret 名为 `KIANA_PREVIEW_TOKEN`。只有同仓库且非 Dependabot 的 PR 才允许部署；来自 fork 的 PR 拿不到任何密钥，也不部署预览，它们在无秘密的常规 CI 里运行真实本地 Worker 和合成服务。
+
+`deploy` 只检出 PR 的 base 代码（`pull_request.base.sha`）并安装依赖，不执行 PR 里的任何 `.js`/`.mjs` 脚本。可信基线脚本从候选提交只提取 `cloud/web/` 下的白名单静态文件（`html`、`css`、`js`、`json`、`webmanifest`、`png`、`ico`、`svg`、`woff2`），加上只读假登录和固定模型响应，更新专属分支 `pr-N` 的预览部署；PR 关闭时清理该 PR 的预览部署。预览站只供验证界面，不录入真实账号、密钥或对话。
 
 ## 生产放量与回滚
 

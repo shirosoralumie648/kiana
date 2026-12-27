@@ -449,6 +449,24 @@ fn shared_tmp_root_is_not_a_private_scratch_exception() {
 }
 
 #[test]
+fn explicit_readable_path_is_exempt_from_scratch_read_deny_only() {
+    let path = "/private/tmp/kiana-stdin-readable-path-test.log";
+    let policy = SandboxPolicy::read_only()
+        .with_readable_paths(vec!["/tmp/kiana-stdin-readable-path-test.log".into()]);
+    let text = profile(&policy).text;
+    let exception =
+        format!("    (require-not (require-any (literal \"{path}\") (subpath \"{path}\")))\n");
+    let read_start = text.find("(deny file-read*\n").unwrap();
+    let read_end = read_start + text[read_start..].find("  ))\n").unwrap();
+    let read_block = &text[read_start..read_end];
+    assert_eq!(read_block.matches(&exception).count(), 1, "{read_block}");
+    let write_start = text.find("(deny file-write*\n").unwrap();
+    let write_end = write_start + text[write_start..].find("  ))\n").unwrap();
+    let write_block = &text[write_start..write_end];
+    assert!(!write_block.contains(&exception), "{write_block}");
+}
+
+#[test]
 fn overlapping_write_rules_preserve_exclusions_and_ancestors() {
     let policy = SandboxPolicy::workspace_write_with_roots(
         [

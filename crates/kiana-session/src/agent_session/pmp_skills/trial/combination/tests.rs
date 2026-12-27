@@ -9,6 +9,7 @@ fn environment() -> Binding {
         detailed: true,
         tools: Default::default(),
         contract: "b".repeat(64),
+        thinking: Some(crate::work_d2::EffectiveThinking::Low),
     }
 }
 

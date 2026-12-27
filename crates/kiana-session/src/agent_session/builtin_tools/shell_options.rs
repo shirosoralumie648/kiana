@@ -41,7 +41,7 @@ impl Core {
         Some(remote.bash_operations(sandbox))
     }
 
-    pub(super) fn builtin_shell_options(
+    pub(in crate::agent_session) fn builtin_shell_options(
         &self,
         sandbox: Option<Arc<SandboxManager>>,
     ) -> (BashToolOptions, PowerShellToolOptions) {
@@ -123,6 +123,7 @@ impl Core {
                 prepare_environment: Some(project_environment::prepare(
                     root.clone(),
                     ShellKind::Posix,
+                    self.settings_manager.clone(),
                 )),
                 command_prefix: self.settings_manager.get_shell_command_prefix(),
                 shell_path,
@@ -146,6 +147,7 @@ impl Core {
                 prepare_environment: Some(project_environment::prepare(
                     root,
                     ShellKind::PowerShell,
+                    self.settings_manager.clone(),
                 )),
                 settings_env: self.effective_env.child_env(),
                 sandbox,

@@ -435,3 +435,125 @@ fn repair_request_view_of_a_clean_conversation_is_identity() {
     let repaired = repair_request_view(&projection.messages, &plan);
     assert_eq!(repaired.messages, projection.messages);
 }
+
+#[test]
+fn cross_turn_repeated_tool_call_ids_both_answered_are_clean() {
+    let manager = manager_with(vec![
+        user_message("first", 1),
+        assistant_with_calls(&[("call_same", "bash")], 2),
+        tool_result_message("call_same", "bash", "ok-1", 3),
+        user_message("second", 4),
+        assistant_with_calls(&[("call_same", "bash")], 5),
+        tool_result_message("call_same", "bash", "ok-2", 6),
+        assistant_message("done", 7),
+    ]);
+    let canonical = manager.get_branch(None);
+    let plan = plan_recovery(&canonical);
+    assert_eq!(plan.classification.class, RecoveryClass::Clean, "{plan:?}");
+    assert!(plan.classification.degraded.is_empty(), "{plan:?}");
+    assert!(plan.request_view_repairs.is_empty());
+
+    let projection = manager.build_session_projection();
+    let repaired = repair_request_view(&projection.messages, &plan);
+    assert_eq!(repaired.removed_orphan_results, Vec::<String>::new());
+    assert_eq!(repaired.synthesized_tool_results, Vec::<String>::new());
+    assert_eq!(repaired.messages, projection.messages);
+}
+
+#[test]
+fn cross_turn_repeated_tool_call_id_second_turn_dangling_pairs_per_segment() {
+    let manager = manager_with(vec![
+        user_message("first", 1),
+        assistant_with_calls(&[("call_same", "bash")], 2),
+        tool_result_message("call_same", "bash", "ok-1", 3),
+        user_message("second", 4),
+        assistant_with_calls(&[("call_same", "bash")], 5),
+    ]);
+    let plan = plan_recovery(&manager.get_branch(None));
+    assert_eq!(plan.classification.class, RecoveryClass::InterruptedTurn);
+    let turn = plan.classification.interrupted_turn.as_ref().expect("turn");
+    assert_eq!(turn.dangling_calls.len(), 1);
+    assert_eq!(turn.dangling_calls[0].call_id, "call_same");
+    assert!(plan.classification.degraded.is_empty(), "{plan:?}");
+
+    let projection = manager.build_session_projection();
+    let repaired = repair_request_view(&projection.messages, &plan);
+    assert!(repaired.removed_orphan_results.is_empty());
+    assert_eq!(repaired.synthesized_tool_results, ["call_same"]);
+    let texts: Vec<String> = repaired
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            AgentMessage::Standard(Message::ToolResult(result))
+                if result.tool_call_id == "call_same" =>
+            {
+                match &result.content[0] {
+                    kiana_ai::types::UserContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], "ok-1");
+    assert!(texts[1].contains("interrupted"), "{texts:?}");
+}
+
+#[test]
+fn same_batch_duplicate_tool_call_ids_pair_one_to_one() {
+    let manager = manager_with(vec![
+        user_message("run twice", 1),
+        assistant_with_calls(&[("call_dup", "bash"), ("call_dup", "bash")], 2),
+        tool_result_message("call_dup", "bash", "only one ran", 3),
+    ]);
+    let canonical = manager.get_branch(None);
+    let plan = plan_recovery(&canonical);
+    assert_eq!(
+        plan.classification.class,
+        RecoveryClass::InterruptedTurn,
+        "{plan:?}"
+    );
+    let turn = plan.classification.interrupted_turn.as_ref().expect("turn");
+    assert_eq!(turn.dangling_calls.len(), 1);
+
+    let projection = manager.build_session_projection();
+    let repaired = repair_request_view(&projection.messages, &plan);
+    assert!(repaired.removed_orphan_results.is_empty());
+    assert_eq!(repaired.synthesized_tool_results, ["call_dup"]);
+    let results: Vec<_> = repaired
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            AgentMessage::Standard(Message::ToolResult(result))
+                if result.tool_call_id == "call_dup" =>
+            {
+                Some(result)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(|result| !result.is_error));
+    assert_eq!(results.iter().filter(|result| result.is_error).count(), 1);
+    assert_eq!(manager.get_branch(None), canonical);
+}
+
+#[test]
+fn out_of_order_tool_result_in_segment_is_not_orphan() {
+    let manager = manager_with(vec![
+        user_message("run", 1),
+        tool_result_message("call_pre", "bash", "early result", 2),
+        assistant_with_calls(&[("call_pre", "bash")], 3),
+    ]);
+    let canonical = manager.get_branch(None);
+    let plan = plan_recovery(&canonical);
+    assert_eq!(plan.classification.class, RecoveryClass::Clean, "{plan:?}");
+    assert!(plan.classification.degraded.is_empty(), "{plan:?}");
+
+    let projection = manager.build_session_projection();
+    let repaired = repair_request_view(&projection.messages, &plan);
+    assert!(repaired.removed_orphan_results.is_empty());
+    assert!(repaired.synthesized_tool_results.is_empty());
+    assert_eq!(repaired.messages, projection.messages);
+}

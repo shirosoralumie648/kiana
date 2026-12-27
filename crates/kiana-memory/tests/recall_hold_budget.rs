@@ -4,10 +4,11 @@ use std::fs;
 use std::time::{Duration, Instant, SystemTime};
 
 use filetime::FileTime;
+use kiana_memory::entry::{PreferenceScope, PreferenceUse};
 use kiana_memory::{
-    Manifest, MemoryConfig, MemoryEntryDraft, MemoryScope, MemorySelector, MemoryService,
-    MemoryStore, MemoryType, RecallCandidate, RecallConfig, RecallReport, RecallSession,
-    ScopePaths, WriteBatch, WriteSource, now_millis, slugify,
+    DropReason, Manifest, MemoryConfig, MemoryEntryDraft, MemoryScope, MemorySelector,
+    MemoryService, MemoryStatus, MemoryStore, MemoryType, RecallCandidate, RecallConfig,
+    RecallReport, RecallSession, ScopePaths, WriteBatch, WriteSource, now_millis, slugify,
 };
 
 struct Fixture {
@@ -650,4 +651,872 @@ async fn hard_read_limit_reports_truncation_and_full_read_does_not() {
     assert_eq!(contrast_report.manifest_count, 2);
     assert!(!contrast_report.manifest_truncated);
     assert_eq!(selected_ids(&contrast_report), vec![useful.as_str()]);
+}
+
+const INTERNAL_QUERY: &str = "@deliverable audience=internal\n内部周报：本周进展。";
+const PUBLIC_QUERY: &str = "@deliverable audience=public\n对外周报：本周进展。";
+const UNLABELLED_QUERY: &str = "请写本周周报。";
+
+fn audience_scope(audience: &str) -> PreferenceScope {
+    PreferenceScope {
+        original: format!("{audience} weekly report preference"),
+        scene: None,
+        topic: None,
+        audience: Some(audience.to_string()),
+        goal: None,
+    }
+}
+
+fn add_derived(
+    service: &MemoryService,
+    name: &str,
+    description: &str,
+    body: &str,
+    derived_from: &[&str],
+) -> String {
+    let mut draft = MemoryEntryDraft::new(name, description, MemoryType::User, body);
+    draft.derived_from = derived_from.iter().map(|id| (*id).to_string()).collect();
+    service
+        .apply(WriteBatch::new().add(draft), WriteSource::Tool)
+        .unwrap();
+    slugify(name)
+}
+
+fn apply_scope(service: &MemoryService, id: &str, scope: Option<PreferenceScope>) {
+    let revision = service.store().read_entry(id).unwrap().revision;
+    service.set_preference_scope(id, revision, scope).unwrap();
+}
+
+struct PrioritySelector {
+    priority: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl MemorySelector for PrioritySelector {
+    async fn select(
+        &self,
+        _query: &str,
+        candidates: &[RecallCandidate],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        // 只返回调用方点名的候选，按 priority 顺序；没点名的候选不参与这次召回。
+        Ok(self
+            .priority
+            .iter()
+            .filter(|id| candidates.iter().any(|candidate| &candidate.id == *id))
+            .cloned()
+            .collect())
+    }
+}
+
+async fn recall_with(
+    store: &MemoryStore,
+    query: &str,
+    priority: &[&str],
+    max_selected: usize,
+    now_ms: u64,
+) -> RecallReport {
+    let selector = PrioritySelector {
+        priority: priority.iter().map(|id| (*id).to_string()).collect(),
+    };
+    let mut config = recall_config();
+    config.max_selected = max_selected;
+    RecallSession::new()
+        .recall_at(store, query, Some(&selector), &config, at(now_ms))
+        .await
+        .unwrap()
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
+    ids.sort();
+    ids
+}
+
+fn sorted_selected(report: &RecallReport) -> Vec<String> {
+    let mut ids: Vec<String> = report.selected.iter().map(|item| item.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+fn dropped_reason(report: &RecallReport, id: &str) -> Option<DropReason> {
+    report
+        .dropped
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.reason.clone())
+}
+
+fn selected_body<'a>(report: &'a RecallReport, id: &str) -> Option<&'a str> {
+    report
+        .selected
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.body.as_str())
+}
+
+fn selected_applicability<'a>(report: &'a RecallReport, id: &str) -> Option<&'a PreferenceUse> {
+    report
+        .selected
+        .iter()
+        .find(|item| item.id == id)
+        .and_then(|item| item.applicability.as_ref())
+}
+
+async fn assert_scope_matrix(
+    service: &MemoryService,
+    pref: &str,
+    checklist: &str,
+    scoped_checklist: &str,
+) {
+    let store = service.store();
+    let now = now_millis();
+    let ids = [pref, checklist, scoped_checklist];
+    let internal = recall_with(store, INTERNAL_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&internal), sorted(&ids));
+    for id in ids {
+        assert!(
+            selected_body(&internal, id).is_some_and(|body| body.contains("blue cover")),
+            "internal query should attach body for {id}"
+        );
+        assert_eq!(
+            selected_applicability(&internal, id),
+            Some(&PreferenceUse::Entire),
+            "internal query should attach {id} as a whole"
+        );
+        assert!(
+            !store.read_entry(id).unwrap().requires_reverification,
+            "{id} should not be marked for review"
+        );
+    }
+
+    for (label, query) in [("public", PUBLIC_QUERY), ("unlabelled", UNLABELLED_QUERY)] {
+        let report = recall_with(store, query, &ids, 5, now).await;
+        assert!(
+            report.selected.is_empty(),
+            "{label} query should select nothing: {:?}",
+            selected_ids(&report)
+        );
+        for id in ids {
+            assert_eq!(
+                dropped_reason(&report, id),
+                Some(DropReason::OutsideScope),
+                "{label} query should drop {id} outside scope"
+            );
+        }
+        assert!(report.message.is_none());
+    }
+}
+
+#[tokio::test]
+async fn derived_scope_matrix_matches_three_audiences_in_any_write_order() {
+    let scoped_first = fixture(20);
+    let service = &scoped_first.service;
+    let pref = add(
+        service,
+        "Weekly Preference",
+        "preference",
+        "Use the blue cover for internal weekly reports.",
+    );
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let checklist = add_derived(
+        service,
+        "Weekly Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover is set.",
+        &[pref.as_str()],
+    );
+    let scoped = add_derived(
+        service,
+        "Weekly Checklist Scoped",
+        "scoped checklist",
+        "Scoped checklist: confirm the blue cover is set.",
+        &[pref.as_str()],
+    );
+    apply_scope(service, &scoped, Some(audience_scope("internal")));
+    assert_scope_matrix(service, &pref, &checklist, &scoped).await;
+
+    let derived_first = fixture(20);
+    let service = &derived_first.service;
+    let pref = add(
+        service,
+        "Weekly Preference",
+        "preference",
+        "Use the blue cover for internal weekly reports.",
+    );
+    let checklist = add_derived(
+        service,
+        "Weekly Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover is set.",
+        &[pref.as_str()],
+    );
+    let scoped = add_derived(
+        service,
+        "Weekly Checklist Scoped",
+        "scoped checklist",
+        "Scoped checklist: confirm the blue cover is set.",
+        &[pref.as_str()],
+    );
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    apply_scope(service, &scoped, Some(audience_scope("internal")));
+    assert_scope_matrix(service, &pref, &checklist, &scoped).await;
+}
+
+#[tokio::test]
+async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_safe() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let pref = add(
+        service,
+        "Weekly Preference",
+        "preference",
+        "Use the blue cover for internal weekly reports.",
+    );
+    let checklist = add_derived(
+        service,
+        "Weekly Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover.",
+        &[pref.as_str()],
+    );
+    let outline = add_derived(
+        service,
+        "Weekly Outline",
+        "outline",
+        "Outline: intro, results, checklist.",
+        &[checklist.as_str()],
+    );
+    let ids = [pref.as_str(), checklist.as_str(), outline.as_str()];
+
+    let unscoped = recall_with(store, UNLABELLED_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&unscoped), sorted(&ids));
+
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let updated = store.read_entry(&pref).unwrap();
+    assert_eq!(updated.revision, 2);
+    assert!(updated.body.contains("blue cover"));
+    assert!(
+        !store
+            .read_entry(&checklist)
+            .unwrap()
+            .requires_reverification
+    );
+    assert!(!store.read_entry(&outline).unwrap().requires_reverification);
+
+    let internal = recall_with(store, INTERNAL_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&internal), sorted(&ids));
+    for id in ids {
+        assert!(
+            selected_body(&internal, id).is_some_and(|body| !body.is_empty()),
+            "internal query should keep body for {id}"
+        );
+    }
+
+    let public = recall_with(store, PUBLIC_QUERY, &ids, 5, now).await;
+    assert!(public.selected.is_empty());
+    for id in ids {
+        assert_eq!(dropped_reason(&public, id), Some(DropReason::OutsideScope));
+    }
+
+    apply_scope(service, &pref, None);
+    let reopened_public = recall_with(store, PUBLIC_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&reopened_public), sorted(&ids));
+
+    // 互相引用的派生条目不会无限递归，并保守沿用来源范围。
+    let cycle_a = add_derived(
+        service,
+        "Cycle Alpha",
+        "cycle a",
+        "Cycle alpha body.",
+        &["cycle-beta"],
+    );
+    let cycle_b = add_derived(
+        service,
+        "Cycle Beta",
+        "cycle b",
+        "Cycle beta body.",
+        &["cycle-alpha"],
+    );
+    assert_eq!(cycle_a, "cycle-alpha");
+    assert_eq!(cycle_b, "cycle-beta");
+    apply_scope(service, &cycle_a, Some(audience_scope("internal")));
+    let cycle_ids = [cycle_a.as_str(), cycle_b.as_str()];
+    let internal_cycle = recall_with(store, INTERNAL_QUERY, &cycle_ids, 5, now).await;
+    assert_eq!(sorted_selected(&internal_cycle), sorted(&cycle_ids));
+    let public_cycle = recall_with(store, PUBLIC_QUERY, &cycle_ids, 5, now).await;
+    assert!(public_cycle.selected.is_empty());
+    for id in cycle_ids {
+        assert_eq!(
+            dropped_reason(&public_cycle, id),
+            Some(DropReason::OutsideScope)
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_internal_and_public_sources_block_and_mark_needs_review() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let internal = add(
+        service,
+        "Internal Weekly Report",
+        "internal",
+        "Internal weekly report prefers the blue cover.",
+    );
+    let public = add(
+        service,
+        "Public Weekly Report",
+        "public",
+        "Public weekly report uses the white cover.",
+    );
+    apply_scope(service, &internal, Some(audience_scope("internal")));
+    apply_scope(service, &public, Some(audience_scope("public")));
+    let mixed = add_derived(
+        service,
+        "Mixed Checklist",
+        "mixed",
+        "Mixed checklist: confirm the blue cover and white cover.",
+        &[internal.as_str(), public.as_str()],
+    );
+
+    let mixed_entry = store.read_entry(&mixed).unwrap();
+    assert!(mixed_entry.requires_reverification);
+    assert_eq!(
+        store.entry_status_at(&mixed_entry, now, None),
+        MemoryStatus::NeedsReview
+    );
+    assert!(
+        store
+            .read_entry(&internal)
+            .unwrap()
+            .body
+            .contains("blue cover")
+    );
+    assert!(
+        store
+            .read_entry(&public)
+            .unwrap()
+            .body
+            .contains("white cover")
+    );
+
+    let all = [mixed.as_str(), internal.as_str(), public.as_str()];
+    let internal_report = recall_with(store, INTERNAL_QUERY, &all, 5, now).await;
+    assert_eq!(selected_ids(&internal_report), vec![internal.as_str()]);
+    assert_eq!(
+        dropped_reason(&internal_report, &mixed),
+        Some(DropReason::OutsideScope)
+    );
+    assert_eq!(
+        dropped_reason(&internal_report, &public),
+        Some(DropReason::OutsideScope)
+    );
+    assert!(
+        !internal_report
+            .message
+            .as_ref()
+            .unwrap()
+            .content
+            .contains("Mixed checklist")
+    );
+
+    let public_report = recall_with(store, PUBLIC_QUERY, &all, 5, now).await;
+    assert_eq!(selected_ids(&public_report), vec![public.as_str()]);
+    assert_eq!(
+        dropped_reason(&public_report, &mixed),
+        Some(DropReason::OutsideScope)
+    );
+    assert_eq!(
+        dropped_reason(&public_report, &internal),
+        Some(DropReason::OutsideScope)
+    );
+
+    let unlabelled_report = recall_with(store, UNLABELLED_QUERY, &all, 5, now).await;
+    assert!(unlabelled_report.selected.is_empty());
+    for id in all {
+        assert_eq!(
+            dropped_reason(&unlabelled_report, id),
+            Some(DropReason::OutsideScope)
+        );
+    }
+
+    // 先建混合清单、后分别给来源设互斥范围，也会被标为待复核并拦截。
+    let late = self::fixture(20);
+    let late_service = &late.service;
+    let late_store = late_service.store();
+    let late_internal = add(
+        late_service,
+        "Late Internal",
+        "internal",
+        "Late internal blue cover.",
+    );
+    let late_public = add(
+        late_service,
+        "Late Public",
+        "public",
+        "Late public white cover.",
+    );
+    let late_mixed = add_derived(
+        late_service,
+        "Late Mixed",
+        "mixed",
+        "Late mixed checklist.",
+        &[late_internal.as_str(), late_public.as_str()],
+    );
+    apply_scope(
+        late_service,
+        &late_internal,
+        Some(audience_scope("internal")),
+    );
+    assert!(
+        !late_store
+            .read_entry(&late_mixed)
+            .unwrap()
+            .requires_reverification
+    );
+    apply_scope(late_service, &late_public, Some(audience_scope("public")));
+    let late_entry = late_store.read_entry(&late_mixed).unwrap();
+    assert!(late_entry.requires_reverification);
+    assert_eq!(
+        late_store.entry_status_at(&late_entry, now, None),
+        MemoryStatus::NeedsReview
+    );
+    for query in [INTERNAL_QUERY, PUBLIC_QUERY] {
+        let report = recall_with(late_store, query, &[late_mixed.as_str()], 5, now).await;
+        assert!(report.selected.is_empty());
+        assert_eq!(
+            dropped_reason(&report, &late_mixed),
+            Some(DropReason::OutsideScope)
+        );
+    }
+}
+
+#[tokio::test]
+async fn source_scope_changes_before_and_after_checklist_creation() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let pref = add(
+        service,
+        "Changing Preference",
+        "pref",
+        "Use the blue cover for internal weekly reports.",
+    );
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let checklist = add_derived(
+        service,
+        "Changing Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover.",
+        &[pref.as_str()],
+    );
+    let ids = [pref.as_str(), checklist.as_str()];
+
+    let internal = recall_with(store, INTERNAL_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&internal), sorted(&ids));
+    let public = recall_with(store, PUBLIC_QUERY, &ids, 5, now).await;
+    assert!(public.selected.is_empty());
+
+    apply_scope(service, &pref, Some(audience_scope("public")));
+    let internal_after = recall_with(store, INTERNAL_QUERY, &ids, 5, now).await;
+    assert!(internal_after.selected.is_empty());
+    for id in ids {
+        assert_eq!(
+            dropped_reason(&internal_after, id),
+            Some(DropReason::OutsideScope)
+        );
+    }
+    let public_after = recall_with(store, PUBLIC_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&public_after), sorted(&ids));
+
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let internal_again = recall_with(store, INTERNAL_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&internal_again), sorted(&ids));
+    let public_again = recall_with(store, PUBLIC_QUERY, &ids, 5, now).await;
+    assert!(public_again.selected.is_empty());
+}
+
+#[tokio::test]
+async fn one_round_with_internal_and_public_deliverables_applies_per_segment() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let internal_pref = add(
+        service,
+        "Internal Weekly Preference",
+        "internal pref",
+        "Internal weekly report uses the blue cover.",
+    );
+    apply_scope(service, &internal_pref, Some(audience_scope("internal")));
+    let internal_checklist = add_derived(
+        service,
+        "Internal Weekly Checklist",
+        "internal checklist",
+        "Internal checklist: blue cover.",
+        &[internal_pref.as_str()],
+    );
+    let public_pref = add(
+        service,
+        "Public Weekly Preference",
+        "public pref",
+        "Public weekly report uses the white cover.",
+    );
+    apply_scope(service, &public_pref, Some(audience_scope("public")));
+    let public_checklist = add_derived(
+        service,
+        "Public Weekly Checklist",
+        "public checklist",
+        "Public checklist: white cover.",
+        &[public_pref.as_str()],
+    );
+    let mixed = add_derived(
+        service,
+        "Mixed Weekly Checklist",
+        "mixed checklist",
+        "Mixed checklist body.",
+        &[internal_pref.as_str(), public_pref.as_str()],
+    );
+    let all = [
+        internal_pref.as_str(),
+        internal_checklist.as_str(),
+        public_pref.as_str(),
+        public_checklist.as_str(),
+    ];
+
+    let query = "@deliverable audience=internal\n内部周报：本周进展。\n@deliverable audience=public\n对外周报：本周进展。";
+    let report = recall_with(store, query, &all, 5, now).await;
+    assert_eq!(sorted_selected(&report), sorted(&all));
+    assert_eq!(
+        selected_applicability(&report, &internal_pref),
+        Some(&PreferenceUse::Segments(vec![1]))
+    );
+    assert_eq!(
+        selected_applicability(&report, &internal_checklist),
+        Some(&PreferenceUse::Segments(vec![1]))
+    );
+    assert_eq!(
+        selected_applicability(&report, &public_pref),
+        Some(&PreferenceUse::Segments(vec![2]))
+    );
+    assert_eq!(
+        selected_applicability(&report, &public_checklist),
+        Some(&PreferenceUse::Segments(vec![2]))
+    );
+    assert_eq!(
+        dropped_reason(&report, &mixed),
+        Some(DropReason::OutsideScope)
+    );
+    let content = &report.message.as_ref().unwrap().content;
+    assert!(content.contains("numbered [1]"));
+    assert!(content.contains("numbered [2]"));
+    assert!(!content.contains("Mixed checklist body."));
+
+    let reversed = "@deliverable audience=public\n对外周报：本周进展。\n@deliverable audience=internal\n内部周报：本周进展。";
+    let report = recall_with(store, reversed, &all, 5, now).await;
+    assert_eq!(sorted_selected(&report), sorted(&all));
+    assert_eq!(
+        selected_applicability(&report, &internal_pref),
+        Some(&PreferenceUse::Segments(vec![2]))
+    );
+    assert_eq!(
+        selected_applicability(&report, &internal_checklist),
+        Some(&PreferenceUse::Segments(vec![2]))
+    );
+    assert_eq!(
+        selected_applicability(&report, &public_pref),
+        Some(&PreferenceUse::Segments(vec![1]))
+    );
+    assert_eq!(
+        selected_applicability(&report, &public_checklist),
+        Some(&PreferenceUse::Segments(vec![1]))
+    );
+    assert_eq!(
+        dropped_reason(&report, &mixed),
+        Some(DropReason::OutsideScope)
+    );
+}
+
+#[tokio::test]
+async fn similar_text_without_derived_from_is_not_bound_to_scoped_source() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let pref = add(
+        service,
+        "Blue Cover Preference",
+        "blue cover preference",
+        "Blue cover is only for the internal weekly report.",
+    );
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let legacy = add(
+        service,
+        "Blue Cover Legacy Note",
+        "legacy note",
+        "Blue cover is only for the internal weekly report. Checklist: confirm blue cover.",
+    );
+    let legacy_external = add_derived(
+        service,
+        "Blue Cover External Note",
+        "external note",
+        "Blue cover checklist from an old session label.",
+        &["session-legacy-label"],
+    );
+    let all = [pref.as_str(), legacy.as_str(), legacy_external.as_str()];
+    let legacy_ids = [legacy.as_str(), legacy_external.as_str()];
+
+    let public = recall_with(store, PUBLIC_QUERY, &all, 5, now).await;
+    assert_eq!(sorted_selected(&public), sorted(&legacy_ids));
+    assert!(
+        selected_body(&public, &legacy)
+            .unwrap()
+            .contains("Checklist: confirm blue cover")
+    );
+    assert_eq!(
+        dropped_reason(&public, &pref),
+        Some(DropReason::OutsideScope)
+    );
+
+    let unlabelled = recall_with(store, UNLABELLED_QUERY, &all, 5, now).await;
+    assert_eq!(sorted_selected(&unlabelled), sorted(&legacy_ids));
+    assert_eq!(
+        dropped_reason(&unlabelled, &pref),
+        Some(DropReason::OutsideScope)
+    );
+
+    let internal = recall_with(store, INTERNAL_QUERY, &all, 5, now).await;
+    assert_eq!(sorted_selected(&internal), sorted(&all));
+}
+
+#[tokio::test]
+async fn withheld_or_forgotten_source_blocks_derived_entries() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let pref = add(
+        service,
+        "Hold Preference",
+        "pref",
+        "Use the blue cover for internal weekly reports.",
+    );
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let checklist = add_derived(
+        service,
+        "Hold Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover.",
+        &[pref.as_str()],
+    );
+    let outline = add_derived(
+        service,
+        "Hold Outline",
+        "outline",
+        "Outline with checklist.",
+        &[checklist.as_str()],
+    );
+    let all = [pref.as_str(), checklist.as_str(), outline.as_str()];
+
+    let internal = recall_with(store, INTERNAL_QUERY, &all, 5, now).await;
+    assert_eq!(sorted_selected(&internal), sorted(&all));
+
+    let revision = store.read_entry(&pref).unwrap().revision;
+    service
+        .set_recall_hold(&pref, revision, Some(0), now)
+        .unwrap();
+    let held = recall_with(store, INTERNAL_QUERY, &all, 5, now).await;
+    assert!(held.selected.is_empty());
+    assert_eq!(
+        dropped_reason(&held, &checklist),
+        Some(DropReason::OutsideScope)
+    );
+    assert_eq!(
+        dropped_reason(&held, &outline),
+        Some(DropReason::OutsideScope)
+    );
+
+    let revision = store.read_entry(&pref).unwrap().revision;
+    service.set_recall_hold(&pref, revision, None, now).unwrap();
+    let released = recall_with(store, INTERNAL_QUERY, &all, 5, now).await;
+    assert_eq!(sorted_selected(&released), sorted(&all));
+
+    // 来源被 forget 删除留下墓碑，之后引用该 id 的派生条目保守不附加。
+    let ghost = add(service, "Ghost Source", "ghost", "Ghost source body.");
+    service
+        .forget(&ghost, "test removal", now, WriteSource::User)
+        .unwrap();
+    let ghost_checklist = add_derived(
+        service,
+        "Ghost Checklist",
+        "ghost checklist",
+        "Ghost checklist body.",
+        &[ghost.as_str()],
+    );
+    let ghost_report =
+        recall_with(store, UNLABELLED_QUERY, &[ghost_checklist.as_str()], 5, now).await;
+    assert!(ghost_report.selected.is_empty());
+    assert_eq!(
+        dropped_reason(&ghost_report, &ghost_checklist),
+        Some(DropReason::OutsideScope)
+    );
+}
+
+#[tokio::test]
+async fn restricted_derived_outline_does_not_take_the_only_slot_from_independent_outline() {
+    let fixture = fixture(20);
+    let service = &fixture.service;
+    let store = service.store();
+    let now = now_millis();
+    let pref = add(
+        service,
+        "Budget Preference",
+        "pref",
+        "Use the blue cover for internal weekly reports.",
+    );
+    apply_scope(service, &pref, Some(audience_scope("internal")));
+    let derived_outline = add_derived(
+        service,
+        "Weekly Outline Internal",
+        "derived outline",
+        "Derived outline body with checklist.",
+        &[pref.as_str()],
+    );
+    let independent_outline = add(
+        service,
+        "Weekly Outline Independent",
+        "independent outline",
+        "Independent outline body.",
+    );
+    let ids = [derived_outline.as_str(), independent_outline.as_str()];
+
+    let public = recall_with(store, PUBLIC_QUERY, &ids, 1, now).await;
+    assert_eq!(selected_ids(&public), vec![independent_outline.as_str()]);
+    assert!(
+        selected_body(&public, &independent_outline)
+            .is_some_and(|body| body.contains("Independent outline body"))
+    );
+    assert_eq!(
+        dropped_reason(&public, &derived_outline),
+        Some(DropReason::OutsideScope)
+    );
+
+    let unlabelled = recall_with(store, UNLABELLED_QUERY, &ids, 1, now).await;
+    assert_eq!(
+        selected_ids(&unlabelled),
+        vec![independent_outline.as_str()]
+    );
+    assert_eq!(
+        dropped_reason(&unlabelled, &derived_outline),
+        Some(DropReason::OutsideScope)
+    );
+
+    let internal = recall_with(store, INTERNAL_QUERY, &ids, 1, now).await;
+    assert_eq!(selected_ids(&internal), vec![derived_outline.as_str()]);
+}
+
+#[tokio::test]
+async fn derived_entry_resolves_same_source_id_in_its_own_store_across_recall() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_store = MemoryStore::open(
+        ScopePaths::at_root(MemoryScope::Project, dir.path().join("project-memory")),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let user_store = MemoryStore::open(
+        ScopePaths::at_root(MemoryScope::User, dir.path().join("user-memory")),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let project = MemoryService::trusted(project_store);
+    let user = MemoryService::trusted(user_store);
+    let project_source = add(
+        &project,
+        "Shared Preference",
+        "pref",
+        "Project copy: use the green cover.",
+    );
+    let user_source = add(
+        &user,
+        "Shared Preference",
+        "pref",
+        "User copy: use the blue cover.",
+    );
+    assert_eq!(project_source, "shared-preference");
+    assert_eq!(user_source, project_source);
+    apply_scope(&user, &user_source, Some(audience_scope("internal")));
+    let checklist = add_derived(
+        &user,
+        "Weekly Checklist",
+        "checklist",
+        "Checklist: confirm the blue cover is set.",
+        &[user_source.as_str()],
+    );
+    let project_manifest = project.store().scan_manifest().unwrap();
+    let user_manifest = user.store().scan_manifest().unwrap();
+    let mut entries = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for entry in project_manifest.entries {
+        ids.insert(entry.id.clone());
+        names.insert(entry.name.clone());
+        entries.push(entry);
+    }
+    for entry in user_manifest.entries {
+        if ids.contains(&entry.id) || names.contains(&entry.name) {
+            continue;
+        }
+        ids.insert(entry.id.clone());
+        names.insert(entry.name.clone());
+        entries.push(entry);
+    }
+    let manifest = Manifest {
+        entries,
+        scanned_files: 0,
+        read_files: 0,
+        truncated: false,
+        errors: Vec::new(),
+    };
+    let selector = PrioritySelector {
+        priority: vec![checklist.clone(), project_source.clone()],
+    };
+    let public = RecallSession::new()
+        .recall_from_manifest(
+            manifest.clone(),
+            PUBLIC_QUERY,
+            Some(&selector),
+            &recall_config(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected_ids(&public), vec![project_source.as_str()]);
+    assert_eq!(
+        dropped_reason(&public, &checklist),
+        Some(DropReason::OutsideScope)
+    );
+    assert!(
+        selected_body(&public, &project_source).is_some_and(|body| body.contains("Project copy"))
+    );
+
+    let internal = RecallSession::new()
+        .recall_from_manifest(manifest, INTERNAL_QUERY, Some(&selector), &recall_config())
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_selected(&internal),
+        sorted(&[project_source.as_str(), checklist.as_str()])
+    );
+    assert_eq!(
+        selected_applicability(&internal, &checklist),
+        Some(&PreferenceUse::Entire)
+    );
+    assert!(
+        selected_body(&internal, &project_source).is_some_and(|body| body.contains("Project copy"))
+    );
+    assert!(selected_body(&internal, &checklist).is_some_and(|body| body.contains("blue cover")));
 }

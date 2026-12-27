@@ -11,7 +11,11 @@ impl Core {
         let archive = self.output_archive_provider();
         move |tool: AgentTool, builtin: bool| match &budget {
             Some(budget) if self.is_pm() => {
-                wrap_agent_tool_with_output_budget(tool, budget.clone())
+                if builtin && tool.name == "read" {
+                    tool
+                } else {
+                    wrap_agent_tool_with_output_budget(tool, budget.clone())
+                }
             }
             Some(budget) => kiana_tools::definition::archive::wrap(
                 tool,

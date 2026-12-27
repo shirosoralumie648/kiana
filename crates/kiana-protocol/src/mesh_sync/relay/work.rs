@@ -7,6 +7,59 @@ use serde_json::Value;
 
 use super::{MeshRelayWireError, MeshWireFrame, safe_integer};
 
+/// 只读问题工单在规则版管家下的默认验收条件：执行成功并给出了非空回答。
+/// 派工端（`kiana-pm-core`）与执行端（`kiana-session`）共用这一个常量，
+/// 不在前端或两端各写一套字符串语法（#457）。
+pub const RUN_ANSWERED_CRITERION: &str = "run_answered:non_empty";
+
+/// 是否为“执行成功并给出非空回答”这条确定性条件。
+pub fn is_run_answered_criterion(criterion: &str) -> bool {
+    criterion.trim() == RUN_ANSWERED_CRITERION
+}
+
+/// 这条条件能否由机器确定性判定（用于派工卡提前告诉用户能否自动通过）。
+pub fn criterion_auto_checkable(criterion: &str) -> bool {
+    let c = criterion.trim();
+    if is_run_answered_criterion(c) {
+        return true;
+    }
+    let lower = c.to_lowercase();
+    for prefix in ["tests_passed:", "file_written:"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return !rest.trim().is_empty();
+        }
+    }
+    let Some(rest) = lower.strip_prefix("file:") else {
+        return false;
+    };
+    let rest = rest.trim();
+    [
+        " exists",
+        " non-empty",
+        " json-valid",
+        " json-exact:",
+        " csv-columns:",
+    ]
+    .iter()
+    .any(|suffix| {
+        rest.split_once(suffix)
+            .is_some_and(|(path, _)| !path.trim().is_empty())
+    })
+}
+
+/// 从运行终态的输出判断回答是否非空：`None` 表示没有可判定的回答。
+/// 字符串 trim 后非空、非空对象、非空数组、布尔或数字视为有回答；
+/// 空白字符串、空对象、空数组或缺失/null 不算有效回答。
+pub fn answer_text_holds(output: Option<&Value>) -> Option<bool> {
+    match output? {
+        Value::Null => None,
+        Value::String(text) => Some(!text.trim().is_empty()),
+        Value::Object(map) => Some(!map.is_empty()),
+        Value::Array(items) => Some(!items.is_empty()),
+        Value::Bool(_) | Value::Number(_) => Some(true),
+    }
+}
+
 /// Payload of a TaskDispatch addressed to a registered Work executor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -167,6 +220,24 @@ mod tests {
         let mut unsafe_number = body;
         unsafe_number["expiresAt"] = json!(1_u64 << 55);
         assert!(WorkMessage::parse(&kiana_json::js_object::stringify(&unsafe_number)).is_err());
+    }
+
+    #[test]
+    fn run_answered_criterion_and_auto_check_are_shared() {
+        assert!(is_run_answered_criterion(RUN_ANSWERED_CRITERION));
+        assert!(is_run_answered_criterion(" run_answered:non_empty "));
+        assert!(!is_run_answered_criterion("run_answered"));
+        assert_eq!(answer_text_holds(Some(&json!("回答"))), Some(true));
+        assert_eq!(answer_text_holds(Some(&json!("  "))), Some(false));
+        assert_eq!(answer_text_holds(Some(&json!({}))), Some(false));
+        assert_eq!(answer_text_holds(None), None);
+        assert_eq!(answer_text_holds(Some(&Value::Null)), None);
+        assert!(criterion_auto_checkable(RUN_ANSWERED_CRITERION));
+        assert!(criterion_auto_checkable("file:README.md exists"));
+        assert!(criterion_auto_checkable("file_written:a.md"));
+        assert!(criterion_auto_checkable("tests_passed: make check"));
+        assert!(!criterion_auto_checkable("请人工确认交付内容符合本次要求"));
+        assert!(!criterion_auto_checkable("file: exists"));
     }
 
     #[test]

@@ -1,4 +1,7 @@
 //! A historical handoff, scoped to the exact Work and selected terminal Run.
+mod check_sample;
+mod usage_feedback;
+
 use std::path::Path;
 
 use kiana_core::artifact_store::{ArtifactStore, redact_secrets};
@@ -14,6 +17,9 @@ use crate::work_ops::work_evidence_id;
 
 use super::{WorkEngine, WorkEngineError};
 use crate::work_d0::WorkUid;
+
+pub(crate) use check_sample::{CheckSampleCandidate, CheckSampleDraft, CheckSampleSaveRequest};
+pub(crate) use usage_feedback::UsageFeedbackRequest;
 
 const PROMPT_ROWS: usize = 10;
 const EXCERPT_SCAN_LINES: usize = 20_000;

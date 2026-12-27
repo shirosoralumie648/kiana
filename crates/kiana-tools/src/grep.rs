@@ -16,15 +16,16 @@
 //! 3. 解析搜索根：`ctx.cwd()` 优先（占位上下文或空 cwd 时回落到创建工具时的 `cwd`），
 //!    `path` 缺省 `"."`，经 `resolve_to_cwd` 规范化；再用 [`GrepOperations::is_directory`]
 //!    判断它是目录还是单文件。该调用的**任何**错误都会变成 `Path not found: {path}`。
-//! 4. 拼 argv：固定 `--no-config --json --line-number --color=never --hidden`，按需追加
+//! 4. 拼 argv：固定 `--no-config --json --line-number --color=never --hidden --sort=path`，按需追加
 //!    `--ignore-case`、`--fixed-strings`、`--glob <glob>`；本地搜索根在 Git 仓库外时
 //!    追加 `--no-require-git` 让 `.gitignore` 同样生效，最后是 `--`、pattern、搜索
 //!    路径。`--` 保证以 `-` 开头的 pattern 不会被 ripgrep 当成选项。
 //! 5. spawn 之后由独立任务读空 stderr（避免子进程因 stderr 管道写满而阻塞），主循环用
 //!    `LossyLines`（Node readline 语义）逐行读 stdout；只有 `type == "match"` 的事件
-//!    计入匹配数，达到 `effective_limit` 时 kill 子进程并停止读取。
-//! 6. 等待子进程退出：被 limit 杀掉时忽略退出码；否则只接受 0（有匹配）与 1（无匹配），
-//!    其余把 JS trim 后的 stderr（非空时）或 `ripgrep exited with code {n}` 作为错误。
+//!    计入匹配数；达到 `effective_limit` 后停止收集条目，但继续读到 EOF 以统计总匹配数，
+//!    这样通知里能写明还有多少条没给出。
+//! 6. 等待子进程退出：只接受 0（有匹配）与 1（无匹配），其余用 `errors::grep_error_message`
+//!    给出正则错误原因与改法，或在有 `path_filter` 时给出去除文件名的错误类别。
 //! 7. 匹配数为 0 → `No matches found`（成功结果）。否则格式化每条匹配，按 50 KiB 字节
 //!    截断，最后拼 notices 与 `details`。
 //!
@@ -54,6 +55,7 @@
 //! - 搜索语义（`.gitignore`、隐藏文件、`--glob`）必须继续由 ripgrep 决定；不要用
 //!   `ignore`/`globset` 重写这部分逻辑。
 
+mod errors;
 mod search;
 
 use search::{GrepMatches, run_remote_search};
@@ -64,7 +66,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
-use kiana_core::tools_manager::ensure_tool_without_status;
+use kiana_core::tools_manager::{ToolsManagerEnv, ensure_tool_without_status_with};
 pub use kiana_ext_api::tool_types::{GrepToolDetails, GrepToolInput};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
@@ -198,6 +200,9 @@ pub struct GrepToolOptions {
     pub operations: Option<Arc<dyn GrepOperations>>,
     /// 检查搜索根与结果路径。
     pub path_filter: Option<PathFilter>,
+    /// 工具查找环境的注入点（测试用来隔离 PATH 与全局安装目录）；默认 `None` 用进程环境。
+    #[doc(hidden)]
+    pub tools_env: Option<ToolsManagerEnv>,
 }
 
 // 手写 Debug：`dyn GrepOperations` 本身不实现 Debug，这里只报告是否配置了自定义操作。
@@ -207,6 +212,7 @@ impl std::fmt::Debug for GrepToolOptions {
             .debug_struct("GrepToolOptions")
             .field("operations", &self.operations.is_some())
             .field("path_filter", &self.path_filter.is_some())
+            .field("tools_env", &self.tools_env.is_some())
             .finish()
     }
 }
@@ -444,6 +450,7 @@ struct GrepExecute {
     /// 自定义操作；`None` 时在 `run` 里构造 `LocalGrepOperations`。
     operations: Option<Arc<dyn GrepOperations>>,
     path_filter: Option<PathFilter>,
+    tools_env: Option<ToolsManagerEnv>,
 }
 
 // `ToolDefinitionExecute::execute` 的通用契约见 kiana-ext-api。这里不做 `select!`：
@@ -491,7 +498,11 @@ impl GrepExecute {
             .unwrap_or_else(|| Arc::new(LocalGrepOperations));
         let remote = operations.remote();
         let rg_path = if remote.is_none() {
-            Some(ensure_tool_without_status("rg").await.ok_or_else(|| {
+            let resolved = match &self.tools_env {
+                Some(env) => ensure_tool_without_status_with("rg", env).await,
+                None => ensure_tool_without_status_with("rg", &ToolsManagerEnv::default()).await,
+            };
+            Some(resolved.ok_or_else(|| {
                 tool_error("ripgrep (rg) is not available and could not be downloaded")
             })?)
         } else {
@@ -539,6 +550,7 @@ impl GrepExecute {
             "--line-number",
             "--color=never",
             "--hidden",
+            "--sort=path",
         ]
         .iter()
         .map(|arg| (*arg).to_string())
@@ -590,6 +602,7 @@ impl GrepExecute {
             matches,
             count: match_count,
             limited: match_limit_reached,
+            total_count,
         } = search;
         // 阶段 9：格式化。context 为 0 且事件自带 `lines.text` 时走快路径（不读文件）；
         // 否则读文件展开匹配行与上下文行，逐行截到 500 字符。
@@ -667,11 +680,19 @@ impl GrepExecute {
         let mut details = serde_json::Map::new();
         let mut notices: Vec<String> = Vec::new();
         if match_limit_reached {
-            notices.push(format!(
+            let mut notice = format!(
                 "{} matches limit reached. Use limit={} for more, or refine pattern",
                 js_number(effective_limit),
                 js_number(effective_limit * 2.0)
-            ));
+            );
+            if let Some(total_count) = total_count {
+                let remaining = (total_count - effective_limit.ceil()).floor();
+                if remaining >= 1.0 {
+                    let noun = if remaining == 1.0 { "match" } else { "matches" };
+                    notice.push_str(&format!("; {} more {noun} not shown", js_number(remaining)));
+                }
+            }
+            notices.push(notice);
             details.insert(
                 "matchLimitReached".to_string(),
                 js_number_value(effective_limit),
@@ -797,6 +818,7 @@ pub fn create_grep_tool_definition(
             cwd: cwd.into(),
             operations: options.operations,
             path_filter: options.path_filter,
+            tools_env: options.tools_env,
         }),
         #[cfg(feature = "tui")]
         render_call: renderers.render_call,

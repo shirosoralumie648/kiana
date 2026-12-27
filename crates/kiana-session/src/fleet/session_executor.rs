@@ -13,9 +13,7 @@ use futures::future::LocalBoxFuture;
 use kiana_agent_core::agent::WeakAgent;
 use kiana_agent_core::types::{AgentEvent, AgentMessage, StreamFn};
 use kiana_ai::models::thinking::clamp_thinking_level;
-use kiana_ai::types::{
-    Message, Model, ModelThinkingLevel, StopReason, UserContent, UserMessage, UserRole,
-};
+use kiana_ai::types::{Model, ModelThinkingLevel, StopReason};
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
 use kiana_resources::system_prompt::{OutputLanguage, PromptMode, build_delegated_system_prompt};
 use serde::Deserialize;
@@ -30,10 +28,14 @@ use crate::subagent::{
     SubagentTerminal, ToolSelection, run_subagent,
 };
 
+use super::delivery::{
+    RequestTracker, deliver_pending, flush_tracker, reconcile_deliveries, record_turn_end,
+    record_turn_start, seed_delivery_tracker, tracked_stream,
+};
 use super::registry::{RoleHarness, RoleRegistry};
 use super::{
     AgentConfiguration, AgentId, ExecCell, Fleet, FleetAuthority, FleetContext, FleetError,
-    FleetExecutor, FleetMessage, FleetProgress, FleetRead, MessageKind,
+    FleetExecutor, FleetMessage, FleetProgress, FleetRead,
 };
 
 /// Runs Kiana roles with an AgentSession's provider, tools, permission rules, and lifecycle hooks.
@@ -101,6 +103,7 @@ impl SessionFleetExecutor {
             .borrow_mut()
             .remove(&context.agent_id())
             .unwrap_or_default();
+        let fleet = context.fleet.upgrade().map(Fleet);
         let cancel = context.cancel_token();
         let mut prompt = initial_prompt(&context, !history.messages.is_empty())?;
         loop {
@@ -109,10 +112,15 @@ impl SessionFleetExecutor {
                 self.prepare(&context, &configuration, &history).await?;
             self.session.record_worker_link(&runtime.transcript_link());
             let attempt_cancel = cancel.child_token();
-            let (live, mut observation) = observe(&runtime);
-            let transport = self
-                .session
-                .attested_fleet_stream(self.stream.clone(), runtime.parent().archive.clone());
+            let tracker = Arc::new(Mutex::new(RequestTracker::new(history.turns)));
+            if let Some(fleet) = fleet.as_ref() {
+                seed_delivery_tracker(fleet, context.agent_id(), &tracker);
+            }
+            let (live, mut observation) = observe(&runtime, tracker.clone());
+            let transport = self.session.attested_fleet_stream(
+                tracked_stream(self.stream.clone(), tracker.clone()),
+                runtime.parent().archive.clone(),
+            );
             let stream = budgeted_stream(transport, &runtime, &context, &configuration);
             let running = run_subagent(
                 runtime,
@@ -126,8 +134,10 @@ impl SessionFleetExecutor {
                 },
             );
             tokio::pin!(running);
-            let (mut outcome, latest) = drive(
+            let driven = drive(
                 &context,
+                fleet.as_ref(),
+                &tracker,
                 &mut running,
                 &mut observation,
                 &live,
@@ -136,14 +146,38 @@ impl SessionFleetExecutor {
                 thinking,
                 &mut history.pending,
             )
-            .await?;
+            .await;
+            let (mut outcome, latest) = match driven {
+                Ok(result) => result,
+                Err(error) => {
+                    reconcile_deliveries(
+                        fleet.as_ref(),
+                        &tracker,
+                        context.agent_id(),
+                        &history.messages,
+                        &mut history.pending,
+                        false,
+                    );
+                    return Err(error);
+                }
+            };
             history.messages = std::mem::take(&mut outcome.messages);
             history.turns = history.turns.saturating_add(latest.turns);
-            if cancel.is_cancelled() && context.is_pausing() {
+            let pausing = cancel.is_cancelled() && context.is_pausing();
+            let revising = !cancel.is_cancelled() && context.revision() != revision;
+            reconcile_deliveries(
+                fleet.as_ref(),
+                &tracker,
+                context.agent_id(),
+                &history.messages,
+                &mut history.pending,
+                pausing || revising,
+            );
+            if pausing {
                 self.paused.borrow_mut().insert(context.agent_id(), history);
                 return Ok(read_outcome(&outcome, latest.latest_exec, &context).await);
             }
-            if !cancel.is_cancelled() && context.revision() != revision {
+            if revising {
                 prompt = "Continue the assigned task using the revised configuration. Check any interrupted tool work before retrying it.".into();
                 continue;
             }
@@ -380,6 +414,7 @@ fn budgeted_stream(
 
 fn observe(
     runtime: &SubagentRuntime,
+    tracker: Arc<Mutex<RequestTracker>>,
 ) -> (Arc<Mutex<Option<WeakAgent>>>, watch::Receiver<Observation>) {
     let (sender, receiver) = watch::channel(Observation::default());
     let live = Arc::new(Mutex::new(None));
@@ -387,8 +422,9 @@ fn observe(
     runtime.set_on_agent_ready(Arc::new(move |weak| {
         if let Some(agent) = weak.upgrade() {
             let events = sender.clone();
+            let tracker = tracker.clone();
             agent.subscribe(Arc::new(move |event, _cancel| {
-                events.send_modify(|snapshot| record_event(snapshot, event));
+                events.send_modify(|snapshot| record_event(snapshot, event, &tracker));
                 Box::pin(async {})
             }));
             *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(weak);
@@ -398,16 +434,20 @@ fn observe(
     (live, receiver)
 }
 
-fn record_event(observation: &mut Observation, event: AgentEvent) {
+fn record_event(observation: &mut Observation, event: AgentEvent, tracker: &Mutex<RequestTracker>) {
     match event {
-        AgentEvent::TurnStart => observation.turns = observation.turns.saturating_add(1),
+        AgentEvent::TurnStart => {
+            record_turn_start(tracker);
+        }
         AgentEvent::TurnEnd { message, .. } => {
+            observation.turns = observation.turns.saturating_add(1);
             if let Some(assistant) = message.as_assistant() {
                 let mut usage = crate::subagent::SubagentUsage::default();
                 usage.add_usage(&assistant.usage);
                 observation.tokens = observation.tokens.saturating_add(usage.total_tokens);
                 observation.cost += usage.cost;
             }
+            record_turn_end(tracker, &message);
         }
         AgentEvent::ToolExecutionStart { tool_name, .. } => {
             observation.current_tool = Some(tool_name)
@@ -441,6 +481,8 @@ fn record_event(observation: &mut Observation, event: AgentEvent) {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     context: &FleetContext,
+    fleet: Option<&Fleet>,
+    tracker: &Mutex<RequestTracker>,
     running: &mut std::pin::Pin<
         &mut impl Future<Output = Result<SubagentRunOutcome, crate::subagent::SubagentError>>,
     >,
@@ -470,8 +512,9 @@ async fn drive(
                     continue;
                 }
                 let snapshot = observations.borrow_and_update().clone();
+                flush_tracker(fleet, tracker);
                 if snapshot.ready {
-                    deliver(live, pending);
+                    deliver_pending(fleet, live, pending, tracker);
                 }
                 report(context, &snapshot, &reported, thinking.clone())?;
                 reported = snapshot;
@@ -479,7 +522,7 @@ async fn drive(
             message = context.next_message(), if messages_open => {
                 if let Some(message) = message {
                     pending.push_back(message);
-                    deliver(live, pending);
+                    deliver_pending(fleet, live, pending, tracker);
                 } else {
                     messages_open = false;
                 }
@@ -509,30 +552,6 @@ fn report(
         }),
         ..Default::default()
     })
-}
-
-fn deliver(live: &Mutex<Option<WeakAgent>>, pending: &mut VecDeque<FleetMessage>) {
-    let agent = live
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .and_then(WeakAgent::upgrade);
-    let Some(agent) = agent else { return };
-    for message in pending.drain(..) {
-        let mut text = message.text;
-        for anchor in message.anchors {
-            text.push_str(&format!("\n- {}:{}", anchor.path, anchor.line));
-        }
-        let input = AgentMessage::Standard(Message::User(UserMessage {
-            role: UserRole::User,
-            content: UserContent::Text(text),
-            timestamp: i64::try_from(crate::approval_broker::now_ms()).unwrap_or(i64::MAX),
-        }));
-        match message.kind {
-            MessageKind::Send => agent.follow_up(input),
-            MessageKind::Steer => agent.steer(input),
-        }
-    }
 }
 
 fn executor_error(error: impl std::fmt::Display) -> FleetError {

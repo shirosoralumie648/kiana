@@ -246,6 +246,18 @@ fn get_last_assistant_usage_info(messages: &[Message]) -> Option<(&Usage, usize)
     usage_info
 }
 
+/// 这条消息在下一次请求里占多少。失败的回答不会发出去，记 0。
+fn request_message_tokens(message: &Message) -> u64 {
+    match message {
+        Message::Assistant(assistant)
+            if crate::api::transform_messages::is_left_out_of_requests(assistant) =>
+        {
+            0
+        }
+        _ => estimate_message_tokens(message),
+    }
+}
+
 /// 消息的 `timestamp` 字段（所有变体都有）。
 ///
 /// 单位是 Unix 毫秒；仅用于比较消息先后（见 `get_last_assistant_usage_info`），不做时区换算。
@@ -284,7 +296,7 @@ pub fn estimate_context_tokens_for_messages(messages: &[Message]) -> ContextUsag
         let usage_tokens = calculate_context_tokens(usage);
         let mut trailing_tokens = 0;
         for message in &messages[index + 1..] {
-            trailing_tokens += estimate_message_tokens(message);
+            trailing_tokens += request_message_tokens(message);
         }
         return ContextUsageEstimate {
             tokens: usage_tokens + trailing_tokens,
@@ -296,7 +308,7 @@ pub fn estimate_context_tokens_for_messages(messages: &[Message]) -> ContextUsag
     // 没有可用 usage：全量估算，tokens 同时作为 trailing_tokens 返回。
     let mut tokens = 0;
     for message in messages {
-        tokens += estimate_message_tokens(message);
+        tokens += request_message_tokens(message);
     }
     ContextUsageEstimate {
         tokens,
@@ -333,7 +345,9 @@ pub fn estimate_text_blocks(blocks: &[TextBlock<'_>]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AssistantMessage, ImageContent, TextContent, ThinkingContent, ToolCall};
+    use crate::types::{
+        AssistantMessage, ImageContent, StopReason, TextContent, ThinkingContent, ToolCall,
+    };
 
     #[test]
     fn estimates_english_and_mixed_chinese_text() {
@@ -398,5 +412,33 @@ mod tests {
             }),
         ]);
         assert_eq!(estimate_text_and_image_content_tokens(&content), 1374);
+    }
+
+    #[test]
+    fn a_failed_reply_that_is_never_resent_takes_no_room() {
+        let reply = |stop_reason, raw: Option<&str>, call: bool| {
+            let mut content = vec![AssistantContentBlock::Text(TextContent {
+                text: "重复的内容".repeat(500),
+                ..Default::default()
+            })];
+            if call {
+                content.push(AssistantContentBlock::ToolCall(ToolCall::default()));
+            }
+            Message::Assistant(AssistantMessage {
+                content,
+                stop_reason,
+                raw_stop_reason: raw.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        let tokens = |message: Message| estimate_context_tokens_for_messages(&[message]).tokens;
+        assert_eq!(
+            tokens(reply(StopReason::Error, Some("loopDetected"), false)),
+            0
+        );
+        assert_eq!(tokens(reply(StopReason::Error, None, false)), 0);
+        // 带工具调用的硬停会原样重放，已停止的回答会留下可见文字，都要算。
+        assert!(tokens(reply(StopReason::Error, Some("loopDetected"), true)) > 2000);
+        assert!(tokens(reply(StopReason::Aborted, None, false)) > 2000);
     }
 }

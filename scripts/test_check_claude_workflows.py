@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,21 @@ class WorkflowTests(unittest.TestCase):
         done = subprocess.run(["node", "--test", "scripts/workflow_simulation.mjs"], cwd=devloop.ROOT,
                               capture_output=True, encoding="utf-8")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_pages_and_scripts_named_in_prompts_exist(self):
+        for file in sorted((devloop.ROOT / ".claude").glob("workflows/*.js")):
+            for name in re.findall(r"\b(?:docs|scripts)/[\w./-]+\.(?:md|py|mjs)\b", file.read_text(encoding="utf-8")):
+                with self.subTest(f"{file.name}: {name}"):
+                    self.assertTrue((devloop.ROOT / name).is_file())
+
+    def test_the_wiki_lists_the_paths_that_a_trial_walks(self):
+        page = (devloop.ROOT / "docs/wiki/product/users-and-experience.md").read_text(encoding="utf-8")
+        rows = re.findall(r"^\| (U\d+) \|(.+)\|$", page, re.M)
+        self.assertEqual([number for number, _ in rows], [f"U{i + 1}" for i in range(len(rows))])
+        self.assertGreater(len(rows), 1)
+        for number, row in rows:
+            cells = [cell.strip() for cell in row.split("|")]
+            self.assertTrue(len(cells) == 4 and all(cells), number)
 
 
 class GuardTests(unittest.TestCase):

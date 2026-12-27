@@ -14,12 +14,12 @@
 
 ## 分支
 
-- `dev`：开发主线，所有改动先到这里。小修复可以直接推。
-- `feat/…`、`fix/…`、`docs/…`：大功能或几个人同时干活时用。从 `dev` 拉出，提 PR 合回，合完删掉。没有 PR 不跑检查。
+- `next`：改动先到这里。从 `origin/next` 拉 `fix/…` 等分支，提 PR 到 `next`，不用草稿。CI 只编译，编过自动合。
+- `dev`：攒够一批再[切分支提 PR](docs/wiki/10-engineering-operations.md#一批一批进-dev)，跑全部检查，走一遍功能，问过用户再合。
 - `master`：用户现在能下载到的版本，默认分支。不直接改，发布功能版时自动前进到 `dev` 上全绿的提交。
 - `release/v版本号`：大版本用，只修问题。先合回 `dev` 再发布。功能版的由 CI 建和删，不要碰。
 
-一个大功能做完、用户能直接用上时，在最后那个 PR 里跑 `python3 scripts/release.py bump minor`，只修问题用 `patch`。合进 `dev` 变绿后[自动发布](docs/wiki/13-release-and-compatibility.md#自动发布功能版)，不用再问。普通小改动不改版本号。大版本（`major`）先问用户。
+一个大功能做完、用户能直接用上时，在进 `dev` 的 PR 里跑 `python3 scripts/release.py bump minor`，只修问题用 `patch`。合进 `dev` 变绿后[自动发布](docs/wiki/13-release-and-compatibility.md#自动发布功能版)，不用再问。普通小改动不改版本号。大版本（`major`）先问用户。
 
 ## 不能碰的线
 
@@ -36,7 +36,7 @@
 ## 收工
 
 1. 从用户入口走到看得见的结果，确认真的能用。同一个提交里把 Wiki 改成实际行为，去掉“在做”标记，说明里写 `Closes #编号`。
-2. 跑 `python3 scripts/precheck.py --fast`，编译交给 PR CI（直推 `dev` 仍跑全量）。
+2. 跑 `python3 scripts/precheck.py --fast`，编译交给 PR 的 CI。
 3. 一个提交只做一件事。提交说明写三行，跑完的才算跑过：
 
    ```text

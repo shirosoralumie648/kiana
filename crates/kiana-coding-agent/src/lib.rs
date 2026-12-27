@@ -36,6 +36,7 @@ pub mod git_tools;
 pub mod ide;
 pub mod install_context;
 pub mod install_telemetry;
+pub mod internal_docs;
 pub mod memory_cli;
 pub mod migrations;
 pub mod ops_status;

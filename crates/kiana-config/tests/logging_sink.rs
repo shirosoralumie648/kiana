@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use kiana_config::logging::{
     LogLevel, LogSink, LogSinkGuard, LogSinkRecord, RollingLog, init_with_level, log, set_log_sink,
 };
+use kiana_core::tracing;
 
 static LOGGER_TEST: Mutex<()> = Mutex::new(());
 
@@ -105,5 +106,90 @@ fn stale_guard_preserves_replacement_and_sink_can_be_cleared() {
     let records = sink.0.lock().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].message, "replacement");
+    init_with_level(dir.path(), LogLevel::Off);
+}
+
+#[test]
+fn tracing_macros_write_kiana_targets_to_log_by_default() {
+    let _serial = LOGGER_TEST.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initialized = init_with_level(dir.path(), LogLevel::Info);
+    assert!(initialized.enabled);
+    let sink = Arc::new(CapturingSink::default());
+    let guard = LogSinkGuard::install(sink.clone());
+
+    tracing::warn!(target: "kiana::app", "ready\nnext\r");
+    tracing::info!(target: "kiana::executor", "task_id={}", 42);
+    tracing::error!(target: "kiana::app", "boom");
+    tracing::debug!(target: "kiana::app", "hidden");
+    tracing::warn!(target: "hyper::proto", "third party");
+
+    drop(guard);
+    let bytes = fs::read_to_string(&initialized.path).unwrap();
+    let lines: Vec<&str> = bytes.lines().collect();
+    assert_eq!(lines.len(), 3, "{bytes}");
+    assert!(
+        lines[0].ends_with(" WARN  kiana::app: ready\\nnext\\r"),
+        "{bytes}"
+    );
+    assert!(
+        lines[1].ends_with(" INFO  kiana::executor: task_id=42"),
+        "{bytes}"
+    );
+    assert!(lines[2].ends_with(" ERROR kiana::app: boom"), "{bytes}");
+    assert!(!bytes.contains("hidden"), "{bytes}");
+    assert!(!bytes.contains("third party"), "{bytes}");
+
+    let records = sink.0.lock().unwrap();
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert_eq!(records[0].level, LogLevel::Warn);
+    assert_eq!(records[0].target, "kiana::app");
+    assert_eq!(records[0].message, "ready\nnext\r");
+    assert_eq!(records[1].level, LogLevel::Info);
+    assert_eq!(records[1].message, "task_id=42");
+    assert_eq!(records[2].level, LogLevel::Error);
+    drop(records);
+    init_with_level(dir.path(), LogLevel::Off);
+}
+
+#[test]
+fn off_level_drops_tracing_and_compat_log_without_touching_files() {
+    let _serial = LOGGER_TEST.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initialized = init_with_level(dir.path(), LogLevel::Off);
+    assert!(!initialized.enabled);
+    let sink = Arc::new(CapturingSink::default());
+    let guard = LogSinkGuard::install(sink.clone());
+
+    tracing::error!(target: "kiana::app", "dropped");
+    log(LogLevel::Error, "kiana::app", "dropped too");
+
+    drop(guard);
+    assert!(sink.0.lock().unwrap().is_empty());
+    assert!(!initialized.path.exists());
+    init_with_level(dir.path(), LogLevel::Off);
+}
+
+#[test]
+fn compat_log_uses_the_same_target_filter_as_tracing() {
+    let _serial = LOGGER_TEST.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initialized = init_with_level(dir.path(), LogLevel::Info);
+    assert!(initialized.enabled);
+    let sink = Arc::new(CapturingSink::default());
+    let guard = LogSinkGuard::install(sink.clone());
+
+    log(LogLevel::Warn, "hyper::proto", "third party");
+    log(LogLevel::Warn, "kiana::app", "kept");
+
+    drop(guard);
+    let records = sink.0.lock().unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].target, "kiana::app");
+    assert_eq!(records[0].message, "kept");
+    drop(records);
+    let bytes = fs::read_to_string(&initialized.path).unwrap();
+    assert!(!bytes.contains("third party"), "{bytes}");
+    assert!(bytes.ends_with(" WARN  kiana::app: kept\n"), "{bytes}");
     init_with_level(dir.path(), LogLevel::Off);
 }

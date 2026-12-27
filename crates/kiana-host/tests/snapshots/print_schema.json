@@ -7815,6 +7815,76 @@
           }
         ]
       }
+    },
+    {
+      "name": "SessionRecover",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "expected_focus_epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expected_last_message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "session_id",
+          "action",
+          "expected_focus_epoch",
+          "expected_last_message",
+          "idempotency_key"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "SessionRecoverResult",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string"
+          },
+          "has_images": {
+            "type": "boolean"
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "turn_id": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "string"
+          },
+          "last_message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "action",
+          "has_images",
+          "applied"
+        ],
+        "additionalProperties": false
+      }
     }
   ],
   "methods": [
@@ -9913,6 +9983,29 @@
         "deprecated": true,
         "disabled": false,
         "replaced_by": null
+      }
+    },
+    {
+      "name": "session.recover",
+      "schema": {
+        "kind": "method",
+        "scope": "session",
+        "since": 3,
+        "access": "control",
+        "request": "SessionRecover",
+        "response": "SessionRecoverResult",
+        "errors": [
+          "E_INVALID_PARAMS",
+          "E_UNSUPPORTED_SCHEMA",
+          "E_CAPABILITY_DENIED",
+          "E_CONFLICT",
+          "E_SESSION_BUSY",
+          "E_NOT_FOUND",
+          "E_INVALID",
+          "E_IDEMPOTENCY_MISMATCH",
+          "E_IDEMPOTENCY_EXPIRED"
+        ],
+        "example": "fixtures/methods/methods.jsonl"
       }
     }
   ],

@@ -36,7 +36,7 @@
 //! Work recovery uses [`plan_work_recovery`] to plan against approval, execution,
 //! ledger, and transcript facts. The owning runtime applies its fenced actions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_agent_core::AgentMessage;
@@ -51,6 +51,7 @@ use crate::session_manager::{SessionEntry, SessionManager, SessionManagerError};
 mod checkpoint;
 mod effects;
 mod facts;
+mod pairing;
 mod planner;
 mod proposal;
 mod retry_gate;
@@ -367,82 +368,66 @@ pub struct AppliedRecovery {
 
 /// 只做分类（不计算修复、不修改任何内容）。
 pub fn classify_recovery(entries: &[SessionEntry]) -> RecoveryClassification {
-    let messages: Vec<MessageRef<'_>> = entries.iter().filter_map(MessageRef::from_entry).collect();
-    let issues = detect_structural_issues(&messages);
-
-    let Some(last) = messages.last() else {
-        return RecoveryClassification {
-            class: RecoveryClass::Clean,
-            interrupted_turn: None,
-            interrupted_prompt: None,
-            degraded: issues,
-            last_message_entry_id: None,
-            last_message_role: None,
-        };
-    };
-
-    let last_role = last.message.role().to_string();
+    let items: Vec<(&str, &AgentMessage)> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message(message) => Some((message.id.as_str(), &message.message)),
+            _ => None,
+        })
+        .collect();
+    let issues = pairing::structural_issues(&items);
     let mut classification = RecoveryClassification {
         class: RecoveryClass::Clean,
         interrupted_turn: None,
         interrupted_prompt: None,
         degraded: issues,
-        last_message_entry_id: Some(last.entry_id.clone()),
-        last_message_role: Some(last_role.clone()),
+        last_message_entry_id: items.last().map(|item| item.0.to_string()),
+        last_message_role: items.last().map(|item| item.1.role().to_string()),
     };
-
-    if last_role == "user" {
-        // 尾部 user：prompt 已入 transcript，但没有模型回复。
+    let Some((last_id, last_message)) = items.last().copied() else {
+        return classification;
+    };
+    if last_message.role() == "user" {
         classification.class = RecoveryClass::InterruptedPrompt;
         classification.interrupted_prompt = Some(InterruptedPrompt {
-            entry_id: last.entry_id.clone(),
-            message: last.message.clone(),
+            entry_id: last_id.to_string(),
+            message: last_message.clone(),
         });
         return classification;
     }
-
-    // 找最后一条 assistant，判断它是否仍在“未完成 turn”的尾部：assistant 之后
-    // 没有 user（只有 toolResult / 非消息条目）。
-    let last_assistant = messages
+    let last_assistant = items
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, message)| message.message.role() == "assistant");
-    if let Some((assistant_index, assistant)) = last_assistant {
-        let call_ids = tool_call_ids(assistant.message);
+        .find(|(_, item)| item.1.role() == "assistant");
+    if let Some((_assistant_index, (entry_id, message))) = last_assistant {
+        let call_ids = tool_call_ids(message);
         if !call_ids.is_empty() {
-            let answered: HashSet<String> = messages[assistant_index + 1..]
+            let dangling: Vec<ToolCallRef> = classification
+                .degraded
                 .iter()
-                .filter_map(|message| tool_result_id(message.message))
-                .map(str::to_string)
+                .filter(|issue| {
+                    issue.kind == DegradedIssueKind::DanglingToolCall && issue.entry_id == *entry_id
+                })
+                .map(|issue| ToolCallRef {
+                    call_id: issue.tool_call_id.clone(),
+                    tool_name: issue.tool_name.clone().unwrap_or_default(),
+                })
                 .collect();
-            let dangling: Vec<ToolCallRef> = call_ids
-                .iter()
-                .filter(|call| !answered.contains(&call.call_id))
-                .cloned()
-                .collect();
-            let has_user_after = messages[assistant_index + 1..]
-                .iter()
-                .any(|message| message.message.role() == "user");
-            if !dangling.is_empty() && !has_user_after {
-                // 尾部的悬挂调用由 InterruptedTurn 处理，不再重复记为 degraded。
-                let dangling_ids: HashSet<&str> =
-                    dangling.iter().map(|call| call.call_id.as_str()).collect();
+            if !dangling.is_empty() {
                 classification.degraded.retain(|issue| {
                     !(issue.kind == DegradedIssueKind::DanglingToolCall
-                        && issue.entry_id == assistant.entry_id
-                        && dangling_ids.contains(issue.tool_call_id.as_str()))
+                        && issue.entry_id == *entry_id)
                 });
                 classification.class = RecoveryClass::InterruptedTurn;
                 classification.interrupted_turn = Some(InterruptedTurn {
-                    assistant_entry_id: assistant.entry_id.clone(),
+                    assistant_entry_id: (*entry_id).to_string(),
                     dangling_calls: dangling,
                 });
                 return classification;
             }
         }
     }
-
     if !classification.degraded.is_empty() {
         classification.class = RecoveryClass::DegradedHistory;
     }
@@ -555,99 +540,12 @@ pub struct RepairedRequestView {
 /// 过压缩/context edit 处理）。函数不读取也不修改 canonical transcript；孤儿结果
 /// 只是在这里被跳过，会话文件仍然保留它们。
 pub fn repair_request_view(messages: &[AgentMessage], plan: &RecoveryPlan) -> RepairedRequestView {
-    let synthesize: HashMap<String, String> = plan
-        .request_view_repairs
-        .iter()
-        .filter_map(|repair| match repair {
-            RequestViewRepair::InsertSyntheticToolResult {
-                tool_call_id,
-                tool_name,
-                ..
-            } => Some((tool_call_id.clone(), tool_name.clone())),
-            _ => None,
-        })
-        .collect();
-    let remove: HashSet<String> = plan
-        .request_view_repairs
-        .iter()
-        .filter_map(|repair| match repair {
-            RequestViewRepair::RemoveOrphanToolResult { tool_call_id, .. } => {
-                Some(tool_call_id.clone())
-            }
-            _ => None,
-        })
-        .collect();
-
-    // 只按调用 ID 剔除孤儿。重复结果由 seen_results 保留第一条。
-    let mut answered: HashSet<String> = messages
-        .iter()
-        .filter_map(|message| tool_result_id(message))
-        .filter(|result_id| !remove.contains(*result_id))
-        .map(str::to_string)
-        .collect();
-    let mut seen_results: HashSet<String> = HashSet::new();
-    let mut out = Vec::with_capacity(messages.len());
-    let mut removed_orphan_results = Vec::new();
-    let mut synthesized_tool_results = Vec::new();
-
-    for message in messages {
-        if let Some(result_id) = tool_result_id(message) {
-            let duplicate = !seen_results.insert(result_id.to_string());
-            if remove.contains(result_id) || duplicate {
-                removed_orphan_results.push(result_id.to_string());
-                continue;
-            }
-        }
-        out.push(message.clone());
-        if message.role() != "assistant" {
-            continue;
-        }
-        for call_id in tool_call_ids(message) {
-            if answered.contains(&call_id.call_id) {
-                continue;
-            }
-            let Some(tool_name) = synthesize.get(&call_id.call_id) else {
-                continue;
-            };
-            out.push(synthetic_failed_tool_result(
-                &ToolCallRef {
-                    call_id: call_id.call_id.clone(),
-                    tool_name: tool_name.clone(),
-                },
-                DEFAULT_RECOVERY_ERROR_MAX_CHARS,
-            ));
-            answered.insert(call_id.call_id.clone());
-            synthesized_tool_results.push(call_id.call_id);
-        }
-    }
-
-    RepairedRequestView {
-        messages: out,
-        removed_orphan_results,
-        synthesized_tool_results,
-    }
+    pairing::repair_view(messages, plan)
 }
 
 // ---------------------------------------------------------------------------
 // 内部
 // ---------------------------------------------------------------------------
-
-struct MessageRef<'a> {
-    entry_id: String,
-    message: &'a AgentMessage,
-}
-
-impl<'a> MessageRef<'a> {
-    fn from_entry(entry: &'a SessionEntry) -> Option<Self> {
-        match entry {
-            SessionEntry::Message(message_entry) => Some(Self {
-                entry_id: message_entry.id.clone(),
-                message: &message_entry.message,
-            }),
-            _ => None,
-        }
-    }
-}
 
 fn standard_message(message: &AgentMessage) -> Option<&Message> {
     match message {
@@ -732,58 +630,6 @@ fn existing_interrupted_turn_markers<'a>(
             Some(interrupted_turn_marker_key(assistant_entry_id, &call_ids))
         })
         .collect()
-}
-
-fn detect_structural_issues(messages: &[MessageRef<'_>]) -> Vec<DegradedIssue> {
-    // 先收集全部分 tool_call，再配对 tool_result：结果出现在调用之前（乱序历史）仍然
-    // 算“已应答”，避免把正常配对误判成孤儿 + 悬挂。
-    let mut calls: HashMap<String, (String, String)> = HashMap::new(); // id -> (name, entry id)
-    for message in messages {
-        if let Some(Message::Assistant(assistant)) = standard_message(message.message) {
-            for block in &assistant.content {
-                let AssistantContentBlock::ToolCall(call) = block else {
-                    continue;
-                };
-                calls
-                    .entry(call.id.clone())
-                    .or_insert_with(|| (call.name.clone(), message.entry_id.clone()));
-            }
-        }
-    }
-
-    let mut seen_results = HashSet::new();
-    let mut issues = Vec::new();
-    // 按出现顺序标记孤儿与重复；第一次出现保留。
-    for message in messages {
-        let Some((id, name)) = tool_result(message.message) else {
-            continue;
-        };
-        let kind = if !calls.contains_key(id) {
-            DegradedIssueKind::OrphanToolResult
-        } else if !seen_results.insert(id) {
-            DegradedIssueKind::DuplicateToolResult
-        } else {
-            continue;
-        };
-        issues.push(DegradedIssue {
-            kind,
-            entry_id: message.entry_id.clone(),
-            tool_call_id: id.to_owned(),
-            tool_name: name.map(str::to_owned),
-        });
-    }
-
-    for (call_id, (tool_name, entry_id)) in calls {
-        if !seen_results.contains(call_id.as_str()) {
-            issues.push(DegradedIssue {
-                kind: DegradedIssueKind::DanglingToolCall,
-                entry_id,
-                tool_call_id: call_id,
-                tool_name: Some(tool_name),
-            });
-        }
-    }
-    issues
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

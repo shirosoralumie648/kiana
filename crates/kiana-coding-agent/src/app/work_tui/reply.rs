@@ -226,6 +226,11 @@ impl Ui {
     }
 
     pub(super) fn dispatch(&mut self) -> bool {
+        if self.page == Page::Home {
+            let key = self.draft_for(&Page::Home);
+            let cleared = self.drafts.get(&key).is_none_or(|e| e.was_cleared());
+            self.queue.sync_edit(cleared);
+        }
         if self.queue.is_empty()
             || self.pending.is_some()
             || self.client.busy()
@@ -249,5 +254,71 @@ impl Ui {
             self.queue.pause();
             true
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_ui::composer::{self, Action};
+
+    fn queue(items: &[&str]) -> Queue {
+        let mut queue = Queue::default();
+        for item in items {
+            queue.push_for_test("s", item).unwrap();
+        }
+        queue
+    }
+
+    fn last_id(queue: &Queue) -> usize {
+        match queue.last() {
+            Some(Action::Take(id)) => id,
+            _ => panic!("last item should be takeable"),
+        }
+    }
+
+    #[test]
+    fn work_edit_save_replaces_in_place_and_blocks_old_a_and_b() {
+        let mut queue = queue(&["A", "B"]);
+        queue.take(1).unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap(), None);
+        queue.push_for_test("s", "A2").unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A2"));
+        queue.sent();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
+        queue.sent();
+        assert_eq!(queue.next_for_test("s").unwrap(), None);
+    }
+
+    #[test]
+    fn work_edit_cancel_restores_a_and_explicit_delete_skips_a() {
+        let mut queue = queue(&["A", "B"]);
+        queue.take(1).unwrap();
+        let cleared = Editor::default();
+        assert!(!composer::enter_edit(&mut queue, Some(&cleared), false));
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A"));
+        queue.sent();
+        let second = last_id(&queue);
+        queue.take(second).unwrap();
+        let blank = Editor::new("");
+        assert!(composer::enter_edit(&mut queue, Some(&blank), false));
+        queue.delete_edit();
+        assert_eq!(queue.next_for_test("s").unwrap(), None);
+    }
+
+    #[test]
+    fn work_taking_last_keeps_earlier_task_running_and_manual_pause() {
+        let mut queue = queue(&["A", "B", "C"]);
+        let last = last_id(&queue);
+        queue.take(last).unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A"));
+        queue.sent();
+        queue.toggle().unwrap();
+        queue.push_for_test("s", "C2").unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap(), None);
+        queue.toggle().unwrap();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
+        queue.sent();
+        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("C2"));
     }
 }

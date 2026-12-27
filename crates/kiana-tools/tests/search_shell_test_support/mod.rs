@@ -221,8 +221,8 @@ pub async fn execute_with_update(
         .await
 }
 
-/// 结果里的文本块（等价 TS 的 `getTextOutput`）。
-pub fn text_output(result: &AgentToolResult<JsonValue>) -> String {
+/// 结果里的原始文本块（等价 TS 的 `getTextOutput`），保留末尾的用时说明。
+pub fn raw_text_output(result: &AgentToolResult<JsonValue>) -> String {
     result
         .content
         .iter()
@@ -232,6 +232,44 @@ pub fn text_output(result: &AgentToolResult<JsonValue>) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// 结果里的文本块，去掉命令运行超过 1 秒时追加的用时说明。
+///
+/// 普通测试只关心命令输出本身；CI 机器偶尔会慢过 1 秒，直接断言原文会随机失败。
+/// 要验证用时说明本身，用 [`raw_text_output`]。
+pub fn text_output(result: &AgentToolResult<JsonValue>) -> String {
+    strip_elapsed_note(&raw_text_output(result))
+}
+
+/// 去掉末尾的 `Command took X.X seconds` 说明及其前面的空行。
+pub fn strip_elapsed_note(text: &str) -> String {
+    if is_elapsed_note(text) {
+        return String::new();
+    }
+    let marker = "\n\nCommand took ";
+    if let Some(index) = text.rfind(marker)
+        && is_elapsed_note(&text[index + 2..])
+    {
+        return text[..index].to_string();
+    }
+    text.to_string()
+}
+
+fn is_elapsed_note(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("Command took ") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(" seconds") else {
+        return false;
+    };
+    let Some((seconds, tenths)) = rest.split_once('.') else {
+        return false;
+    };
+    !seconds.is_empty()
+        && seconds.bytes().all(|byte| byte.is_ascii_digit())
+        && tenths.len() == 1
+        && tenths.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// 一个 text 内容块（构造 renderer 测试的结果）。

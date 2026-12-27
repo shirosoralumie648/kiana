@@ -1,7 +1,6 @@
 //! 在父调用所提供的上下文中执行嵌套工具，沿用执行作用域的权限和用量约束。
 
 use super::*;
-use kiana_config::logging::{LogLevel, log};
 
 impl NestedToolScope {
     pub(super) async fn execute_tool(
@@ -25,7 +24,8 @@ impl NestedToolScope {
                 "not present in the subagent tool pool",
             ));
         };
-        let builtin = !self.custom_tool_names.contains(tool_name);
+        let builtin = !self.custom_tool_names.contains(tool_name)
+            || (tool_name == "internal_docs" && self.bundled_extension_tools.contains(tool_name));
         let permission_args = crate::agent_session::Core::tool_permission_args(
             tool_name,
             builtin,
@@ -85,7 +85,7 @@ impl NestedToolScope {
                     .is_ok_and(|result| result.is_error != Some(true)),
             )
         {
-            log(LogLevel::Warn, "kiana::subagent_approval", &error);
+            kiana_core::tracing::warn!(target: "kiana::subagent_approval", "{error}");
         }
         result
     }

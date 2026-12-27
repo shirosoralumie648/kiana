@@ -51,6 +51,7 @@ mod plan_prompt;
 mod plan_state_recovery;
 mod plan_tool_exposure;
 mod plan_tools;
+mod read_outside_prompt;
 mod sandbox_config;
 mod sandbox_env_compat;
 mod sandbox_events;

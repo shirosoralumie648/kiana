@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use super::SubagentIsolationOutcome;
+use crate::subagent::isolation::handoff::{
+    HandoffSidecar, SIDECAR_VERSION, remove_handoff_sidecar, save_handoff_sidecar,
+};
 use crate::subagent::isolation::{
     WorkspaceBaseline, WorkspaceDeltaSummary, capture_delta, workspace_has_changes,
 };
@@ -33,7 +36,8 @@ pub(super) async fn finish(
     let workspace = runtime.isolated_workspace()?;
     let capture_workspace = workspace.clone();
     let capture_runtime = Arc::clone(runtime);
-    let (delta, retention) = tokio::task::spawn_blocking(move || {
+    let (delta, retention, sidecar_result) = tokio::task::spawn_blocking(move || {
+        let sidecar_baseline = baseline.clone().ok();
         let delta = baseline.and_then(|baseline| {
             capture_delta(
                 capture_workspace.repo_root(),
@@ -90,15 +94,47 @@ pub(super) async fn finish(
             !summary.changed_files.is_empty() || workspace_has_changes(&capture_workspace)
         });
         let retention = needs_retention.then(|| capture_runtime.retain_isolation());
-        (delta, retention)
+        let sidecar_result = if retention.as_ref().is_some_and(Result::is_ok) {
+            sidecar_baseline
+                .ok_or_else(|| "baseline capture failed".to_string())
+                .and_then(|baseline| {
+                    let ownership = capture_workspace.ownership();
+                    save_handoff_sidecar(&HandoffSidecar {
+                        version: SIDECAR_VERSION,
+                        id: ownership.id.clone(),
+                        state_dir: ownership.state_dir.clone(),
+                        baseline,
+                        acceptance_criteria: capture_runtime.acceptance_criteria().to_vec(),
+                        agent: capture_runtime.transcript_link().agent.clone(),
+                        task_description: String::new(),
+                    })
+                    .map_err(|error| error.to_string())
+                })
+        } else {
+            let ownership = capture_workspace.ownership();
+            let _ = remove_handoff_sidecar(&ownership.state_dir, &ownership.id);
+            Ok(())
+        };
+        (delta, retention, sidecar_result)
     })
     .await
-    .unwrap_or_else(|error| (Err(error.to_string()), Some(runtime.retain_isolation())));
+    .unwrap_or_else(|error| {
+        (
+            Err(error.to_string()),
+            Some(runtime.retain_isolation()),
+            Ok(()),
+        )
+    });
 
     let retained = matches!(&retention, Some(Ok(())));
-    let retain_error = retention
+    let mut retain_error = retention
         .and_then(Result::err)
         .map(|error| error.to_string());
+    if retained && let Err(error) = sidecar_result {
+        retain_error = Some(format!(
+            "隔离副本交接记录写入失败（合并时将按 HEAD 估算基线）：{error}"
+        ));
+    }
     let (delta, delta_error) = match delta {
         Ok(delta) => (Some(delta), None),
         Err(error) => (None, Some(error)),

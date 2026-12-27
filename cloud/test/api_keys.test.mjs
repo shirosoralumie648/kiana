@@ -53,6 +53,7 @@ test('script credentials are owner-bound, scoped, audited and rotatable', {timeo
   assert.equal(first.status,200);
   await first.json();
   const active=(await owner.list())[0];
+  assert.equal(active.allowWebSearch,0);
   assert.equal(active.today,1);
   assert.equal(active.month,1);
   assert.ok(active.lastUsedAt>=active.createdAt);
@@ -74,6 +75,13 @@ test('script credentials are owner-bound, scoped, audited and rotatable', {timeo
   const audit=await (await f.send('/api/account/security',owner.session)).json();
   for(const kind of ['api_key_created','api_key_rotated','api_key_disabled','api_key_deleted'])
     assert.ok(audit.events.some(event=>event.kind===kind),kind);
+  const searchKey=await owner.change(create('searcher',{allowWebSearch:true}));
+  const searchRotated=await owner.change({action:'rotate',id:searchKey.id,overlapMs:1});
+  const searchList=(await owner.list()).find(item=>item.id===searchRotated.id);
+  assert.equal(searchList.allowWebSearch,1);
+  assert.equal(JSON.stringify(searchKey).includes('allowWebSearch'),false);
+  assert.equal((await owner.edit(create('bad search',{allowWebSearch:'yes'}))).status,400);
+  await owner.change({action:'delete',id:searchRotated.id});
   const logs=await (await f.send('/api/requests?key='+key.id,owner.session)).json();
   assert.equal(logs.rows.length,3);
   assert.ok(logs.rows.every(row=>row.apiKeyId===key.id&&row.source==='api_key'));

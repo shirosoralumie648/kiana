@@ -125,6 +125,9 @@ pub fn stream_simple_stream_fn() -> StreamFn {
                     // 第 9 周：发网络前执行能力门 → 预检 → 输出预算 → cache 语义。
                     // 任何失败都返回 `Err`，由 agent loop 生成 error assistant 消息，
                     // provider 侧零请求。
+                    let context = kiana_ai::api::input_projection::project_transcript_for_model(
+                        &model, context,
+                    );
                     apply_session_request_policy(&model, &context, &mut options)?;
                     Ok(kiana_ai::compat::stream_simple(
                         &model,
@@ -487,4 +490,27 @@ fn session_event_from_agent_event_inner(
             parent_tool_call_id: None,
         }),
     }
+}
+
+/// 把回答空间不足（或压缩后仍放不下）转成流入口会直接返回的 `AiError`。
+///
+/// `input_overflow` 区分“输入本身超过预检”与“输入放得下但留给回答的空间不足”，只影响
+/// 错误名；`compaction_enabled`/`compaction_attempted` 用于说明是否尝试过压缩。
+pub(super) fn answer_room_error(
+    room: &kiana_session_core::compaction::AnswerRoomEstimate,
+    input_overflow: bool,
+    compaction_enabled: bool,
+    compaction_attempted: bool,
+) -> kiana_ai::AiError {
+    let name = if input_overflow {
+        "ContextWindowExceeded"
+    } else {
+        "AnswerRoomInsufficient"
+    };
+    kiana_ai::AiError::new(
+        kiana_ai::AiErrorKind::Request,
+        room.explanation(compaction_enabled, compaction_attempted),
+    )
+    .with_name(name)
+    .with_detail(serde_json::to_value(room).unwrap_or(serde_json::Value::Null))
 }

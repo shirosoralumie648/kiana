@@ -5,13 +5,14 @@
 
 use crate::common;
 
+use std::fs;
 use std::sync::{Arc, Mutex};
 
 use common::*;
 use indexmap::IndexMap;
 use kiana_agent_core::types::{AgentMessage, AgentToolError, BoxFuture};
 use kiana_ai::providers::faux::{
-    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message,
+    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{Message, StopReason, TextContent, TextKind, Tool, UserContentBlock};
 use kiana_ext_api::tool_types::{
@@ -437,6 +438,93 @@ async fn leaves_results_without_nested_calls_unchanged() {
             unreachable!()
         };
         assert!(result.nested_calls.is_none());
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn consecutive_read_pages_append_to_the_request_prefix() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["read".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .set_permission_mode(PermissionMode::BypassPermissions);
+        let source = (1..=30)
+            .map(|line| format!("line {line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(harness.temp_dir.path().join("pages.txt"), &source).unwrap();
+        let requests: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0usize));
+        let steps = (0..4)
+            .map(|_| {
+                let sink = Arc::clone(&requests);
+                let calls = Arc::clone(&calls);
+                FauxResponseStep::message_factory(move |input| {
+                    let sink = Arc::clone(&sink);
+                    let calls = Arc::clone(&calls);
+                    let messages = input.context.0.messages.clone();
+                    async move {
+                        sink.lock().unwrap().push(messages);
+                        let mut call = calls.lock().unwrap();
+                        let offset = *call * 10 + 1;
+                        *call += 1;
+                        drop(call);
+                        if offset <= 21 {
+                            faux_assistant_message(
+                                faux_tool_call(
+                                    "read",
+                                    serde_json::from_value(
+                                        json!({"path": "pages.txt", "offset": offset, "limit": 10}),
+                                    )
+                                    .unwrap(),
+                                ),
+                                FauxAssistantMessageOptions {
+                                    stop_reason: Some(StopReason::ToolUse),
+                                    ..Default::default()
+                                },
+                            )
+                        } else {
+                            faux_assistant_message("done", FauxAssistantMessageOptions::default())
+                        }
+                    }
+                })
+            })
+            .collect();
+        harness.set_responses(steps);
+        harness
+            .session
+            .prompt("read pages".to_string(), PromptOptions::default())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() >= 4,
+            "expected three tool turns and a final answer, got {}",
+            requests.len()
+        );
+        for pair in requests.windows(2) {
+            let previous = &pair[0];
+            let current = &pair[1];
+            assert!(current.len() >= previous.len(), "request prefix shrank");
+            assert_eq!(
+                &current[..previous.len()],
+                previous.as_slice(),
+                "history prefix changed instead of appending"
+            );
+        }
+        let tool_results = harness
+            .session
+            .messages()
+            .into_iter()
+            .filter(|message| message.role() == "toolResult")
+            .count();
+        assert_eq!(tool_results, 3);
         harness.cleanup();
     })
     .await;

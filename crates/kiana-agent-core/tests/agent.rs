@@ -994,7 +994,7 @@ async fn assert_loop_guard_hard_stop(detector: LoopDetectorKind) {
         let requests = Arc::clone(&requests);
         move |_model, _context, _options| {
             let turn = requests.fetch_add(1, Ordering::SeqCst);
-            if turn >= 2 {
+            if turn >= 3 {
                 return done_stream(create_assistant_message("unexpected extra request"));
             }
             let mut message =
@@ -1058,11 +1058,13 @@ async fn assert_loop_guard_hard_stop(detector: LoopDetectorKind) {
         .expect("loop guard must finish the run")
         .unwrap();
 
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
     assert_eq!(guard.lock().unwrap().stopped().unwrap().kind, detector);
     assert_eq!(
         *lifecycle.lock().unwrap(),
         [
+            "finish_turn",
+            "turn_end",
             "finish_turn",
             "turn_end",
             "finish_turn",
@@ -1072,14 +1074,19 @@ async fn assert_loop_guard_hard_stop(detector: LoopDetectorKind) {
     );
     assert!(collector.run_ended());
     let summary = collector.summary();
-    assert_eq!(summary.chats.total, 2);
-    assert_eq!(summary.usage.total_tokens, 25);
-    assert_eq!(summary.cost.estimated_usd, 0.75);
+    assert_eq!(summary.chats.total, 3);
+    assert_eq!(summary.usage.total_tokens, 39);
+    assert!(
+        (summary.cost.estimated_usd - 1.25).abs() < 1e-9,
+        "{}",
+        summary.cost.estimated_usd
+    );
     let messages = agent.messages();
     let assistants: Vec<_> = messages.iter().filter_map(assistant_of).collect();
-    assert_eq!(assistants.len(), 2);
+    assert_eq!(assistants.len(), 3);
     let last = assistants.last().unwrap();
-    assert_eq!(last.usage.total_tokens, 13);
+    assert_eq!(last.stop_reason, StopReason::Error);
+    assert_eq!(last.usage.total_tokens, 14);
     assert_eq!(last.usage.cost.total, 0.5);
     assert_eq!(last.raw_stop_reason.as_deref(), Some("loopDetected"));
     assert!(!agent.state().is_streaming);

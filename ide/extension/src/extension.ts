@@ -51,6 +51,7 @@ export class Panel implements vscode.WebviewViewProvider {
         await this.view?.webview.postMessage({ action: 'settings' });
       }),
       register('agentTerminal', (p) => p.newTerminal(false)),
+      register('projectEnvironment', (p) => p.environmentMenu()),
       register('workTerminal', (p) => p.newTerminal(true)),
       register('hunk', (p, scope, ...args) => {
         if (p.scope === scope) return p.hunk(...args);

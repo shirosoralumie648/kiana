@@ -34,7 +34,6 @@ impl GrepExecute {
 
         let mut match_count: f64 = 0.0;
         let mut match_limit_reached = false;
-        let mut killed_due_to_limit = false;
         let mut aborted = false;
         let mut matches: Vec<RgMatch> = Vec::new();
         // TS 只在 spawn 之后才注册 abort 监听器（grep.ts:194），而 `addEventListener` 在
@@ -51,8 +50,8 @@ impl GrepExecute {
         let mut abort = std::pin::pin!(abort);
 
         // 阶段 5：事件循环。空行（JS trim 后为空）跳过；只有 match 事件计数。abort 分支
-        // 的 `if !aborted` guard 保证 abort 只处理一次；之后循环继续读 stdout，直到
-        // EOF、读错误或达到 limit（后者会再次 kill 并 break）。
+        // 的 `if !aborted` guard 保证 abort 只处理一次。达到 limit 后不再收集新条目，
+        // 但继续读到 EOF 统计总匹配数，供通知写明还有多少条没给出。
         loop {
             tokio::select! {
                 _ = abort.as_mut(), if !aborted => {
@@ -75,15 +74,12 @@ impl GrepExecute {
                                 {
                                     continue;
                                 }
-                                match_count += 1.0;
-                                if let Some(entry) = entry {
+                                if !match_limit_reached && let Some(entry) = entry {
                                     matches.push(entry);
                                 }
+                                match_count += 1.0;
                                 if match_count >= effective_limit {
                                     match_limit_reached = true;
-                                    killed_due_to_limit = true;
-                                    let _ = child.start_kill();
-                                    break;
                                 }
                             }
                         }
@@ -105,19 +101,13 @@ impl GrepExecute {
             Err(_) => None,
         };
 
-        // 阶段 7：判定结果。abort 优先于退出码；被 limit 杀掉时直接跳过退出码检查
-        // （此时 `status.code()` 可能为 `None`）；其余只接受 0（有匹配）与 1（无匹配）。
-        check_local_exit(
-            aborted,
-            killed_due_to_limit,
-            exit_code,
-            &stderr,
-            self.path_filter.is_some(),
-        )?;
+        // 阶段 7：判定结果。abort 优先于退出码；其余只接受 0（有匹配）与 1（无匹配）。
+        check_local_exit(aborted, exit_code, &stderr, self.path_filter.is_some())?;
         Ok(GrepMatches {
             matches,
             count: match_count,
             limited: match_limit_reached,
+            total_count: Some(match_count),
         })
     }
 }
@@ -139,7 +129,6 @@ fn spawn_rg(binary: &str, args: &[String]) -> Result<tokio::process::Child, Agen
 
 fn check_local_exit(
     aborted: bool,
-    killed_due_to_limit: bool,
     exit_code: Option<i32>,
     stderr: &str,
     filtered: bool,
@@ -147,15 +136,10 @@ fn check_local_exit(
     if aborted {
         return Err(tool_error("Operation aborted"));
     }
-    if !killed_due_to_limit && exit_code != Some(0) && exit_code != Some(1) {
-        let stderr = kiana_json::js_string::js_trim(stderr);
-        // rg 的 stderr 可能包含过滤后的文件名。
-        let error_message = if !filtered && !stderr.is_empty() {
-            stderr.to_string()
-        } else {
-            format!("ripgrep exited with code {}", js_exit_code(exit_code))
-        };
-        return Err(tool_error(error_message));
+    if exit_code != Some(0) && exit_code != Some(1) {
+        return Err(tool_error(crate::grep::errors::grep_error_message(
+            stderr, exit_code, filtered, false,
+        )));
     }
     Ok(())
 }
@@ -164,6 +148,8 @@ pub(super) struct GrepMatches {
     pub(super) matches: Vec<RgMatch>,
     pub(super) count: f64,
     pub(super) limited: bool,
+    /// 过滤后的精确总匹配数（本地读到 EOF 时为 `Some`，远端提前中止时未知为 `None`）。
+    pub(super) total_count: Option<f64>,
 }
 
 pub(super) async fn run_remote_search(
@@ -212,18 +198,19 @@ pub(super) async fn run_remote_search(
             tool_error(format!("Failed to run ripgrep on remote host: {error}"))
         })?;
         if exit != 0 && exit != 1 {
-            let stderr = output.stderr.trim();
-            return Err(tool_error(if filtered || stderr.is_empty() {
-                format!("Remote ripgrep exited with code {exit}")
-            } else {
-                stderr.to_owned()
-            }));
+            return Err(tool_error(crate::grep::errors::grep_error_message(
+                &output.stderr,
+                Some(exit),
+                filtered,
+                true,
+            )));
         }
     }
     Ok(GrepMatches {
         matches: std::mem::take(&mut output.matches),
         count,
         limited,
+        total_count: None,
     })
 }
 

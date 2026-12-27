@@ -22,6 +22,7 @@ mod fast_mode_session;
 mod git_status_section;
 mod ide_context_update;
 mod integration_cancel;
+mod interruption_recovery;
 mod lax_message_content;
 mod log_bridge;
 mod nested_instructions;

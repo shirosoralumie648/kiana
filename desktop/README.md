@@ -11,7 +11,7 @@
 
 ## 安装与命令
 
-从 [GitHub 发布页](https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0)下载 `kiana-vscode-<版本>.vsix`，再通过扩展视图的「从 VSIX 安装」安装。
+从 [GitHub 最新发布页](https://github.com/shirosoralumie648/kiana/releases/latest)下载 `kiana-vscode-<版本>.vsix`（文件名里不带 `v`），再通过扩展视图的「从 VSIX 安装」安装。VSIX 不含 CLI：必须先在运行扩展的主机上单独安装并配置 `kiana`。不会下载压缩包或分不清 CLI、Kiana IDE 与扩展时，先看[下载与安装引导页](../docs/download.html)（链接处提醒：这是需先保存到本地双击打开的离线 HTML，在 GitHub 网页点链接只看得到源码。仓库未开 GitHub Pages，Raw 地址 `https://raw.githubusercontent.com/shirosoralumie648/kiana/dev/docs/download.html` 也返回 `text/plain` 且带 `nosniff` 头、只显示源码；请在 Raw 页按 `Ctrl+S`（macOS `Cmd+S`）另存为 `kiana-download.html` 后本地双击，或用仓库主页 `Code → Download ZIP` 下载解压后打开）。
 
 在命令面板中运行 **Kiana: 打开 Agent**，或运行 **Kiana: 打开 Work（个人 PM）**。Explorer 的「更多操作」菜单也提供这两个命令。个人工作台在受信任的空窗口中也能启动。Agent 和项目 Work 需要打开项目目录。命令面板里的 **Kiana: 打开项目 Work** 可恢复单个项目会话。
 

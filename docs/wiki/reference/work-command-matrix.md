@@ -30,6 +30,18 @@
 
 命令参数和用例见 [CLI 参考](../user/cli.md)、[Agent 与 Work](../user/agent-and-work.md)及[团队工作台](../user/work-teams.md)。当前会话、原生首页和命令行分别由 [`panel_commands.rs`](../../../crates/kiana-session/src/panel_commands.rs)、[`work_tui/keys.rs`](../../../crates/kiana-coding-agent/src/app/work_tui/keys.rs)和 [`work_cli.rs`](../../../crates/kiana-coding-agent/src/work_cli.rs)分发。
 
+### 回信等待（:work agenda wait）
+
+**已交付**（#559，最后核对 2026-12-26）
+
+`:work agenda` 提供回信等待（数据存于私有文件 `personal-reply-waits.json`，`schema_version: 1`）。第一版只读本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限：
+
+- `:work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明]`：登记等待，输出确认账号、线程、回复人、截止时间与时区。
+- `:work agenda wait change <编号> <YYYY-MM-DD> <HH:MM> <时区>`：改期；`wait cancel <编号>`：取消。改期或取消后旧触发失效。
+- `:work agenda wait check [编号]`：到期核对原线程；`wait prefer notify|recheck`：来源无法确认时立即通知或稍后复查。
+- `:work agenda` 列出等待及状态。到期核对只有三种结果：有符合条件回复则安静结束并保留回查入口；来源完整覆盖到截止时间且没找到回复则只提醒一次并附原线程；授权失效、断网、分页未读完或来源未同步到截止时间则显示“暂时无法确认，最后成功检查于……”，不由收件箱未更新推断对方没回。
+- 来源格式：JSON 快照 `{schema_version:1, account, thread_id, subject, synced_until, complete, error, messages:[...]}` 或 JSONL（`kind:"sync"` 与 `kind:"message"` 行）；消息按账号、线程、发件人地址和来源时间严格匹配，同名联系人、同标题其他线程、自己发的跟进都不关闭等待。
+
 ## 0.0 动态 Work 对齐补丁（2026-11-28）
 
 下列动态 Work 范围和投影记录来自 2026-11 的历史工作计划。其条款仅作为对应回归矩阵的历史来源，不能覆盖当前实现和产品状态。

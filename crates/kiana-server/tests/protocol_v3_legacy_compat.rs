@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::types::{AssistantMessage, AssistantMessageEvent, Message, StopReason};
+use kiana_ai::types::{
+    AssistantMessage, AssistantMessageEvent, Message, StopReason, UserContent, UserMessage,
+    UserRole,
+};
 use kiana_config::{
     auth::storage::AuthStorage,
     models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption},
@@ -274,6 +277,68 @@ async fn checkpoint_requests_reject_stale_pickers_and_never_guess_a_turn() {
             }
         }
     }).await;
+}
+
+#[tokio::test]
+async fn restore_checkpoint_conversation_undo_restores_previous_leaf() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_root, session) = session().await;
+            let (parent, turn, leaf) = session.with_session_manager_mut(|manager| {
+                let assistant = |timestamp| {
+                    AgentMessage::Standard(Message::Assistant(AssistantMessage {
+                        timestamp,
+                        stop_reason: StopReason::Stop,
+                        ..Default::default()
+                    }))
+                };
+                let user = |text: &str, timestamp| {
+                    AgentMessage::Standard(Message::User(UserMessage {
+                        role: UserRole::User,
+                        content: UserContent::Text(text.into()),
+                        timestamp,
+                    }))
+                };
+                manager.append_message(user("Earlier question", 1)).unwrap();
+                let parent = manager.append_message(assistant(2)).unwrap();
+                let turn = manager
+                    .append_message(user("Rewind to this question", 3))
+                    .unwrap();
+                let leaf = manager.append_message(assistant(4)).unwrap();
+                (parent, turn, leaf)
+            });
+            assert_eq!(session.session_manager().get_leaf_id(), Some(leaf.as_str()));
+            let stdout = Arc::new(Output::default());
+            let server = RpcServer::new(Arc::new(Facade(session.clone(), None)), stdout.clone());
+            server
+                .handle_input_line(&kiana_json::js_object::stringify(&json!({
+                    "type": "restore_checkpoint",
+                    "entryId": turn,
+                    "mode": "conversation",
+                })))
+                .await;
+            let restored = kiana_json::parse(stdout.0.lock().unwrap().last().unwrap()).unwrap();
+            assert_eq!(restored["success"], true, "{restored}");
+            assert_eq!(restored["data"]["conversation"], true, "{restored}");
+            assert_eq!(restored["data"]["canUndo"], true, "{restored}");
+            assert_eq!(
+                session.session_manager().get_leaf_id(),
+                Some(parent.as_str())
+            );
+            let undo_id = restored["data"]["undoId"].as_str().unwrap().to_owned();
+            server
+                .handle_input_line(&kiana_json::js_object::stringify(&json!({
+                    "type": "undo_checkpoint",
+                    "undoId": undo_id,
+                })))
+                .await;
+            let undone = kiana_json::parse(stdout.0.lock().unwrap().last().unwrap()).unwrap();
+            assert_eq!(undone["success"], true, "{undone}");
+            assert_eq!(undone["data"]["conversation"], true, "{undone}");
+            assert_eq!(undone["data"]["code"], false, "{undone}");
+            assert_eq!(session.session_manager().get_leaf_id(), Some(leaf.as_str()));
+        })
+        .await;
 }
 
 #[tokio::test]

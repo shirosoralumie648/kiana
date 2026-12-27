@@ -224,6 +224,10 @@ pub(super) fn denied(message: impl std::fmt::Display) -> AiError {
 
 /// Consume only a matching, single-use grant for the correct request class.
 /// Scripted providers keep their previous test seam unless enforcement is on.
+fn project_for_model(model: &Model, context: TranscriptContext) -> TranscriptContext {
+    kiana_ai::api::input_projection::project_transcript_for_model(model, context)
+}
+
 #[allow(clippy::result_large_err)]
 pub(super) fn verify_dispatch_attestation(
     weak: &Weak<Core>,
@@ -253,7 +257,7 @@ pub(super) fn verify_dispatch_attestation(
             if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER
                 && core.settings_manager.get_work_context_compiler() != Mode::On
             {
-                return Ok((context, None));
+                return Ok((project_for_model(model, context), None));
             }
             let error = match slot
                 .iter()
@@ -277,8 +281,11 @@ pub(super) fn verify_dispatch_attestation(
         return Err(denied("授权、焦点或工作版本已变化，请重新发起请求。"));
     }
     let Some(binding) = current else {
-        return Ok((context, None));
+        return Ok((project_for_model(model, context), None));
     };
+    // The attestation above covers the raw transcript. Budgets must see the
+    // request the model will actually receive, so project images first.
+    let context = project_for_model(model, context);
     let store = if child {
         worker_archive
     } else {
@@ -290,7 +297,7 @@ pub(super) fn verify_dispatch_attestation(
             if let Some(runtime) = &core.continuity {
                 runtime.push_diagnostic(format!("Work shadow compilation: {error}"));
             }
-            return Ok((context, None));
+            return Ok((project_for_model(model, context), None));
         }
         Err(error) => return Err(denied(error)),
     };
@@ -303,6 +310,7 @@ pub(super) fn verify_dispatch_attestation(
     } else {
         context
     };
+    let request = project_for_model(model, request);
     if purpose == RequestPurpose::MainTurn
         && let Some(revision) = lock(&core.last_context_revision).as_mut()
     {

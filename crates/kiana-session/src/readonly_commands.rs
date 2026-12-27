@@ -94,7 +94,7 @@ fn telemetry_snapshot(session: &AgentSession, model: Option<&Model>) -> serde_js
     use kiana_config::defaults::{InstallReportBlock, install_report_endpoint};
 
     let settings = session.settings_manager();
-    let (signals, capture, bridge) = session.telemetry_status();
+    let (signals, capture, capture_max_chars, bridge) = session.telemetry_status();
     let override_value = std::env::var("KIANA_TELEMETRY").ok();
     let identity = kiana_config::client_identity::get_client_identity_with_env(
         &settings,
@@ -116,7 +116,8 @@ fn telemetry_snapshot(session: &AgentSession, model: Option<&Model>) -> serde_js
         Err(InstallReportBlock::NoEndpoint) => "no_endpoint",
     };
     json!({
-        "exportSignals": signals, "contentCapture": capture, "logBridge": bridge,
+        "exportSignals": signals, "contentCapture": capture,
+        "contentCaptureMaxChars": capture_max_chars, "logBridge": bridge,
         "installPreference": settings.get_enable_install_telemetry(),
         "analyticsPreference": settings.get_enable_analytics(),
         "installReportPolicy": report,
@@ -230,8 +231,9 @@ fn runtime_status(session: &AgentSession, json_output: bool) -> String {
     let routing = &data["workEngagement"];
     let _ = write!(
         text,
-        "\nOTLP signals: {export} · content capture: {} · log bridge: {}\nPreferences: install telemetry {} · analytics {}\nInstall report policy: {} · attribution: {} ({})\nAutomatic attribution headers: {}\nWork routing: {} · Project PM budget: {}",
+        "\nOTLP signals: {export} · content capture: {} (max {} chars) · log bridge: {}\nPreferences: install telemetry {} · analytics {}\nInstall report policy: {} · attribution: {} ({})\nAutomatic attribution headers: {}\nWork routing: {} · Project PM budget: {}",
         telemetry["contentCapture"],
+        telemetry["contentCaptureMaxChars"],
         telemetry["logBridge"],
         telemetry["installPreference"],
         telemetry["analyticsPreference"],

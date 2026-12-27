@@ -124,6 +124,11 @@ while True:
                     session.get_tool_definition(TASK_TOOL_NAME).is_none(),
                     is_remote
                 );
+                let ls_request = session
+                    .core
+                    .tool_permission_request("ls", serde_json::json!({"path": cwd}));
+                assert_eq!(ls_request.remote, is_remote);
+                assert_eq!(ls_request.session_read_directory().is_some(), !is_remote);
                 session.core.remember_instruction_read(
                     "read-1",
                     &serde_json::json!({"path": "nested/input.txt"}),

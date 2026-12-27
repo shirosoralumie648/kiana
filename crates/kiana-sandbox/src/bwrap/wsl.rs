@@ -92,6 +92,7 @@ pub(super) fn check_arguments(
     for path in std::iter::once(cwd)
         .chain(policy.writable_roots().iter().map(PathBuf::as_path))
         .chain(policy.read_only_subpaths().iter().map(PathBuf::as_path))
+        .chain(policy.readable_paths().iter().map(PathBuf::as_path))
         .chain(argument_path(program))
     {
         check_path(policy, cwd, path, false)?;

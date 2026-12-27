@@ -717,6 +717,7 @@ pub(crate) async fn request_with_retry(
     max_retries: Option<u32>,
     max_retry_delay_ms: Option<u64>,
     use_sdk_timeout: bool,
+    on_retry: Option<kiana_telemetry::error_class::RetryObserver>,
 ) -> (Result<HttpResponse, AiError>, Option<RequestFailure>) {
     let last_failure: Arc<Mutex<Option<RequestFailure>>> = Arc::new(Mutex::new(None));
     let retry_options = ProviderRetryOptions {
@@ -724,6 +725,7 @@ pub(crate) async fn request_with_retry(
         max_retry_delay_ms,
         signal: signal.clone().map(crate::utils::abort::AbortScope::from),
         no_retry_statuses: Vec::new(),
+        on_retry,
     };
     let result = retry_provider_request(
         || {

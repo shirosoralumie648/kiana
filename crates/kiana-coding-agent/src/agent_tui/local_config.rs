@@ -83,6 +83,7 @@ impl Ui {
 
     pub(super) fn hook_rows(&self) -> Vec<Choice> {
         let snapshot = self.session.hook_listing_snapshot();
+        let audit = self.session.hook_audit_records();
         let mut rows = vec![Choice::new(
             "hooks:toggle",
             "用户与项目 hooks 总开关",
@@ -102,13 +103,22 @@ impl Ui {
                     .disabled_reason
                     .map(|reason| reason.as_str())
                     .unwrap_or("enabled");
+                let latest = audit.iter().rev().find(|record| {
+                    record.event == event
+                        && record.handler.as_str() == entry.handler_type
+                        && entry.payload.as_deref() == Some(record.summary.as_str())
+                });
+                let last = latest
+                    .map(format_latest_run)
+                    .unwrap_or_else(|| "最近：尚未运行".to_owned());
                 rows.push(Choice::new(
                     "hooks:info",
                     event.as_str(),
                     &format!(
-                        "{} · {} · {reason}",
+                        "{} · {} · {reason} · {} · {last}",
                         entry.source.as_str(),
-                        entry.handler_type
+                        entry.handler_type,
+                        entry.display_text,
                     ),
                 ));
             }
@@ -226,4 +236,86 @@ mod tests {
         );
         assert!(words("set fastModel 'broken").is_err());
     }
+
+    #[test]
+    fn latest_hook_run_summary_shows_outcome_duration_and_reason() {
+        let record = |outcome, exit_code, ms: u64, warnings: Vec<String>| {
+            kiana_policy::hooks::HookAuditRecord {
+                event: kiana_policy::hooks::HookEvent::PreToolUse,
+                source: kiana_policy::hooks::HookSource::Project,
+                handler: kiana_policy::hooks::HookHandlerKind::Command,
+                summary: "sh lint.sh".into(),
+                outcome,
+                exit_code,
+                http_status: None,
+                duration: std::time::Duration::from_millis(ms),
+                asynchronous: false,
+                status_message: None,
+                warnings,
+            }
+        };
+        use kiana_policy::hooks::HookAuditOutcome::*;
+        assert_eq!(
+            format_latest_run(&record(Success, Some(0), 12, vec![])),
+            "最近：成功（12 ms）"
+        );
+        let failed = format_latest_run(&record(
+            Warning,
+            Some(127),
+            5,
+            vec!["sh exited with status 127: No such file".into()],
+        ));
+        assert!(
+            failed.contains("失败：退出码 127") && failed.contains("5 ms"),
+            "{failed}"
+        );
+        assert!(failed.contains("No such file"), "{failed}");
+        assert!(
+            format_latest_run(&record(Timeout, None, 2000, vec![]))
+                .contains("失败：超时（2.00 s）")
+        );
+        assert!(
+            format_latest_run(&record(Blocked, Some(2), 8, vec![])).contains("已拦截（退出码 2）")
+        );
+    }
+}
+
+fn format_duration(duration: std::time::Duration) -> String {
+    let ms = duration.as_millis();
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.2} s", duration.as_secs_f64())
+    }
+}
+
+fn format_latest_run(record: &kiana_policy::hooks::HookAuditRecord) -> String {
+    use kiana_policy::hooks::HookAuditOutcome::*;
+    let status = match record.outcome {
+        Success => "成功".to_owned(),
+        Blocked => "已拦截（退出码 2）".to_owned(),
+        Timeout => "失败：超时".to_owned(),
+        SpawnError => "失败：无法启动程序".to_owned(),
+        InvalidOutput => "失败：输出格式无效".to_owned(),
+        AsyncStarted => "后台运行中".to_owned(),
+        Warning => match record.exit_code {
+            Some(code) if code != 2 => format!("失败：退出码 {code}"),
+            Some(2) => "退出码 2 警告".to_owned(),
+            _ => "失败/警告".to_owned(),
+        },
+    };
+    let detail = record
+        .warnings
+        .last()
+        .map(|warning| {
+            format!(
+                "，原因：{}",
+                kiana_tui::text::strip_terminal_sequences(warning)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "最近：{status}（{}{detail}）",
+        format_duration(record.duration)
+    )
 }

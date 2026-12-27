@@ -730,11 +730,10 @@ fn bash_execution_to_text_from_object(object: &JsonObject) -> String {
 ///
 /// `UserContentBlock` 只覆盖 text 与 image；其它块类型会在 `from_value` 时失败并被丢弃，
 /// 同一数组里的合法块仍然保留。
+mod modality_fallback;
+
 fn lenient_user_blocks(blocks: &[JsonValue]) -> Vec<UserContentBlock> {
-    blocks
-        .iter()
-        .filter_map(|block| serde_json::from_value::<UserContentBlock>(block.clone()).ok())
-        .collect()
+    modality_fallback::user_blocks(blocks)
 }
 
 /// 标准 role 的 `AgentMessage::Custom` 视图 → `Message`。

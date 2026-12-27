@@ -19,6 +19,9 @@ pub(super) fn explain(reason: &str) -> &'static str {
     match reason {
         "confirm_dispatch" => "请核对目标、权限和验收条件，确认后才会派工。",
         "choose_project" => "有多个项目符合要求，请选择项目和设备。",
+        "needs_criteria" => {
+            "写入或执行类工单需要明确的验收标准才能自动验收。请补充 1–8 条验收条件（例如 file:README.md exists，或执行成功并回答时可用 run_answered:non_empty），确认后再派工。"
+        }
         "choose_device" => "有多台设备符合要求，请选择一台。",
         "device_unavailable" => "指定的设备不可用或权限不足，请重新选择。",
         "suggestion_offline" => "建议的设备已离线，未派工。请重新选择。",

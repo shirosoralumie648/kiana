@@ -31,7 +31,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use search_shell_test_support::{
-    TestContext, execute, execute_with_update, golden, test_model, text_output,
+    TestContext, execute, execute_with_update, golden, raw_text_output, strip_elapsed_note,
+    test_model, text_output,
 };
 
 // ===========================================================================
@@ -327,7 +328,8 @@ async fn should_report_signal_killed_commands_as_errors_while_preserving_partial
         assert_eq!(result.is_error, Some(true));
         let output = text_output(&result);
         assert!(output.starts_with("before-kill"));
-        assert!(output.ends_with(&format!("Command exited with code {exit_code}")));
+        // 运行超过 1 秒时末尾会再追加用时说明，因此这里只检查退出码状态行存在。
+        assert!(output.contains(&format!("Command exited with code {exit_code}")));
     }
 }
 
@@ -623,12 +625,11 @@ async fn empty_command_prefix_is_treated_as_unconfigured() {
 // 流式更新与截断
 // ===========================================================================
 
-/// `executeBash` 每块都 `stripAnsi`；bash 工具**不 strip**（spec §8.4 的 ANSI 差异验收）。
-///
-/// ANSI 一直保留到 `getTextOutput`/渲染器与 `ansiToHtml`，因此工具结果文本里必须还能
-/// 看到原始转义序列。
+/// 给模型的文本在 `formatOutput` 里清理一次：去 ANSI/控制字符、进度条只留最后状态、
+/// 连续重复行合并、二进制换成说明；`structuredContent.output` 与临时文件仍保留清理前原文。
+/// 终端渲染走 `update_result` 的原始内容，仍由主题上色（见 `tests/tool_renderers.rs`）。
 #[tokio::test]
-async fn bash_tool_keeps_ansi_escape_sequences_that_execute_bash_strips() {
+async fn bash_tool_cleans_ansi_for_the_model_but_keeps_raw_in_structured_content() {
     let temp = TempDir::new().expect("temp");
     let ctx = TestContext::new(temp.path());
     let chunks: [&[u8]; 2] = [b"\x1b[31mred", b"\x1b[0m plain\n"];
@@ -646,9 +647,14 @@ async fn bash_tool_keeps_ansi_escape_sequences_that_execute_bash_strips() {
         .await
         .expect("execute");
     let text = text_output(&result);
+    assert_eq!(text, "red plain\n");
     assert!(
-        text.contains("\u{1b}[31mred\u{1b}[0m plain"),
-        "bash tool must keep ANSI: {text:?}"
+        !text.contains('\u{1b}'),
+        "model text must not keep ANSI: {text:?}"
+    );
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["output"],
+        "\u{1b}[31mred\u{1b}[0m plain\n"
     );
 
     // 同一份字节走 bash-executor：每块 stripAnsi 后只剩纯文本。
@@ -674,8 +680,86 @@ async fn bash_tool_keeps_ansi_escape_sequences_that_execute_bash_strips() {
     )
     .await
     .expect("execute bash");
-    assert_eq!(executed.output, "red plain\n");
+    assert_eq!(strip_elapsed_note(&executed.output), "red plain\n");
     assert_eq!(streamed.lock().expect("lock").concat(), "red plain\n");
+}
+
+#[tokio::test]
+async fn bash_tool_cleans_progress_repeats_binary_and_unicode_for_the_model() {
+    let temp = TempDir::new().expect("temp");
+    let ctx = TestContext::new(temp.path());
+    let raw = concat!(
+        "\x1b[31mred\x1b[0m\r\n",
+        "progress 10%\rprogress 100%\n",
+        "repeat\nrepeat\nrepeat\n",
+        "中文 😀\n第二行\n",
+    );
+    let definition = bash_definition(
+        temp.path(),
+        scripted(move |_command, _cwd, on_data| {
+            on_data(raw.as_bytes());
+            Ok(Some(0))
+        }),
+    );
+    let result = execute(&definition, json!({ "command": "mixed" }), &ctx)
+        .await
+        .expect("execute");
+    let text = text_output(&result);
+    assert_eq!(
+        text,
+        "red\nprogress 100%\nrepeat (repeated 3 times)\n中文 😀\n第二行\n"
+    );
+    assert!(
+        !text
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    );
+    assert_eq!(result.structured_content.as_ref().unwrap()["output"], raw);
+
+    let binary = bash_definition(
+        temp.path(),
+        scripted(|_command, _cwd, on_data| {
+            on_data(&[0, 65, 1, 66, 9, 67]);
+            Ok(Some(0))
+        }),
+    );
+    let result = execute(&binary, json!({ "command": "binary" }), &ctx)
+        .await
+        .expect("execute");
+    let text = text_output(&result);
+    assert!(text.starts_with("Binary output (6B) was not shown as text."));
+    assert!(text.contains("Save it to a file"));
+    assert!(
+        !text
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    );
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["output"],
+        "\0A\x01B\tC"
+    );
+}
+
+#[tokio::test]
+async fn bash_tool_reports_elapsed_time_for_slow_commands() {
+    let temp = TempDir::new().expect("temp");
+    let ctx = TestContext::new(temp.path());
+    let slow = bash_definition(
+        temp.path(),
+        scripted(|_command, _cwd, on_data| {
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            on_data(b"slow\n");
+            Ok(Some(0))
+        }),
+    );
+    let slow_result = execute(&slow, json!({ "command": "slow" }), &ctx)
+        .await
+        .expect("execute");
+    let text = raw_text_output(&slow_result);
+    assert!(text.starts_with("slow\n\n\nCommand took "), "{text:?}");
+    assert!(text.ends_with(" seconds"), "{text:?}");
+    assert_eq!(strip_elapsed_note(&text), "slow\n");
+    assert!(slow_result.details == JsonValue::Null);
 }
 
 #[tokio::test]

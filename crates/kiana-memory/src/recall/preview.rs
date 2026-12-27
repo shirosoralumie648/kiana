@@ -15,6 +15,7 @@ impl RecallSession {
     pub fn preview_topics(&self, manifest: &Manifest, query: &str) -> Vec<PreviewTopic> {
         let now = crate::service::now_millis();
         let mut anchors = anchors::AnchorState::new(self.workspace.as_deref(), None, manifest);
+        let scope_graph = super::derived_scope::ScopeGraph::new(&manifest.entries, now);
         manifest
             .entries
             .iter()
@@ -25,7 +26,7 @@ impl RecallSession {
                         .contains(&(entry.layer, entry.id.clone()))
             })
             .filter(|entry| {
-                load_fresh(entry, now, &mut anchors, 0, query)
+                load_fresh(entry, now, &mut anchors, 0, query, &scope_graph)
                     .is_ok_and(|memory| !memory.requires_reverification)
             })
             .map(|entry| PreviewTopic {
@@ -49,6 +50,7 @@ impl RecallSession {
     ) -> (Option<MemoryContextMessage>, Vec<RecalledMemory>) {
         let now = crate::service::now_millis();
         let mut anchors = anchors::AnchorState::new(self.workspace.as_deref(), None, manifest);
+        let scope_graph = super::derived_scope::ScopeGraph::new(&manifest.entries, now);
         let mut seen = BTreeSet::new();
         let chosen = topics
             .iter()
@@ -66,7 +68,7 @@ impl RecallSession {
                         && entry.revision == topic.revision
                         && entry.mtime == topic.mtime
                 })?;
-                let memory = load_fresh(entry, now, &mut anchors, 0, query).ok()?;
+                let memory = load_fresh(entry, now, &mut anchors, 0, query, &scope_graph).ok()?;
                 (!memory.requires_reverification).then_some(memory)
             })
             .take(config.max_selected)

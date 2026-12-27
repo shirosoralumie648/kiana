@@ -2463,6 +2463,30 @@ pub(crate) async fn handle_package_command_with_policy(
     }
 }
 
+/// 检查已安装技能路径；没有问题时保持静默，避免影响普通安装/更新的输出。
+fn lint_installed_skills(
+    paths: &[String],
+    seen: &mut std::collections::BTreeSet<String>,
+    output: &Output,
+    style: Style,
+) {
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let report = kiana_resources::skills::lint_skill_paths(&[PathBuf::from(path)]);
+        if report.is_clean() {
+            continue;
+        }
+        output.write_line_stdout(
+            &style.yellow(&format!("技能检查发现 {} 个问题：", report.issues.len())),
+        );
+        for issue in &report.issues {
+            output.write_line_stdout(&format!("  {issue}"));
+        }
+    }
+}
+
 /// 执行解析后的动作，返回结果或待打印的错误消息。
 ///
 /// Install / Remove 把源字符串交给 `DefaultPackageManager`（会改写 settings.json）；Remove
@@ -2485,19 +2509,36 @@ async fn run_package_action(
 ) -> Result<PackageCommandOutcome, String> {
     match options.command {
         PackageCommand::Install => {
+            let source_value = source.as_deref().unwrap_or_default();
+            let scope = if options.local {
+                InstallScope::Project
+            } else {
+                InstallScope::User
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            // 覆盖安装或升级时先检查已有内容；首次安装没有旧路径，装完再检查。
+            let existing = package_manager
+                .try_get_installed_path(source_value, scope)
+                .ok()
+                .flatten();
+            if let Some(path) = &existing {
+                lint_installed_skills(std::slice::from_ref(path), &mut seen, output, style);
+            }
             package_manager
                 .install_and_persist(
-                    source.as_deref().unwrap_or_default(),
+                    source_value,
                     InstallOptions {
                         local: options.local,
                     },
                 )
                 .await
                 .map_err(|error| error.message().to_string())?;
-            output.write_line_stdout(&style.green(&format!(
-                "Installed {}",
-                source.as_deref().unwrap_or_default()
-            )));
+            if existing.is_none()
+                && let Ok(Some(path)) = package_manager.try_get_installed_path(source_value, scope)
+            {
+                lint_installed_skills(&[path], &mut seen, output, style);
+            }
+            output.write_line_stdout(&style.green(&format!("Installed {source_value}")));
             Ok(PackageCommandOutcome::HANDLED)
         }
         PackageCommand::Remove => {
@@ -2589,6 +2630,14 @@ async fn run_package_action(
                     UpdateTarget::Extensions { source } => source.as_deref(),
                     _ => None,
                 };
+                let mut seen = std::collections::BTreeSet::new();
+                let paths: Vec<String> = package_manager
+                    .list_configured_packages()
+                    .into_iter()
+                    .filter(|package| update_source.is_none_or(|source| package.source == source))
+                    .filter_map(|package| package.installed_path)
+                    .collect();
+                lint_installed_skills(&paths, &mut seen, output, style);
                 package_manager
                     .update(update_source)
                     .await

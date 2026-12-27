@@ -43,6 +43,11 @@ impl ToolExecutionScope {
         }
     }
 
+    /// Tool call id of this execution (the `tool_call_id` of the tool span).
+    pub fn tool_call_id(&self) -> &str {
+        &self.parent_id
+    }
+
     /// Returns the scope of the current tool executor.
     pub fn current() -> Option<Self> {
         TOOL_EXECUTION_SCOPE.try_with(Clone::clone).ok().flatten()

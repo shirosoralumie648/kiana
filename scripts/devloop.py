@@ -20,6 +20,7 @@ CHECKS = "scripts/precheck.json"
 # Pushing to these stops while their gate is red. Other branches only run the local checks.
 DEV, STABLE = "dev", "master"  # Daily work lands on DEV. STABLE only moves forward to a green commit of DEV.
 SHARED_BRANCHES = (DEV, STABLE)
+NEXT = "next"  # Finished work waits here, compiled but not tested, until a batch goes to DEV.
 LESSON_FIELDS = ("适用", "原因", "证据", "例子", "见过", "检查", "状态")
 PROMOTE_AFTER_DAYS = 3
 ARCHIVE_AFTER_DAYS = 30
@@ -148,10 +149,16 @@ def read_checks(root=ROOT):
     return json.loads((root / CHECKS).read_text(encoding="utf-8"))["checks"]
 
 
+def fork_point(root=ROOT):
+    """Where this work left dev or next, whichever is nearer."""
+    found = {git("merge-base", "HEAD", f"origin/{name}", root=root, check=False).strip() for name in (DEV, NEXT)} - {""}
+    return min(found, key=lambda sha: int(git("rev-list", "--count", f"{sha}..HEAD", root=root)), default="")
+
+
 def changed_files(root=ROOT, base=None):
-    """Files changed since the shared branch, plus staged, unstaged and new ones."""
+    """Files changed since this work left dev or next, plus staged, unstaged and new ones."""
     names = set()
-    base = base or git("merge-base", "HEAD", f"origin/{SHARED_BRANCHES[0]}", root=root, check=False).strip()
+    base = base or fork_point(root)
     if base:
         names.update(git("diff", "--name-only", base, "HEAD", root=root).splitlines())
     names.update(git("diff", "--name-only", "HEAD", root=root).splitlines())

@@ -72,7 +72,9 @@ class WorkspaceCoverageTests(unittest.TestCase):
     def test_product_crates_in_clippy_and_nextest_and_certification_record(self):
         workflow = (ROOT / ".github/workflows/gate-check.yml").read_text()
         commands = workflow.replace("\\\n", " ")
-        clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", commands, re.S)
+        # Once as a step and once in the certified record. A pull request also runs it in an earlier job.
+        verify = commands.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", verify, re.S)
         self.assertEqual(len(clippy_runs), 2)
         for run in clippy_runs:
             if "--workspace" in run:

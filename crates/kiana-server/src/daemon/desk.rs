@@ -38,6 +38,7 @@ struct Desk {
     device_handoffs: bool,
     inbox: RefCell<Option<(u64, kiana_session::agent_session::DeviceInbox)>>,
     conversation: Rc<RefCell<Conversation>>,
+    image_cache: RefCell<std::collections::HashMap<String, serde_json::Value>>,
     pending: RefCell<Option<JoinHandle<()>>>,
     executor: Option<Rc<dyn DeskExecutor>>,
     batch: RefCell<batches::Batch>,
@@ -118,6 +119,7 @@ async fn listen(
         device_handoffs,
         inbox: RefCell::default(),
         conversation,
+        image_cache: RefCell::default(),
         pending: RefCell::new(None),
         executor,
         batch: RefCell::default(),
@@ -202,7 +204,7 @@ fn restrict(response: &mut Response<ServerBody>) {
         ("cache-control", "no-store"),
         (
             "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         ),
         ("referrer-policy", "no-referrer"),
         ("cross-origin-resource-policy", "same-origin"),
@@ -341,6 +343,7 @@ impl Desk {
                     | "/api/project-result"
                     | "/api/decision/preview"
                     | "/api/decision/reply"
+                    | "/api/model"
             )
         {
             return text_response(StatusCode::NOT_FOUND, "unknown route");
@@ -380,6 +383,7 @@ impl Desk {
             "/api/project-result" => self.project_result(&bytes).await,
             "/api/decision/preview" => self.review_question(&bytes).await,
             "/api/decision/reply" => self.confirm_batch(&bytes, true),
+            "/api/model" => self.select_model(&bytes).await,
             _ => self.submit(route == "/api/stop", &bytes),
         }
     }

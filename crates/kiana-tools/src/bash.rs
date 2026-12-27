@@ -74,8 +74,7 @@ use kiana_config::settings::ShellSettings;
 use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::{
     CommandTransport, ComposeShellScriptOptions, ShellConfig, ShellConfigError, ShellCwdState,
-    compose_shell_script, get_shell_config, get_shell_env, kill_process_tree, shell_argv,
-    shell_quote,
+    compose_shell_script, get_shell_config, get_shell_env, shell_argv, shell_quote,
 };
 pub use kiana_ext_api::tool_result::{
     BashExecOptions, BashExecResult, BashExecutionStatus, BashOperations,
@@ -95,12 +94,14 @@ use crate::definition::wrap_tool_definition;
 use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
 };
+use crate::output_clean::{clean_command_output, format_elapsed_note, timeout_hint};
 use crate::read::effective_cwd;
 #[cfg(feature = "tui")]
 use crate::renderers::bash::create_shell_renderers;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size};
 
+mod network_guard;
 pub(crate) mod security;
 
 use security::{
@@ -820,12 +821,17 @@ impl BashOperations for LocalShellOperations {
             let (mut args, argv_diagnostics) = shell_argv(&shell_config, login);
             diagnostics.extend(argv_diagnostics);
             if !command_from_stdin {
-                args.push(compose_shell_script(
+                let script = compose_shell_script(
                     command,
                     &ComposeShellScriptOptions {
                         snapshot_path: snapshot_path.as_deref(),
                         extglob_guard: self.shell_name == "bash",
                     },
+                );
+                args.push(network_guard::with_pipefail(
+                    &shell_config.shell,
+                    &script,
+                    sandbox.is_some(),
                 ));
             }
 
@@ -874,10 +880,11 @@ impl BashOperations for LocalShellOperations {
                 )
             };
             let mut cleanup = ChildCleanupGuard::new(child);
-            let pid = cleanup.child_mut().id();
+            let _pid = cleanup.child_mut().id();
 
             if command_from_stdin && let Some(mut stdin) = cleanup.child_mut().stdin.take() {
-                let command = command.to_string();
+                let command =
+                    network_guard::with_pipefail(&shell_config.shell, command, sandbox.is_some());
                 // TS 的 `stdin.end(command)` 不阻塞等待：放到后台任务里写，避免子进程
                 // 在写端缓冲区满时与输出管道互相等待。写失败（例如子进程提前退出）被忽略，
                 // 与 TS 的 stdin "error" 处理器一致；最终状态由 wait 决定。
@@ -892,50 +899,15 @@ impl BashOperations for LocalShellOperations {
             //
             // `pin!` 的 future 持有 `child` 的可变借用；把它放进独立块，块结束即释放，
             // 之后才能读取 relay 状态文件。
-            let (exit, timed_out, _abort_observed) = {
-                let mut timed_out = false;
-                let mut abort_observed = false;
-                let mut wait = std::pin::pin!(wait_for_child_streaming(
-                    cleanup.child_mut(),
-                    options.on_data
-                ));
-                let timeout_sleep = async {
-                    match timeout_ms {
-                        Some(timeout_ms) => {
-                            tokio::time::sleep(Duration::from_secs_f64(timeout_ms / 1000.0)).await
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let mut timeout_sleep = std::pin::pin!(timeout_sleep);
-                let abort = async {
-                    match &options.signal {
-                        Some(signal) => signal.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let mut abort = std::pin::pin!(abort);
-
-                let exit = loop {
-                    tokio::select! {
-                        result = wait.as_mut() => break result,
-                        _ = timeout_sleep.as_mut(), if !timed_out => {
-                            timed_out = true;
-                            if let Some(pid) = pid {
-                                kill_process_tree(pid);
-                            }
-                        }
-                        _ = abort.as_mut(), if !abort_observed => {
-                            abort_observed = true;
-                            if let Some(pid) = pid {
-                                kill_process_tree(pid);
-                            }
-                        }
-                    }
-                };
-                (exit, timed_out, abort_observed)
-            };
-
+            let (exit, timed_out, _abort_observed) = network_guard::wait_for_child(
+                cleanup.child_mut(),
+                command,
+                options.on_data,
+                timeout_ms,
+                options.signal.as_ref(),
+                sandbox.as_deref(),
+            )
+            .await;
             let exit = exit
                 .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
             cleanup.disarm();
@@ -1448,7 +1420,9 @@ fn text_block(text: String) -> UserContentBlock {
 /// `formatOutput(snapshot, emptyText)`。
 ///
 /// 返回（给模型的文本, 可选 details）。`content` 为空时用 `empty_text` 占位（主流程传
-/// `"(no output)"`，错误路径传 `""`，因此错误只剩状态行）。发生截断时把
+/// `"(no output)"`，错误路径传 `""`，因此错误只剩状态行）。非空时经
+/// `clean_command_output` 清理（去 ANSI/控制字符、进度条只留最后状态、合并重复行，
+/// 二进制换成说明）；清理后为空也回落到 `empty_text`。发生截断时把
 /// `BashToolDetails` 放进 details，并按三种情形追加脚注：
 /// - `last_line_partial`：最后一行被字节上限截断，脚注给出行号与 `output_bytes`；
 /// - `truncated_by == Lines`：只给出行区间；
@@ -1465,7 +1439,16 @@ fn format_output(
     let mut text = if snapshot.content.is_empty() {
         empty_text.to_string()
     } else {
-        snapshot.content.clone()
+        let cleaned = clean_command_output(
+            &snapshot.content,
+            usize::try_from(truncation.total_bytes).unwrap_or(usize::MAX),
+            snapshot.full_output_path.as_deref(),
+        );
+        if cleaned.is_empty() {
+            empty_text.to_string()
+        } else {
+            cleaned
+        }
     };
     let mut details: Option<BashToolDetails> = None;
     if truncation.truncated {
@@ -1505,6 +1488,14 @@ fn append_status(text: &str, status: &str) -> String {
         status.to_string()
     } else {
         format!("{text}\n\n{status}")
+    }
+}
+
+/// 运行超过 1 秒时在结果末尾追加用时说明。
+fn with_elapsed_note(text: String, started_at: Instant) -> String {
+    match format_elapsed_note(started_at.elapsed()) {
+        Some(note) => append_status(&text, &note),
+        None => text,
     }
 }
 
@@ -1924,6 +1915,7 @@ impl ToolDefinitionExecute for ShellExecute {
                             &text,
                             &format!("Command timed out after {timeout_secs} seconds"),
                         );
+                        text = append_status(&text, timeout_hint());
                         if suffix.contains("unconfirmed") {
                             text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
                         }
@@ -1940,10 +1932,8 @@ impl ToolDefinitionExecute for ShellExecute {
             let (mut output_text, mut details) =
                 format_output(&snapshot, accumulator.get_last_line_bytes(), "(no output)");
             let Some(exit_code) = result.exit_code else {
-                return Err(tool_error(append_status(
-                    &output_text,
-                    "Command terminated without an exit code",
-                )));
+                let text = append_status(&output_text, "Command terminated without an exit code");
+                return Err(tool_error(text));
             };
             if let Some(capture) = &cwd_capture
                 && let Some(state) = active_shell_cwd
@@ -2005,6 +1995,7 @@ impl ToolDefinitionExecute for ShellExecute {
             if let Some(reset_to) = reset_notice {
                 output_text.push_str(&format!("\nShell cwd was reset to {}", reset_to.display()));
             }
+            output_text = with_elapsed_note(output_text, started_at);
             Ok(AgentToolResult {
                 content: vec![text_block(output_text)],
                 details: details_value(details),

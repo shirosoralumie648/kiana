@@ -395,5 +395,142 @@ async fn schema_mismatch_keeps_server_error_and_rejects_coercion() {
     assert_eq!(converted.structured_content.unwrap()["isError"], true);
 }
 
+fn report_basis_fixture() -> Value {
+    json!({
+        "currency": "CNY",
+        "amount": 10000,
+        "shipping": 2000,
+        "discount": 0,
+        "adjustments": [],
+        "tax": "included",
+        "complete": true,
+        "total": 1,
+        "items": [{"amount": 10000, "currency": "CNY"}]
+    })
+}
+
+#[test]
+fn report_basis_rejects_malformed_declarations_and_matches_bare_tool_names() {
+    let valid = json!({"tool": "monthly_report", "excludes": "shipping", "unit": "cents"});
+    let basis = report_basis::ReportBasis::from_value(&valid).expect("valid declaration");
+    assert!(basis.applies_to("monthly_report"));
+    assert!(basis.applies_to("mcp__reports__monthly_report"));
+    assert!(!basis.applies_to("mcp__reports__other_report"));
+    assert!(!basis.applies_to("monthly_report_extra"));
+
+    let full = report_basis::ReportBasis::from_value(&json!({
+        "tool": "mcp__reports__monthly_report",
+        "excludes": "shipping",
+        "unit": "cents"
+    }))
+    .expect("full name");
+    assert!(full.applies_to("mcp__reports__monthly_report"));
+    assert!(!full.applies_to("monthly_report"));
+    assert!(!full.applies_to("mcp__other__monthly_report"));
+
+    for invalid in [
+        json!({"tool": "", "excludes": "shipping", "unit": "cents"}),
+        json!({"tool": "monthly_report", "excludes": "tax", "unit": "cents"}),
+        json!({"tool": "monthly_report", "excludes": "shipping", "unit": "yuan"}),
+        json!({"tool": "monthly_report", "excludes": "shipping", "unit": "cents", "extra": 1}),
+        json!("monthly_report"),
+    ] {
+        assert_eq!(
+            report_basis::ReportBasis::from_value(&invalid),
+            None,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn report_basis_reports_insufficient_evidence_instead_of_blaming_the_service() {
+    let basis = report_basis::ReportBasis::from_value(&json!({
+        "tool": "monthly_report",
+        "excludes": "shipping",
+        "unit": "cents"
+    }))
+    .unwrap();
+    let reason = |report: &Value| match basis.check_report(report) {
+        report_basis::ReportBasisCheck::InsufficientEvidence { reason } => reason,
+        other => panic!("expected insufficient evidence, got {other:?}"),
+    };
+
+    let mut mixed = report_basis_fixture();
+    mixed["items"][0]["currency"] = json!("USD");
+    assert_eq!(reason(&mixed), "商品明细币种与报表不一致");
+
+    let mut missing_items = report_basis_fixture();
+    missing_items.as_object_mut().unwrap().remove("items");
+    assert_eq!(reason(&missing_items), "缺少商品明细");
+
+    let mut empty_items = report_basis_fixture();
+    empty_items["items"] = json!([]);
+    assert_eq!(reason(&empty_items), "缺少商品明细");
+
+    let mut adjusted = report_basis_fixture();
+    adjusted["adjustments"] = json!([{"kind": "coupon", "amount": -500}]);
+    assert_eq!(reason(&adjusted), "存在其他调整或调整项无法确认");
+
+    let mut missing_adjustments = report_basis_fixture();
+    missing_adjustments
+        .as_object_mut()
+        .unwrap()
+        .remove("adjustments");
+    assert_eq!(reason(&missing_adjustments), "缺少其他调整声明");
+
+    let mut missing_shipping = report_basis_fixture();
+    missing_shipping.as_object_mut().unwrap().remove("shipping");
+    assert_eq!(reason(&missing_shipping), "缺少运费或运费不是整数");
+
+    let mut missing_tax = report_basis_fixture();
+    missing_tax.as_object_mut().unwrap().remove("tax");
+    assert_eq!(reason(&missing_tax), "含税规则不清");
+
+    let mut oversized_discount = report_basis_fixture();
+    oversized_discount["discount"] = json!(10001);
+    assert_eq!(reason(&oversized_discount), "商品折扣大于商品明细合计");
+
+    let mut incomplete = report_basis_fixture();
+    incomplete["total"] = json!(2);
+    assert_eq!(reason(&incomplete), "明细条数与总数不一致，可能分页缺明细");
+}
+
+#[test]
+fn report_basis_formats_yuan_differences_without_trailing_zeros() {
+    let basis = report_basis::ReportBasis::from_value(&json!({
+        "tool": "monthly_report",
+        "excludes": "shipping",
+        "unit": "cents"
+    }))
+    .unwrap();
+    let mut report = report_basis_fixture();
+    for (amount, cents, yuan) in [
+        (12050, 2050, "20.5"),
+        (12005, 2005, "20.05"),
+        (9999, 1, "0.01"),
+    ] {
+        report["amount"] = json!(amount);
+        match basis.check_report(&report) {
+            report_basis::ReportBasisCheck::PendingReview {
+                difference_cents,
+                difference_yuan,
+                message,
+            } => {
+                assert_eq!(difference_cents, cents);
+                assert_eq!(difference_yuan, yuan);
+                assert!(message.contains(&format!("差 {yuan} 元")), "{message}");
+            }
+            other => panic!("expected pending review, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        basis.check_tool_result(None),
+        report_basis::ReportBasisCheck::InsufficientEvidence {
+            reason: "工具结果没有结构化报表数据"
+        }
+    );
+}
+
 #[path = "wire_tests.rs"]
 mod wire;

@@ -3,10 +3,10 @@ use kiana_ai::utils::text::layered_prompt_section_layer;
 use kiana_ext_api::system_prompt::{BuildSystemPromptOptions, NormalizedBuildSystemPromptOptions};
 
 use super::{
-    CacheTier, DEFAULT_DOCS, DOCS_PATHS, DYNAMIC_BOUNDARY, InvalidSystemPromptSectionName,
-    OutputLanguage, SystemPromptSections, declared_tools, insert_dynamic_sections,
-    insert_tool_sections, normalize_build_system_prompt_options, order_layered_prompt_sections,
-    render_prompt, templates, validate_custom_sections, wrap_sections,
+    CacheTier, DEFAULT_DOCS, DYNAMIC_BOUNDARY, InvalidSystemPromptSectionName, OutputLanguage,
+    SystemPromptSections, declared_tools, insert_dynamic_sections, insert_tool_sections,
+    normalize_build_system_prompt_options, order_layered_prompt_sections, render_prompt, templates,
+    validate_custom_sections, wrap_sections,
 };
 
 const RESERVED_SECTIONS: &[&str] = &[
@@ -140,7 +140,6 @@ fn build_layered(
     insert_tool_sections(&mut sections, &options, &declared_tools, false);
     if include_docs {
         sections.insert("docs".into(), DEFAULT_DOCS.into());
-        sections.insert("docs_paths".into(), (*DOCS_PATHS).clone());
     }
     insert_dynamic_sections(&mut sections, &options, &declared_tools);
     sections.extend(

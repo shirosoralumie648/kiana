@@ -8,6 +8,7 @@ pub use desk::{
     DeskClient, DeskExecutor, DispatchChoice, DispatchPolicy, DispatchReview, serve_personal_desk,
 };
 mod gateway;
+mod image_preview;
 mod security;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod terminal_session;

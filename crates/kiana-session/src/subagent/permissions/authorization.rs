@@ -39,6 +39,7 @@ impl SubagentPermissionContext {
             workspace_root: self.workspace_root.clone(),
             confinement: self.confinement.clone(),
             mcp_annotations: self.mcp_annotations.clone(),
+            bundled_extension_tools: self.bundled_extension_tools.clone(),
         }
     }
 }

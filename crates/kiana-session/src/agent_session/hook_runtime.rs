@@ -55,6 +55,7 @@ pub(crate) struct HookRuntime {
     pub(super) rewake_ready: Notify,
     pub(super) rewake_bound: OnceLock<()>,
     pub(super) rewake_pauses: std::sync::atomic::AtomicUsize,
+    pub(super) startup_warned: std::sync::atomic::AtomicBool,
 }
 
 // 配置热加载和回合入口仍可通过原字段名访问同一份状态。
@@ -160,6 +161,7 @@ impl PromptHookExecutor for SessionPromptHookExecutor {
 pub(super) struct ConfiguredHookRunner {
     runner: Arc<HookRunner>,
     configs: Vec<HooksConfig>,
+    startup_warnings: Vec<String>,
 }
 
 pub(super) fn build_hook_runner(
@@ -169,7 +171,8 @@ pub(super) fn build_hook_runner(
     cwd: &str,
     audit: Arc<SessionHookAudit>,
 ) -> (Option<Arc<ConfiguredHookRunner>>, Vec<String>) {
-    let (runner, diagnostics) = setup::build_hook_runner(layers, effective, settings, cwd, audit);
+    let (runner, mut diagnostics) =
+        setup::build_hook_runner(layers, effective, settings, cwd, audit);
     let runner = runner.map(|runner| {
         // runner 目前只在结束时提供审计记录。状态文案取自同一份生效配置快照。
         let trusted = settings.is_project_trusted();
@@ -191,9 +194,13 @@ pub(super) fn build_hook_runner(
             })
             .collect();
         configs.sort_by_key(|(priority, _)| *priority);
+        let configs: Vec<HooksConfig> = configs.into_iter().map(|(_, config)| config).collect();
+        let startup_warnings = super::hook_health::startup_script_warnings(&configs, cwd);
+        diagnostics.extend(startup_warnings.iter().cloned());
         Arc::new(ConfiguredHookRunner {
             runner,
-            configs: configs.into_iter().map(|(_, config)| config).collect(),
+            configs,
+            startup_warnings,
         })
     });
     (runner, diagnostics)
@@ -215,6 +222,7 @@ impl HookRuntime {
             rewake_ready: Notify::new(),
             rewake_bound: OnceLock::new(),
             rewake_pauses: Default::default(),
+            startup_warned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -288,7 +296,7 @@ impl HookRuntime {
         drop(guard);
         drop(lifecycle);
         let outcome = outcome?;
-        self.emit_notifications(&outcome);
+        self.emit_notifications(&outcome, &configured.startup_warnings);
         Ok(Some(outcome))
     }
 
@@ -435,7 +443,7 @@ impl HookRuntime {
         }
     }
 
-    fn emit_notifications(&self, outcome: &HookOutcome) {
+    fn emit_notifications(&self, outcome: &HookOutcome, startup_warnings: &[String]) {
         let notify = |level: &str, message: String| {
             self.emit(AgentSessionEvent::HookNotification {
                 message,
@@ -443,13 +451,26 @@ impl HookRuntime {
                 hook_event: outcome.event.as_str().to_owned(),
             });
         };
+        if !startup_warnings.is_empty()
+            && !self
+                .startup_warned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            for message in startup_warnings {
+                notify("warning", message.clone());
+            }
+        }
         if !outcome.suppress_output {
             for message in &outcome.system_messages {
                 notify("info", message.clone());
             }
         }
-        for warning in &outcome.warnings {
-            notify("warning", warning.clone());
+        for warning in super::hook_health::warning_messages(
+            &outcome.warnings,
+            &outcome.runs,
+            outcome.is_failure_blocked(),
+        ) {
+            notify("warning", warning);
         }
         if !outcome.continue_execution
             && let Some(reason) = &outcome.stop_reason
