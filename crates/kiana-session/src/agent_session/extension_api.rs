@@ -131,6 +131,7 @@ impl AgentSession {
         &self,
         before_session_start: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
+        self.core.ensure_prompt_snapshot_loaded();
         let _ = self.refresh_memory();
         let Some(old_runner) = self.core.runner() else {
             return Ok(());

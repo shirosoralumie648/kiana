@@ -7,6 +7,7 @@ use super::*;
 
 mod environment_prompt;
 mod prompt;
+pub(super) mod prompt_snapshot;
 
 impl Core {
     pub(super) fn tool_output_budget_options(&self) -> Option<OutputBudgetOptions> {
