@@ -167,10 +167,12 @@ def bump(root: Path, step: str, today: str) -> str:
 
     notes = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     body = re.search(r"^## \[Unreleased\]\n(.*?)(?=^## \[)", notes, re.M | re.S)
-    require(bool(body and body[1].strip()), "CHANGELOG.md: write what changed under [Unreleased] first")
+    if body is None or not body[1].strip():
+        raise ValueError("CHANGELOG.md: write what changed under [Unreleased] first")
     notes = notes[:body.start(1)] + f"\n## [{new}] - {today}\n" + notes[body.start(1):]
     link = re.search(rf"^\[{dotted}\]: (\S+/)v{dotted}$", notes, re.M)
-    require(bool(link), f"CHANGELOG.md: missing the link for {old}")
+    if link is None:
+        raise ValueError(f"CHANGELOG.md: missing the link for {old}")
     changed["CHANGELOG.md"] = notes[:link.start()] + f"[{new}]: {link[1]}v{new}\n" + notes[link.start():]
     for name, text in changed.items():
         with open(root / name, "w", encoding="utf-8", newline="\n") as file:
@@ -307,7 +309,7 @@ def verify(tag: str, sha: str, dist: Path, *, sign: bool = False) -> None:
     # Never pass the private key to child processes or sign an unchecked manifest.
     private = os.environ.pop("PRIVATE_KEY", "")
     key_id, public = signing_keys()
-    require(not private or (sign and key_id), "Unexpected private key for this operation or signing policy")
+    require(not private or bool(sign and key_id), "Unexpected private key for this operation or signing policy")
     require(artifacts.read_json(dist / "manifest.json") == expected_manifest(tag, sha, dist),
             "Release manifest does not match the expected tag, commit, signing policy or assets")
     if sign:

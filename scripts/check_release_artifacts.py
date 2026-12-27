@@ -15,7 +15,7 @@ import stat
 import sys
 import tarfile
 import tempfile
-from typing import BinaryIO
+from typing import IO
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -119,7 +119,7 @@ def member_name(raw_name: str, display: str) -> str:
 
 
 def scan_bytes(
-    file: BinaryIO, display: str, *, limit: int | None = None, notice: bool = False
+    file: IO[bytes], display: str, *, limit: int | None = None, notice: bool = False
 ) -> bool:
     # A NOTICE attribution is the only content exception. Read the member
     # anyway so archive integrity checks still reach the end of its stream.
@@ -142,7 +142,7 @@ def scan_bytes(
 
 
 def scan_member(
-    file: BinaryIO,
+    file: IO[bytes],
     name: str,
     display: str,
     depth: int = 0,
@@ -166,7 +166,7 @@ def scan_member(
 
 
 def inspect_archive(
-    file: BinaryIO,
+    file: IO[bytes],
     name: str,
     display: str,
     depth: int = 0,
@@ -186,7 +186,7 @@ def inspect_archive(
         seen.add(key)
         return normalized
 
-    def check_member(member: BinaryIO, normalized: str, location: str) -> None:
+    def check_member(member: IO[bytes], normalized: str, location: str) -> None:
         release_text = normalized in text_paths
         is_notice = release_text and PurePosixPath(normalized).name == "NOTICE"
         scan_member(
@@ -272,7 +272,10 @@ def check_archive_contents(archive: Path) -> None:
                 content = bundle.read(marker)
         else:
             with tarfile.open(archive, "r:gz") as bundle:
-                content = bundle.extractfile(marker).read()
+                member = bundle.extractfile(marker)
+                if member is None:
+                    raise ValueError(f"{archive.name}: cannot read {MULTICALL_MARKER}")
+                content = member.read()
         if content != MULTICALL_FORMAT:
             raise ValueError(f"{archive.name}: invalid {MULTICALL_MARKER}")
 
@@ -793,7 +796,7 @@ def main() -> int:
             if not count:
                 raise ValueError(f"{args.scan_dir}: empty payload directory")
             print(f"Scanned {count} files in {args.scan_dir}")
-        else:
+        elif directory is not None:
             archives, extensions = check_release(directory, candidate=args.candidate, github_only=args.github_only)
             print(f"Verified {archives} release archives and {extensions} VSIX in {directory}")
     except (ValueError, OSError, EOFError, OverflowError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as error:

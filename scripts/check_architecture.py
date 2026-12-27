@@ -708,7 +708,7 @@ def check_module_paths(source: RustFile) -> Iterator[str]:
 def _forbidden_paths(
     graph: dict[str, frozenset[str]], start: str, forbidden: frozenset[str]
 ) -> Iterator[str]:
-    paths = [(start,)]
+    paths: list[tuple[str, ...]] = [(start,)]
     seen = {start}
     for path in paths:
         for dependency in sorted(graph.get(path[-1], frozenset()) - seen):

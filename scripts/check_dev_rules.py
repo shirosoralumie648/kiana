@@ -111,7 +111,8 @@ def lesson_errors(root, names, rules, shallow):
             for name in dict.fromkeys([*commits, *filter(COMMIT.fullmatch, case[:1])]):
                 if not commit_exists(name, root):
                     yield f"{where}：提交 {name} 不存在"
-        if not lesson.days or any(not devloop.valid_day(d) or devloop.valid_day(d) > latest for d in lesson.days):
+        days = [devloop.valid_day(d) for d in lesson.days]
+        if not days or any(day is None or day > latest for day in days):
             yield f"{where}：“见过”要写真实日期，格式 YYYY-MM-DD"
         for pattern in unmatched(lesson.paths, names) if lesson.paths else ["（空）"]:
             yield f"{where}：适用路径 {pattern} 没有对应的文件"
