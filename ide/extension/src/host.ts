@@ -1,4 +1,5 @@
 import type { Dialog, Planning } from './planning';
+import type { ProvenanceResponse, RecordResponse, RecordStepResponse } from './record';
 // The webview never has a network connection. All bearer-authorized
 // requests and foreground recovery live in the trusted extension host.
 import { randomUUID } from 'node:crypto';
@@ -1012,6 +1013,26 @@ export class Host {
   async history(session_id: string) {
     const page = await this.rpc<{ items: Entry[] }>('sessions.messages', { session_id, limit: 100 });
     return page.items;
+  }
+  async record(session_id: string): Promise<RecordResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = '?session_id=' + encodeURIComponent(session_id);
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/record' + query)
+    ).json()) as RecordResponse;
+  }
+  async recordStep(session_id: string, entry_id: string): Promise<RecordStepResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = '?session_id=' + encodeURIComponent(session_id) + '&step=' + encodeURIComponent(entry_id);
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/record' + query)
+    ).json()) as RecordStepResponse;
+  }
+  async provenance(): Promise<ProvenanceResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/provenance?limit=1000')
+    ).json()) as ProvenanceResponse;
   }
   async sessions(): Promise<SessionHeader[]> {
     const page = await this.rpc<{ items?: SessionHeader[] }>('sessions.list', {});

@@ -1,4 +1,5 @@
 import { workProjection } from './work_projection';
+import { buildRecordView, emptyRecord, lastAssistantText, type RecordView } from './record';
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -97,6 +98,7 @@ type ConversationState = {
   waiting: Waiting | undefined;
   notifiedInterruption: string | undefined;
   stats: SessionStats | undefined;
+  record: RecordView | undefined;
 };
 
 type ConversationItem = {
@@ -202,6 +204,11 @@ export class Project {
   private store: ConversationStore = emptyStore();
   private states = new Map<string, ConversationState>();
   private stats: SessionStats | undefined;
+  private record: RecordView | undefined;
+  private recordLoad = 0;
+  private recordOpen = false;
+  private recordPending: Promise<void> | undefined;
+  private recordPendingSeq = -1;
   private compacting = false;
   private switching = false;
   private restoreChecked = false;
@@ -407,6 +414,7 @@ export class Project {
       waiting: this.waiting,
       notifiedInterruption: this.notifiedInterruption,
       stats: this.stats,
+      record: this.record,
     });
   }
 
@@ -431,6 +439,7 @@ export class Project {
       this.waiting = saved.waiting;
       this.notifiedInterruption = saved.notifiedInterruption;
       this.stats = saved.stats;
+      this.record = saved.record && !saved.record.loading ? saved.record : undefined;
     } else {
       this.messages = [];
       this.approvals = [];
@@ -450,6 +459,7 @@ export class Project {
       this.waiting = undefined;
       this.notifiedInterruption = undefined;
       this.stats = undefined;
+      this.record = undefined;
     }
     if (this.planningPoll) {
       clearTimeout(this.planningPoll);
@@ -467,6 +477,7 @@ export class Project {
       persisted !== view.session_id &&
       findConversation(this.store, persisted) !== undefined;
     if (previous !== undefined && previous !== view.session_id) {
+      this.recordLoad++;
       this.saveCurrentState();
       this.loadState(view.session_id);
       this.snapshot = view;
@@ -1088,6 +1099,7 @@ export class Project {
       }
     }
     this.updateActiveRecord(view, history, !keepActive);
+    if (this.recordOpen) await this.loadRecord();
     await this.persistStore();
     await this.context.workspaceState.update(this.storageKey, {
       session: view.session_id,
@@ -2549,6 +2561,7 @@ export class Project {
       case 'mode':
         if (m.value !== 'agent' && m.value !== 'work') return;
         this.mode = m.value;
+        if (this.mode === 'work') this.recordOpen = false;
         this.work?.show(this.mode === 'work');
         this.render();
         return;
@@ -2687,6 +2700,92 @@ export class Project {
       case 'save':
         if (isText(m.key) && typeof m.version === 'number') await this.save(m.key, m.value, m.version);
         return;
+      case 'record':
+        return this.loadRecord();
+      case 'recordOpen':
+        this.recordOpen = m.open === true;
+        if (!this.recordOpen) this.recordLoad++;
+        return;
+      case 'recordStep':
+        if (isText(m.entryId)) await this.recordStep(m.entryId);
+        return;
+    }
+  }
+
+  private async loadRecord() {
+    if (this.mode !== 'agent') return;
+    if (this.recordPending && this.recordPendingSeq === this.recordLoad) return this.recordPending;
+    const seq = ++this.recordLoad;
+    const pending = this.loadRecordNow(seq);
+    this.recordPending = pending;
+    this.recordPendingSeq = seq;
+    try {
+      await pending;
+    } finally {
+      if (this.recordPending === pending) this.recordPending = undefined;
+    }
+  }
+
+  private async loadRecordNow(seq: number) {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) {
+      this.record = { ...emptyRecord(), error: '记录暂不可用' };
+      this.render();
+      return;
+    }
+    this.record = { ...(this.record ?? emptyRecord()), loading: true, error: '' };
+    this.render();
+    try {
+      const [page, provenance] = await Promise.all([
+        host.record(id),
+        host.provenance().catch(() => undefined),
+      ]);
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      const reply = lastAssistantText(
+        this.partial.trim() ? [...this.messages, { role: 'assistant', text: this.partial }] : this.messages,
+      );
+      const view = buildRecordView(page.entries, reply, provenance, id);
+      this.record = {
+        ...view,
+        generatedAtMs: page.generated_at_ms,
+        skippedLines: page.skipped_lines,
+      };
+    } catch {
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      this.record = { ...(this.record ?? emptyRecord()), loading: false, error: '记录暂不可用' };
+    }
+    this.render();
+  }
+
+  private async recordStep(entryId: string) {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) return;
+    const seq = this.recordLoad;
+    try {
+      const step = await host.recordStep(id, entryId);
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      void this.view?.webview.postMessage({
+        action: 'recordStep',
+        scope: this.scope,
+        entryId,
+        content: step.content,
+        totalLines: step.content_total_lines,
+        truncated: step.content_truncated,
+        error: '',
+      });
+    } catch {
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      void this.view?.webview.postMessage({
+        action: 'recordStep',
+        scope: this.scope,
+        entryId,
+        content: '',
+        totalLines: 0,
+        truncated: false,
+        error: '原文暂不可用',
+      });
     }
   }
 
@@ -2803,6 +2902,7 @@ export class Project {
       tool: agent ? this.tool : '',
       toolOutput: agent ? this.toolOutput : '',
       messages: agent ? this.decoratedMessages() : (work?.messages ?? []),
+      record: agent ? this.record : undefined,
       approvals: agent
         ? this.approvals.map((a) => ({
             id: a.approval_id,
