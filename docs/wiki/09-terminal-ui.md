@@ -57,7 +57,7 @@ kiana --app work / kiana work --classic → 独立会话视图
 
 扩展注册的快捷键在 Agent 和 Work 的输入路径中派发；与内置按键冲突时启动提示列出冲突按键和对应动作，可在当前 Agent 数据目录的 `keybindings.json` 改掉占用的按键后执行 `/reload`。
 
-`/context peek` 查看下一次请求的分段、字节和受保护范围。显式开启 [PM 编辑](user/subagents.md) 后，`/context` 显示最近的变更与请求状态，`/context undo` 在下一次请求恢复原投影。
+`/context peek` 查看下一次请求的分段、字节和受保护范围。显式开启 [PM 编辑](user/subagents.md) 后，`/context` 显示最近的变更与请求状态，`/context undo` 在下一次请求恢复原投影。`/requirements` 查看当前会话的要求清单和旧条目，`/requirements --json` 输出机器可读结果，`/requirements correct <id> <文字>` 追加更正。命令在本地处理，不进入模型请求；查看在流式或压缩中可用，更正需要会话空闲。要求清单和压缩后的保留规则见[会话、分支与恢复](user/sessions.md#要求清单与更正)。
 
 底栏显示会话投影的估算值，回合结束、换模型或执行 Work 命令后重新计算。`/context` 估算下一次请求，包含工具定义等内容。`/context all` 展示完整报告。`/status` 汇总当前会话、配置文件路径、Kiana 自身耗时（首次、最新、最大）和空闲 CPU，`/runtime` 读取脱敏的运行时报告。
 

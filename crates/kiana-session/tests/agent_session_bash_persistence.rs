@@ -528,6 +528,8 @@ async fn persists_user_assistant_tool_result_and_custom_messages_in_order() {
             entry_types(&harness),
             vec![
                 "custom_message",
+                "custom",
+                "custom",
                 "message",
                 "message",
                 "message",

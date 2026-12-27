@@ -70,7 +70,7 @@
 
 会话数据是跨版本用户数据。新增记录字段时检查默认值、旧记录读取、未知记录类型、序列化顺序、数值语义和部分损坏处理。改变解释方式时增加带版本的迁移，并保持旧会话可诊断。
 
-会话里的提示词前缀快照保存为自定义记录 `kiana.prompt.snapshot`（`schemaVersion: 1`，`revision` 递增）；没有这条记录的旧会话照常编译一次并补写。
+会话里的提示词前缀快照保存为自定义记录 `kiana.prompt.snapshot`（`schemaVersion: 1`，`revision` 递增）；没有这条记录的旧会话照常编译一次并补写。Agent 会话的用户要求清单保存为自定义记录 `kiana.requirement`（`schemaVersion: 1`，`source` 为 `user`、`scheduled` 或 `system`，`text` 为原文，更正条目另带 `corrects` 指向旧条目 id）。记录只追加，不删除旧条目，也不新增会话条目类型或版本迁移；普通消息投影不包含这些记录，只在压缩后和更正位置把清单快照加入请求。定时任务和系统轮次与用户要求分开标记，实现入口为 [`requirements.rs`](../../crates/kiana-session/src/requirements.rs)。
 
 会话管理器在进程内缓存当前分支的只读投影，任何写入（追加、替换、分支、重置、切换会话）都会使缓存失效；请求构造、压缩检查和提示词快照共享这份 `Arc` 投影。缓存不改变会话文件格式和已有记录。
 

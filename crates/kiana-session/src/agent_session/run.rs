@@ -6,6 +6,7 @@ use super::*;
 mod condensation;
 
 use crate::integrations::ide::{IdeIntegrationError, IdeRuntimeHandle};
+use crate::requirements::RequirementSource;
 
 // Agent 的取消令牌在模型运行开始时才创建。这里登记仍在提交阶段的 IDE 回合。
 static PENDING_IDE_TURNS: Mutex<Vec<(Weak<Core>, Arc<CancellationToken>)>> = Mutex::new(Vec::new());
@@ -59,7 +60,7 @@ impl Core {
         options: PromptOptions,
     ) -> Result<(), AgentSessionError> {
         // Callers may race prompt execution with a cancellation future.
-        Box::pin(self.prompt_with_replay_session(text, options, None)).await
+        Box::pin(self.prompt_with_replay_session(text, options, None, None)).await
     }
 
     pub(super) async fn prompt_with_replay_session(
@@ -67,7 +68,12 @@ impl Core {
         text: String,
         options: PromptOptions,
         replay_session_id: Option<String>,
+        explicit_requirement_source: Option<RequirementSource>,
     ) -> Result<(), AgentSessionError> {
+        let original_text = text.clone();
+        let req_source = explicit_requirement_source
+            .unwrap_or_else(|| RequirementSource::from_input_source(options.source));
+        let req = (original_text.as_str(), req_source);
         self.bind_async_hook_dispatch();
         self.sync_skill_runtime();
         self.rewake_pauses.fetch_add(1, Ordering::SeqCst);
@@ -89,6 +95,7 @@ impl Core {
                 text,
                 options,
                 replay_session_id,
+                requirement_source: Some(req_source),
             });
             return Ok(());
         }
@@ -182,7 +189,7 @@ impl Core {
             streaming
         };
         if deliver_while_streaming {
-            return self.queue_streaming_prompt(expanded, current_images, &options);
+            return self.queue_streaming_prompt(expanded, current_images, &options, req);
         }
         if let Some(raw) = raw_memory_text
             && self.handle_explicit_memory_intent(&raw).await
@@ -234,7 +241,7 @@ impl Core {
         }
         ensure_replay_session()?;
         if replay_session_id.is_some() && self.is_streaming_active() {
-            return self.queue_streaming_prompt(expanded, current_images, &options);
+            return self.queue_streaming_prompt(expanded, current_images, &options, req);
         }
         if let Some(runtime) = self.turn_context_runtime() {
             let cancel = &ide_cancel
@@ -245,7 +252,7 @@ impl Core {
             }
             // 等待 IDE 时也允许交互入口中止本轮，并按流式规则处理并发输入。
             if self.is_agent_run_active.swap(true, Ordering::SeqCst) {
-                return self.queue_streaming_prompt(expanded, current_images, &options);
+                return self.queue_streaming_prompt(expanded, current_images, &options, req);
             }
             let _update = IdeContextUpdate(self);
             let trust = self.settings_manager.is_project_trusted();
@@ -279,6 +286,7 @@ impl Core {
             },
             on_started,
             home_input,
+            Some((original_text, req_source)),
         )
         .await
     }
@@ -301,6 +309,7 @@ impl Core {
         text: String,
         images: Option<Vec<ImageContent>>,
         options: &PromptOptions,
+        requirement: (&str, RequirementSource),
     ) -> Result<(), AgentSessionError> {
         let kind = match options.streaming_behavior {
             Some(StreamingBehavior::Steer) => PendingMessageKind::Steering,
@@ -308,6 +317,7 @@ impl Core {
             None => return Err(AgentSessionError::StreamingBehaviorRequired),
         };
         self.queue_message(kind, text, images);
+        self.record_requirement_best_effort(requirement.0, requirement.1);
         if let Some(preflight) = &options.preflight_result {
             preflight(PromptDisposition::Queued);
         }
@@ -329,13 +339,16 @@ impl Core {
             message.content = JsonValue::Array(Vec::new());
         }
         let agent_message = message.to_agent_message();
+        let requirement_text = agent_message_text(&agent_message);
         if deliver_as == Some(DeliverAs::NextTurn) {
             lock(&self.pending_next_turn_messages).push(message);
+            self.record_requirement_best_effort(&requirement_text, RequirementSource::System);
         } else if self.is_agent_run_active.load(Ordering::SeqCst) && trigger_turn != Some(false) {
             match deliver_as {
                 Some(DeliverAs::FollowUp) => self.agent.follow_up(agent_message),
                 _ => self.agent.steer(agent_message),
             }
+            self.record_requirement_best_effort(&requirement_text, RequirementSource::System);
         } else if trigger_turn == Some(true) {
             if self.is_emitting_agent_settled.load(Ordering::SeqCst) {
                 lock(&self.deferred_settled_actions).push(DeferredSettledAction::CustomMessage {
@@ -355,10 +368,12 @@ impl Core {
             .await?;
         } else if self.is_agent_run_active.load(Ordering::SeqCst) {
             lock(&self.pending_custom_messages).push(message);
+            self.record_requirement_best_effort(&requirement_text, RequirementSource::System);
         } else {
             // TS `_appendCustomMessage` 直接写文件，失败会 reject sendCustomMessage。
             self.append_custom_message(&message)
                 .map_err(|error| AgentSessionError::other(error.to_string()))?;
+            self.record_requirement_best_effort(&requirement_text, RequirementSource::System);
         }
         Ok(())
     }
@@ -530,11 +545,12 @@ impl Core {
         );
         // 后台任务终态通知：父 turn 结束后任务可能才完成，通知在下一轮 run 开始时作为
         // 自定义消息进入请求与 canonical（按 task id + terminal seq 去重由 journal 保证）。
-        messages.extend(
-            self.take_background_notification_messages()
-                .into_iter()
-                .map(|message| message.to_agent_message()),
-        );
+        for notification in self.take_background_notification_messages() {
+            let message = notification.to_agent_message();
+            let text = agent_message_text(&message);
+            self.record_requirement_best_effort(&text, RequirementSource::System);
+            messages.push(message);
+        }
         for message in result.messages {
             let custom = CustomMessage {
                 role: kiana_session_core::messages::CustomRole::Custom,
@@ -563,7 +579,8 @@ impl Core {
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
-        self.start_run_with_input(trigger, on_started, None).await
+        self.start_run_with_input(trigger, on_started, None, None)
+            .await
     }
 
     async fn start_run_with_input(
@@ -571,6 +588,7 @@ impl Core {
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
         home_input: Option<String>,
+        requirement: Option<(String, RequirementSource)>,
     ) -> Result<(), AgentSessionError> {
         let _interruption = self.interruption_scope();
         self.bind_async_hook_dispatch();
@@ -595,7 +613,9 @@ impl Core {
                 .begin_run(&self.session_id())
                 .map_err(AgentSessionError::other)?;
         }
-        let result = self.start_run_inner(trigger, on_started, home_input).await;
+        let result = self
+            .start_run_inner(trigger, on_started, home_input, requirement)
+            .await;
         // 重放 seed 只对一次 run 有效；即使没有收到 MessageEnd（早退/取消）也不能泄漏到
         // 下一轮。
         lock(&self.replay_seed).take();
@@ -630,6 +650,7 @@ impl Core {
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
         home_input: Option<String>,
+        requirement: Option<(String, RequirementSource)>,
     ) -> Result<(), AgentSessionError> {
         *lock(&self.pm_inspection) = Default::default();
         lock(&self.pm_recall).take();
@@ -653,6 +674,13 @@ impl Core {
             BeforeAgentStartTrigger::Custom { message }
                 if message.custom_type == hook_runtime::ASYNC_REWAKE_MESSAGE
         );
+        let requirement = requirement.or_else(|| match &trigger {
+            BeforeAgentStartTrigger::Custom { message } => Some((
+                agent_message_text(&message.to_agent_message()),
+                RequirementSource::System,
+            )),
+            _ => None,
+        });
         let mut messages = match self.prepare_run(trigger).await {
             Ok(messages) => messages,
             Err(error) => {
@@ -687,6 +715,11 @@ impl Core {
             self.is_agent_run_active.store(false, Ordering::SeqCst);
             self.resolve_idle_wait_if_idle();
             return Err(error);
+        }
+        if lock(&self.replay_seed).is_none()
+            && let Some((text, source)) = requirement
+        {
+            self.record_requirement_best_effort(&text, source);
         }
         if let Some(on_started) = &on_started {
             on_started();
@@ -820,11 +853,12 @@ impl Core {
                 match action {
                     DeferredSettledAction::Prompt {
                         text,
-                        options,
-                        replay_session_id,
+                        options: opts,
+                        replay_session_id: replay,
+                        requirement_source: req,
                     } => {
-                        Box::pin(self.prompt_with_replay_session(text, options, replay_session_id))
-                            .await?;
+                        let call = self.prompt_with_replay_session(text, opts, replay, req);
+                        Box::pin(call).await?;
                     }
                     DeferredSettledAction::CustomMessage {
                         message,
