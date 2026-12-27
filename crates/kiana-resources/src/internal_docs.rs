@@ -121,6 +121,11 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         content: include_str!("../../../docs/wiki/user/interactive-mode.md"),
     },
     EmbeddedDoc {
+        name: "jetbrains.md",
+        slug: "jetbrains",
+        content: include_str!("../../../docs/wiki/user/jetbrains.md"),
+    },
+    EmbeddedDoc {
         name: "keybindings.md",
         slug: "keybindings",
         content: include_str!("../../../docs/wiki/user/keybindings.md"),
