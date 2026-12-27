@@ -138,6 +138,17 @@ impl Model {
         self.search_price().is_some()
     }
 
+    /// 受理请求时捕获的计价快照：模型单价原样序列化，带联网搜索价格时一并写入。
+    pub fn price_snapshot(&self) -> String {
+        let mut snapshot = json!(self.cost);
+        if let Some(price) = self.search_price()
+            && let Some(object) = snapshot.as_object_mut()
+        {
+            object.insert("searchCostPer1000".into(), json!(price));
+        }
+        kiana_json::stringify_native(&snapshot)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn reserve_cost_micros(&self, max_searches: u32) -> Option<u64> {
         if self.pricing == Pricing::Unlisted {
@@ -350,6 +361,15 @@ impl Meter {
 
 fn has_output_text(value: &Value) -> bool {
     let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    let has_text_part = |value: &Value| {
+        value.as_array().is_some_and(|parts| {
+            parts.iter().any(|part| match part["type"].as_str() {
+                Some("text" | "output_text") => nonempty(&part["text"]),
+                Some("refusal") => nonempty(&part["refusal"]),
+                _ => false,
+            })
+        })
+    };
     [
         "/delta/text",
         "/delta/thinking",
@@ -364,11 +384,17 @@ fn has_output_text(value: &Value) -> bool {
                 [
                     "/delta/content",
                     "/delta/reasoning_content",
+                    "/delta/reasoning",
+                    "/delta/refusal",
                     "/message/content",
+                    "/message/refusal",
+                    "/message/reasoning_content",
+                    "/message/reasoning",
                     "/text",
                 ]
                 .iter()
                 .any(|path| choice.pointer(path).is_some_and(nonempty))
+                    || has_text_part(&choice["message"]["content"])
             })
         })
         || value["candidates"].as_array().is_some_and(|candidates| {
@@ -497,6 +523,13 @@ impl Meter {
                 *target += s.len() as u64;
             }
         };
+        fn first_string<'a>(a: &'a Value, b: &'a Value) -> &'a Value {
+            if a.as_str().is_some_and(|s| !s.is_empty()) {
+                a
+            } else {
+                b
+            }
+        }
         if self.sse {
             match value["type"].as_str() {
                 Some("content_block_delta") => {
@@ -525,10 +558,19 @@ impl Meter {
             }
             if let Some(choices) = value["choices"].as_array() {
                 for choice in choices {
+                    let before = visible;
                     text(&mut visible, &choice["delta"]["content"]);
-                    text(&mut thinking, &choice["delta"]["reasoning_content"]);
-                    text(&mut thinking, &choice["delta"]["reasoning"]);
-                    text(&mut visible, &choice["text"]);
+                    text(&mut visible, &choice["delta"]["refusal"]);
+                    text(
+                        &mut thinking,
+                        first_string(
+                            &choice["delta"]["reasoning_content"],
+                            &choice["delta"]["reasoning"],
+                        ),
+                    );
+                    if visible == before {
+                        text(&mut visible, &choice["text"]);
+                    }
                 }
             }
         } else {
@@ -543,19 +585,36 @@ impl Meter {
             }
             if let Some(choices) = value["choices"].as_array() {
                 for choice in choices {
+                    let before = visible;
                     let content = &choice["message"]["content"];
+                    let mut counted_refusal = false;
                     if let Some(parts) = content.as_array() {
                         for part in parts {
-                            if part["type"].as_str() == Some("text") {
-                                text(&mut visible, &part["text"]);
+                            match part["type"].as_str() {
+                                Some("text") => text(&mut visible, &part["text"]),
+                                Some("refusal") => {
+                                    text(&mut visible, &part["refusal"]);
+                                    counted_refusal = true;
+                                }
+                                _ => {}
                             }
                         }
                     } else {
                         text(&mut visible, content);
                     }
-                    text(&mut thinking, &choice["message"]["reasoning_content"]);
-                    text(&mut thinking, &choice["message"]["reasoning"]);
-                    text(&mut visible, &choice["text"]);
+                    if !counted_refusal {
+                        text(&mut visible, &choice["message"]["refusal"]);
+                    }
+                    text(
+                        &mut thinking,
+                        first_string(
+                            &choice["message"]["reasoning_content"],
+                            &choice["message"]["reasoning"],
+                        ),
+                    );
+                    if visible == before {
+                        text(&mut visible, &choice["text"]);
+                    }
                 }
             }
             let before_output = visible;
@@ -1207,6 +1266,37 @@ mod tests {
         assert_eq!((both.visible_bytes, both.thinking_bytes), (5, 0));
         let only = json_meter(&json!({"output_text":"hello"}));
         assert_eq!((only.visible_bytes, only.thinking_bytes), (5, 0));
+        let sse_reasoning = sse_meter(&[json!({"choices":[{"delta":{
+            "reasoning_content":"abc","reasoning":"abc"}}]})]);
+        assert_eq!(
+            (sse_reasoning.visible_bytes, sse_reasoning.thinking_bytes),
+            (0, 3)
+        );
+        let sse_refusal = sse_meter(&[json!({"choices":[{"delta":{"refusal":"no"}}]})]);
+        assert_eq!(sse_refusal.visible_bytes, 2);
+        assert!(sse_refusal.output_started);
+        let dedup = json_meter(&json!({"choices":[{"message":{"content":"hello",
+            "reasoning_content":"abc","reasoning":"abc"},"text":"hello"}]}));
+        assert_eq!((dedup.visible_bytes, dedup.thinking_bytes), (5, 3));
+        let refusal = json_meter(&json!({"choices":[{"message":{"content":null,"refusal":"no"}}]}));
+        assert_eq!(refusal.visible_bytes, 2);
+        assert!(refusal.output_started);
+        let refused_parts = json_meter(&json!({"choices":[{"message":{"content":[
+            {"type":"refusal","refusal":"no"}]}}]}));
+        assert_eq!(refused_parts.visible_bytes, 2);
+        assert!(refused_parts.output_started);
+        let text_parts = json_meter(&json!({"choices":[{"message":{"content":[
+            {"type":"text","text":"hi"}]}}]}));
+        assert_eq!(text_parts.visible_bytes, 2);
+        assert!(text_parts.output_started);
+        let sse_empty_reasoning = sse_meter(&[json!({"choices":[{"delta":{
+            "reasoning_content":"","reasoning":"abc"}}]})]);
+        assert_eq!(sse_empty_reasoning.thinking_bytes, 3);
+        let sse_dedup = sse_meter(&[json!({"choices":[{"delta":{"content":"hi"},"text":"hi"}]})]);
+        assert_eq!(sse_dedup.visible_bytes, 2);
+        let refusal_dedup = json_meter(&json!({"choices":[{"message":{"content":[
+            {"type":"refusal","refusal":"no"}],"refusal":"no"}}]}));
+        assert_eq!(refusal_dedup.visible_bytes, 2);
     }
 
     #[test]
@@ -1294,6 +1384,68 @@ mod tests {
         assert_eq!(Meter::default().search_cost_micros(1, &priced), Some(12500));
         assert_eq!(Meter::default().search_cost_micros(3, &priced), Some(37500));
         assert_eq!(Meter::default().search_cost_micros(2, &unpriced), None);
+    }
+
+    #[test]
+    fn price_snapshot_keeps_admitted_cost_and_search_price() {
+        let definition = json!({"id":"sample","name":"Sample","api":OPENAI,"maxTokens":128,
+            "contextWindow":4096,"webSearch":true,"searchCostPer1000":12.5,
+            "cost":{"input":2.0,"output":3.0,"cacheRead":0.75,"cacheWrite":5.0,
+                "cacheWrite5m":4.0,"cacheWrite1h":8.0},
+            "endpoint":"https://example.test/v1/chat/completions","secret":"MODEL_KEY_FIXTURE"});
+        let admitted = parse(&json!([definition.clone()]).to_string(), false)
+            .unwrap()
+            .remove(0);
+        let snapshot: Value = serde_json::from_str(&admitted.price_snapshot()).unwrap();
+        assert_eq!(snapshot.as_object().unwrap().len(), 7);
+        for (key, expected) in [
+            ("input", 2.0),
+            ("output", 3.0),
+            ("cacheRead", 0.75),
+            ("cacheWrite", 5.0),
+            ("cacheWrite5m", 4.0),
+            ("cacheWrite1h", 8.0),
+            ("searchCostPer1000", 12.5),
+        ] {
+            assert_eq!(snapshot[key].as_f64(), Some(expected), "{key}");
+        }
+        let mut repriced = definition;
+        repriced["cost"]["input"] = json!(3.5);
+        repriced["searchCostPer1000"] = json!(20.0);
+        let repriced = parse(&json!([repriced]).to_string(), false)
+            .unwrap()
+            .remove(0);
+        assert_ne!(admitted.price_snapshot(), repriced.price_snapshot());
+        assert_eq!(
+            snapshot,
+            serde_json::from_str::<Value>(&admitted.price_snapshot()).unwrap()
+        );
+        assert_ne!(
+            crate::domain::digest(&admitted.price_snapshot()),
+            crate::domain::digest(&repriced.price_snapshot())
+        );
+        for (price, web_search) in [(None, true), (Some(12.5), false)] {
+            let model = search_model(OPENAI, price, web_search);
+            let snapshot: Value = serde_json::from_str(&model.price_snapshot()).unwrap();
+            assert_eq!(snapshot.as_object().unwrap().len(), 4);
+            assert!(snapshot.get("searchCostPer1000").is_none());
+        }
+        let mut unlisted = search_model(OPENAI, Some(12.5), true);
+        unlisted.pricing = Pricing::Unlisted;
+        let snapshot: Value = serde_json::from_str(&unlisted.price_snapshot()).unwrap();
+        assert_eq!(snapshot.as_object().unwrap().len(), 4);
+        assert!(snapshot.get("searchCostPer1000").is_none());
+        let unpriced_tiers = json!({"id":"sample","name":"Sample","api":OPENAI,"maxTokens":128,
+            "contextWindow":4096,"webSearch":true,
+            "cost":{"input":2.0,"output":3.0,"cacheRead":0.75,"cacheWrite":5.0,
+                "cacheWrite5m":4.0,"cacheWrite1h":8.0},
+            "endpoint":"https://example.test/v1/chat/completions","secret":"MODEL_KEY_FIXTURE"});
+        let unpriced = parse(&json!([unpriced_tiers]).to_string(), false)
+            .unwrap()
+            .remove(0);
+        let snapshot: Value = serde_json::from_str(&unpriced.price_snapshot()).unwrap();
+        assert_eq!(snapshot.as_object().unwrap().len(), 6);
+        assert!(snapshot.get("searchCostPer1000").is_none());
     }
 
     #[test]
