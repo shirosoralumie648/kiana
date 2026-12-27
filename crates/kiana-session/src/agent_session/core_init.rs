@@ -258,8 +258,7 @@ impl Core {
             })));
         }
         // 权限和工作区根来自设置管理器的有效配置。环境、钩子和目录来源使用同一快照的
-        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行
-        // 权限选项。
+        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行权限选项。
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
                 &config_layers,
