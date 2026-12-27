@@ -463,6 +463,7 @@ fn section_order(name: &str) -> usize {
         "cwd",
         "git_status",
         "memory",
+        "environment",
         "planning",
         "docs_paths",
     ];

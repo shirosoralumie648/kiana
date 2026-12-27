@@ -16,6 +16,7 @@ mod continuity_wiring;
 mod crate_surface;
 mod cross_crate_wiring;
 mod edit_lsp_diagnostics;
+mod environment_prompt;
 mod export_html_theme_colors;
 mod export_html_whitespace;
 mod fast_mode_session;

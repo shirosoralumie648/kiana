@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Agent 多轮执行、模型/provider 调用与目录、工具注册和执行边界 |
 | 负责维护者 | `kiana-agent-core`、`kiana-ai`、`kiana-config`、`kiana-session`、`kiana-tools` 模块维护者，按各自源码目录维护对应章节 |
-| 最后核对 | 2026-12-27，补充工具参数说明、动态工具表与验收策略 |
+| 最后核对 | 2026-12-27，补充主会话 `<environment>` 动态段与系统提示 patch |
 | 权威性 | 描述当前 Rust 实现。遇到文档和实现冲突时，以对应源码与协议契约为准，并更新本页 |
 
 ## 当前行为
@@ -76,6 +76,21 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 系统提示词 `<tools>` 段与发给模型的工具清单由同一份 `declared_tools` 生成：没有 `prompt_snippet` 的已声明工具也以 `- <name>` 列出，不再追加“In addition to the tools above…”占位句；隐藏工具仍不列出，规则也只引用已声明工具。`ide_diagnostics` 只在诊断启用且 IDE 已连接时注册；IDE 连接或断开后，非流式会话会重建扩展，使工具表随连接状态更新。
 
 子代理验收按角色区分：Project PM 派工仍要求 `acceptance_criteria` 非空并采用 `RequirePassed`；普通 Agent 委派采用 `AllowUnverified`，只读助手（`explore`、`plan`、`reviewer`）以及没有可自动检查条件的任务可以省略 `acceptance_criteria`，结果记为 `Unverified` 而不是失败。Work 的独立验收要求不变。
+
+### 当前环境与生效边界
+
+主会话的分层系统提示词包含动态的 `<environment>` 段，由 `crates/kiana-session/src/agent_session/tool_registry/environment_prompt.rs` 根据当前生效状态生成，排在 `cwd`/`git_status`/`memory` 之后、`planning` 之前。它只陈述本轮实际生效的事实，包括：
+
+- 本地日期与时区、操作系统/架构/平台族、解析到的 shell、当前工作目录与工作区根。
+- 权限层是否启用、权限模式及说明、工作区根、是否由托管策略禁用 bypass、按网站批准的网络域名和当前工作区的 shell 联网授权。
+- 沙箱请求/生效模式与后端、平台、可用性、降级差异、未受保护的只读子路径、文件读取范围、可写根、只读子路径、不可读路径和临时目录。沙箱不可用时明确说明依赖沙箱的命令会被 fail-closed 拦截。
+- 沙箱网络状态：不可用、禁网、受管代理（只列允许与拒绝的域名 host 模式）或全放行。
+- 当前谁能审批权限提示（外部审批处理器、交互用户、仅自动批准普通 Ask，或无审批通道）以及 `AskUserQuestion` 是否可用。
+- 当前模型（provider/id/名称，不含请求地址与请求头）、项目信任状态及未受信任时不会加载的项目资源。
+
+段尾固定提示：工具或命令被拦截或拒绝时，不通过换路径、换工具、换参数重试，不关闭沙箱或绕过审批，不反复重试沙箱禁止的网络操作，如实报告拦截并继续做允许的事。
+
+该段只展示生效状态，不输出密钥、token、cookie、认证头、环境变量值、代理地址中的账号密码、`Model.base_url`/`Model.headers`、`SandboxSummary` 的调试文本或 `ShellSettings.command_prefix`；域名只输出 host 模式，临时目录只使用 `std::env::temp_dir()`。状态变化时通过下一轮系统提示 patch 追加 `environment` 段，不改写首条系统提示词；测试见 `crates/kiana-session/tests/environment_prompt.rs`。
 
 ### 审定工具样例的失效提示
 
