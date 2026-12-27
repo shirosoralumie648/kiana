@@ -755,3 +755,73 @@ async fn pages_and_preview_version_remain_known_read_parameters() {
     );
     assert!(!text.contains("Unknown parameter"), "{text}");
 }
+
+fn minimal_docx_bytes() -> Vec<u8> {
+    kiana_core::zip::create_zip_archive(&[kiana_core::zip::ZipEntry {
+        name: "word/document.xml".to_string(),
+        data: r#"<w:document><w:body><w:p><w:r><w:t>Office 段落</w:t></w:r></w:p></w:body></w:document>"#
+            .as_bytes()
+            .to_vec(),
+    }])
+    .expect("zip")
+}
+
+#[tokio::test]
+async fn office_documents_dispatch_by_extension_and_record_non_text_read_state() {
+    let temp = TempDir::new().expect("temp");
+    let path = temp.path().join("REPORT.DOCX");
+    fs::write(&path, minimal_docx_bytes()).expect("write docx");
+    let registry = Arc::new(kiana_tools::read::ReadStateRegistry::new());
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            read_state: Some(Arc::clone(&registry)),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+
+    let result = execute(&definition, json!({ "path": "REPORT.DOCX" }), &ctx)
+        .await
+        .expect("read docx");
+    assert_eq!(result.is_error, None);
+    assert!(text_output(&result).contains("第 1 段: Office 段落"));
+
+    let snapshots = registry.snapshots(10);
+    assert_eq!(snapshots.len(), 1);
+    assert!(!snapshots[0].text, "office reads are not text baselines");
+
+    let pages = execute(
+        &definition,
+        json!({ "path": "REPORT.DOCX", "pages": "1" }),
+        &ctx,
+    )
+    .await
+    .expect("pages is a known parameter");
+    assert_eq!(pages.is_error, Some(true));
+    assert_eq!(pages.details["code"], json!("invalid_pages"));
+    assert!(text_output(&pages).contains("pages is only supported for PDF files"));
+}
+
+#[tokio::test]
+async fn office_document_size_limit_uses_read_text_settings() {
+    let temp = TempDir::new().expect("temp");
+    let path = temp.path().join("big.docx");
+    fs::write(&path, minimal_docx_bytes()).expect("write docx");
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text: ReadTextSettings {
+                max_file_bytes: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+    let result = execute(&definition, json!({ "path": "big.docx" }), &ctx)
+        .await
+        .expect("read result");
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.details["code"], json!("file_too_large"));
+}

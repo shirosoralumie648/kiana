@@ -11,12 +11,12 @@ impl ReadTextSettings {
         let max_output_bytes = self.output_bytes();
         let mut description = if max_output_bytes == DEFAULT_MAX_BYTES {
             format!(
-                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files are read as structured text with position markers. For text files, output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
                 DEFAULT_MAX_BYTES / 1024
             )
         } else {
             format!(
-                "Read the contents of a file. Images are sent as attachments. Text output is limited to {DEFAULT_MAX_LINES} lines or {max_output_bytes} bytes. Use offset and limit for large files."
+                "Read the contents of a file. Images are sent as attachments. Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files are read as structured text with position markers. Text output is limited to {DEFAULT_MAX_LINES} lines or {max_output_bytes} bytes. Use offset and limit for large files."
             )
         };
         if self.line_numbers {
