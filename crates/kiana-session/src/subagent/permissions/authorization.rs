@@ -41,6 +41,7 @@ impl SubagentPermissionContext {
             mcp_annotations: self.mcp_annotations.clone(),
             bundled_extension_tools: self.bundled_extension_tools.clone(),
             private_content: std::sync::Arc::clone(&self.private_content),
+            denied_effects: std::sync::Arc::clone(&self.denied_effects),
         }
     }
 }

@@ -2,6 +2,7 @@
 
 mod authorization;
 mod confinement;
+mod denied_effect;
 mod direct;
 mod pm;
 mod prompt;
@@ -84,7 +85,6 @@ impl Core {
         {
             return Some(blocked_tool_result(reason));
         }
-
         let pre_extension_args = guarded_args.clone();
         let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
@@ -111,7 +111,6 @@ impl Core {
         if let Some(result) = self.before_tool_call_rules(&context) {
             return Some(result);
         }
-
         if let Some(result) = self
             .permission_before_tool_call(&context, hook_allow, signal)
             .await
@@ -140,7 +139,6 @@ impl Core {
         {
             return Some(blocked_tool_result(reason));
         }
-
         // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
         // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
         self.checkpoint_before_mutating_tool(&context);
@@ -148,7 +146,6 @@ impl Core {
             self.begin_tool_provenance(&context, provenance_parent.as_deref(), lease)
                 .await;
         }
-
         extension_result
     }
 
@@ -162,8 +159,7 @@ impl Core {
         }
     }
 
-    /// 同一批前面已有用户拒绝、当前调用不是只读、且未开启「拒绝后继续」时，
-    /// 不再自动执行后面的非只读调用；只读调用照常。
+    /// 同一批前面已有用户拒绝、当前调用不是只读、且未开启「拒绝后继续」时，不再自动执行后面的非只读调用；只读调用照常。
     fn same_batch_rejection_block(&self, context: &BeforeToolCallContext) -> Option<String> {
         if self.continue_after_reject.load(Ordering::SeqCst) {
             return None;
@@ -394,6 +390,9 @@ impl Core {
             return Some(blocked_tool_result(reason));
         }
         let Some(engine) = lock(&self.permissions).clone() else {
+            if let Some(message) = denied_effect::refusal(self, &request).await {
+                return Some(blocked_tool_result(message));
+            }
             let refusal = self.space_no_engine_refusal(&request);
             return self
                 .record_private_after(&request, refusal, true)
@@ -435,8 +434,7 @@ impl Core {
                 }
             }
         };
-        // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的
-        // `--permission-mode` 到此时才创建引擎，必须同步接线。
+        // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的 `--permission-mode` 到此时才创建引擎，必须同步接线。
         if let Some(engine) = created
             && let Some(memory) = self.active_memory()
         {
@@ -448,8 +446,7 @@ impl Core {
 
     /// 替换全部权限规则。
     pub(super) fn set_permission_rules(&self, rules: Vec<PermissionRule>) {
-        // settings/env 明确关闭权限层时，只有 `set_permission_mode` 可以重新启用；
-        // 规则注入不能顺手把引擎带回来。
+        // settings/env 明确关闭权限层时，只有 `set_permission_mode` 可以重新启用；规则注入不能顺手把引擎带回来。
         let _workspace_edit = lock(&self.workspace_edit_lock);
         if self.permissions_disabled && lock(&self.permissions).is_none() {
             return;
@@ -631,7 +628,6 @@ impl Core {
     pub(super) async fn bash_user_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
         self.bash_refusal_for(command, cwd, true).await
     }
-
     async fn bash_refusal_for(
         &self,
         command: &str,
@@ -653,6 +649,9 @@ impl Core {
             return Some(reason);
         }
         let Some(engine) = lock(&self.permissions).clone() else {
+            if !user_initiated && let Some(message) = denied_effect::refusal(self, &request).await {
+                return Some(message);
+            }
             let refusal = self.space_no_engine_refusal(&request);
             return self.record_private_after(&request, refusal, !user_initiated);
         };
@@ -717,7 +716,6 @@ impl Core {
             .await;
         Some(self.permission_denied_message(request, reason).await)
     }
-
     pub(super) async fn report_permission_denial(
         &self,
         request: &PermissionRequest,
@@ -825,6 +823,7 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         decision: PermissionDecision,
+        force_once: bool,
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
@@ -843,7 +842,9 @@ impl Core {
                     return Some(error);
                 }
                 let outcome = self
-                    .ask_tool_permission(engine, request, prompt, reason, tool_call, signal)
+                    .ask_tool_permission(
+                        engine, request, prompt, reason, force_once, tool_call, signal,
+                    )
                     .await;
                 if let Some(id) = call_id
                     && let Err(error) = self.record_approval_wait(id, "end")
@@ -951,7 +952,6 @@ impl Core {
             }
             _ => None,
         };
-
         let mut content = match &hook_result {
             Some(result) => match &result.content {
                 kiana_ext_api::events::OptionalPatch::Value(content) => content.clone(),

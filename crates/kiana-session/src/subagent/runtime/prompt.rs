@@ -24,6 +24,21 @@ impl SubagentParentContext {
         self.skills = skills;
         self
     }
+
+    /// 共享父会话的私人内容触碰状态，让子代理和父会话互相看到。
+    pub(crate) fn with_private_content(mut self, state: Arc<Mutex<PrivateTouchState>>) -> Self {
+        self.private_content = state;
+        self
+    }
+
+    /// 共享父会话「用户明确拒绝过的稳定效果」记忆。
+    pub(crate) fn with_denied_effects(
+        mut self,
+        state: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
+    ) -> Self {
+        self.denied_effects = state;
+        self
+    }
 }
 
 impl SubagentRuntime {

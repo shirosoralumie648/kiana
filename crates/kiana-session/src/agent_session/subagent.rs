@@ -87,7 +87,8 @@ impl AgentSession {
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
                 .with_project_context(project_context)
                 .with_skills(lock(&self.core.skill_definitions).clone())
-                .with_private_content(Arc::clone(&self.core.private_content));
+                .with_private_content(Arc::clone(&self.core.private_content))
+                .with_denied_effects(Arc::clone(&self.core.denied_effects));
         self.bind_worker_archives(&mut context);
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
@@ -147,7 +148,6 @@ impl AgentSession {
             .collect();
         context
     }
-
     /// 准备一个子代理（独立 tool pool / system prompt / permission context /
     /// token budget / transcript）。
     pub fn prepare_subagent(

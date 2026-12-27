@@ -42,6 +42,7 @@ pub mod context_command;
 pub mod context_edits;
 pub mod context_shadow;
 pub mod continuity;
+mod denied_effects;
 pub mod doctor;
 pub(crate) mod durable_store;
 pub mod execution;

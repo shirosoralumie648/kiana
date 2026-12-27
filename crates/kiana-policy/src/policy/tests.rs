@@ -361,6 +361,45 @@ fn tilde_path_rules_are_expanded_against_the_workspace_root() {
 }
 
 #[test]
+fn find_roots_after_option_terminator_are_checked_against_path_rules() {
+    let engine =
+        PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, "/workspace"));
+    let rule = parse_cli_rule("path:/workspace/secret", RuleDecision::Deny).expect("rule");
+    engine.add_rules([rule]);
+    let delete = PermissionRequest::from_tool_call(
+        "bash",
+        &serde_json::json!({ "command": "find -- secret -delete" }),
+        "/workspace",
+    );
+    assert!(
+        delete.paths.iter().any(|path| path.ends_with("secret")),
+        "{:?}",
+        delete.paths
+    );
+    assert!(
+        engine.evaluate(&delete).is_deny(),
+        "`find -- secret -delete` 的根操作数必须命中 Deny 路径规则"
+    );
+    let read = PermissionRequest::from_tool_call(
+        "bash",
+        &serde_json::json!({ "command": "find -- secret -name x" }),
+        "/workspace",
+    );
+    assert!(
+        engine.evaluate(&read).is_deny(),
+        "`find -- secret -name x` 的根操作数必须按读取路径命中 Deny 路径规则"
+    );
+    let workspace = PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::Workspace,
+        "/workspace",
+    ));
+    assert!(
+        workspace.evaluate(&delete).is_ask(),
+        "workspace 模式下 `find -- secret -delete` 必须询问"
+    );
+}
+
+#[test]
 fn configuration_disables_only_recognizes_explicit_off() {
     assert!(PermissionEngine::configuration_disables(
         "/workspace",

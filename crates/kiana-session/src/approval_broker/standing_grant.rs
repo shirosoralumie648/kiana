@@ -109,15 +109,21 @@ pub(super) async fn wait_for_decision(
     tokio::select! {
         decision = receiver => match decision {
             Ok(ApprovalDecisionKind::Approved | ApprovalDecisionKind::ApprovedAlways) => approved(record),
-            Ok(ApprovalDecisionKind::Denied) => ApprovalOutcome::Denied {
-                reason: crate::approval_broker::fold_approvals(&core.approval_branch(), now_ms())
-                    .into_iter()
-                    .find(|view| view.record.approval_id == record.approval_id)
-                    .and_then(|view| view.decision)
+            Ok(ApprovalDecisionKind::Denied) => {
+                let decision = crate::approval_broker::fold_approvals(
+                    &core.approval_branch(),
+                    now_ms(),
+                )
+                .into_iter()
+                .find(|view| view.record.approval_id == record.approval_id)
+                .and_then(|view| view.decision);
+                let decided_by = decision.as_ref().map(|decision| decision.decided_by.clone());
+                let reason = decision
                     .and_then(|decision| decision.reason)
                     .filter(|reason| !reason.trim().is_empty())
-                    .unwrap_or_else(|| "approval denied by user".into()),
-            },
+                    .unwrap_or_else(|| "approval denied by user".into());
+                ApprovalOutcome::Denied { reason, decided_by }
+            }
             Ok(ApprovalDecisionKind::Expired) => ApprovalOutcome::Expired,
             Err(_) => ApprovalOutcome::Unavailable {
                 reason: "approval waiter was dropped".to_string(),
@@ -129,10 +135,17 @@ pub(super) async fn wait_for_decision(
             Ok(view) => match view.status {
                 ApprovalStatus::Expired => ApprovalOutcome::Expired,
                 ApprovalStatus::ApprovedPendingExecution => approved(view.record),
-                ApprovalStatus::Denied => ApprovalOutcome::Denied {
-                    reason: view.decision.and_then(|decision| decision.reason)
-                        .unwrap_or_else(|| "approval denied".to_string()),
-                },
+                ApprovalStatus::Denied => {
+                    let decided_by = view
+                        .decision
+                        .as_ref()
+                        .map(|decision| decision.decided_by.clone());
+                    let reason = view
+                        .decision
+                        .and_then(|decision| decision.reason)
+                        .unwrap_or_else(|| "approval denied".to_string());
+                    ApprovalOutcome::Denied { reason, decided_by }
+                }
                 ApprovalStatus::Pending => ApprovalOutcome::Unavailable {
                     reason: "approval expiry did not resolve".to_string(),
                 },

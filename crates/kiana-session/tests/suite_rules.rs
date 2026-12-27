@@ -21,6 +21,7 @@ mod context_command;
 mod context_invariants;
 mod context_report_wiring;
 mod default_tools_setting;
+mod denied_effect_memory;
 mod execution;
 mod external_permission;
 mod hooks_async_rewake;

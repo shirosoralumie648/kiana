@@ -393,11 +393,12 @@ pub(crate) struct Core {
     extension_runner_ref: Option<Arc<Mutex<Option<Arc<ExtensionRunner>>>>>,
     custom_tools: Vec<ToolDefinition>,
     connection_tools: Mutex<Vec<ToolDefinition>>,
-
     extension_runner: Mutex<Option<Arc<ExtensionRunner>>>,
     extension_ui_context: Mutex<Option<Arc<dyn ExtensionUiContext>>>,
     /// 权限引擎。`None` 表示未启用（默认；设置 `KIANA_PERMISSIONS` 后在构造时启用）。
     permissions: Mutex<Option<Arc<PermissionEngine>>>,
+    /// 用户明确拒绝过的稳定效果（会话级、仅内存，子代理共享）。
+    denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
     workspace_confinement: Mutex<Option<crate::workspace_confinement::WorkspaceConfinement>>,
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
@@ -491,7 +492,6 @@ pub(crate) struct Core {
     extension_shutdown_handler: Mutex<Option<ShutdownHandler>>,
     extension_error_listener: Mutex<Option<ExtensionErrorListener>>,
     extension_error_unsubscriber: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-
     event_listeners: SessionEventListeners,
     next_listener_id: AtomicU64,
     subscription: Mutex<Option<Subscription>>,

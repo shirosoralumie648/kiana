@@ -177,8 +177,7 @@ impl Core {
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
         // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
-        let subagent_stream_is_builtin =
-            Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
+        let subagent_stream_is_builtin = Arc::new(AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
         let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> = Arc::default();
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
@@ -443,6 +442,7 @@ impl Core {
             extension_runner: Mutex::new(None),
             extension_ui_context: Mutex::new(None),
             permissions: Mutex::new(permissions),
+            denied_effects: Arc::new(Mutex::new(Default::default())),
             workspace_confinement: Mutex::new(None),
             permissions_disabled,
             auto_approve_ask: AtomicBool::new(false),

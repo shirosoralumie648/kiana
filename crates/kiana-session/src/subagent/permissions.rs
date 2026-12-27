@@ -106,6 +106,8 @@ pub struct SubagentPermissionContext {
     bundled_extension_tools: HashSet<String>,
     /// 与父会话共享的私人内容触碰状态。
     private_content: Arc<Mutex<PrivateTouchState>>,
+    /// 与父会话共享的「用户明确拒绝过的稳定效果」记忆。
+    denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
 }
 
 impl SubagentPermissionContext {
@@ -155,6 +157,9 @@ impl SubagentPermissionContext {
             mcp_annotations: BTreeMap::new(),
             bundled_extension_tools: HashSet::new(),
             private_content: Arc::new(Mutex::new(PrivateTouchState::default())),
+            denied_effects: Arc::new(Mutex::new(
+                crate::denied_effects::DeniedEffectStore::default(),
+            )),
         }
     }
 
@@ -162,6 +167,46 @@ impl SubagentPermissionContext {
     pub(crate) fn with_private_content(mut self, state: Arc<Mutex<PrivateTouchState>>) -> Self {
         self.private_content = state;
         self
+    }
+
+    /// 共享父会话「用户明确拒绝过的稳定效果」记忆（默认独立空状态，不继承）。
+    pub(crate) fn with_denied_effects(
+        mut self,
+        state: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
+    ) -> Self {
+        self.denied_effects = state;
+        self
+    }
+
+    /// 记录用户明确拒绝的稳定效果（会话级，与父会话共享）。
+    pub(crate) fn record_denied_effect(&self, request: &PermissionRequest) {
+        self.denied_effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_request(request);
+    }
+
+    /// 只有用户明确拒绝才记稳定效果；取消、超时等不记。
+    pub(crate) fn record_user_rejection(
+        &self,
+        decided_by: Option<&str>,
+        reason: &str,
+        request: &PermissionRequest,
+    ) {
+        if crate::denied_effects::is_explicit_user_rejection(decided_by, reason) {
+            self.record_denied_effect(request);
+        }
+    }
+
+    /// 当前请求是否命中用户此前明确拒绝的稳定效果。
+    pub(crate) fn denied_effect_match(
+        &self,
+        request: &PermissionRequest,
+    ) -> Option<crate::denied_effects::DeniedEffectMatch> {
+        self.denied_effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .match_request(request)
     }
 
     /// 注入 MCP 工具 annotations 快照（来自父会话的工具注册表）。
