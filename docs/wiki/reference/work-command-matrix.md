@@ -9,7 +9,7 @@
 
 ## 现行 Work 命令入口
 
-> **最后核对** 2026-12-23，依据本机命令路由和控制协议清单。下方 WP15 矩阵保留历史验收要求。
+> **最后核对** 2026-12-27，依据本机命令路由和控制协议清单。下方 WP15 矩阵保留历史验收要求。
 
 | 终端入口 | 可用操作 |
 |---|---|
@@ -26,6 +26,7 @@
 | 个人档案与团队 | `home` 查看本机档案，`pm --help` 查看账号管家的消息、设备和审批命令，`team` 查看、编辑、导入导出团队或将流程加入队列。 |
 | 项目登记与进展 | `link <别名>`、`unlink <别名>`、`charter <别名>`、`portfolio [别名或委托编号]`、`report <别名>`。 |
 | 项目交接 | `dispatch` 排队，`cancel` 取消，`take` 接单，`run` 按依赖批量接单，`reconcile` 核对回执，`result` 读取执行者回复，`decision` 查看或答复现场规划问题。 |
+| 无人值守跑一组 Work | `auto --goal <目标> --project <目录> --max-cost <美元> --max-time <时长> --unattended` 一条命令从拆单跑到交付；不加 `--unattended` 只拆单并打印确认步骤。 |
 | 持久账本 | `list` 查看工作列表，`show <编号或 UID>` 查看详情，`check <编号或 UID>` 检查记录，`audit <编号或 UID>` 导出审计材料。 |
 
 命令参数和用例见 [CLI 参考](../user/cli.md)、[Agent 与 Work](../user/agent-and-work.md)及[团队工作台](../user/work-teams.md)。当前会话、原生首页和命令行分别由 [`panel_commands.rs`](../../../crates/kiana-session/src/panel_commands.rs)、[`work_tui/keys.rs`](../../../crates/kiana-coding-agent/src/app/work_tui/keys.rs)和 [`work_cli.rs`](../../../crates/kiana-coding-agent/src/work_cli.rs)分发。

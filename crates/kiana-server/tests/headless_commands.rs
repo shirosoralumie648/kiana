@@ -18,6 +18,7 @@ use kiana_server::{
     PrintErrorSink, PrintModeOptions, PrintOutputMode, PrintRuntimeHost, PrintSession, RawStdout,
     run_print_mode_with_host_and_error_sink,
 };
+use kiana_session::agent_session::goal::{GoalStatus, GoalStopReason, SessionGoalState};
 use kiana_session::agent_session::{AgentSessionError, PromptOptions, SessionStats};
 use kiana_session::agent_session_runtime::{ForkSessionResult, SessionReplacementResult};
 use kiana_session::continuity::ContinuityOptions;
@@ -140,6 +141,17 @@ impl PrintSession for RecordingSession {
     async fn prompt(&self, text: String, _: PromptOptions) -> Result<(), AgentSessionError> {
         self.prompts.lock().unwrap().push(text);
         Ok(())
+    }
+
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        let state = self.session.goal_state();
+        state.has_goal().then_some(state)
+    }
+
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        self.session
+            .save_goal_state(state)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -281,6 +293,7 @@ async fn dispatch_matrix() {
                         match command.name.as_str() {
                             // The preexisting integration layer runs after the WP15 policy gate.
                             "ide" => outcome.assert_local_success(),
+                            "goal" => outcome.assert_local_success(),
                             "commit" | "pr" | "worktree" | "review" | "security-review" => {
                                 assert_eq!(outcome.exit, 1, "{input}: {outcome:?}");
                                 assert!(outcome.prompts.is_empty());
@@ -302,7 +315,7 @@ async fn dispatch_matrix() {
                     }
                 }
             }
-            assert_eq!(counts, [5, 1, 6, 35]);
+            assert_eq!(counts, [5, 1, 7, 36]);
 
             let queue = text(&session, "/queue").await;
             assert_eq!(queue.exit, 2);
@@ -627,6 +640,7 @@ async fn readonly_json_keys_and_values_are_stable() {
                         "cwd",
                         "permissionMode",
                         "configFiles",
+                        "backgroundUsage",
                     ][..],
                 ),
                 ("/cost --json", &["totalCostUsd", "breakdown"][..]),
@@ -854,6 +868,99 @@ async fn work_writes_are_rejected_before_legacy_dispatch() {
                 }
                 assert_eq!(fs::read_to_string(&file).unwrap(), config);
             }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn goal_status_and_control_commands_are_local() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+
+            let empty = text(&session, "/goal").await;
+            empty.assert_local_success();
+            assert!(empty.stdout.contains("还没有长期目标"), "{empty:?}");
+            let empty_status = text(&session, "/goal status").await;
+            empty_status.assert_local_success();
+            assert_eq!(empty_status.stdout, empty.stdout);
+
+            let now = kiana_config::cloud::now_ms() as i64;
+            let mut state = SessionGoalState::new("让所有测试通过", now);
+            state.status = GoalStatus::Active;
+            session.save_goal_state(state).unwrap();
+
+            let status = text(&session, "/goal status").await;
+            status.assert_local_success();
+            assert!(status.stdout.contains("让所有测试通过"), "{status:?}");
+            assert!(status.stdout.contains("进行中"), "{status:?}");
+
+            let pause = text(&session, "/goal pause").await;
+            pause.assert_local_success();
+            assert!(pause.stdout.contains("目标已暂停"), "{pause:?}");
+            assert_eq!(session.goal_state().status, GoalStatus::Paused);
+
+            let cancel = text(&session, "/goal cancel").await;
+            cancel.assert_local_success();
+            assert_eq!(session.goal_state().status, GoalStatus::Cancelled);
+            assert!(cancel.stdout.contains("已取消"), "{cancel:?}");
+
+            let other = project.empty_session().await;
+            let no_goal = text(&other, "/goal pause").await;
+            assert_eq!(no_goal.exit, 2, "{no_goal:?}");
+            assert!(no_goal.stdout.is_empty());
+            assert!(no_goal.stderr.contains("还没有长期目标"), "{no_goal:?}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn goal_objective_runs_rounds_until_stalled() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            let outcome = text(&session, "/goal 让所有测试通过").await;
+            assert_eq!(outcome.exit, 1, "{outcome:?}");
+            assert_eq!(outcome.prompts.len(), 3, "{outcome:?}");
+            assert!(outcome.stdout.contains("长期目标已设定"), "{outcome:?}");
+            assert!(outcome.stdout.contains("连续几轮没有进展"), "{outcome:?}");
+            let state = session.goal_state();
+            assert_eq!(state.status, GoalStatus::Stopped);
+            assert_eq!(state.stop_reason, Some(GoalStopReason::NoProgress));
+            assert_eq!(state.round, 3);
+            assert!(state.final_report.is_some());
+
+            // 普通 prompt 不会自动接上停下的目标。
+            let plain = text(&session, "继续").await;
+            assert_eq!(plain.prompts, ["继续"]);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn goal_resume_and_edit_restart_the_rounds() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            let now = kiana_config::cloud::now_ms() as i64;
+            let mut state = SessionGoalState::new("让所有测试通过", now);
+            state.status = GoalStatus::Paused;
+            session.save_goal_state(state).unwrap();
+
+            let resumed = text(&session, "/goal resume").await;
+            assert_eq!(resumed.exit, 1, "{resumed:?}");
+            assert_eq!(resumed.prompts.len(), 3, "{resumed:?}");
+            assert!(resumed.stdout.contains("继续目标"), "{resumed:?}");
+            assert_eq!(session.goal_state().status, GoalStatus::Stopped);
+
+            let edited = text(&session, "/goal edit 修好构建").await;
+            assert_eq!(edited.exit, 1, "{edited:?}");
+            assert_eq!(edited.prompts.len(), 3, "{edited:?}");
+            assert!(edited.stdout.contains("目标已改为"), "{edited:?}");
+            assert_eq!(session.goal_state().objective, "修好构建");
         })
         .await;
 }

@@ -208,6 +208,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `fastModePerSessionOptIn` | bool | `false` | 为 `true` 时，新会话需要显式启用快速模式 |
 | `textVerbosity` | `low` / `medium` / `high` | 未设置 | 支持的 Responses 模型可通过该键设置输出详细程度，缺省按模型及适配器默认值决定 |
 
+`background.model` 是后台杂事的独立模型设置，与 `fastModel` 无关：默认 `auto` 按当前服务商在同一厂商家族里选最便宜够用的小模型，没有合适的就不做，不拿主模型顶替。见[Shell 运行时](../reference/shell-runtime.md)。
+
 ### 会话、上下文与网络
 
 | 键 | 类型 | 已知默认 | 说明 |
@@ -330,7 +332,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `memory.limits.maxTotalBytes` | integer | `2000000` | 单个范围的正文预算，范围 1–100,000,000 字节 |
 | `memory.recall.maxSelected` | integer | `5` | 每次最多召回的条数，范围 1–20 |
 | `memory.recall.tokenBudget` | integer | `2000` | 召回 token 预算，范围 200–32,000 |
-| `memory.extraction.minSessionAgeMs` | integer | `300000` | 抽取前会话的最短闲置时间，范围 0–604,800,000 ms |
+| `memory.extraction.minSessionAgeMs` | integer | `21600000` | 抽取前会话的最短闲置时间（默认 6 小时），范围 0–604,800,000 ms |
 | `memory.extraction.maxRunsPerDay` | integer | `12` | 每日抽取次数上限，范围 1–144 |
 | `memory.extraction.maxBytesPerDay` | integer | `4000000` | 每日写入字节上限，范围 1,024–1,000,000,000 |
 | `memory.lockTimeoutMs` | integer | `2000` | 写锁等待时间，范围 100–60,000 ms |
@@ -340,7 +342,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `memory.writes.autoApproveSources` | string[] | `["extraction"]` | 自动批准的来源，支持 `extraction` 和 `tool` |
 
 覆盖记忆根时使用绝对路径。项目、项目本地、Profile 和会话层的根目录覆盖会被忽略。
-抽取和整理沿用当前会话模型。记忆条目可通过 [`kiana memory`](cli.md#kiana-memory) 子命令查看和维护；`memory.model` 和 `memory.consolidationModel` 尚无独立配置。
+抽取和整理改用 `background.model` 的后台小模型（默认 `auto`，`off` 时不做后台抽取）。记忆条目可通过 [`kiana memory`](cli.md#kiana-memory) 子命令查看和维护；`memory.model` 和 `memory.consolidationModel` 是保留键，设置后产生诊断，不生效。
 
 ### 工具配置
 
@@ -797,7 +799,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 
 ## 运行期按原始 JSON 读取的键
 
-下列四个键通过有效配置中的原始 JSON 读取，并收录在编辑器使用的 JSON Schema 中。
+下列五个键通过有效配置中的原始 JSON 读取，并收录在编辑器使用的 JSON Schema 中。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
@@ -805,6 +807,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭（每个任务的 `graceMinutes` 是最晚允许启动余量，见下段） |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | 本地交互和 `--serve` 默认启用 checkpoints、background、work、acceptance，临时会话、远程工作区、帮助和列出模型除外。其他无头模式及 SDK 默认关闭。显式 `false` 关闭所有分项 |
+| `background` | `{ maxConcurrency, model, retentionMs }` | 后台任务并发数、保留时长和后台小模型。见[Shell 运行时](../reference/shell-runtime.md) |
 
 其他组件也会从有效配置读取下列键。
 
@@ -849,7 +852,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 - `/work accept`、`/work reject` 和旧 RPC 方法 `work.verify`、`work.accept`、`work.reject` 已移除。兼容模式用 `/work rework <id> [reason]` 提交修改请求，工作台使用统一验收协议。
 - RPC 客户端可使用 `work.approvals`、`work.approve`、`work.deny`。
 
-`/fleet`、`/workflow` 和 `/charter` 属于旧 Kiana 交互命令，当前 Agent 会话没有对应的 Kiana 命令入口。运行期的 Fleet、Workflow 和 charter 配置仍由各自的配置及 API 路径管理。
+`/fleet` 和 `/charter` 属于旧 Kiana 交互命令，当前 Agent 会话没有对应的 Kiana 命令入口。项目流程用 `/flow`（`/workflow` 是同一个命令）运行，见 [agent-and-work.md](agent-and-work.md)。运行期的 Fleet 和 charter 配置仍由各自的配置及 API 路径管理。
 
 安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
 仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择

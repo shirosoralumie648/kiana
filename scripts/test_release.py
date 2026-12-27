@@ -126,6 +126,16 @@ class DistributionTests(unittest.TestCase):
                 exe.chmod(0o755)
         for platform in release.PLATFORMS:
             release.package(TAG, platform, root, dist, dist)
+        for platform in release.PLATFORMS:
+            if platform.startswith("macos-"):
+                debug = root / f"{platform}.dSYM"
+                (debug / "Contents/Resources/DWARF").mkdir(parents=True)
+                (debug / "Contents/Resources/DWARF/kiana").write_bytes(b"symbols")
+            else:
+                suffix = ".dwp" if platform.startswith("linux-") else ".pdb"
+                debug = root / (platform + suffix)
+                debug.write_bytes(b"symbols")
+            release.symbols(TAG, platform, f"{SHA}-{platform}", debug, dist)
         for name in ("install.sh", "install.ps1"):
             shutil.copyfile(ROOT / "scripts" / name, dist / name)
         for name in checks.ide_packages(TAG):
@@ -196,6 +206,15 @@ class DistributionTests(unittest.TestCase):
         (self.dist / "install.ps1").write_text("changed")
         with self.assertRaises(ValueError):
             release.verify(TAG, SHA, self.dist, sign=True)
+
+    def test_symbol_archives_carry_the_build_id(self):
+        name = next(name for name in release.symbol_assets(TAG) if "linux-x86_64" in name)
+        self.assertEqual(
+            checks.check_symbol_archive(self.dist / name, version=TAG, build_id=f"{SHA}-linux-x86_64"),
+            f"{SHA}-linux-x86_64",
+        )
+        with self.assertRaisesRegex(ValueError, "BUILD-ID"):
+            checks.check_symbol_archive(self.dist / name, version=TAG, build_id="other")
 
     def test_retry_compares_existing_digests_and_rejects_unknown_assets(self):
         name = "install.sh"

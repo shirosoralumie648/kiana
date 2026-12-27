@@ -68,6 +68,7 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
             "work",
             "fleet",
             "workflow",
+            "flow",
             "charter",
             "restore",
             "todos",
@@ -92,6 +93,22 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
     assert!(is_panel_command("tasks"));
     assert!(is_panel_command("work"));
     assert!(is_panel_command("todos"));
+    let flow = PANEL_COMMANDS
+        .iter()
+        .find(|command| command.name == "flow")
+        .unwrap();
+    assert_eq!(
+        flow.description,
+        "运行项目里的流程：列表、预览、运行、状态、继续、人工确认"
+    );
+    // 契约原文是 `run <name>`；两段式确认把 `--yes` 写进提示（已认可偏离）。
+    assert_eq!(
+        flow.argument_hint,
+        Some(
+            "list | preview <name> | run [--yes] <name> | status [run] | resume <run> | approve <run> | stop <run>"
+        )
+    );
+    assert!(flow.tui);
     let todos = PANEL_COMMANDS
         .iter()
         .find(|command| command.name == "todos")
@@ -111,6 +128,9 @@ fn command_text_matching_is_exact_and_ignores_surrounding_space() {
     assert!(is_panel_command_text("  /tasks   "));
     assert!(is_panel_command_text("/tasks all"));
     assert!(is_panel_command_text("/work use 3"));
+    assert!(is_panel_command_text("/flow"));
+    assert!(is_panel_command_text("/flow list"));
+    assert!(is_panel_command_text("/workflow list"));
     assert!(is_panel_command_text("/todos extra"));
     assert!(is_panel_command_text("/context"));
     assert!(is_panel_command_text(" /context\tall "));

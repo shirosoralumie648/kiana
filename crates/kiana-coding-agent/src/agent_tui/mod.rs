@@ -13,6 +13,7 @@ mod composer;
 mod dialog;
 pub(crate) use dialog::project;
 mod diff;
+mod exit_prompt;
 mod feed;
 mod follower;
 pub(crate) use feed::desk;
@@ -20,6 +21,8 @@ pub(crate) mod answer_brief;
 pub(crate) mod extension_keys;
 pub(crate) use extension_keys::ExtensionKeys;
 mod files;
+mod flow;
+mod goal;
 mod init;
 mod input;
 mod inspector;
@@ -45,7 +48,9 @@ mod routes;
 mod selection;
 mod sessions;
 mod settings;
+mod setup_github;
 mod side;
+mod start;
 mod turn;
 mod upstream;
 mod wake;
@@ -122,6 +127,7 @@ struct Ui {
     work: bool,
     local_project: bool,
     init: Option<init::Draft>,
+    setup_github: Option<setup_github::Draft>,
     diff: Option<diff::View>,
     theme: Theme,
     help: Option<crate::terminal_ui::help::Help>,
@@ -144,6 +150,7 @@ struct Ui {
     compaction: Option<compact::Pending>,
     context_review: Option<context_review::Review>,
     interruption: Option<interruption::Pending>,
+    goal: goal::State,
     restart_draft: bool,
     restore: rewind::Restore,
     picker: Option<Picker>,
@@ -158,6 +165,7 @@ struct Ui {
     paths: paths::Paths,
     plan_editor: Option<plan::Edit>,
     approval: Option<plan::Approval>,
+    flow: flow::State,
     approvals: crate::terminal_ui::approvals::Approvals,
     query: Editor,
     selected: usize,
@@ -175,8 +183,11 @@ struct Ui {
     after_abort: Option<AfterAbort>,
     side: side::Side,
     can_return_to_desk: bool,
+    background_notice_shown: bool,
     pending_key: Option<PendingKey>,
     exit: Option<Exit>,
+    exit_prompt: Option<exit_prompt::Prompt>,
+    status_sync: Option<String>,
 }
 
 impl Ui {
@@ -221,6 +232,7 @@ impl Ui {
             work: opts.work,
             local_project: opts.local_project,
             init: None,
+            setup_github: None,
             manager: Default::default(),
             upstream: None,
             diff: None,
@@ -244,6 +256,7 @@ impl Ui {
             compaction: None,
             context_review: None,
             interruption: None,
+            goal: Default::default(),
             restart_draft: false,
             restore: Default::default(),
             picker: None,
@@ -257,6 +270,7 @@ impl Ui {
             paths: paths::Paths::default(),
             plan_editor: None,
             approval: None,
+            flow: Default::default(),
             query: Editor::default(),
             selected: 0,
             image_prompt: None,
@@ -276,48 +290,12 @@ impl Ui {
             after_abort: None,
             side: Default::default(),
             can_return_to_desk,
+            background_notice_shown: false,
             pending_key: None,
             exit: None,
+            exit_prompt: None,
+            status_sync: None,
         }
-    }
-
-    async fn start(
-        session: AgentSession,
-        rpc: &mut Rpc,
-        opts: Launch,
-        can_return_to_desk: bool,
-    ) -> io::Result<Self> {
-        // Wait until the session RPC has installed extension UI and event handlers.
-        let mut updates = Vec::new();
-        let resources = rpc
-            .call_observing(json!({"type":"get_commands"}), |event| updates.push(event))
-            .await?;
-        let mut ui = Ui::new(session, opts, can_return_to_desk);
-        ui.resources = commands::resources(&resources);
-        ui.show_interruption();
-        for update in updates {
-            ui.feed.extension_update(&update);
-        }
-        if !ui.work
-            && ui.draft.text.is_empty()
-            && ui.feed.empty()
-            && readonly_commands::selected_model_id(&ui.session).is_none()
-            && model_catalog::available(&ui.session).is_empty()
-            && !kiana_core::config::is_offline_mode_enabled()
-            && !ui.session.settings_manager().load_policy().read_only
-            && !ui
-                .session
-                .settings_manager()
-                .load_policy()
-                .skip_user_project_local
-            && let Err(reason) = ui.add_upstream()
-        {
-            ui.notice = reason;
-        }
-        if ui.notice.is_empty() && !ui.extension_keys.notice().is_empty() {
-            ui.notice = ui.extension_keys.notice().to_owned();
-        }
-        Ok(ui)
     }
 
     fn overlay_open(&self) -> bool {
@@ -330,6 +308,7 @@ impl Ui {
             || self.ultra.visible()
             || self.upstream.is_some()
             || self.init.is_some()
+            || self.setup_github.is_some()
             || self.diff.is_some()
             || self.model_quote_pending()
             || self.side.is_open()
@@ -345,7 +324,7 @@ impl Ui {
         } else if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
             Err("本轮仍在运行，请等它结束或按 Esc 停止。".into())
         } else {
-            Ok(())
+            self.goal.ensure_idle()
         }
     }
 
@@ -377,6 +356,7 @@ impl Ui {
                 .agent_title(enabled, waiting, self.busy(), minutes)
                 .as_deref(),
         );
+        self.sync_terminal_status(waiting, minutes);
         let painted = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         stale |= dialog != *last_dialog
             || (painted && dialog.is_some())
@@ -405,6 +385,7 @@ impl Ui {
         }
         self.stop_compaction();
         self.finish_approval().await;
+        self.finish_flow().await;
         if self.side.is_open() {
             let _ = side::send(rpc, "side_close", json!({})).await;
             self.side.close();
@@ -421,7 +402,9 @@ impl Ui {
             dirty = true;
         }
         dirty |= self.poll_compaction(rpc).await?;
+        dirty |= self.poll_goal(rpc).await?;
         dirty |= self.poll_approval().await;
+        dirty |= self.poll_flow().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
         dirty |= self.poll_follower();
         dirty |= self.poll_catalog().await;
@@ -458,6 +441,7 @@ impl Ui {
         let screen = screen.unwrap_or_else(|| Screen::open(inline));
         ui.nav.link = screen.configure_input(&ui.session);
         ui.locale = screen.locale();
+        ui.feed.set_locale(ui.locale);
         if initial && ui.interruption.is_none() && !ui.restart_draft {
             ui.submit_initial(rpc, screen.size().1).await;
         }
@@ -577,7 +561,7 @@ pub(crate) async fn open(
     wake::record_idle_window(&mut idle, &ui.session);
     ui.finish_requests(rpc).await;
     ui.finish_screen(&mut screen, benchmark).await;
-    Ok(ui.exit.unwrap_or(Exit::Quit))
+    Ok(ui.exit.take().unwrap_or(Exit::Quit))
 }
 
 // Register new picker routes here and add primary ones to the PTY matrix in

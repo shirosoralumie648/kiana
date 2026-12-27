@@ -122,7 +122,9 @@ fn reject(reason: &str) -> PermissionCardChoice {
     }
 }
 
+/// 没有可用的交互式 UI 时写进 `Reject.reason` 的标记，会话层据此记作审批 UI 不可用而不是用户拒绝。
 pub const APPROVAL_UI_UNAVAILABLE_REASON: &str = "\0approval-ui-unavailable";
+/// 用户取消审批提示时写进 `Reject.reason` 的标记，会话层据此记作提示被取消。
 pub const APPROVAL_PROMPT_CANCELLED_REASON: &str = "\0approval-prompt-cancelled";
 
 fn cancelled() -> PermissionCardChoice {

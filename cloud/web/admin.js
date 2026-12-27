@@ -1,14 +1,25 @@
 import {ConsoleError,accountStatus,describe,loginHref,request} from './console-api.js';
 import {confirmAction,dataTable,showState} from './console-components.js';
+import {hostedModelFromForm,renameHostedRefs,replaceHosted} from './admin-hosted.js';
 
 const id = name => document.getElementById(name);
 const status=id('admin-status');
-let revision, account, eventRows=[], searchModels=[];
+let revision, account, eventRows=[], searchModels=[], hostedModels=[], editingHostedId=null;
 const display=(value)=>String(value ?? '—');
 const split=(value)=>value.split(',').map(item=>item.trim()).filter(Boolean);
+const cleanHosted=(list)=>list.map(model=>{const copy={...model};delete copy.keyConfigured;return copy;});
 const write=(path,method,body)=>request(path,{method,body,headers:{'X-Kiana-Account':account}});
+class FormError extends Error {}
+function numberField(name,label) {
+  const text=id(name).value.trim();
+  if(text==='') throw new FormError(label+'不能为空。');
+  const value=Number(text);
+  if(!Number.isFinite(value)||value<0) throw new FormError(label+'必须是非负数字。');
+  return value;
+}
 
 function report(error) {
+  if (error instanceof FormError) { showState(status,'error',error.message); return; }
   const recent = error instanceof ConsoleError && error.code==='admin_recent_login_required';
   showState(status,'error',recent ? '请重新登录后操作。' : error.status===404 ? '页面不存在。' : describe(error));
   if (recent) {
@@ -24,8 +35,82 @@ function searchPrice(model) {
   return Number.isFinite(model.searchCostPer1000) ? `$${model.searchCostPer1000} / 1000 次` : '未提供价格';
 }
 
+function configFromForm() {
+  const searchConfig={};
+  for(const entry of searchModels) {
+    const maxUses=Number(entry.limit.value)||null;
+    searchConfig[entry.id]={enabled:entry.enabled.checked,maxUses};
+  }
+  const models=split(id('admin-models').value);
+  return {models:models.length ? models : null,dailyLimit:Number(id('daily-limit').value)||null,
+    registration:id('register').value,allowlist:split(id('admin-allowlist').value),
+    webSearch:{disabled:id('web-search-disabled').checked,
+      maxUses:Number(id('web-search-max-uses').value)||null,models:searchConfig},
+    hostedModels:cleanHosted(hostedModels)};
+}
+
+function hostedFromForm() {
+  const base=hostedModels.find(entry=>entry.id===editingHostedId);
+  return hostedModelFromForm(base,{id:id('hosted-id').value.trim(),name:id('hosted-name').value.trim(),
+    api:id('hosted-api').value,contextWindow:numberField('hosted-context','contextWindow'),
+    maxTokens:numberField('hosted-max','maxTokens'),structuredOutput:id('hosted-structured').checked,
+    input:numberField('hosted-input','输入价格'),output:numberField('hosted-output','输出价格'),
+    endpoint:id('hosted-endpoint').value.trim(),secret:id('hosted-secret').value.trim()});
+}
+
+function fillHosted(model) {
+  editingHostedId=model.id;
+  id('hosted-id').value=model.id;
+  id('hosted-name').value=model.name;
+  id('hosted-api').value=model.api;
+  id('hosted-endpoint').value=model.endpoint ?? '';
+  id('hosted-secret').value=model.secret ?? '';
+  id('hosted-context').value=model.contextWindow ?? '';
+  id('hosted-max').value=model.maxTokens ?? '';
+  id('hosted-structured').checked=model.structuredOutput ?? model.api==='openai-completions';
+  id('hosted-input').value=model.cost?.input ?? 0;
+  id('hosted-output').value=model.cost?.output ?? 0;
+}
+
+function dropHostedRefs(oldId,newId) {
+  id('admin-models').value=renameHostedRefs(split(id('admin-models').value),oldId,newId).join(',');
+  searchModels=searchModels
+    .filter(entry=>entry.id!==oldId||newId!==undefined)
+    .map(entry=>entry.id===oldId?{...entry,id:newId}:entry);
+}
+
+async function saveHosted(next) {
+  renderConfig(await write('/api/admin/config','PUT',{revision,config:{...configFromForm(),
+    hostedModels:cleanHosted(next)}}));
+  editingHostedId=null;
+  await loadAudit();
+}
+
+function renderHostedModels() {
+  const rows=hostedModels.map(model=>{
+    const edit=document.createElement('button');
+    edit.type='button';
+    edit.textContent='编辑';
+    edit.addEventListener('click',()=>fillHosted(model));
+    const remove=document.createElement('button');
+    remove.type='button';
+    remove.textContent='删除';
+    remove.addEventListener('click',()=>{
+      dropHostedRefs(model.id);
+      saveHosted(hostedModels.filter(entry=>entry.id!==model.id)).catch(report);
+    });
+    const actions=document.createElement('span');
+    actions.append(edit,remove);
+    return [model.id,model.name,model.api,model.keyConfigured?'已配置':'缺失',actions];
+  });
+  id('hosted-models').replaceChildren(rows.length
+    ? dataTable('管理员添加的模型',['ID','名称','协议','密钥','操作'],rows)
+    : document.createTextNode('还没有管理员添加的模型。'));
+}
+
 function renderConfig(data) {
   revision=data.revision;
+  editingHostedId=null;
   id('register').value=data.config.registration;
   id('admin-allowlist').value=data.config.allowlist.join(',');
   id('daily-limit').value=data.config.dailyLimit ?? '';
@@ -54,9 +139,11 @@ function renderConfig(data) {
   id('admin-web-search-models').replaceChildren(searchRows.length
     ? dataTable('按模型控制联网搜索',['ID','允许搜索','每次请求上限'],searchRows)
     : document.createTextNode('当前没有支持联网搜索的模型。'));
-  id('admin-model-list').replaceChildren(dataTable('环境中的模型',['ID','名称','协议','密钥','联网搜索','搜索单价'],
+  id('admin-model-list').replaceChildren(dataTable('环境中的模型',['ID','名称','协议','密钥','联网搜索','搜索单价','来源'],
     data.availableModels.map(model=>[model.id,model.name,model.api,model.keyConfigured?'已配置':'缺失',
-      model.webSearch===true?'支持':'不支持',searchPrice(model)])));
+      model.webSearch===true?'支持':'不支持',searchPrice(model),model.hosted?'管理员添加':'环境'])));
+  hostedModels=data.config.hostedModels ?? [];
+  renderHostedModels();
   id('rollback').disabled=!revision;
 }
 
@@ -119,19 +206,32 @@ async function load() {
 id('env-models').addEventListener('click',()=>{id('admin-models').value='';});
 id('admin-config').addEventListener('submit',async event=>{
   event.preventDefault();
-  const models=split(id('admin-models').value);
   try {
-    const searchConfig={};
-    for(const entry of searchModels) {
-      const maxUses=Number(entry.limit.value)||null;
-      searchConfig[entry.id]={enabled:entry.enabled.checked,maxUses};
-    }
-    const config={models:models.length ? models : null,dailyLimit:Number(id('daily-limit').value)||null,
-      registration:id('register').value,allowlist:split(id('admin-allowlist').value),
-      webSearch:{disabled:id('web-search-disabled').checked,
-        maxUses:Number(id('web-search-max-uses').value)||null,models:searchConfig}};
-    renderConfig(await write('/api/admin/config','PUT',{revision,config}));
+    renderConfig(await write('/api/admin/config','PUT',{revision,config:configFromForm()}));
     await loadAudit();
+  } catch(error) { report(error); }
+});
+id('hosted-model-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  try {
+    const model=hostedFromForm();
+    if(editingHostedId!==null&&editingHostedId!==model.id&&hostedModels.some(entry=>entry.id===model.id)) {
+      showState(status,'error','已存在编号为 '+model.id+' 的模型，请换一个编号。');
+      return;
+    }
+    if(editingHostedId!==null&&editingHostedId!==model.id) dropHostedRefs(editingHostedId,model.id);
+    await saveHosted(replaceHosted(hostedModels,editingHostedId,model));
+  } catch(error) { report(error); }
+});
+id('hosted-probe').addEventListener('click',async()=>{
+  const modelId=id('hosted-id').value.trim();
+  if(!hostedModels.some(entry=>entry.id===modelId)) {
+    showState(status,'error','这个模型还没有保存，请先保存再测试连接。');
+    return;
+  }
+  try {
+    const result=await write('/api/admin/models/probe','POST',{model:modelId});
+    showState(status,result.ok?'ready':'error',result.ok?'连接成功。':`连接失败：${result.reason}`);
   } catch(error) { report(error); }
 });
 id('rollback').addEventListener('click',async()=>{

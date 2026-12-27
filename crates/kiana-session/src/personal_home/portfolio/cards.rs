@@ -46,6 +46,10 @@ pub struct ConfirmedDispatch {
     pub id: String,
     pub review_key: Option<String>,
     pub parallel_ids: Vec<String>,
+    /// 对 Running 工单追加要求时，追加后的 `origin` 长度（回执据此等 ack）；新派工为 `None`。
+    pub follow_up_origin_len: Option<usize>,
+    /// 这条追加要求与工单里已有的一模一样，没有新增 quote。
+    pub follow_up_duplicate: bool,
 }
 
 impl DispatchCard {
@@ -253,17 +257,18 @@ impl DispatchCard {
                         return Err(STALE.into());
                     }
                     if let Some(quote) = follow_up {
-                        match apply_follow_up(state, &id, index, quote)? {
-                            FollowUp::Running => {
-                                // A running worker only sees the appended quote
-                                // on its next claim; live delivery belongs to #282.
-                                return Ok(ConfirmedDispatch {
-                                    id,
-                                    review_key: None,
-                                    parallel_ids: Vec::new(),
-                                });
-                            }
-                            FollowUp::Appended => {}
+                        if let FollowUp::Running {
+                            origin_len,
+                            duplicate,
+                        } = apply_follow_up(state, &id, index, quote)?
+                        {
+                            return Ok(ConfirmedDispatch {
+                                id,
+                                review_key: None,
+                                parallel_ids: Vec::new(),
+                                follow_up_origin_len: Some(origin_len),
+                                follow_up_duplicate: duplicate,
+                            });
                         }
                     } else if state.tickets[index].state != State::Queued {
                         return Err("已有同样的委托正在执行。".into());
@@ -342,6 +347,8 @@ impl DispatchCard {
                 id,
                 review_key,
                 parallel_ids,
+                follow_up_origin_len: None,
+                follow_up_duplicate: false,
             })
         })
     }
@@ -349,7 +356,18 @@ impl DispatchCard {
 
 enum FollowUp {
     Appended,
-    Running,
+    Running { origin_len: usize, duplicate: bool },
+}
+
+/// 跨时间戳的同一句追加要求算重复：比 source 和（capture 已 trim/脱敏的）text，不比 at_ms。
+fn same_follow_up(a: &Quote, b: &Quote) -> bool {
+    a.source == b.source && a.text == b.text
+}
+
+fn has_follow_up(origin: &[Quote], quote: &Quote) -> bool {
+    origin
+        .iter()
+        .any(|existing| same_follow_up(existing, quote))
 }
 
 fn apply_follow_up(
@@ -361,15 +379,19 @@ fn apply_follow_up(
     match state.tickets[index].state {
         State::Cancelled => Err("已取消的工单不能追加要求，请重新派工。".into()),
         State::Running => {
+            let duplicate = has_follow_up(&state.tickets[index].origin, &quote);
             {
                 let ticket = &mut state.tickets[index];
-                if !ticket.origin.contains(&quote) {
+                if !duplicate {
                     ticket.origin.push(quote);
                     ticket.updated_at_ms = timestamp();
                 }
             }
             state.version = state.version.max(origin::VERSION);
-            Ok(FollowUp::Running)
+            Ok(FollowUp::Running {
+                origin_len: state.tickets[index].origin.len(),
+                duplicate,
+            })
         }
         State::AcceptedManual | State::Reworked => {
             Err("已人工验收或退回返工的工单不能在这里追加要求。".into())
@@ -383,7 +405,7 @@ fn apply_follow_up(
                 ticket.site_check = None;
                 ticket.reserved_run_id = None;
                 ticket.updated_at_ms = now;
-                if !ticket.origin.contains(&quote) {
+                if !has_follow_up(&ticket.origin, &quote) {
                     ticket.origin.push(quote);
                 }
             }
@@ -396,7 +418,7 @@ fn apply_follow_up(
         State::Queued => {
             {
                 let ticket = &mut state.tickets[index];
-                if !ticket.origin.contains(&quote) {
+                if !has_follow_up(&ticket.origin, &quote) {
                     ticket.origin.push(quote);
                     ticket.updated_at_ms = timestamp();
                 }

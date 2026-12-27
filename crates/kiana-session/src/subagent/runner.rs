@@ -235,15 +235,13 @@ pub async fn run_subagent(
     runtime: Arc<SubagentRuntime>,
     options: SubagentRunOptions,
 ) -> Result<SubagentRunOutcome, SubagentError> {
-    // 子会话初始 prompt 落盘失败必须中止：继续跑会让 Work 在缺 transcript 的
-    // 情况下报成功，后续 resume/审计不可用（主会话路径同样把落盘错误当致命）。
+    // 子会话初始 prompt 落盘失败必须中止：继续跑会让 Work 在缺 transcript 的情况下报成功，后续 resume/审计不可用（主会话路径同样把落盘错误当致命）。
     let _cleanup = runtime.worker_tools.cleanup_guard();
     runtime.seed_initial_prompt()?;
     let isolation_baseline = isolation_outcome::capture_run_baseline(&runtime).await;
 
     let yield_contract = runtime.yield_contract().cloned();
-    // agent loop 按第一个同名工具解析调用；契约存在时同名的池工具（父会话/扩展注册的
-    // `yield`）必须让位，否则模型的 yield 永远不会到达装配器。
+    // agent loop 按第一个同名工具解析调用；契约存在时同名的池工具（父会话/扩展注册的 `yield`）必须让位，否则模型的 yield 永远不会到达装配器。
     let mut tools: Vec<AgentTool> = runtime
         .tool_pool()
         .iter()
@@ -315,7 +313,8 @@ pub async fn run_subagent(
     let mut empty_answer_retried = false;
     let (messages, output) = loop {
         if !cancel.is_cancelled() && runtime.terminal().is_none() {
-            let request = agent.prompt_text(prompt);
+            limits::append_follow_up(&runtime, &mut prompt);
+            let request = agent.prompt_text(prompt.as_str());
             tokio::pin!(request);
             let result = tokio::select! {
                 biased;
@@ -336,8 +335,7 @@ pub async fn run_subagent(
         if cancel.is_cancelled() {
             runtime.cancel();
         } else if runtime.terminal().is_none() {
-            // loop guard 硬停的终态字段由 `sync_terminal_metadata` 回填到 agent 状态消息，
-            // transcript 的 MessageEnd 版本仍是 toolUse；这里以 agent 状态为准。
+            // loop guard 硬停的终态字段由 `sync_terminal_metadata` 回填到 agent 状态消息，transcript 的 MessageEnd 版本仍是 toolUse；这里以 agent 状态为准。
             let agent_messages = agent.messages();
             let last_assistant = agent_messages
                 .iter()
@@ -400,6 +398,8 @@ pub async fn run_subagent(
                         output = finished_output.or(output);
                         if cancel.is_cancelled() {
                             runtime.cancel();
+                        } else if limits::continue_with_follow_up(&runtime, &mut prompt) {
+                            continue;
                         } else if limits::finish_success(
                             &runtime,
                             &output,

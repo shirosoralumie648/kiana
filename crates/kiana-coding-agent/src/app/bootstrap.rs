@@ -68,6 +68,7 @@ pub(super) async fn run_main(
         cli_layer,
         settings_from_stdin,
     } = parse_startup_args(&args, &cwd, &output)?;
+    super::terminal_auto::enter(&args.0, &parsed, settings_from_stdin, &output).await?;
     // Work forces these settings off for its own session after argument parsing.
     let agent_tab_extensions = AgentTabExtensions {
         no_mcp: parsed.no_mcp,

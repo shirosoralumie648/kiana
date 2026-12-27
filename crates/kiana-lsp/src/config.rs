@@ -23,10 +23,13 @@ pub struct LspServerConfig {
     /// Executable name or path. Named built-in overrides can inherit the discovered executable.
     #[serde(default)]
     pub command: String,
+    /// 设为 true 时跳过这个服务器，不启动也不参与文件匹配。
     #[serde(default)]
     pub disabled: bool,
+    /// 启动语言服务器时附加的命令行参数。
     #[serde(default)]
     pub args: Vec<String>,
+    /// 启动语言服务器时附加的环境变量，覆盖进程环境。宿主会移除注入类变量与私钥模式变量，拒绝可能注入代码的键，非法键值记 warn 后跳过。
     #[serde(default)]
     pub env: IndexMap<String, String>,
     /// File extensions or exact basenames, such as `Dockerfile` and `Cargo.toml`.
@@ -35,26 +38,33 @@ pub struct LspServerConfig {
     /// Language ID overrides keyed by extension or exact basename.
     #[serde(default)]
     pub extension_to_language: IndexMap<String, String>,
+    /// 判定工作区根目录的标记文件名（如 Cargo.toml）。
     #[serde(default, alias = "root_markers")]
     pub root_markers: Vec<String>,
+    /// initialize 请求里传给服务器的 initializationOptions。
     #[serde(default, alias = "initialization_options")]
     pub initialization_options: Option<Value>,
+    /// 通过 `workspace/didChangeConfiguration` 下发的配置值（载荷为 `{"settings": ...}`），并作为 `workspace/configuration` 请求的返回值。
     #[serde(default)]
     pub settings: Option<Value>,
+    /// 服务器崩溃后最多重启几次。
     #[serde(default = "max_restarts", alias = "max_restarts")]
     pub max_restarts: u8,
+    /// 初始化握手允许等待的最长时间，超时即启动失败。
     #[serde(
         default = "startup_timeout",
         alias = "startup_timeout",
         deserialize_with = "milliseconds"
     )]
     pub startup_timeout: Duration,
+    /// 单个请求允许等待的最长时间，超时即报错。
     #[serde(
         default = "request_timeout",
         alias = "request_timeout",
         deserialize_with = "milliseconds"
     )]
     pub request_timeout: Duration,
+    /// 优雅关闭时等待服务器退出的最长时间。
     #[serde(
         default = "shutdown_timeout",
         alias = "shutdown_timeout",
@@ -207,6 +217,7 @@ impl LspServerConfig {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(transparent)]
 pub struct LspConfig {
+    /// 按服务器名索引的配置表；名字就是顶层 JSON 的键。
     pub servers: IndexMap<String, LspServerConfig>,
 }
 
@@ -282,19 +293,31 @@ impl LspConfig {
 /// A language-server configuration could not be loaded or decoded.
 #[derive(Debug, thiserror::Error)]
 pub enum LspConfigError {
+    /// 配置文件读取失败。
     #[error("cannot read LSP config {}: {source}", .path.display())]
     Read {
+        /// 读取失败的 LSP 配置文件路径。
         path: PathBuf,
+        /// 读取配置文件时的 I/O 错误，说明是权限还是文件不存在。
         source: std::io::Error,
     },
+    /// 配置文件不是合法的 JSON 或字段形状不对。
     #[error("invalid LSP config JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// 服务器没有可用的 command。
     #[error("LSP server {name} has an empty command")]
-    EmptyCommand { name: String },
+    EmptyCommand {
+        /// 命令为空的那个 LSP 服务器名，便于到配置里定位。
+        name: String,
+    },
+    /// 服务器没有声明 fileExtensions 或 extensionToLanguage，无法匹配文件。
     #[error(
         "LSP server {name} needs fileExtensions (for example, [\"rs\"]) or extensionToLanguage"
     )]
-    MissingFileExtensions { name: String },
+    MissingFileExtensions {
+        /// 缺少 fileExtensions 或 extensionToLanguage 的 LSP 服务器名。
+        name: String,
+    },
 }
 
 pub(crate) fn matches_file_type(candidate: &str, path: &Path) -> bool {

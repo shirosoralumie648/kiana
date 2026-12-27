@@ -415,6 +415,68 @@ impl Account {
         }
         Ok(())
     }
+    /// Active models from the admin config merged with the deployment catalog.
+    /// A failed lookup is logged, not silently treated as "no planner".
+    async fn planner_models(&self) -> Result<Vec<crate::catalog::Model>, &'static str> {
+        let origin = value(&self.env, "PUBLIC_ORIGIN").ok_or("public_origin_unset")?;
+        let db = self.env.d1("DB").map_err(|_| "d1_unbound")?;
+        crate::service::admin::active_models(&db, &self.env, &origin)
+            .await
+            .map_err(|fault| fault.1)
+    }
+    /// `id` 还在 active 模型里并且能规划才算可用；查询失败记安全错误码。
+    async fn usable_planner_model(&self, id: &str) -> Option<String> {
+        let models = match self.planner_models().await {
+            Ok(models) => models,
+            Err(code) => {
+                worker::console_warn!(
+                    "{}",
+                    json!({"kind":"pm_planner_models_query_failed","code":code})
+                );
+                return None;
+            }
+        };
+        match crate::catalog::planner_model(&models, id) {
+            Some(model) => Some(model),
+            None => {
+                worker::console_warn!(
+                    "{}",
+                    json!({"kind":"pm_planner_model_unavailable","model":id})
+                );
+                None
+            }
+        }
+    }
+    /// Deployment default planner model from `PM_DEFAULT_MODEL`, only while it
+    /// is still an active model that can plan.
+    async fn default_planner_model(&self) -> Option<String> {
+        let id = value(&self.env, "PM_DEFAULT_MODEL")?;
+        self.usable_planner_model(&id).await
+    }
+    /// The planning model in effect. An explicit choice only counts while that
+    /// model is still active and can plan; a user who turned planning off stays
+    /// off; otherwise the deployment default applies.
+    async fn planner_model(&self, desk: &Desk) -> Option<String> {
+        if let Some(id) = desk.preferences.model.as_deref() {
+            return self.usable_planner_model(id).await;
+        }
+        if desk.preferences.model_disabled {
+            return None;
+        }
+        self.default_planner_model().await
+    }
+    pub(super) async fn snapshot_with_planner(
+        &self,
+        desk: &Desk,
+        devices: &[Device],
+    ) -> serde_json::Value {
+        let mut snapshot = desk.snapshot(devices);
+        let model = self.planner_model(desk).await;
+        let available = model.is_some();
+        snapshot["effectiveModel"] = json!(model);
+        snapshot["plannerAvailable"] = json!(available);
+        snapshot
+    }
     pub(super) async fn pm_plan(&self, mut req: Request, account: &str) -> Api {
         let command = serde_json::from_str::<core::Request>(&req.text().await?)?;
         let _guard = self.pm_lock.lock().await;
@@ -425,11 +487,12 @@ impl Account {
             return json(json!({"duplicate":true}));
         }
         self.plan_begin(&command.id).await?;
-        if desk.preferences.model.is_none() {
+        let Some(model) = self.planner_model(&desk).await else {
             return json(json!({}));
-        }
+        };
         let devices = self.pm_devices(account).await?;
-        json(json!({"revision":desk.revision,"payload":desk.planning_request(&command,&devices)}))
+        json(json!({"revision":desk.revision,
+            "payload":desk.planning_request_for(Some(&model),&command,&devices)}))
     }
     pub(super) async fn pm_request(&self, mut req: Request, account: &str) -> Api {
         let (mut request, proposal, expected_revision) = if req.method() == Method::Post {
@@ -452,7 +515,8 @@ impl Account {
                 Some("planning") => Some(command.id.clone()),
                 Some("completed") => {
                     let devices = self.pm_devices(account).await?;
-                    return json(self.load().await?.snapshot(&devices));
+                    let desk = self.load().await?;
+                    return json(self.snapshot_with_planner(&desk, &devices).await);
                 }
                 _ => None,
             }
@@ -529,7 +593,10 @@ impl Account {
             }
         }
         let applied = if let Some(cmd) = request {
-            core::apply_advised(self, &devices, cmd, now(), proposal).await
+            let desk = self.load().await?;
+            let model = self.planner_model(&desk).await;
+            core::apply_advised_with_model(self, &devices, cmd, now(), proposal, model.as_deref())
+                .await
         } else {
             core::advance(self, now()).await
         };
@@ -592,7 +659,7 @@ impl Account {
                 }
             }
         }
-        json(desk.snapshot(&devices))
+        json(self.snapshot_with_planner(&desk, &devices).await)
     }
 
     async fn send_job(&self, job: &Outbound) -> Api<()> {

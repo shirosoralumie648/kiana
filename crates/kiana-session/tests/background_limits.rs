@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{HarnessOptions, create_harness, faux_text_response, run, settings_from_json};
-use kiana_config::settings::{BackgroundSettings, DiagnosticKind, SettingsManager};
+use kiana_config::settings::{
+    BackgroundModelSetting, BackgroundSettings, DiagnosticKind, SettingsManager,
+};
 use kiana_session::background::{
     BackgroundDiagnostic, BackgroundTaskHandle, BackgroundTaskManager, BackgroundTaskSpec,
     BackgroundTaskStatus, TaskOutcome, effective_background_concurrency, resolve_background_limits,
@@ -241,6 +243,7 @@ fn process_pool_conflict_diagnostic() {
 fn background_settings_parse_and_validate() {
     let defaults = BackgroundSettings {
         max_concurrency: 8,
+        model: BackgroundModelSetting::Auto,
         retention_ms: 604_800_000,
     };
     let manager = SettingsManager::in_memory(settings_from_json(json!({})));
@@ -257,6 +260,8 @@ fn background_settings_parse_and_validate() {
             json!({"maxConcurrency": 4_294_967_296_u64}),
             "background.maxConcurrency",
         ),
+        (json!({"model": ""}), "background.model"),
+        (json!({"model": 7}), "background.model"),
         (json!({"retentionMs": -1}), "background.retentionMs"),
         (json!({"retentionMs": "7d"}), "background.retentionMs"),
         (json!({"bogus": 1}), "background.bogus"),
@@ -272,13 +277,14 @@ fn background_settings_parse_and_validate() {
     }
 
     let manager = SettingsManager::in_memory(settings_from_json(json!({
-        "background": {"maxConcurrency": 2, "retentionMs": 0}
+        "background": {"maxConcurrency": 2, "model": "off", "retentionMs": 0}
     })));
     assert_eq!(
         manager.get_background_settings_with_diagnostics(),
         (
             BackgroundSettings {
                 max_concurrency: 2,
+                model: BackgroundModelSetting::Off,
                 retention_ms: 0,
             },
             vec![]

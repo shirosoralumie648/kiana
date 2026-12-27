@@ -175,6 +175,9 @@ impl Ui {
                 "/ultra",
             ));
         }
+        if let Some(item) = self.goal_status_item() {
+            status.push(item);
+        }
         let pending = self.approvals.cards.len() + self.dialogs.len();
         if pending > 0 {
             status.push(StatusItem::new(
@@ -420,6 +423,9 @@ impl Ui {
                 .contains(&kiana_ai::types::ModelInputModality::Image)
         });
         let t = self.theme;
+        if self.exit_prompt.is_some() {
+            return self.exit_prompt_frame(cols, rows);
+        }
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;
         }
@@ -445,6 +451,9 @@ impl Ui {
             return wizard.frame(t, cols, rows, &mut self.hits);
         }
         if let Some(draft) = self.init.as_mut() {
+            return draft.frame(t, cols, rows, &self.notice, &mut self.hits);
+        }
+        if let Some(draft) = self.setup_github.as_mut() {
             return draft.frame(t, cols, rows, &self.notice, &mut self.hits);
         }
         if self.model_quote_pending() {

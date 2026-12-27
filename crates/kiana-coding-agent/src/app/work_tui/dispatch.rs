@@ -135,11 +135,11 @@ impl Ui {
                 } else {
                     DispatchChoice::Discard
                 };
-                let answer = self.client.resolve_dispatch(
-                    self.local.executor.as_deref(),
-                    *review,
-                    choice,
-                )?;
+                let answer = self
+                    .client
+                    .resolve_dispatch_async(self.local.executor.as_deref(), *review, choice)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 // A follow-up can contain a private or imported brief. Keep
                 // its edit local and preserve the parent and original checks.
                 if revise && let (Some(parent), Some(note)) = (card["parent"].as_str(), note) {

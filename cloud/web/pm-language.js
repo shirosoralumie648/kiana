@@ -32,7 +32,9 @@ document.addEventListener('DOMContentLoaded', () => {
     '审批确认':'Approval confirmation','每次都要':'Every time','5 分钟':'5 minutes','15 分钟':'15 minutes','1 小时':'1 hour',
     '这台设备不支持通行密钥。':'This device does not support passkeys.',
     '在支持的设备上重新登录后再批准':'Sign in again on a supported device to approve',
-    '或回到执行设备处理。':'Or handle it on the executor device.'
+    '或回到执行设备处理。':'Or handle it on the executor device.',
+    '现在按规则派工，配上规划模型后能拆任务、挑设备。':'Dispatch follows the rules now; add a planning model to split tasks and pick devices.',
+    '配置规划模型':'Set up a planning model','模型目录':'Model catalog','知道了':'Got it'
   };
   const staticRows = [];
   for (const root of [...document.body.children]) {

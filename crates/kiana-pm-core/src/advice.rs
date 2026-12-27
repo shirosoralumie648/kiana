@@ -68,8 +68,27 @@ impl Advice {
 }
 
 impl Desk {
+    /// The planning model in effect: an explicit choice wins; a user who turned
+    /// planning off stays off; otherwise the deployment default applies.
+    pub fn effective_model(&self, default_model: Option<&str>) -> Option<String> {
+        match self.preferences.model.as_deref() {
+            Some(model) => Some(model.to_owned()),
+            None if self.preferences.model_disabled => None,
+            None => default_model.map(str::to_owned),
+        }
+    }
+
     pub fn planning_request(&self, request: &Request, devices: &[Device]) -> Option<Value> {
-        let model = self.preferences.model.as_ref()?;
+        self.planning_request_for(self.preferences.model.as_deref(), request, devices)
+    }
+
+    pub fn planning_request_for(
+        &self,
+        model: Option<&str>,
+        request: &Request,
+        devices: &[Device],
+    ) -> Option<Value> {
+        let model = model?;
         let Action::Message {
             text,
             project,

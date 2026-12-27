@@ -8,6 +8,14 @@ pub(super) struct Retry {
 }
 
 impl Ui {
+    fn background_notice_seen(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "hook_notification" || packet["hookEvent"] != "background_model" {
+            return true;
+        }
+        self.session.acknowledge_background_model_notice();
+        !std::mem::replace(&mut self.background_notice_shown, true)
+    }
+
     fn note_unfinished_plan(&mut self, status: &Value) {
         if status == "completed"
             && let Some(notice) = super::plan::remaining_notice(&self.session.plan_state())
@@ -183,7 +191,11 @@ impl Ui {
             label.push_str(&format!("   [图片 × {}]", images.len()));
             self.images.clear();
         }
-        self.feed.user(label);
+        if busy {
+            self.feed.steer(label);
+        } else {
+            self.feed.user(label);
+        }
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_owned());
         }
@@ -198,7 +210,9 @@ impl Ui {
         if self.feed.extension_update(&packet) {
             return Ok(());
         }
-        let _ = self.feed.hook_notification(&packet);
+        if self.background_notice_seen(&packet) {
+            let _ = self.feed.hook_notification(&packet);
+        }
         let _ = self.feed.fallback_switched(&packet);
         if self.events.active() && packet["type"] != "response" {
             self.idle.touch(Instant::now());
@@ -258,6 +272,7 @@ impl Ui {
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {
+                    self.goal.note_turn(&msg["params"]["turn"]);
                     self.notifier.finish(
                         &self.session,
                         msg["params"]["turn"]["status"] != "completed",
@@ -267,6 +282,7 @@ impl Ui {
                     }
                     if self.stopped_by_reject {
                         self.stopped_by_reject = false;
+                        self.goal.rejected = true;
                         // 用户直接拒绝后本轮正常结束，不自动接着发排队的消息。
                         self.queue.pause();
                         if msg["params"]["turn"]["status"] != "interrupted" {
@@ -281,16 +297,7 @@ impl Ui {
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
-                    self.note_unfinished_plan(&msg["params"]["turn"]["status"]);
-                    let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
-                    self.retry.ready = self.retry.request.is_some()
-                        && (msg["params"]["turn"]["status"] == "failed" || keep_for_retry);
-                    if self.retry.ready {
-                        self.feed
-                            .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-                    } else if !keep_for_retry {
-                        self.retry.request = None;
-                    }
+                    self.finish_turn(&msg["params"]["turn"]["status"]);
                 }
                 if method == "turn/completed"
                     && msg["params"]["turn"]["status"] == "failed"
@@ -307,6 +314,19 @@ impl Ui {
             self.finish_after_settled(rpc).await;
         }
         Ok(())
+    }
+
+    fn finish_turn(&mut self, status: &Value) {
+        self.note_unfinished_plan(status);
+        let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
+        self.retry.ready =
+            self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
+        if self.retry.ready {
+            self.feed
+                .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
+        } else if !keep_for_retry {
+            self.retry.request = None;
+        }
     }
 
     fn steering_response(&mut self, id: &str, packet: &Value) -> bool {
@@ -338,5 +358,6 @@ impl Ui {
                 self.feed.note(true, error);
             }
         }
+        self.advance_goal(rpc).await;
     }
 }

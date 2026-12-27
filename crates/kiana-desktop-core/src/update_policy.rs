@@ -19,16 +19,24 @@ pub use install::open_regular as open_regular_update_file;
 /// Signed metadata binding a release version and platform to its update artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
+    /// 该更新目标的语义化版本。
     pub version: String,
+    /// 获取产物的地址，必须通过 `UpdatePolicy` 的信任边界校验。
     pub source: String,
+    /// 产物的 SHA-256 十六进制摘要，安装前用来校验完整性。
     pub sha256: String,
+    /// 对 `signing_bytes()` 的签名，由 `SignatureVerifier` 校验。
     pub signature: String,
+    /// 清单自带的停用开关，为 true 时拒绝更新。
     #[serde(default)]
     pub kill_switch: bool,
+    /// 该产物适用的目标三元组，须与本地配置一致。
     #[serde(default)]
     pub target_triple: String,
+    /// 该产物所属的组件名，须与本地配置一致。
     #[serde(default)]
     pub component: String,
+    /// 签名公钥的标识，用来从信任根中选公钥。
     #[serde(default)]
     pub key_id: String,
 }
@@ -93,8 +101,11 @@ impl SignatureVerifier for Ed25519SignatureVerifier {
 /// Trusted sources, target binding, and the kill switch for verifying desktop update candidates.
 #[derive(Debug, Clone, Default)]
 pub struct UpdatePolicy {
+    /// 允许的 HTTPS 更新源主机名，比较时不区分大小写。
     pub https_hosts: Vec<String>,
+    /// 允许的本地更新源根目录；`file://` 源必须位于其下。
     pub local_root: Option<PathBuf>,
+    /// 总停用开关，为 true 时拒绝所有更新。
     pub kill_switch: bool,
     /// 本地安装所期待的目标三元组。
     pub target_triple: String,
@@ -105,28 +116,40 @@ pub struct UpdatePolicy {
 /// An update failed source validation, integrity checks, staging, or installation.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
+    /// 本地或清单的 kill switch 已打开。
     #[error("Updates are disabled")]
     Disabled,
+    /// 版本字符串不是合法的语义化版本。
     #[error("Invalid semantic version")]
     InvalidVersion,
+    /// 候选版本比已安装的版本旧。
     #[error("Update version must be newer than the installed version")]
     Downgrade,
+    /// 更新源不在配置的信任边界内。
     #[error("Update source is outside the configured trust boundary")]
     Source,
+    /// 清单的 target_triple、component 或 key_id 与本地要求不符。
     #[error("Update does not match the required target, component, or signing key identifier")]
     Binding,
+    /// Ed25519 公钥配置无效、过弱、缺失或重复。
     #[error("Invalid, weak, missing, or duplicate Ed25519 public key configuration")]
     PublicKey,
+    /// 产物的 SHA-256 与清单不一致。
     #[error("Artifact SHA-256 did not match the manifest")]
     Digest,
+    /// 清单签名缺失或验签失败。
     #[error("Update signature could not be verified")]
     Signature,
+    /// 新版本未通过健康检查，旧二进制已恢复。
     #[error("Update failed its health check and the previous binary was restored")]
     HealthCheck,
+    /// 上次被中断的更新留下了待恢复的备份。
     #[error("An interrupted update has a pending backup")]
     PendingBackup,
+    /// 回滚旧二进制时发生 I/O 错误。
     #[error("Update rollback failed")]
     Rollback(#[source] io::Error),
+    /// 更新过程中的 I/O 错误。
     #[error("Update I/O failed")]
     Io(#[from] io::Error),
 }

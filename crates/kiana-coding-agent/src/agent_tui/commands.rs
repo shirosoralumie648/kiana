@@ -212,6 +212,7 @@ impl Ui {
             Action::Quit if args.is_empty() => self.exit = Some(Exit::Quit),
             Action::Help => self.show_help(),
             Action::Init if args.is_empty() => return self.init_project(),
+            Action::SetupGithub if args.is_empty() => return self.setup_github(),
             Action::Trust if args.is_empty() => return self.trust_panel(),
             Action::Login => return self.provider_panel(name == "/logout", args).await,
             Action::Compact => return self.compact(args),
@@ -235,6 +236,8 @@ impl Ui {
             Action::Model => return self.model(args).await,
             Action::Effort => return self.effort(args),
             Action::Plan => return Box::pin(self.plan(rpc, command)).await,
+            Action::Flow => return self.flow_command(args).await,
+            Action::Goal => return Box::pin(self.goal(rpc, args)).await,
             Action::Rename => {
                 self.ensure_writable()?;
                 if args.is_empty() || args.contains('\n') {
@@ -307,6 +310,7 @@ impl Ui {
             Action::Config => return Box::pin(self.configure(rpc, name, args)).await,
             Action::Quit
             | Action::Init
+            | Action::SetupGithub
             | Action::Trust
             | Action::Rewind
             | Action::New

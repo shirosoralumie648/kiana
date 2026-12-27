@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 扩展 API 与运行时、MCP、受限 Codemode、LSP、headless 协议和各语言 SDK |
 | 负责维护者 | 扩展契约由 `kiana-ext-api` 维护者负责；扩展运行时、MCP、LSP 和 SDK 分别由 `kiana-extensions`、`kiana-mcp`、`kiana-lsp`、`kiana-sdk` 与 `sdks/` 维护者负责 |
-| 最后核对 | 2026-12-19，复核三语言 SDK 的源码安装与导入 |
+| 最后核对 | 2026-12-27，核对 Python/TypeScript SDK 打包产物与发布配置 |
 | 权威性 | 类型与行为以 crate 源码、`protocol/` schema、SDK 源码和 CI 契约为准；本页说明模块边界与调用路径 |
 
 ## 接口分层
@@ -84,6 +84,18 @@ LSP 配置指定命令、参数、环境、文件匹配规则、项目根标记�
 - 更新 SDK 时保持可取消的会话关闭、权限回调以及语义错误行为一致。SDK 是本地进程客户端，不替代 Kiana 的权限模型。
 - `protocol/manifest.json` 中的 `schema_version`、`transport_version` 与 release manifest 的 `compatibility` 条目由代码生成/发布流程共同约束，改动需检查二者一致性。
 - 更新公开契约后应检查 Rust crate 的协议测试、Python/TypeScript SDK 测试，以及真实二进制 SDK 验收路径。覆盖范围见[验证矩阵](12-validation.md)。
+
+## SDK 包发布
+
+`release.yml` 的 `publish-pypi` 与 `publish-npm` 任务在 GitHub Release 发布成功之后并行执行，把 Python SDK 的 `kiana-sdk` 发到 PyPI、TypeScript SDK 的 `@kiana/sdk` 发到 npm。两个任务沿用 `packages` 的发布条件（`needs.prepare.outputs.publish == 'true'` 且 `needs.release.result == 'success'`）；`release/v*` 分支的候选运行不发布。
+
+首次配置：在 GitHub 的 `release` 环境里设置 Secrets `PYPI_TOKEN`（PyPI 的 API token；项目名 `kiana-sdk`，第一次上传会创建项目）和 `NPM_TOKEN`（有发布权限的 npm automation 或 granular token）。npm 的 `@kiana` scope 必须已经存在并属于该 token 对应的账号或组织；如果 npm 个人用户名不是 `kiana`，要先创建组织 `kiana` 或调整包名。凭证只经环境变量传入，不写进仓库文件或日志；npm 的 `.npmrc` 只在 runner 的临时目录生成，内容展开自 `NODE_AUTH_TOKEN`，用完即删。
+
+`PYPI_TOKEN` 或 `NPM_TOKEN` 为空时，`scripts/release_sdks.py plan` 打印“未配置 PYPI_TOKEN，跳过 PyPI 发布”或“未配置 NPM_TOKEN，跳过 npm 发布”并成功退出，后面的步骤按 `steps.plan.outputs.publish == 'true'` 跳过，对应的发布任务仍为成功，不影响 Release。
+
+上传前 `scripts/release_sdks.py` 断言 `sdks/python/pyproject.toml` 的 `project.version`、`sdks/typescript/package.json` 的 `version`、`sdks/typescript/package-lock.json` 的 `version` 和 `packages[""].version` 都等于 `release.version(tag)` 得到的基础版本（`v0.1.0-rc.2` 也是 `0.1.0`）；不一致直接失败、不上传。它还会核对构建产物：Python 的 sdist/wheel 不得含 `tests/`、`__pycache__`、`.pyc`、`node_modules`、`.env`、`.npmrc` 或 `build/`、`dist/`，wheel 必须带 `kiana_sdk/py.typed`；npm 包只允许 `dist/**`、`README.md`、`LICENSE`、`package.json`。
+
+本地核对：在临时副本里跑 `python3 -m build`（Python SDK）和 `cd sdks/typescript && npm ci && npm pack --dry-run`（TypeScript SDK），确认产物不含测试、临时文件、`node_modules` 或 `.npmrc`。
 
 ## 主要源文件
 

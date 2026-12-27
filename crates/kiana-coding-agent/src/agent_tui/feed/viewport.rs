@@ -123,7 +123,9 @@ impl Feed {
             if visible.lines.is_empty() && *scroll > 0 {
                 self.view.anchor = Some((id, skip, *scroll));
             }
-            visible.positions.push((visible.lines.len(), id));
+            if !matches!(self.rows.get(id), Some(Entry::Summary(_))) {
+                visible.positions.push((visible.lines.len(), id));
+            }
             if tool && skip == 0 {
                 visible.tools.push((visible.lines.len(), id));
             }
@@ -166,8 +168,9 @@ impl Feed {
                 {
                     self.render_tool(item, t, w, &mut block, false);
                 }
-                Entry::Group(_) | Entry::Message(..) | Entry::User(_) => {
-                    saw_reply |= matches!(row, Entry::Message(..) | Entry::User(_));
+                Entry::Group(_) | Entry::Message(..) | Entry::User(_) | Entry::Steer(_) => {
+                    saw_reply |=
+                        matches!(row, Entry::Message(..) | Entry::User(_) | Entry::Steer(_));
                     block = self.block(t, w, id, row);
                 }
                 _ => continue,
@@ -186,11 +189,14 @@ impl Feed {
     fn block(&self, t: Theme, w: usize, id: usize, row: &Entry) -> Vec<String> {
         let mut lines = Vec::new();
         match row {
-            Entry::User(body) | Entry::Message(_, body) | Entry::Notice(_, body)
+            Entry::User(body)
+            | Entry::Steer(body)
+            | Entry::Message(_, body)
+            | Entry::Notice(_, body)
                 if self.folded.contains(&id) =>
             {
                 let title = match row {
-                    Entry::User(_) => "你",
+                    Entry::User(_) | Entry::Steer(_) => "你",
                     Entry::Message(_, _) => self.speaker.as_deref().unwrap_or("Kiana"),
                     _ => "提示",
                 };
@@ -200,7 +206,7 @@ impl Feed {
                     clip(body, w.saturating_sub(12))
                 ));
             }
-            Entry::User(s) => {
+            Entry::User(s) | Entry::Steer(s) => {
                 let label = t.ink(Blue, "你");
                 for (i, line) in wrap(s, w.saturating_sub(6)).iter().enumerate() {
                     let name = if i == 0 { &label } else { "  " };
@@ -210,19 +216,26 @@ impl Feed {
             }
             Entry::Message(_, s) if s.is_empty() => {}
             Entry::Message(_, s) => {
-                lines.push(format!(
-                    " {} {}",
-                    t.mark(),
-                    t.ink(
-                        Mint,
-                        &clip(
-                            self.speaker.as_deref().unwrap_or("Kiana"),
-                            w.saturating_sub(4)
+                if self.speaks(id) {
+                    lines.push(format!(
+                        " {} {}",
+                        t.mark(),
+                        t.ink(
+                            Mint,
+                            &clip(
+                                self.speaker.as_deref().unwrap_or("Kiana"),
+                                w.saturating_sub(4)
+                            )
                         )
-                    )
-                ));
+                    ));
+                }
                 for line in prose::render(t, s, w.saturating_sub(3)) {
                     lines.push(format!("   {line}"));
+                }
+            }
+            Entry::Summary(s) => {
+                for line in wrap(s, w.saturating_sub(4)) {
+                    lines.push(format!("  {}", t.ink(Hint, &line)));
                 }
             }
             Entry::Notice(failed, s) => {
@@ -250,7 +263,7 @@ impl Feed {
                 lines.push(format!(
                     " {}  {} {}",
                     t.ink(Mint, "✓"),
-                    t.ink(Text, &clip(&group.title(), w.saturating_sub(6))),
+                    t.ink(Text, &clip(&group.title(self.locale), w.saturating_sub(6))),
                     t.ink(Hint, arrow)
                 ));
             }
@@ -258,6 +271,19 @@ impl Feed {
             Entry::Bash(entry) => return entry.render(t, w, self.open(id)),
         }
         lines
+    }
+
+    /// 同一轮的第一段说明文字才画抬头，后面的说明文字接在同一个块里。
+    fn speaks(&self, id: usize) -> bool {
+        for row in self.rows[..id].iter().rev() {
+            match row {
+                Entry::User(_) | Entry::Summary(_) => return true,
+                Entry::Message(_, body) if !body.trim().is_empty() => return false,
+                Entry::Steer(_) => {}
+                _ => {}
+            }
+        }
+        true
     }
 
     fn render_tool(
@@ -269,22 +295,16 @@ impl Feed {
         expanded: bool,
     ) {
         let (color, symbol, state) = match text(&item["status"]) {
-            "completed" => (Mint, "✓", "完成"),
-            "failed" => (Red, "×", "失败"),
-            "declined" => (Peach, "–", "已拒绝"),
-            _ => (Blue, "◌", "进行中"),
+            "completed" => (Mint, "✓", self.locale.text("native.tool.state.completed")),
+            "failed" => (Red, "×", self.locale.text("native.tool.state.failed")),
+            "declined" => (Peach, "–", self.locale.text("native.tool.state.declined")),
+            _ => (Blue, "◌", self.locale.text("native.tool.state.running")),
         };
         let prefix = if expanded { "▾" } else { "▸" };
-        let name = format!("{prefix} {}", tool_title(item));
-        let duration = item["durationMs"]
-            .as_f64()
-            .map(|ms| format!("  {ms:.0} ms"))
-            .unwrap_or_default();
-        let exit = item["exitCode"]
-            .as_i64()
-            .map(|code| format!("  退出码 {code}"))
-            .unwrap_or_default();
-        let right = t.ink(Hint, &format!("{state}{exit}{duration}"));
+        let name = format!("{prefix} {}", tool_title(item, self.locale));
+        let mut right_parts = vec![state];
+        right_parts.extend(tool_summary(item, self.locale));
+        let right = t.ink(Hint, &right_parts.join(" · "));
         let title = clip(&name, w.saturating_sub(visible_width(&right) + 7).max(6));
         lines.push(pair(
             &format!(" {}  {}", t.ink(color, symbol), t.ink(Text, &title)),

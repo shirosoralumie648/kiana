@@ -5,6 +5,7 @@
 //! and disposes those sessions when the connection closes.
 
 mod projection;
+mod projection_diffs;
 mod session;
 mod turn;
 mod wire;

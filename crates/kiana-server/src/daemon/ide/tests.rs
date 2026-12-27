@@ -270,3 +270,291 @@ fn environment_endpoint_requires_trust_and_remembers_choices() {
     assert_eq!(missing.status, StatusCode::BAD_REQUEST);
     assert_eq!(missing.body["code"], "E_INVALID_ENV_CHOICE");
 }
+
+#[test]
+fn rules_endpoint_lists_effective_rules_and_saves_a_rule_file() {
+    let directory = TempDir::new();
+    let agent = TempDir::new();
+    fs::create_dir_all(directory.path().join(".kiana/rules")).unwrap();
+    fs::create_dir_all(directory.path().join(".claude/rules")).unwrap();
+    fs::create_dir_all(agent.path().join("rules")).unwrap();
+    let migrations_text = "---\npaths:\n  - \"migrations/**\"\n---\nuse reversible migrations";
+    fs::write(
+        directory.path().join(".kiana/rules/migrations.md"),
+        migrations_text,
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join(".claude/rules/frontend.md"),
+        "---\npaths: \"src/**/*.ts\"\n---\nfrontend rule",
+    )
+    .unwrap();
+    fs::write(
+        agent.path().join("rules/global.md"),
+        "---\npaths: \"**/*.rs\"\n---\nglobal rule",
+    )
+    .unwrap();
+
+    let ide = Ide::with_agent_dir(directory.path(), agent.path()).unwrap();
+    let feed = EventFeed::default();
+    let space = format!("/api/v1/spaces/{}", ide.default_space_id());
+    let get = || {
+        let route = Route::from_request(&hyper::Method::GET, &format!("{space}/rules")).unwrap();
+        ide.dispatch(route, None, &[], &feed)
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        let route = Route::from_request(&hyper::Method::POST, &format!("{space}/{path}")).unwrap();
+        let body = kiana_json::js_object::stringify(&body);
+        ide.dispatch(route, None, body.as_bytes(), &feed)
+    };
+    post("trust", json!({"trusted": true})).unwrap();
+
+    let listed = get().unwrap();
+    let rules = listed["rules"].as_array().unwrap();
+    let find = |suffix: &str| {
+        rules
+            .iter()
+            .find(|rule| rule["path"].as_str().unwrap().ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing rule {suffix}"))
+    };
+    let migrations = find(".kiana/rules/migrations.md");
+    assert_eq!(migrations["origin"], "project");
+    assert_eq!(migrations["patterns"], json!(["migrations/**"]));
+    assert_eq!(migrations["eager"], false);
+    assert_eq!(migrations["bytes"], migrations_text.len());
+    let claude = find(".claude/rules/frontend.md");
+    assert_eq!(claude["origin"], "claude");
+    assert_eq!(claude["patterns"], json!(["src/**/*.ts"]));
+    let global = find("rules/global.md");
+    assert_eq!(global["origin"], "global");
+    assert_eq!(global["patterns"], json!(["**/*.rs"]));
+    assert_eq!(listed["diagnostics"], json!([]));
+
+    let saved = post(
+        "rules",
+        json!({
+            "name": "naming",
+            "content": "use descriptive names",
+            "paths": ["src/**/*.ts", "src/**/*.tsx"],
+        }),
+    )
+    .unwrap();
+    assert_eq!(saved["path"], ".kiana/rules/naming.md");
+    let naming_text =
+        "---\npaths:\n  - \"src/**/*.ts\"\n  - \"src/**/*.tsx\"\n---\nuse descriptive names";
+    assert_eq!(
+        fs::read_to_string(directory.path().join(".kiana/rules/naming.md")).unwrap(),
+        naming_text
+    );
+    let listed = get().unwrap();
+    let naming = listed["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(".kiana/rules/naming.md")
+        })
+        .unwrap();
+    assert_eq!(naming["origin"], "project");
+    assert_eq!(naming["patterns"], json!(["src/**/*.ts", "src/**/*.tsx"]));
+    assert_eq!(naming["eager"], false);
+    assert_eq!(naming["bytes"], naming_text.len());
+
+    let saved = post(
+        "rules",
+        json!({"name": "always", "content": "always applies", "paths": []}),
+    )
+    .unwrap();
+    assert_eq!(saved["path"], ".kiana/rules/always.md");
+    assert_eq!(
+        fs::read_to_string(directory.path().join(".kiana/rules/always.md")).unwrap(),
+        "always applies"
+    );
+    let listed = get().unwrap();
+    let always = listed["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(".kiana/rules/always.md")
+        })
+        .unwrap();
+    assert_eq!(always["eager"], true);
+    assert_eq!(always["patterns"], json!([]));
+
+    let conflict = post(
+        "rules",
+        json!({"name": "naming", "content": "changed", "paths": []}),
+    )
+    .unwrap_err();
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert_eq!(conflict.body["code"], "E_RULE_EXISTS");
+    assert_eq!(
+        fs::read_to_string(directory.path().join(".kiana/rules/naming.md")).unwrap(),
+        naming_text
+    );
+
+    for name in ["../escape", "a/b", "/absolute", ".."] {
+        let invalid =
+            post("rules", json!({"name": name, "content": "x", "paths": []})).unwrap_err();
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(invalid.body["code"], "E_INVALID_RULE_NAME", "{name}");
+    }
+    let bad_glob = post(
+        "rules",
+        json!({"name": "bad-glob", "content": "x", "paths": ["src/**", "["]}),
+    )
+    .unwrap_err();
+    assert_eq!(bad_glob.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_glob.body["code"], "E_INVALID_RULE_PATH");
+    assert!(
+        bad_glob.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("position 2"),
+        "{}",
+        bad_glob.body
+    );
+    assert!(!directory.path().join(".kiana/rules/bad-glob.md").exists());
+}
+
+#[test]
+fn rules_endpoint_requires_trust_and_untrusted_lists_only_global_rules() {
+    let directory = TempDir::new();
+    let agent = TempDir::new();
+    fs::create_dir_all(directory.path().join(".kiana/rules")).unwrap();
+    fs::create_dir_all(agent.path().join("rules")).unwrap();
+    fs::write(
+        directory.path().join(".kiana/rules/project.md"),
+        "---\npaths: \"**/*.rs\"\n---\nproject rule",
+    )
+    .unwrap();
+    fs::write(directory.path().join("AGENTS.md"), "project instructions").unwrap();
+    fs::write(
+        agent.path().join("rules/global.md"),
+        "---\npaths: \"**/*.rs\"\n---\nglobal rule",
+    )
+    .unwrap();
+
+    let ide = Ide::with_agent_dir(directory.path(), agent.path()).unwrap();
+    let feed = EventFeed::default();
+    let space = format!("/api/v1/spaces/{}", ide.default_space_id());
+    let get = || {
+        let route = Route::from_request(&hyper::Method::GET, &format!("{space}/rules")).unwrap();
+        ide.dispatch(route, None, &[], &feed)
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        let route = Route::from_request(&hyper::Method::POST, &format!("{space}/{path}")).unwrap();
+        let body = kiana_json::js_object::stringify(&body);
+        ide.dispatch(route, None, body.as_bytes(), &feed)
+    };
+
+    let listed = get().unwrap();
+    let rules = listed["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1, "{listed}");
+    assert!(
+        rules[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("rules/global.md")
+    );
+    assert_eq!(rules[0]["origin"], "global");
+    assert!(
+        listed["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Project rules skipped because the project is not trusted: ")
+            })
+    );
+
+    let denied = post(
+        "rules",
+        json!({"name": "new-rule", "content": "x", "paths": []}),
+    )
+    .unwrap_err();
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.body["code"], "E_WORKSPACE_UNTRUSTED");
+    assert!(!directory.path().join(".kiana/rules/new-rule.md").exists());
+
+    post("trust", json!({"trusted": true})).unwrap();
+    let listed = get().unwrap();
+    assert!(listed["rules"].as_array().unwrap().iter().any(|rule| {
+        rule["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(".kiana/rules/project.md")
+    }));
+    post(
+        "rules",
+        json!({"name": "new-rule", "content": "x", "paths": []}),
+    )
+    .unwrap();
+    assert!(directory.path().join(".kiana/rules/new-rule.md").is_file());
+}
+
+#[test]
+fn rules_endpoint_reports_invalid_rule_path_diagnostics_with_file_and_line() {
+    let directory = TempDir::new();
+    let agent = TempDir::new();
+    fs::create_dir_all(directory.path().join(".kiana/rules")).unwrap();
+    let bad_text =
+        "---\npaths:\n  - \"migrations/**\"\n  - \"[\"\n---\nstill loads for valid patterns";
+    let bad = directory.path().join(".kiana/rules/bad-pattern.md");
+    fs::write(&bad, bad_text).unwrap();
+
+    let ide = Ide::with_agent_dir(directory.path(), agent.path()).unwrap();
+    let feed = EventFeed::default();
+    let space = format!("/api/v1/spaces/{}", ide.default_space_id());
+    let post = |path: &str, body: serde_json::Value| {
+        let route = Route::from_request(&hyper::Method::POST, &format!("{space}/{path}")).unwrap();
+        let body = kiana_json::js_object::stringify(&body);
+        ide.dispatch(route, None, body.as_bytes(), &feed)
+    };
+    post("trust", json!({"trusted": true})).unwrap();
+
+    let route = Route::from_request(&hyper::Method::GET, &format!("{space}/rules")).unwrap();
+    let listed = ide.dispatch(route, None, &[], &feed).unwrap();
+    let diagnostic = listed["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid rule path pattern \"[\" in ")
+        })
+        .expect("invalid rule path diagnostic");
+    assert!(
+        diagnostic["file"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with(".kiana/rules/bad-pattern.md")
+    );
+    assert_eq!(diagnostic["line"], 4);
+
+    let rule = listed["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(".kiana/rules/bad-pattern.md")
+        })
+        .expect("rule with a valid pattern is still listed");
+    assert_eq!(rule["patterns"], json!(["migrations/**", "["]));
+}

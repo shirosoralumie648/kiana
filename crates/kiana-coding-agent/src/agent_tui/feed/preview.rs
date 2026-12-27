@@ -2,7 +2,7 @@
 use super::*;
 use crate::terminal_ui::diff_preview;
 
-fn search_summary(body: &str) -> String {
+pub(super) fn search_counts(body: &str) -> Option<(usize, usize)> {
     let mut files = HashSet::new();
     let mut matches = 0;
     for line in body.lines() {
@@ -19,11 +19,7 @@ fn search_summary(body: &str) -> String {
             matches += 1;
         }
     }
-    if matches > 0 {
-        format!("找到 {matches} 处，{} 个文件", files.len())
-    } else {
-        format!("返回 {} 行", body.lines().count())
-    }
+    (matches > 0).then_some((matches, files.len()))
 }
 
 fn diff(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
@@ -34,13 +30,6 @@ fn diff(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
         return;
     }
     let rendered = diff_preview::render_compact(t, &changes, width, false, false);
-    let (added, removed) = diff_preview::counts(&changes);
-    if has_diff {
-        lines.push(format!(
-            "   {}",
-            t.ink(Hint, &clip(&format!("+{added} −{removed}"), width))
-        ));
-    }
     for line in rendered {
         lines.push(format!("   {line}"));
     }
@@ -73,15 +62,9 @@ pub(super) fn append(item: &Value, t: Theme, width: usize, lines: &mut Vec<Strin
     } else if item["status"] == "completed" {
         if item["type"] == "fileChange" {
             diff(item, t, width, lines);
-        } else if groups::is_lookup(item) {
-            let output = tool_output(item);
-            let summary = if matches!(text(&item["tool"]), "read" | "read_file") {
-                format!("读了 {} 行", output.lines().count())
-            } else {
-                search_summary(&output)
-            };
-            push(&summary);
-        } else if let Some(first) = tool_output(item).lines().next() {
+        } else if !groups::is_lookup(item)
+            && let Some(first) = tool_output(item).lines().next()
+        {
             push(&literal(first));
         }
     }

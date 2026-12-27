@@ -7,6 +7,7 @@ use crate::terminal_ui::{
     mouse::{Gesture, Hits, Input},
     style::*,
 };
+use kiana_config::cloud::CloudError;
 use std::{rc::Rc, time::Instant};
 
 mod result;
@@ -444,14 +445,17 @@ impl Ui {
     }
 }
 
-pub(super) async fn run(client: PmClient) -> Result<(), String> {
+pub(super) async fn run(client: PmClient) -> Result<(), CloudError> {
     let client = Rc::new(client);
+    let view = client.request(None).await?;
+    let notice =
+        planner_hint::first_time(&view, client.origin(), client.account_id()).unwrap_or_default();
     let mut ui = Ui {
-        view: client.request(None).await?,
+        view,
         page: 0,
         selected: 0,
         scroll: 0,
-        notice: String::new(),
+        notice,
         draft: Editor::default(),
         confirm: None,
         pending_criteria_for: None,
@@ -462,7 +466,7 @@ pub(super) async fn run(client: PmClient) -> Result<(), String> {
     };
     let mut screen = Screen::open(false);
     let mut poll = Instant::now();
-    let mut job: Option<tokio::task::JoinHandle<Result<Value, String>>> = None;
+    let mut job: Option<tokio::task::JoinHandle<Result<Value, CloudError>>> = None;
     let mut busy = false;
     let mut draw = true;
     let mut submitted_notice: Option<String> = None;
@@ -536,7 +540,7 @@ pub(super) async fn run(client: PmClient) -> Result<(), String> {
     Ok(())
 }
 
-fn abort(task: tokio::task::JoinHandle<Result<Value, String>>) {
+fn abort(task: tokio::task::JoinHandle<Result<Value, CloudError>>) {
     task.abort();
 }
 

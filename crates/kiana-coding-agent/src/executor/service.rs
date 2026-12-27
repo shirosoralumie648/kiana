@@ -164,12 +164,14 @@ impl Supervisor {
 
     fn verify_user(&self) -> Result<(), String> {
         if self.user.expires_at_ms <= now_ms()
-            || !load_device_session()?.is_some_and(|s| {
-                s.device_id == self.user.device_id
-                    && s.origin == self.user.origin
-                    && s.account_id == self.user.account_id
-                    && s.access_token() == self.user.access_token()
-            })
+            || !load_device_session()
+                .map_err(|e| e.to_string())?
+                .is_some_and(|s| {
+                    s.device_id == self.user.device_id
+                        && s.origin == self.user.origin
+                        && s.account_id == self.user.account_id
+                        && s.access_token() == self.user.access_token()
+                })
         {
             return Err("登录信息已变更，本机执行者已停止。".into());
         }

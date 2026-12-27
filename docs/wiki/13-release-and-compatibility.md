@@ -4,14 +4,14 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
-| 最后核对 | 2026-12-26，核对下载入口、包管理器元数据与模型目录 |
+| 最后核对 | 2026-12-27，核对下载入口、包管理器元数据与 SDK 发布配置 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
 
 [最新 Release](https://github.com/shirosoralumie648/kiana/releases/latest) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
 
-这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不会向 crates.io、PyPI、npm 或 VS Code Marketplace 推送包。
+这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包；Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
 
 下表 `{tag}` 是带 `v` 的完整发布标签（如 `v0.1.0`），`{版本}` 是不带 `v` 的三段式版本号。仓库内轻量下载引导页 `docs/download.html` 与终端 / IDE 的区分说明会随发布文档一起更新。
 
@@ -87,16 +87,17 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 ## 开发分支的分包格式
 
-[构建工作流](../../.github/workflows/release.yml)对每个平台只编译、签名并压缩一份 Kiana 主程序。它按启动文件名分派 RPC 与 Host，也支持 `kiana rpc` 和 `kiana host`。Host 调用独立库的同一个入口，保留其协议与退出语义。开发用的 Cargo 目标和旧版整包安装逻辑仍可测试。工作流沿用去符号的 Release 配置，打包前仅从允许列表读取程序和文本。这样可以剔除两份重复链接的运行时以及构建目录里的调试文件。
+[构建工作流](../../.github/workflows/release.yml)对每个平台只编译、签名并压缩一份 Kiana 主程序。它按启动文件名分派 RPC 与 Host，也支持 `kiana rpc` 和 `kiana host`。Host 调用独立库的同一个入口，保留其协议与退出语义。开发用的 Cargo 目标和旧版整包安装逻辑仍可测试。构建使用 `line-tables-only` 调试信息和 `split-debuginfo=packed`：Linux 产出 `.dwp`，macOS 产出 `kiana.dSYM`，Windows 产出 `.pdb`，主程序本身仍 strip。调试信息先经 `--remap-path-prefix` 去掉构建机路径，再单独打成 Release 附件 `kiana-<tag>-<platform>.symbols.tar.gz`（Linux、macOS）或 `.symbols.zip`（Windows）；包内固定有 `BUILD-ID`、`platform` 和该平台的调试文件，不进安装包，也不被安装器下载。每个平台的正式程序由 `KIANA_BUILD_ID` 编入唯一构建编号，与符号包的 `BUILD-ID` 一致。打包前仅从允许列表读取程序和文本，这样可以剔除两份重复链接的运行时以及构建目录里的其他调试文件。
 
 | 归档 | 验证条件 |
 | --- | --- |
 | `kiana-<tag>-<平台>` | 单个主程序，`KIANA-MULTICALL` 精确列出 RPC 与 Host，包含发布摘要和许可文件。Linux 压缩后须小于 120,000,000 字节，其他平台小于 160,000,000 字节 |
 | `kiana-codex-<tag>-<平台>` | 固定版本的兼容客户端及 `CODEX-LICENSE`、`CODEX-NOTICE`、`CODEX-REVISION`，包含发布摘要和许可文件。压缩后须小于 380,000,000 字节 |
+| `kiana-<tag>-<平台>.symbols` | 单独 Release 附件，含 `BUILD-ID`、`platform` 和该平台的调试文件（Linux `.dwp`/`.debug`、macOS `.dSYM`、Windows `.pdb`）。不进入安装包，进入 `distribution` 与 `SHA256SUMS`，不得含构建机私人路径 |
 
-[工件检查器](../../scripts/check_release_artifacts.py)要求两个归档使用相同的版本与平台，两者都进入 `SHA256SUMS`、清单的 `artifacts` 和 `distribution`。安装器只在明确请求时下载第二个归档，单独验证、解压，仅复制四个允许的兼容文件。Unix 的 `bin` 软链接与 Windows 的 `.cmd` 指向激活版本的三个硬链接，切换时只改变版本指针。显式安装兼容客户端会写入 `.codex-sha256`，启用了签名更新的客户端后续会一并校验并更新它。直接从首版升级请运行[新版安装脚本](user/getting-started.md#使用安装脚本)，旧自更新程序不认识分包。
+[工件检查器](../../scripts/check_release_artifacts.py)要求两个归档使用相同的版本与平台，两者都进入 `SHA256SUMS`、清单的 `artifacts` 和 `distribution`。四个符号包也进入 `SHA256SUMS` 和 `distribution`，但不进入 `artifacts`；检查器核对 `BUILD-ID` 互不相同、`platform` 匹配且不含构建机私人路径。安装器只在明确请求时下载第二个归档，单独验证、解压，仅复制四个允许的兼容文件。Unix 的 `bin` 软链接与 Windows 的 `.cmd` 指向激活版本的三个硬链接，切换时只改变版本指针。显式安装兼容客户端会写入 `.codex-sha256`，启用了签名更新的客户端后续会一并校验并更新它。直接从首版升级请运行[新版安装脚本](user/getting-started.md#使用安装脚本)，旧自更新程序不认识分包。
 
-在 Linux x86_64 上按发布工作流的参数重新打包，原 v0.1.0 归档为 332,930,060 字节。分包改动的本地验证中，默认归档为 69,106,846 字节，兼容归档为 145,855,672 字节。主程序已剥离符号，解压后为 177,085,000 字节。主要节省来自移出可选客户端，且 RPC、Host 与 CLI 共享同一份依赖和程序文件。安装时创建的入口指向同一份文件。后续版本以实际归档和上表的检查上限为准。
+在 Linux x86_64 上按发布工作流的参数重新打包，原 v0.1.0 归档为 332,930,060 字节。分包改动的本地验证中，默认归档为 69,106,846 字节，兼容归档为 145,855,672 字节。主程序已剥离符号，解压后为 177,085,000 字节。主要节省来自移出可选客户端，且 RPC、Host 与 CLI 共享同一份依赖和程序文件。安装时创建的入口指向同一份文件。后续版本以实际归档和上表的检查上限为准。符号包是独立附件，不计入上表安装归档的大小上限；扫描不得含 `/home/runner` 等构建机私人路径。
 
 ## Kiana IDE 的构建与发布
 

@@ -140,9 +140,7 @@ impl Core {
             continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取 writer lease，再取 execution claim，最后才允许 canonical 恢复修复。
-        // 顺序不可交换：被拒绝的进程绝不能写合成 tool result；Busy 路径必须零写入。
-        // `acquire_existing_writer_lease` 只对已存在的会话文件取锁，新会话首次 append 再取。
+        // I-02：先取 writer lease 再取 execution claim，被拒绝的进程不得写合成 tool result，Busy 路径零写入。
         let writer_lease_refusal = session_manager
             .acquire_existing_writer_lease()
             .err()
@@ -599,6 +597,7 @@ impl Core {
             known_work_uids: Mutex::new(HashMap::new()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
+            background_model: OnceLock::new(),
         })
     }
 

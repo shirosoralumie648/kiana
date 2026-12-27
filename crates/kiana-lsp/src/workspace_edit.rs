@@ -21,39 +21,62 @@ static APPLY_LOCK: Mutex<()> = Mutex::new(());
 /// An invalid, unsupported, stale, or unreadable workspace edit.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceEditError {
+    /// 工作区编辑的 JSON 结构不合法。
     #[error("Invalid WorkspaceEdit: {0}")]
     InvalidEdit(#[from] serde_json::Error),
+    /// 编辑里含不支持的文件操作。
     #[error("WorkspaceEdit file operation {0:?} is unsupported")]
     UnsupportedOperation(String),
+    /// 编辑的目标不是工作区内的本地文件。
     #[error("WorkspaceEdit target must be a local file within the workspace: {0}")]
     InvalidTarget(String),
+    /// 编辑里的位置无法表示为 UTF-16 位置。
     #[error("Invalid UTF-16 position {position:?} in {path:?}")]
-    InvalidPosition { path: PathBuf, position: Position },
+    InvalidPosition {
+        /// 位置非法的文件路径。
+        path: PathBuf,
+        /// 无法在文档里表示的 UTF-16 位置。
+        position: Position,
+    },
+    /// 同一文件里的编辑范围重叠或颠倒。
     #[error("WorkspaceEdit has overlapping or reversed ranges in {0:?}")]
     ConflictingRanges(PathBuf),
+    /// 同一个文件被不同 URI 指向。
     #[error("WorkspaceEdit addresses the same file through different URIs: {0:?}")]
     AliasedTarget(PathBuf),
+    /// 文档版本与编辑假定的版本不一致。
     #[error(
         "WorkspaceEdit version for {path:?} is {expected}, but current document version is {actual:?}"
     )]
     StaleVersion {
+        /// 文档版本不匹配的文件路径。
         path: PathBuf,
+        /// 工作区编辑假定的文档版本号。
         expected: i32,
+        /// 当前文档版本号；文档未打开时为 `None`。
         actual: Option<i32>,
     },
+    /// 预览之后目标文件又被改动了。
     #[error("WorkspaceEdit target changed since preview: {0:?}")]
     Changed(PathBuf),
+    /// 应用编辑时发生 I/O 失败。
     #[error("Could not {operation} at {path:?}: {source}")]
     Io {
+        /// 失败的文件操作名（如 `write`），用于拼错误消息。
         operation: &'static str,
+        /// 操作失败的文件路径。
         path: PathBuf,
+        /// 底层 I/O 错误。
         #[source]
         source: io::Error,
     },
+    /// 回滚失败：原始错误之外还列出了失败的操作。
     #[error("{cause}; rollback also failed: {failures:?}")]
     Rollback {
+        /// 引发回滚的原始错误。
         #[source]
         cause: Box<WorkspaceEditError>,
+        /// 回滚过程中再次失败的操作。
         failures: Vec<WorkspaceEditError>,
     },
 }

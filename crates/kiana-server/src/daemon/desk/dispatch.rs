@@ -2,7 +2,9 @@
 //! kept in memory only. In particular neither a restored tab nor a workbench
 //! refresh holds a pending instruction to start a child.
 use super::*;
-use kiana_session::personal_home::portfolio::DispatchCard;
+use kiana_session::personal_home::portfolio::{
+    DispatchCard, wait_for_follow_up_ack, wait_for_follow_up_ack_async,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -87,7 +89,7 @@ impl DispatchReview {
         exec: Option<&dyn DeskExecutor>,
         chat: &mut Conversation,
         choice: DispatchChoice,
-    ) -> Result<String, String> {
+    ) -> Result<Resolved, String> {
         if !chat.idle_at(self.revision) || self.issued.elapsed() > Duration::from_secs(120) {
             return Err(STALE.into());
         }
@@ -108,7 +110,7 @@ impl DispatchReview {
             session.resolve_dispatch_card(self.card, choice != DispatchChoice::Discard, start);
         chat.client_changed();
         let Some(confirmed) = result? else {
-            return Ok("已关闭派工卡，没有启动执行。".into());
+            return Ok(Resolved::Message("已关闭派工卡，没有启动执行。".into()));
         };
         let id = confirmed.id;
         if !confirmed.parallel_ids.is_empty() {
@@ -116,24 +118,54 @@ impl DispatchReview {
                 .chain(confirmed.parallel_ids)
                 .collect::<Vec<_>>()
                 .join("、");
-            return Ok(format!(
+            return Ok(Resolved::Message(format!(
                 "已整组入队 {ids}。尚未执行，批量接单时核对工作树和各项目权限。"
-            ));
+            )));
+        }
+        if confirmed.follow_up_duplicate {
+            return Ok(Resolved::Message(format!(
+                "这条追加要求已经在工单里了，没有重复添加（{id}）。"
+            )));
+        }
+        if let Some(origin_len) = confirmed.follow_up_origin_len {
+            return Ok(Resolved::FollowUp { id, origin_len });
         }
         let Some(key) = confirmed.review_key else {
-            return Ok(format!("已入队 {id}。前置通过后，请在进行中再次确认开始。"));
+            return Ok(Resolved::Message(format!(
+                "已入队 {id}。前置通过后，请在进行中再次确认开始。"
+            )));
         };
         if !start {
-            return Ok(format!("已入队 {id}，尚未执行。"));
+            return Ok(Resolved::Message(format!("已入队 {id}，尚未执行。")));
         }
         if let (Some(host), Some(policy)) = (exec, self.policy)
             && host.launch_dispatch(&id, &key, &policy)
         {
-            return Ok(format!("已提交接单请求 {id}，进度以项目回执为准。"));
+            return Ok(Resolved::Message(format!(
+                "已提交接单请求 {id}，进度以项目回执为准。"
+            )));
         }
-        Ok(format!(
+        Ok(Resolved::Message(format!(
             "未确认接单 {id}，请在进行中重新核对。不会自动重试。"
-        ))
+        )))
+    }
+}
+
+/// `resolve` 的同步部分。等执行者 ack 可能要 10 秒，留给 async 的调用方，
+/// 不在 RefCell 借用里睡。
+enum Resolved {
+    Message(String),
+    FollowUp { id: String, origin_len: usize },
+}
+
+fn follow_up_message(id: &str, acknowledged: bool) -> String {
+    if acknowledged {
+        "已经告诉它了，会在这一步之后生效；若这一轮在采用前结束，要求会留在工单里并退回排队。"
+            .into()
+    } else {
+        format!(
+            "追加要求已记下 {id}，但 10 秒内没等到正在工作的执行者确认；要求留在工单原话里，之后仍可能在这一轮被采用，否则需要再次确认接单才会带上。"
+        )
     }
 }
 
@@ -175,12 +207,39 @@ impl DeskClient {
         review: DispatchReview,
         choice: DispatchChoice,
     ) -> Result<String, String> {
-        review.resolve(
+        let resolved = review.resolve(
             &self.session,
             exec,
             &mut self.conversation.borrow_mut(),
             choice,
-        )
+        )?;
+        Ok(match resolved {
+            Resolved::Message(message) => message,
+            Resolved::FollowUp { id, origin_len } => {
+                follow_up_message(&id, wait_for_follow_up_ack(&self.session, &id, origin_len))
+            }
+        })
+    }
+
+    /// 异步版：给 async 的 TUI 入口用，等执行者 ack 时不阻塞主线程。
+    /// 返回 `Box<dyn Error>`：kiana-server 的 result_string 棘轮已满（15/15）。
+    pub async fn resolve_dispatch_async(
+        &self,
+        exec: Option<&dyn DeskExecutor>,
+        review: DispatchReview,
+        choice: DispatchChoice,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let resolved = {
+            let mut chat = self.conversation.borrow_mut();
+            review.resolve(&self.session, exec, &mut *chat, choice)?
+        };
+        Ok(match resolved {
+            Resolved::Message(message) => message,
+            Resolved::FollowUp { id, origin_len } => follow_up_message(
+                &id,
+                wait_for_follow_up_ack_async(&self.session, &id, origin_len).await,
+            ),
+        })
     }
 }
 
@@ -204,7 +263,7 @@ enum Request {
 }
 
 impl Desk {
-    pub(super) fn dispatch(&self, bytes: &[u8]) -> Response<ServerBody> {
+    pub(super) async fn dispatch(&self, bytes: &[u8]) -> Response<ServerBody> {
         let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
             return text_response(StatusCode::BAD_REQUEST, "invalid card request");
         };
@@ -235,23 +294,35 @@ impl Desk {
                 token,
                 choice,
             } => {
-                let mut pending = self.dispatch_review.borrow_mut();
-                let Some(review) = pending.as_ref() else {
-                    return stale();
+                let review = {
+                    let mut pending = self.dispatch_review.borrow_mut();
+                    let Some(review) = pending.as_ref() else {
+                        return stale();
+                    };
+                    if review.token != token || review.revision != revision {
+                        return stale();
+                    }
+                    let Some(review) = pending.take() else {
+                        return stale();
+                    };
+                    review
                 };
-                if review.token != token || review.revision != revision {
-                    return stale();
-                }
-                let Some(review) = pending.take() else {
-                    return stale();
+                let resolved = {
+                    let mut chat = self.conversation.borrow_mut();
+                    review.resolve(&self.session, exec, &mut *chat, choice)
                 };
-                match review.resolve(
-                    &self.session,
-                    exec,
-                    &mut self.conversation.borrow_mut(),
-                    choice,
-                ) {
-                    Ok(message) => json_status(StatusCode::OK, &json!({"message":message})),
+                match resolved {
+                    Ok(Resolved::Message(message)) => {
+                        json_status(StatusCode::OK, &json!({"message":message}))
+                    }
+                    Ok(Resolved::FollowUp { id, origin_len }) => {
+                        let acknowledged =
+                            wait_for_follow_up_ack_async(&self.session, &id, origin_len).await;
+                        json_status(
+                            StatusCode::OK,
+                            &json!({"message": follow_up_message(&id, acknowledged)}),
+                        )
+                    }
                     Err(_) => stale(),
                 }
             }
@@ -260,5 +331,23 @@ impl Desk {
                 Err(_) => stale(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follow_up_message_only_says_told_after_an_ack() {
+        assert_eq!(
+            follow_up_message("ticket-1", true),
+            "已经告诉它了，会在这一步之后生效；若这一轮在采用前结束，要求会留在工单里并退回排队。"
+        );
+        let missing = follow_up_message("ticket-1", false);
+        assert!(missing.contains("没等到"));
+        assert!(missing.contains("仍可能在这一轮被采用"));
+        assert!(missing.contains("再次确认接单"));
+        assert!(!missing.contains("已经告诉它了"));
     }
 }

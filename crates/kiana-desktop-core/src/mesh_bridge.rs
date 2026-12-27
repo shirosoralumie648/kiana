@@ -32,12 +32,16 @@ pub struct DesktopMeshConfig {
 /// Invalid relay URL or timing configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum MeshConfigError {
+    /// 控制 URL 不是 `ws://`/`wss://`，或主机、端口格式不合法。
     #[error("invalid WebSocket control URL")]
     InvalidControlUrl,
+    /// `ws://` 控制 URL 的主机不是 `127.0.0.1`；明文只允许回环地址。
     #[error("unencrypted WebSocket control URLs require 127.0.0.1")]
     InsecureControlUrl,
+    /// 心跳间隔为 0。
     #[error("heartbeat interval must be positive")]
     InvalidHeartbeat,
+    /// 重连初始延迟为 0，或大于最大延迟。
     #[error("reconnect backoff requires a positive initial delay no greater than its maximum")]
     InvalidBackoff,
 }
@@ -166,10 +170,15 @@ fn control_host(authority: &str) -> Option<&str> {
 /// Local policy governing which remote requests can access the desktop or its workspaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopLocalCeiling {
+    /// 允许远程访问的工作区根目录。
     pub workspace_roots: Vec<PathBuf>,
+    /// 是否允许远程请求写入工作区。
     pub allow_write: bool,
+    /// 是否允许远程请求执行 shell。
     pub allow_shell: bool,
+    /// 同时可存在的远程任务上限；0 表示禁用远程派发。
     pub max_concurrent_tasks: usize,
+    /// 是否要求远程连接通过端到端加密认证。
     pub require_e2ee: bool,
 }
 
@@ -189,11 +198,17 @@ impl Default for DesktopLocalCeiling {
 /// local facts. Sandbox availability includes whether the request accepts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteDispatchRequest {
+    /// 本次派发要访问的工作区路径。
     pub workspace_paths: Vec<PathBuf>,
+    /// 本次派发是否需要写权限。
     pub requests_write: bool,
+    /// 本次派发是否需要 shell 权限。
     pub requests_shell: bool,
+    /// 请求方是否接受在沙箱中执行。
     pub sandbox_enabled: bool,
+    /// 当前已占用的远程任务数。
     pub active_remote_tasks: usize,
+    /// 本次连接是否已通过端到端加密认证。
     pub authenticated_e2ee: bool,
 }
 
@@ -281,23 +296,33 @@ fn is_local_absolute(path: &Path) -> bool {
 /// Original guest write request held while a local approval is pending.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestWriteApproval {
+    /// 该审批所属的任务标识。
     pub task_id: String,
+    /// 等待本地批准的原始远程派发请求。
     pub request: RemoteDispatchRequest,
 }
 
 /// A guest write cannot be queued, inspected, or decided within the approval queue's constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum StepUpError {
+    /// 任务 ID 为空，或请求本身没有写权限。
     #[error("a guest write approval requires a task ID and write request")]
     InvalidRequest,
+    /// 审批有效期为零、超过队列上限，或超出单调时钟范围。
     #[error(
         "approval lifetime must be positive, within the queue limit and fit the monotonic clock"
     )]
     InvalidLifetime,
+    /// 待审批队列已达到上限 `limit`。
     #[error("approval queue has reached its limit ({limit})")]
-    QueueFull { limit: usize },
+    QueueFull {
+        /// 审批队列允许的最大待审批条目数。
+        limit: usize,
+    },
+    /// 审批 ID 未知、已过期或已被消费。
     #[error("approval is unknown, expired or already consumed")]
     ExpiredOrConsumed,
+    /// 审批队列不可用（锁失效或随机数获取失败）。
     #[error("approval queue unavailable")]
     Unavailable,
 }

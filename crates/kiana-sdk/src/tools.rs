@@ -128,6 +128,7 @@ impl ToolCallOutput {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct ToolCallError {
+    /// 错误消息文本，也是 `Display` 输出的内容。
     pub message: String,
     /// 为 `true` 时作为工具结果返回给模型（`is_error: true`），否则返回控制帧错误。
     pub model_visible: bool,
@@ -165,6 +166,12 @@ impl From<&str> for ToolCallError {
 
 /// 处理宿主自定义工具调用的异步处理器。
 pub trait ToolHandler: Send + Sync {
+    /// 处理一次宿主自定义工具调用，成功返回工具输出，失败返回 [`ToolCallError`]。
+    ///
+    /// 调用没有内置超时：`cancel` 在宿主取消这次请求时触发，处理器应尽快返回，取消后
+    /// 调用方不再发送响应。返回的错误按 `ToolCallError::model_visible` 分流：`true` 作为
+    /// `is_error: true` 的工具输出交给模型，`false` 作为 `control_response` 错误帧返回。
+    /// 处理器 panic 会被捕获并当作宿主错误。
     fn call(
         &self,
         request: ToolCallRequest,
@@ -215,7 +222,9 @@ impl ToolHandler for ToolCallback {
 /// 绑定了元数据定义与回调实现的宿主自定义工具。
 #[derive(Clone)]
 pub struct RegisteredTool {
+    /// 工具的名称、描述和输入 schema。
     pub definition: ToolDefinition,
+    /// 实际执行这个工具的回调。
     pub handler: Arc<dyn ToolHandler>,
 }
 

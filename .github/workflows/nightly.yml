@@ -110,8 +110,50 @@ jobs:
       - name: Check the nightly result
         run: python3 -B scripts/nightly_report.py check --summary nightly-summary.json
 
+  snapshots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: kiana-nightly-snapshots
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: nextest
+      - name: Install the tools that tests look for
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fd-find ripgrep bubblewrap poppler-utils openssh-server
+          # This image blocks unprivileged user namespaces, which bubblewrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
+            --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
+          mkdir -p "$RUNNER_TEMP/search-tools"
+          ln -s "$(command -v fdfind)" "$RUNNER_TEMP/search-tools/fd"
+          printf '%s\n' "$RUNNER_TEMP/search-tools" >> "$GITHUB_PATH"
+      - name: Build the programs that tests start
+        run: |
+          set -euo pipefail
+          cargo build --locked -p kiana-env
+          cargo build --locked -p kiana-codemode --example worker_process_exit
+          printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
+      - name: Install cargo-insta
+        run: cargo install cargo-insta --version 1.49.0 --locked
+      - name: Check for unreferenced snapshots
+        run: cargo insta test --workspace --unreferenced=reject --check --test-runner nextest
+
   report:
-    needs: [windows, macos]
+    needs: [windows, macos, snapshots]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

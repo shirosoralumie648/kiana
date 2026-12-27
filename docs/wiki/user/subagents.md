@@ -14,7 +14,7 @@
 
 ## Work 中的 Fleet、RoleCharter 与工作流
 
-WorkEngine 的 [Fleet 实现](../../../crates/kiana-session/src/fleet/mod.rs)维护代理树、派工与回执。各个子代理持有独立的运行身份、记录和结束状态。旧版面板的 `/fleet`、`/charter`、`/workflow` 在交互会话和无头模式中均不可用。VS Code 扩展只负责启动终端。
+WorkEngine 的 [Fleet 实现](../../../crates/kiana-session/src/fleet/mod.rs)维护代理树、派工与回执。各个子代理持有独立的运行身份、记录和结束状态。`/flow` 在交互会话和 `kiana -p` 里都能用（命令行是 `kiana flow ...`，见[用 /flow 运行项目里的流程](agent-and-work.md#用-flow-运行项目里的流程)）；旧版面板的 `/fleet`、`/charter` 在交互会话和无头模式中均不可用。VS Code 扩展只负责启动终端。
 
 `RoleCharter` 是为单次委派提供的角色授权书。它记录签发者、基础角色模板、专业领域、任务、项目规范、风险、冻结接口及交付和验收要求。可选覆盖项收窄工具、写入范围、权限模式和预算，也可在授权范围内选择模型及思考级别。接收方先验证授权上限和验收 ID，再把通过验证的指令加入子代理的动态上下文。正文有 400 token 估算上限。 [授权书](../../../crates/kiana-session/src/role_charter.rs) · [Fleet 授权边界](../../../crates/kiana-session/src/fleet/authority.rs)
 

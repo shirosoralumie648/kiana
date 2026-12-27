@@ -164,9 +164,14 @@ kiana --offline
 | `ide.diagnostics.enabled` | 布尔值 | `true` | 允许宿主在 IDE 已连接时注册诊断工具；未连接时不注册。 |
 | `ide.diagnostics.maxSummaryChars` | 正整数 | `4000` | 文本摘要的字符上限，运行时最高取 4000。 |
 
+## 三、JetBrains IDE（ACP）
+
+PyCharm、IntelliJ IDEA、WebStorm 等 JetBrains 自家 IDE 通过 Agent Client Protocol（ACP）接入 Kiana：运行 `kiana ide install jetbrains` 把 Kiana 条目写进 `~/.jetbrains/acp.json` 的 `agent_servers`，再到 AI Chat 的 Configure ACP Agents 里选择 Kiana。安装、撤销、当前能力和限制见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
+
 ## 相关页面
 
 - [快速开始](getting-started.md)
+- [JetBrains IDE 接入（ACP）](jetbrains.md)
 - [交互模式（TUI）](interactive-mode.md)
 - [IDE、Git 与审查集成](integrations.md)
 - [CLI 参考](cli.md)

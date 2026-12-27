@@ -217,6 +217,57 @@ def platform_assets(tag: str) -> set[str]:
             for platform in PLATFORMS for client in (False, True)}
 
 
+def symbol_asset_name(tag: str, platform: str) -> str:
+    return f"kiana-{tag}-{platform}.symbols.{PLATFORMS[platform]}"
+
+
+def symbol_assets(tag: str) -> set[str]:
+    return {symbol_asset_name(tag, platform) for platform in PLATFORMS}
+
+
+def symbols(tag: str, platform: str, build_id: str, debug: Path, dist: Path) -> Path:
+    version(tag)
+    require(platform in PLATFORMS, f"Unknown platform {platform}")
+    require(bool(artifacts.BUILD_ID.fullmatch(build_id)), "Expected a safe build identifier")
+    require(debug.exists(), f"Missing debug input for {platform}")
+    archive = dist / symbol_asset_name(tag, platform)
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "BUILD-ID").write_bytes((build_id + "\n").encode("ascii"))
+        (root / "platform").write_bytes((platform + "\n").encode("ascii"))
+        if platform.startswith("macos-"):
+            require(debug.is_dir() and not debug.is_symlink() and debug.name.endswith(".dSYM"),
+                    "Expected a kiana.dSYM directory")
+            shutil.copytree(debug, root / "kiana.dSYM")
+        elif platform.startswith("windows-"):
+            require(debug.is_file() and not debug.is_symlink() and debug.suffix == ".pdb",
+                    "Expected a kiana.pdb file")
+            shutil.copyfile(debug, root / "kiana.pdb")
+        else:
+            require(debug.is_file() and not debug.is_symlink() and debug.suffix in (".debug", ".dwp"),
+                    "Expected a kiana.debug or kiana.dwp file")
+            shutil.copyfile(debug, root / debug.name)
+        dist.mkdir(parents=True, exist_ok=True)
+        files = sorted(path for path in root.rglob("*") if path.is_file())
+        if platform.startswith("windows-"):
+            with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
+                for path in files:
+                    bundle.write(path, path.relative_to(root).as_posix())
+        else:
+            with tarfile.open(archive, "x:gz") as bundle:
+                for path in files:
+                    info = bundle.gettarinfo(path, path.relative_to(root).as_posix())
+                    info.uname = ""
+                    info.gname = ""
+                    info.uid = 0
+                    info.gid = 0
+                    with path.open("rb") as handle:
+                        bundle.addfile(info, handle)
+    artifacts.check_symbol_archive(archive, version=tag, build_id=build_id)
+    print(f"{archive.name}: {archive.stat().st_size:,} bytes")
+    return archive
+
+
 def package(tag: str, platform: str, binaries: Path, notes: Path, dist: Path) -> Path:
     version(tag)
     suffix = ".exe" if platform.startswith("windows-") else ""
@@ -251,7 +302,8 @@ def package(tag: str, platform: str, binaries: Path, notes: Path, dist: Path) ->
 
 
 def release_files(tag: str) -> set[str]:
-    return (platform_assets(tag) | artifacts.ide_assets(tag) | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
+    return (platform_assets(tag) | symbol_assets(tag) | artifacts.ide_assets(tag)
+            | artifacts.RELEASE_METADATA | set(artifacts.SBOMS)
             | {f"kiana-vscode-{version(tag)}.vsix", "install.sh", "install.ps1"})
 
 
@@ -322,7 +374,7 @@ def verify(tag: str, sha: str, dist: Path, *, sign: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="operation")
-    for name in ("check", "prepare", "package", "seal", "sign", "verify"):
+    for name in ("check", "prepare", "package", "symbols", "seal", "sign", "verify"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--tag", required=True)
         if name == "prepare":
@@ -331,6 +383,10 @@ def main() -> None:
             cmd.add_argument("--platform", choices=PLATFORMS, required=True)
             cmd.add_argument("--binaries", type=Path, required=True)
             cmd.add_argument("--notes", type=Path, default=Path("release-notes"))
+        elif name == "symbols":
+            cmd.add_argument("--platform", choices=PLATFORMS, required=True)
+            cmd.add_argument("--build-id", required=True)
+            cmd.add_argument("--debug", type=Path, required=True)
         elif name != "check":
             cmd.add_argument("--commit", required=True)
         if name not in ("check", "prepare"):
@@ -351,6 +407,8 @@ def main() -> None:
         prepare(args.tag, root, args.output)
     elif args.operation == "package":
         print(package(args.tag, args.platform, args.binaries, args.notes, args.dist))
+    elif args.operation == "symbols":
+        print(symbols(args.tag, args.platform, args.build_id, args.debug, args.dist))
     elif args.operation == "seal":
         seal(args.tag, args.commit, args.dist)
     else:

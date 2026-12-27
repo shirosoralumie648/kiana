@@ -84,7 +84,10 @@ impl SubagentPermissionContext {
             PermissionDecision::Deny { reason } => SubagentPermissionDecision::Deny { reason },
             PermissionDecision::Ask { prompt, reason } => match self.approval {
                 SubagentApprovalMode::Headless => SubagentPermissionDecision::Deny {
-                    reason: format!("headless subagent cannot request approval: {reason}"),
+                    reason: format!(
+                        "headless subagent cannot request approval: {reason}\n{}",
+                        request.approval_summary()
+                    ),
                 },
                 SubagentApprovalMode::Interactive => {
                     SubagentPermissionDecision::NeedsApproval { prompt, reason }

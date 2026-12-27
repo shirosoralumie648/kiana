@@ -46,7 +46,7 @@ def smoke(home, binary):
     process = subprocess.Popen(
         ["gnome-terminal", "--wait", "--geometry=110x33", "--",
          binary],
-        env=dict(os.environ, KIANA_TUI_WRITE_LOG=str(log)),
+        env=dict(os.environ, KIANA_TUI_WRITE_LOG=str(log), KIANA_KEEP_ALIVE="0"),
     )
     try:
         expect(0, "Kiana Agent")
@@ -75,6 +75,10 @@ def smoke(home, binary):
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=3)
+        # 失败时也停掉可能遗留的后台终端，别让它带着子进程继续跑。
+        for sock in (home / "agent" / "terminals").glob("*.sock"):
+            subprocess.run([binary, "terminal", "--stop", "--name", sock.stem],
+                           env=os.environ, timeout=10, check=False)
 
 
 def main():
@@ -92,6 +96,7 @@ def main():
             NO_AT_BRIDGE="1", GSETTINGS_BACKEND="memory", KIANA_TEST_BIN=str(binary),
             KIANA_CODING_AGENT_DIR=str(home / "agent"), KIANA_TELEMETRY="0",
             KIANA_OFFLINE="1", KIANA_SKIP_VERSION_CHECK="1", OTEL_SDK_DISABLED="true",
+            KIANA_KEEP_ALIVE="0",
         )
         if "LD_LIBRARY_PATH" in os.environ:
             env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]

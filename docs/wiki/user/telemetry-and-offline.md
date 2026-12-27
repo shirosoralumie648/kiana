@@ -49,14 +49,30 @@ kiana telemetry clear
 | `first_turn` | `durationMs` | 首次成功完成对话，耗时从发出当轮请求开始计算 |
 | `command` | `command`、`count` | 对话或斜杠命令，分类限 chat、work、model、settings、help、auth、session、tool、other |
 | `error` | `category` | auth、network、timeout、quota、model、tool、permission 或 other |
-| `crash` | `stack` | panic 钩子提取最多 16 个函数名的 SHA-256 前 8 字节，用十六进制表示 |
+| `crash` | `stack`、`buildId`（可缺省） | panic 钩子取最多 16 个程序内相对偏移（16 位十六进制，大端 u64，即运行时地址减主模块加载基址）。带 `buildId` 的正式版事件是相对偏移；未注入构建编号的 dev 构建没有 `buildId`，也记相对偏移但无法用符号包还原；更早的旧事件仍是函数名 SHA-256 前 8 字节 |
 | `session` | `durationMs`、`turns` | 会话结束，从首次请求开始计时 |
 | `tool` | `count` | 本轮启动工具的总次数 |
 | `provider` | `provider`、`protocol` | 固定枚举中的渠道与协议，自定义值映射到 `other` |
 
-[事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、堆栈地址、设备或账号标识。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
+[事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、绝对堆栈地址、设备或账号标识。`crash` 的 `stack` 只是程序内相对偏移，`buildId` 是正式版构建编号，都不含路径或用户名。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
 
 队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+
+## 用符号包还原崩溃
+
+正式版程序编译时用 `KIANA_BUILD_ID` 编入构建编号，`crash` 事件的 `buildId` 与它相同；`stack` 是最多 16 个程序内相对偏移（16 位十六进制，大端 u64，等于运行时地址减主模块加载基址）。没有 `buildId` 的旧事件仍是函数名 SHA-256 前 8 字节，无法还原；未注入构建编号的 dev 构建也没有 `buildId`，它记录的是相对偏移，同样无法用符号包还原。
+
+每个正式版 Release 另附符号包：Linux 与 macOS 是 `kiana-<tag>-<platform>.symbols.tar.gz`，Windows 是 `.symbols.zip`。包内有 `BUILD-ID`、`platform` 和该平台的调试文件（Linux `.dwp`/`.debug`、macOS `kiana.dSYM`、Windows `.pdb`），不进安装包，安装器也不下载。调试信息只有行号表，不含源码，构建机路径已重映射。
+
+在本机用 `scripts/symbolize_crash.py` 还原：
+
+```bash
+python3 scripts/symbolize_crash.py \
+  --symbols kiana-v0.2.0-linux-x86_64.symbols.tar.gz \
+  --crash crash.json [--index N] [--symbolizer /path/to/llvm-symbolizer]
+```
+
+`--crash` 接受单个 crash 事件 JSON，也接受 `kiana telemetry show` 的队列 JSON（裸数组或 `{"events": [...]}`），`-` 从标准输入读。多个 crash 事件用 `--index` 选择，默认第一个。工具会核对事件的 `buildId` 与符号包的 `BUILD-ID`，不一致时打印两边的值并退出。每帧输出一行 `#<序号> 0x<偏移> <函数名> at <文件>:<行号>`；有未还原的帧时退出码为 1，参数或编号不匹配为 2。需要本机装有 LLVM 的 `llvm-symbolizer`（或用 `--symbolizer` 指定路径）。只有带 `buildId` 的新事件能还原，旧格式事件会直接报错。
 
 ## 旧版安装上报
 
@@ -164,7 +180,7 @@ kiana telemetry clear
 
 ## 会话导出
 
-用 `/export` 或命令行 `--export` 将会话保存到本地文件。导出不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。旧设置 `sessionShareDestination` 仍可读取，当前终端导出使用本地文件。[查看导出方式](sessions.md#导出会话)。
+用 `/export` 或命令行 `--export` 将会话保存到本地文件。`/export share` 在写文件前先检查要分享的内容并遮罩疑似敏感内容，预览确认后才写入本地文件；它只写本地文件，不生成链接、不发网络请求，也没有云端分享页。导出和分享都不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。旧设置 `sessionShareDestination` 仍可读取，当前终端导出使用本地文件。[查看导出方式](sessions.md#导出会话)。
 
 ## 离线模式
 

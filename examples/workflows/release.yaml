@@ -1,0 +1,41 @@
+# 发版流程：跑测试和构建 → 人工确认版本号和发布说明 → 打 tag 并推送。
+# 输入：version（要发布的版本号，例如 v1.2.0）、notes（发布说明）。
+# 人工确认点：confirm_release —— 确认版本和发布说明后，才打 tag 和推送。
+schema_version: 1
+id: release
+entry: test
+description: 发版：跑测试和构建，人工确认版本和发布说明后打 tag 并推送
+inputs:
+  type: object
+  required: [version, notes]
+  properties:
+    version: {type: string, minLength: 1}
+    notes: {type: string, minLength: 1}
+nodes:
+  - id: test
+    type: command
+    argv: [cargo, test, --workspace]
+    next: build
+
+  - id: build
+    type: command
+    argv: [cargo, build, --release]
+    next: confirm_release
+
+  - id: confirm_release
+    type: human_gate
+    prompt: >-
+      请确认要发布 ${inputs.version}：测试和构建都过了。
+      发布说明：${inputs.notes}
+      批准后打 tag 并推送。
+    next: tag
+
+  - id: tag
+    type: command
+    argv: [git, tag, -a, "${inputs.version}", -m, "release ${inputs.version}"]
+    next: push
+
+  - id: push
+    type: command
+    argv: [git, push, origin, "${inputs.version}"]
+    end: passed

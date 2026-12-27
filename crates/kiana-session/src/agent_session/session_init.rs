@@ -68,10 +68,9 @@ impl AgentSession {
         core.install_structured_output_finish_turn();
         core.install_agent_hooks();
         core.bind_prompt_executor();
+        core.initialize_background_model_runtime();
         core.initialize_memory_runtime();
-        // 子代理工作区回收统一延迟到 `recover_work` 之后由 sdk 带着完整 keep-set
-        // 扫描（`AgentSession::sweep_subagent_workspaces`）。没有 Work 账本时不能用
-        // 空 keep-set 扫描共享目录：别的会话里崩溃遗留的可恢复 worktree 会被误删。
+        // 子代理工作区回收延后到 `recover_work` 之后按完整 keep-set 扫描（`sweep_subagent_workspaces`）；无 Work 账本不能空 keep-set 扫共享目录。
         let session = AgentSession {
             core: Arc::clone(&core),
             resource_loader_id,

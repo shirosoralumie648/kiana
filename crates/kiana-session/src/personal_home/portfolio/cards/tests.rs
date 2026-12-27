@@ -2,7 +2,10 @@
 use super::super::origin;
 use super::super::queue::{Request, queue_request};
 use super::*;
+use crate::subagent::follow_up::FollowUpInbox;
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn a_local_hint_never_confers_a_new_binding_or_enters_the_desk() {
@@ -236,6 +239,8 @@ fn running_follow_up_appends_only_and_does_not_launch() {
     assert_eq!(confirmed.id, id);
     assert!(confirmed.review_key.is_none());
     assert!(confirmed.parallel_ids.is_empty());
+    assert_eq!(confirmed.follow_up_origin_len, Some(1));
+    assert!(!confirmed.follow_up_duplicate);
     let state = projection::snapshot(root).unwrap();
     assert_eq!(state.tickets.len(), 1);
     let ticket = &state.tickets[0];
@@ -247,6 +252,164 @@ fn running_follow_up_appends_only_and_does_not_launch() {
     assert!(ticket.updated_at_ms >= before.updated_at_ms);
     let row = &inspect(root).unwrap()["tickets"][0];
     assert!(row["activity"].get("confirmRequested").is_none());
+}
+
+#[tokio::test]
+async fn running_follow_up_reaches_running_worker() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(
+        root,
+        "photos",
+        "Check",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    update(root, |state| {
+        let ticket = &mut state.tickets[0];
+        ticket.state = State::Running;
+        ticket.updated_at_ms += 1;
+        Ok(())
+    })
+    .unwrap();
+    let seen = projection::snapshot(root).unwrap().tickets[0].origin.len();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let woken = Arc::clone(&wake);
+    let inbox = Arc::new(FollowUpInbox::new().with_ack(move |_| woken.notify_one()));
+    let watcher = super::super::follow_up::watch(
+        root.to_path_buf(),
+        id.clone(),
+        seen,
+        Arc::clone(&inbox),
+        None,
+    );
+    let confirmed = DispatchCard::existing(root, &id, Some("继续处理边界情况"))
+        .unwrap()
+        .confirm(root, None, true)
+        .unwrap();
+    assert_eq!(confirmed.follow_up_origin_len, Some(1));
+    assert!(!confirmed.follow_up_duplicate);
+    let messages = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let messages = inbox.drain();
+            if !messages.is_empty() {
+                break messages;
+            }
+            wake.notified().await;
+        }
+    })
+    .await
+    .expect("follow-up never reached the running worker");
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("用户追加要求"));
+    assert!(messages[0].contains("继续处理边界情况"));
+    assert!(inbox.drain().is_empty());
+    watcher.stop().await;
+}
+
+#[test]
+fn follow_up_dedupes_the_same_text_across_timestamps() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(
+        root,
+        "photos",
+        "Check",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    let quote = |at_ms: u64, text: &str| Quote {
+        at_ms,
+        source: "follow-up".into(),
+        text: text.into(),
+        excerpt: None,
+    };
+    // Queued：时间戳不同的同一句话不重复添加。
+    assert!(matches!(
+        update(root, |state| apply_follow_up(
+            state,
+            &id,
+            0,
+            quote(1, "排队时追加要求")
+        ))
+        .unwrap(),
+        FollowUp::Appended
+    ));
+    assert!(matches!(
+        update(root, |state| apply_follow_up(
+            state,
+            &id,
+            0,
+            quote(2, "排队时追加要求")
+        ))
+        .unwrap(),
+        FollowUp::Appended
+    ));
+    assert_eq!(
+        projection::snapshot(root).unwrap().tickets[0].origin.len(),
+        1
+    );
+    // Running：返回 duplicate 而不是再加一条。
+    update(root, |state| {
+        state.tickets[0].state = State::Running;
+        Ok(())
+    })
+    .unwrap();
+    match update(root, |state| {
+        apply_follow_up(state, &id, 0, quote(3, "运行中追加要求"))
+    })
+    .unwrap()
+    {
+        FollowUp::Running {
+            origin_len,
+            duplicate,
+        } => {
+            assert_eq!(origin_len, 2);
+            assert!(!duplicate);
+        }
+        FollowUp::Appended => panic!("running follow-up must report the running branch"),
+    }
+    match update(root, |state| {
+        apply_follow_up(state, &id, 0, quote(4, "运行中追加要求"))
+    })
+    .unwrap()
+    {
+        FollowUp::Running {
+            origin_len,
+            duplicate,
+        } => {
+            assert_eq!(origin_len, 2);
+            assert!(duplicate);
+        }
+        FollowUp::Appended => panic!("running follow-up must report the running branch"),
+    }
+    assert_eq!(
+        projection::snapshot(root).unwrap().tickets[0].origin.len(),
+        2
+    );
+    // Accepted/NeedsReview 分支：回到 Queued 也不重复添加。
+    update(root, |state| {
+        state.tickets[0].state = State::NeedsReview;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        update(root, |state| apply_follow_up(
+            state,
+            &id,
+            0,
+            quote(5, "运行中追加要求")
+        ))
+        .unwrap(),
+        FollowUp::Appended
+    ));
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.tickets[0].state, State::Queued);
+    assert_eq!(state.tickets[0].origin.len(), 2);
 }
 
 #[test]

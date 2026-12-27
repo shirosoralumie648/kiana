@@ -55,6 +55,7 @@ pub struct AnchorRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ReanchorResult {
+    /// 这次重新锚定的结果分类。
     pub status: ReanchorStatus,
     /// Re-anchored range when status is `Exact`, `Shifted`, or `SymbolMoved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,9 +66,13 @@ pub struct ReanchorResult {
     /// Matched symbol identity when re-anchored via AST symbol identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_symbol: Option<SymbolId>,
+    /// 锚点记录时旧文件的内容修订。
     pub old_file_revision: FileRevision,
+    /// 重锚时新文件的内容修订。
     pub new_file_revision: FileRevision,
+    /// 这条重锚结果的来源分类。
     pub source: RelationSource,
+    /// 可选的补充说明；没有时为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }

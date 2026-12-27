@@ -25,6 +25,7 @@ mod otlp_json_stability;
 mod otlp_privacy;
 mod otlp_protobuf_wire;
 mod privacy_pipelines;
+mod product_events;
 mod propagation;
 mod queue_bounds;
 mod render;

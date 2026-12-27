@@ -36,6 +36,11 @@ BASELINE_PATH = ".config/arch-ratchet.json"
 STALE_SLACK_LINES = 100
 STALE_SLACK_RATIO_NUM = 11
 STALE_SLACK_RATIO_DEN = 10
+MAX_TEST_LINES = 2000
+TEST_BASELINE_PATH = ".config/test-length-ratchet.json"
+TEST_PATTERNS = ("crates/*/tests/**/*.rs", "crates/*/src/**/tests.rs")
+
+RESULT_STRING_BASELINE_PATH = ".config/result-string-ratchet.json"
 DIRTY_DIRECTORIES = {".git", ".aws", ".codex", ".agents"}
 
 EXEMPTION = re.compile(r"^//[ \t]*@arch-exempt:[ \t]*(data-table|serde-display)(?=\s|$)")
@@ -222,7 +227,10 @@ def write_baseline(path: Path, entries: dict[str, dict[str, int]]) -> None:
     path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
-def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
+def check_ratchet(
+    root: Path, files: list[RustFile], mode: str | None,
+    pending_writes: list[Callable[[], None]] | None = None,
+) -> dict:
     path = root / BASELINE_PATH
     baseline = {} if mode == "init" else read_baseline(path)
     next_baseline = {}
@@ -256,7 +264,10 @@ def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
                 )
 
     if mode == "init" or (mode == "update" and not errors and next_baseline != baseline):
-        write_baseline(path, next_baseline)
+        if pending_writes is None:
+            write_baseline(path, next_baseline)
+        else:
+            pending_writes.append(lambda baseline=next_baseline: write_baseline(path, baseline))
         baseline = next_baseline
 
     exempt_files = [source for source in files if source.data_table]
@@ -267,6 +278,293 @@ def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
         data_table_exempt_files=len(exempt_files),
         data_table_prod_lines=sum(source.metrics["prod_lines"] for source in exempt_files),
     )
+
+
+def read_test_baseline(path: Path) -> dict[str, int]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(entries, dict) or any(
+        not isinstance(name, str) or type(limit) is not int or limit < 0
+        for name, limit in entries.items()
+    ):
+        raise ValueError(f"{TEST_BASELINE_PATH} must contain an object of line counts keyed by test file path")
+    return entries
+
+
+def write_test_baseline(path: Path, entries: dict[str, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
+RESULT_STRING_FN = re.compile(r"\bpub\s+(?:(?:async|const|unsafe|extern)\s+)*fn\s+")
+CFG_TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+MACRO_RULES = re.compile(r"\bmacro_rules\s*!\s*(?:r#)?[^\W\d]\w*\s*[{\[(]")
+
+
+def _crate_name(path: str) -> str:
+    parts = path.split("/")
+    return parts[1] if len(parts) > 1 and parts[0] == "crates" else parts[0]
+
+
+def _balanced(code: str, start: int, opening: str, closing: str) -> int | None:
+    depth = 0
+    for index in range(start, len(code)):
+        if code[index] == opening:
+            depth += 1
+        elif code[index] == closing:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _test_module_ranges(code: str) -> list[tuple[int, int]]:
+    ranges = []
+    for match in CFG_TEST_ATTRIBUTE.finditer(code):
+        index = match.end()
+        while index < len(code) and code[index] not in "{;":
+            index += 1
+        if index < len(code) and code[index] == "{":
+            end = _balanced(code, index, "{", "}")
+            if end is not None:
+                ranges.append((match.start(), end + 1))
+    return ranges
+
+
+def _macro_rules_ranges(code: str) -> list[tuple[int, int]]:
+    ranges = []
+    for match in MACRO_RULES.finditer(code):
+        opening = match.end() - 1
+        closing = {"{": "}", "(": ")", "[": "]"}[code[opening]]
+        end = _balanced(code, opening, code[opening], closing)
+        if end is not None:
+            ranges.append((match.start(), end + 1))
+    return ranges
+
+
+def _skip_angles(code: str, start: int) -> int:
+    depth = 0
+    index = start
+    while index < len(code):
+        if code.startswith("->", index):
+            index += 2
+            continue
+        if code[index] == "<":
+            depth += 1
+        elif code[index] == ">":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return index
+
+
+def _split_arguments(text: str) -> list[str]:
+    parts, depth, start = [], 0, 0
+    index = 0
+    while index < len(text):
+        if text.startswith("->", index):
+            index += 2
+            continue
+        char = text[index]
+        if char in "<([":
+            depth += 1
+        elif char in ">)]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _is_result_string(return_type: str) -> bool:
+    text = "".join(return_type.split())
+    for prefix in ("std::result::Result<", "core::result::Result<", "Result<"):
+        if text.startswith(prefix) and text.endswith(">"):
+            arguments = _split_arguments(text[len(prefix):-1])
+            return len(arguments) == 2 and arguments[1] == "String"
+    return False
+
+
+def result_string_functions(source: RustFile) -> list[tuple[int, str]]:
+    """Public functions whose signature returns Result<_, String>, as (line, name)."""
+    if source.path.endswith("/tests.rs") or "/tests/" in source.path:
+        return []
+    production_end, _ = source.production_structure
+    code = source.code[:production_end]
+    ignored = _test_module_ranges(code) + _macro_rules_ranges(code)
+    functions = []
+    for match in RESULT_STRING_FN.finditer(code):
+        if any(start <= match.start() < end for start, end in ignored):
+            continue
+        index = match.end()
+        while index < len(code) and code[index].isspace():
+            index += 1
+        if code.startswith("r#", index):
+            index += 2
+        name_start = index
+        while index < len(code) and (code[index].isalnum() or code[index] == "_"):
+            index += 1
+        name = code[name_start:index]
+        while index < len(code) and code[index].isspace():
+            index += 1
+        if index < len(code) and code[index] == "<":
+            index = _skip_angles(code, index)
+            while index < len(code) and code[index].isspace():
+                index += 1
+        if index >= len(code) or code[index] != "(":
+            continue
+        close = _balanced(code, index, "(", ")")
+        if close is None:
+            continue
+        index = close + 1
+        while index < len(code) and code[index].isspace():
+            index += 1
+        if not code.startswith("->", index):
+            continue
+        index += 2
+        start = index
+        depth = 0
+        while index < len(code):
+            if code.startswith("->", index):
+                index += 2
+                continue
+            char = code[index]
+            if char in "<([":
+                depth += 1
+            elif char in ">)]":
+                depth -= 1
+            elif depth == 0 and char in "{;":
+                break
+            elif depth == 0 and code.startswith("where", index) and (
+                index == 0 or not (code[index - 1].isalnum() or code[index - 1] == "_")
+            ) and (index + 5 >= len(code) or not (code[index + 5].isalnum() or code[index + 5] == "_")):
+                break
+            index += 1
+        if _is_result_string(code[start:index]):
+            functions.append((source.line_number(match.start()), name))
+    return functions
+
+
+def result_string_lines(source: RustFile) -> list[int]:
+    return [line for line, _ in result_string_functions(source)]
+
+
+def result_string_entries(files: list[RustFile]) -> dict[str, list[str]]:
+    entries: dict[str, list[str]] = {}
+    for source in files:
+        for line, name in result_string_functions(source):
+            entries.setdefault(_crate_name(source.path), []).append(f"{source.path}:{line} {name}")
+    return entries
+
+
+def result_string_counts(files: list[RustFile]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for source in files:
+        count = len(result_string_functions(source))
+        if count:
+            name = _crate_name(source.path)
+            counts[name] = counts.get(name, 0) + count
+    return counts
+
+
+def read_result_string_baseline(path: Path) -> dict[str, int]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(entries, dict):
+        raise ValueError(f"{RESULT_STRING_BASELINE_PATH} must contain an object keyed by crate name")
+    for name, limit in entries.items():
+        if not isinstance(name, str) or type(limit) is not int or limit < 0:
+            raise ValueError(f"{RESULT_STRING_BASELINE_PATH}: invalid limit for {name!r}")
+    return entries
+
+
+def write_result_string_baseline(path: Path, entries: dict[str, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
+def check_test_length(root: Path, files: list[RustFile], mode: str | None) -> dict:
+    path = root / TEST_BASELINE_PATH
+    baseline = {} if mode == "init" else read_test_baseline(path)
+    errors = []
+    next_baseline = {}
+    for source in files:
+        if mode == "init":
+            if source.line_count > MAX_TEST_LINES:
+                next_baseline[source.path] = source.line_count
+            continue
+        limit = baseline.get(source.path, MAX_TEST_LINES)
+        if source.line_count > limit:
+            errors.append(
+                f"{source.path}: 测试文件 {source.line_count} 行，超过上限 {limit} 行"
+                f"（新测试文件上限 {MAX_TEST_LINES} 行，已有文件只许变短）"
+            )
+    if mode == "init":
+        write_test_baseline(path, next_baseline)
+        baseline = next_baseline
+    return result(errors, scanned_files=len(files), baseline_entries=len(baseline))
+
+
+def check_result_string_ratchet(
+    root: Path, files: list[RustFile], mode: str | None,
+    pending_writes: list[Callable[[], None]] | None = None,
+) -> dict:
+    path = root / RESULT_STRING_BASELINE_PATH
+    counts = result_string_counts(files)
+    baseline = {} if mode == "init" else read_result_string_baseline(path)
+    errors = []
+    if mode != "init":
+        entries = result_string_entries(files)
+        for name, count in sorted(counts.items()):
+            limit = baseline.get(name, 0)
+            if count > limit:
+                detail = "; ".join(entries.get(name, []))
+                errors.append(
+                    f"{name}: {count} public Result<_, String> functions exceeds limit {limit}: {detail}"
+                )
+    next_baseline = {}
+    if mode == "init":
+        next_baseline = {name: count for name, count in counts.items() if count}
+    elif mode == "update" and not errors:
+        for name in sorted(set(counts) | set(baseline)):
+            count = counts.get(name, 0)
+            old = baseline.get(name, count)
+            next_baseline[name] = min(old, count)
+        next_baseline = {name: limit for name, limit in next_baseline.items() if limit}
+    if mode == "init" or (mode == "update" and not errors and next_baseline != baseline):
+        if pending_writes is None:
+            write_result_string_baseline(path, next_baseline)
+        else:
+            pending_writes.append(
+                lambda baseline=next_baseline: write_result_string_baseline(path, baseline)
+            )
+        baseline = next_baseline
+    return result(
+        errors,
+        result_string_functions=sum(counts.values()),
+        result_string_limit=sum(baseline.values()),
+        result_string_counts=counts,
+        result_string_limits={name: baseline.get(name, 0) for name in sorted(set(counts) | set(baseline))},
+    )
+
+
+def check_ratchet_and_result_strings(root: Path, files: list[RustFile], mode: str | None) -> dict:
+    pending_writes: list[Callable[[], None]] = []
+    first = check_ratchet(root, files, mode, pending_writes)
+    second = check_result_string_ratchet(root, files, mode, pending_writes)
+    if first["ok"] and second["ok"]:
+        for write in pending_writes:
+            write()
+    counts = {key: value for key, value in first.items() if key not in ("ok", "errors")}
+    counts.update({key: value for key, value in second.items() if key not in ("ok", "errors")})
+    return result(first["errors"] + second["errors"], **counts)
 
 
 def check_serde(files: list[RustFile]) -> list[str]:
@@ -1013,27 +1311,32 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init-ratchet", dest="mode", action="store_const", const="init")
     mode.add_argument("--update-ratchet", dest="mode", action="store_const", const="update")
-    names = ("ratchet", "dag", "serde", "docs", "hygiene")
+    parser.add_argument("--init-test-ratchet", dest="test_mode", action="store_const", const="init")
+    names = ("ratchet", "dag", "serde", "docs", "hygiene", "test_length")
     for name in names:
-        parser.add_argument(f"--check-{name}", dest="checks", action="append_const", const=name)
+        parser.add_argument(f"--check-{name.replace('_', '-')}", dest="checks", action="append_const", const=name)
     args = parser.parse_args()
     root = args.root.resolve()
     if not root.is_dir():
         parser.error(f"--root is not a directory: {root}")
 
-    selected = set(args.checks or (() if args.mode else names))
+    selected = set(args.checks or (() if args.mode or args.test_mode else names))
     if args.mode:
         selected.add("ratchet")
+    if args.test_mode:
+        selected.add("test_length")
     source_patterns = ("crates/*/src/**/*.rs", "desktop/**/src/**/*.rs")
     src = rust_files(root, source_patterns) if selected & {"hygiene", "ratchet", "serde"} else []
+    test_files = rust_files(root, TEST_PATTERNS) if "test_length" in selected else []
     checks = {
-        "ratchet": lambda: check_ratchet(root, src, args.mode),
+        "ratchet": lambda: check_ratchet_and_result_strings(root, src, args.mode),
         "dag": lambda: check_dag(root, rust_files(root, (
             "crates/*/**/*.rs", "desktop/**/*.rs",
         ))),
         "serde": lambda: result(check_serde(src), scanned_files=len(src)),
         "docs": lambda: result(check_docs(root)),
         "hygiene": lambda: result(check_hygiene(root, src), scanned_files=len(src)),
+        "test_length": lambda: check_test_length(root, test_files, args.test_mode),
     }
     results = {}
     for name, run in checks.items():

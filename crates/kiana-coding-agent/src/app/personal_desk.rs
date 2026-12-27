@@ -92,6 +92,7 @@ pub(super) fn normalize(args: &mut Vec<String>) -> Result<(), &'static str> {
                         | "check"
                         | "audit"
                         | "desk"
+                        | "auto"
                 )
             {
                 return Err(USAGE);

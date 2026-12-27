@@ -87,6 +87,7 @@ async function open(t) {
     'sessions.messages': () => ({ items: host.history }),
     'sessions.list': () => ({ items: [] }),
     get_session_stats: () => ({}),
+    'session.model.get': () => ({ model: null, visionModels: [] }),
     'detail.read': () => ({ view: { data: approval } }),
     'session.prompt': ({ text }) => {
       host.prompts.push(text);

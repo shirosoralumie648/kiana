@@ -465,7 +465,7 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### acp
 
-`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。
+`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。JetBrains IDE 可用 `kiana ide install jetbrains` 写入 `~/.jetbrains/acp.json` 的 `agent_servers.Kiana`，见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
 
 ### export
 
@@ -602,13 +602,28 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 ### `kiana terminal`
 
-`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出。
+`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出（还有未完成的任务、工具审批卡或项目审批卡时会先问「在后台继续」「停止」「取消」）。`--list` 列出后台终端，`--stop --name <名称>` 停止它。普通 `kiana` 在 Linux 和 macOS 上默认自动进入常驻终端（按项目目录生成会话名，重开时提示按 Enter 接上）；设 `KIANA_KEEP_ALIVE=0` 可关掉常驻，恢复关窗就停。Windows 不支持常驻。
 
 ### `kiana worktree`
 
 `kiana worktree create [name] [--carry-dirty] [--json]`、`list [--json]`、`remove <name> [--force] [--delete-branch] [--json]`、`sweep [--dry-run] [--force] [--json]` 管理项目工作树。主命令的 `--worktree[=<name>]` 会在启动前选择工作树。
 
 `--carry-dirty` 把源仓库的已暂存、未暂存补丁和非忽略未跟踪文件带进新工作树，并保留干净的子模块索引指针变更（新工作树只写入 gitlink，不初始化子模块工作区，子模块内文件不会检出），但**不复制子模块内部的未提交改动**。复制前若发现任何已初始化子模块有未提交或未跟踪文件，创建会直接报错中止（错误信息列出子模块相对路径，并提示先在子模块内提交或 `git stash`，或不带 `--carry-dirty` 重试），同时回滚已创建的临时 worktree、分支和记录，源目录文件保持不变。仅变更已提交的 gitlink 指针、干净子模块、未初始化子模块和纯父仓库改动都可以正常创建；子模块预检流式读取索引清单，仓库里普通已跟踪文件很多、`git ls-files --stage -z` 超过 8 MiB 时也不会因单次输出上限被误判失败。`--json` 下成功返回 `"created": true` 与 `"carriedDirty": true|false`；创建失败返回非零退出码，stdout 输出 `{"carriedDirty":false,"created":false,"error":"..."}`，stderr 输出 `Error: ...`，不会把未完整携带误报成成功。
+
+### `kiana flow`
+
+```text
+kiana flow list
+kiana flow preview <name>
+kiana flow run <name> [key=value ...]
+kiana flow run --yes <name> [key=value ...]
+kiana flow status [run]
+kiana flow resume <run>
+kiana flow approve <run>
+kiana flow stop <run>
+```
+
+运行项目 `.kiana/workflows/<name>.yaml` 里的流程。`list` 列名字和最近状态，`preview <name>` 先看每一步和粗略花费量级，`run` 默认只打印步骤和花费、不开始，确认后加 `--yes` 才运行。输入写成 `key=value`，值里有空格或要当字符串时用引号（如 `notes="fix bug"`，引号内用 `\"` 和 `\\` 转义）。遇到人工确认会打印 run id 并退出，不会自动批准；用 `kiana flow approve <run>` 继续。失败后 `kiana flow resume <run>` 从失败那步接着跑，已完成的步骤不重跑。`status` 随时看进度。`stop` 停止后不能再 resume。项目未信任时 `run`/`resume`/`approve` 会被拒绝，先 `/trust`。退出码：命令本身成功 `0`（流程节点失败时文本写明失败节点，退出码仍是 `0`），被拒绝或命令出错 `1`，用法错误 `2`。见[使用 Agent 和 Work](agent-and-work.md)。
 
 ### `kiana telemetry`
 
@@ -867,6 +882,10 @@ kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemeral]
 - `status`：显示本地配置元数据与同步边界；
 - `plan`：显示出站同步资格及当前调用被阻断的原因；
 - `check-isolation`：验证配置隔离状态并报告全部四层记忆策略。
+
+### `kiana ide`
+
+`kiana ide install jetbrains [--config <path>] [--command <path>] [--dry-run] [--yes]` 把 `Kiana` 条目写进 `~/.jetbrains/acp.json` 的 `agent_servers`，`kiana ide uninstall jetbrains [--config <path>] [--dry-run] [--yes]` 只删这个条目。见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
 
 ### `kiana auth`
 

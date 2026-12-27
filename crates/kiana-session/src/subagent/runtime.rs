@@ -289,16 +289,15 @@ pub struct SubagentRuntimeOptions {
     pub yield_contract: Option<YieldContract>,
     /// 子代理终态时要判定的 acceptance criteria（空列表仍生成 `Unverified` 报告）。
     pub acceptance_criteria: Vec<String>,
-    /// A personal PM owns the next decision when a worker cannot proceed.
-    /// A denial is terminal for this assignment, even in headless sessions.
+    /// A personal PM owns the next decision when a worker cannot proceed. A denial is terminal for this assignment, even in headless sessions.
     pub pm_assignment: bool,
-    /// Only a PM may ask the background supervisor to verify this exact
-    /// attempt after its terminal record has been stored.
+    /// Only a PM may ask the background supervisor to verify this exact attempt after its terminal record has been stored.
     pub pm_verify_on_completion: bool,
     /// P3：审批 Broker 句柄；`None` 时 `Ask` 仍 fail-closed（Deny）。
     pub approval_broker: Option<crate::approval_broker::ApprovalBrokerHandle>,
     /// P3：审批绑定的 Work/Run 身份。
     pub approval_binding: Option<crate::approval_broker::ApprovalBinding>,
+    pub follow_up: Option<Arc<super::follow_up::FollowUpInbox>>,
 }
 
 impl Default for SubagentRuntimeOptions {
@@ -320,6 +319,7 @@ impl Default for SubagentRuntimeOptions {
             pm_verify_on_completion: false,
             approval_broker: None,
             approval_binding: None,
+            follow_up: None,
         }
     }
 }
@@ -469,7 +469,7 @@ pub struct SubagentRuntime {
     next_execution_seq: AtomicU64,
     budget: TokenBudget,
     turns: AtomicU64,
-    options: SubagentRuntimeOptions,
+    pub(super) options: SubagentRuntimeOptions,
     isolation: Option<IsolatedWorkspace>,
     /// 终态决定保留隔离工作区时置位：Drop 不再清理，ownership 记录也已
     /// 标记 `retained`，启动 sweep 不会回收。

@@ -1,12 +1,11 @@
 //! Redact credentials and home directories from diagnostic text.
 
 use std::cmp::Reverse;
-
 mod controls;
-
+mod sensitive;
 use controls::clean_controls;
-
 pub use controls::strip_controls;
+pub use sensitive::{ScanContext, SensitiveFinding, SensitiveKind, scan_sensitive};
 
 const REDACTED: &str = "[redacted]";
 const KEYS: &str = "password passwd secret apikey xapikey xgoogapikey refreshtoken accesstoken \

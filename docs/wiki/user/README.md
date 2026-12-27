@@ -65,6 +65,7 @@ kiana doctor
 | [终端快捷键表](keybindings.md) | 对照 Agent 和 Work 的输入、会话、权限与导航按键。 |
 | [Kiana IDE](kiana-ide.md) | 安装 Linux 编辑器，核对审批、Git 差异和会话恢复。 |
 | [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
+| [JetBrains IDE 接入（ACP）](jetbrains.md) | 在 PyCharm、IntelliJ IDEA、WebStorm 里通过 ACP 使用 Kiana。 |
 | [网页控制台](cloud-console.md) | 登录账号服务，在浏览器完成设备配对引导或查看托管模型用量。 |
 | [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/compact` 和本地导出。 |
 
@@ -115,6 +116,7 @@ kiana doctor
 | 页面 | 这页讲什么 |
 | --- | --- |
 | [无头模式与三语言 SDK](headless.md) | 在脚本和 CI 使用文本输出、JSON 事件流、RPC 或 ACP，了解权限回调与退出码。 |
+| [GitHub Action](github-action.md) | 在 GitHub Actions 里用官方 Action 审查 PR、分析 CI 失败和按点名修问题，以及 `/setup-github` 生成工作流。 |
 | [Daemon 事件服务（`--serve`）](daemon.md) | 用 `kiana --serve` 或 `kiana-host --protocol http` 把会话事件暴露成本机回环服务：启动参数、Bearer Token、SSE/WebSocket/REST 端点与控制面安全边界。 |
 | [在多台设备上使用同一个管家](account-pm.md) | 登记接单设备，从另一台设备安排项目任务、审批和查看回执。 |
 
@@ -145,6 +147,7 @@ kiana doctor
 | 终端与会话 | [交互模式](interactive-mode.md) | [会话、分支与恢复](sessions.md)介绍会话的存储与恢复 |
 | VS Code 和外部编辑器 | [IDE 集成](ide.md) | [MCP 服务器](mcp.md)提供通用 MCP 配置 |
 | 非交互运行、事件协议与 SDK | [无头模式](headless.md) | [Daemon 事件服务](daemon.md) 讲 `--serve` 的端点和通道；SDK 细则见各语言 README |
+| 在 GitHub Actions 里跑 Kiana | [GitHub Action](github-action.md) | [无头模式](headless.md) 讲 `kiana -p` 的 JSON 输出、预算参数和退出码 |
 | `/export` 的导出内容与会话行为 | [会话、分支与恢复](sessions.md) | [遥测、离线与外部服务](telemetry-and-offline.md) 讲离线模式与外部服务端点 |
 | 上下文压缩 | [会话、分支与恢复](sessions.md) | [Hooks](hooks.md) 介绍压缩钩子 |
 | 遥测、离线与外部服务 | [遥测、离线与外部服务](telemetry-and-offline.md) | [设置](settings.md) 提供相关键的索引，[CLI 参考](cli.md) 提供 `--offline` 等 flag |

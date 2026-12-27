@@ -45,8 +45,8 @@ test('100 simultaneous calls respect the same quota window, and notices are clai
   assert.equal(updated.windows[0].hardLimit,4);
 });
 
-test('cost mode adjusts completed usage and retains reserve when usage is missing', {timeout:150000},async t=>{
-  const f=await setup(t,10,{MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'cost_micros',weekly:150000})});
+test('cost mode adjusts completed usage and estimates missing usage', {timeout:150000},async t=>{
+  const f=await setup(t,10,{MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'cost_micros',weekly:34+Math.ceil(98304*1.2+4096*3.5)})});
   const owner=await f.browser();
   const {token}=await f.enroll(owner.cookie,'Cost fixture');
   const first=await hosted(f,token);
@@ -57,8 +57,9 @@ test('cost mode adjusts completed usage and retains reserve when usage is missin
   const missing=await hosted(f,token,'MISSING_USAGE_FIXTURE');
   assert.equal(missing.status,200);
   await missing.text();
+  await waitFor(async()=>await amount()===93);
   const used=await amount();
-  assert.equal(used,34+Math.ceil(98304*1.2+4096*3.5));
+  assert.equal(used,34+59);
   const blocked=await hosted(f,token);
   assert.equal(blocked.status,429);
   assert.equal(blocked.headers.get('x-kiana-quota-notice'),'weekly');

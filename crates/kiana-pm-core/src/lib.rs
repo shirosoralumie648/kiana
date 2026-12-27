@@ -25,7 +25,9 @@ use kiana_protocol::mesh_sync::relay::{
 pub use routing::{Access, Ceiling, Choice, Device, select, select_with_history};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use store::{Store, advance, apply, apply_advised, receive};
+pub use store::{
+    Store, advance, apply, apply_advised, apply_advised_for, apply_advised_with_model, receive,
+};
 
 /// All tool names available to a hosted PM. Local Work execution tools
 /// are deliberately absent from this interface.
@@ -197,14 +199,64 @@ pub enum Action {
     },
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub struct Preferences {
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub auto_read: bool,
+    /// 用户显式关掉规划模型后为真：不再回退到部署默认模型。
+    pub model_disabled: bool,
     pub project: Option<String>,
+}
+
+impl Serialize for Preferences {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire<'a> {
+            model: &'a Option<String>,
+            auto_read: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model_disabled: Option<bool>,
+            project: &'a Option<String>,
+        }
+        Wire {
+            model: &self.model,
+            auto_read: self.auto_read,
+            // 选了模型时省略 modelDisabled：旧 Worker 的 Preferences 有
+            // deny_unknown_fields，不认识这个字段。model 为空时保留原值，
+            // 否则旧快照「缺字段按已关闭读」的规则会把未设置误判为已关闭。
+            model_disabled: (self.model.is_none() || self.model_disabled)
+                .then_some(self.model_disabled),
+            project: &self.project,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// 旧快照没有 `modelDisabled`：`model` 为空时按「用户已关掉规划模型」读，
+/// 升级后不会突然改用部署默认模型。
+impl<'de> Deserialize<'de> for Preferences {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            auto_read: bool,
+            #[serde(default)]
+            model_disabled: Option<bool>,
+            project: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let model_disabled = wire.model_disabled.unwrap_or(wire.model.is_none());
+        Ok(Self {
+            model: wire.model,
+            auto_read: wire.auto_read,
+            model_disabled,
+            project: wire.project,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,9 +9,11 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("model info", "查看当前模型能力与请求记录"),
     ("model refresh", "刷新渠道列表与本地模型配置"),
     ("plan", "先做计划  ·  /plan off 退出"),
+    ("goal", "长期目标  ·  /goal 目标"),
     ("plan edit", "编辑计划正文"),
     ("plan approve", "提交当前计划审批"),
     ("status", "查看当前会话"),
+    ("flow", "运行项目里的流程  ·  预览、人工确认、继续"),
     ("init", "分析项目并预览 AGENTS.md 草稿"),
     ("trust", "更改信任并重载项目资源"),
     ("login", "登录模型渠道  ·  API 密钥"),
@@ -138,6 +140,7 @@ pub(crate) fn agent_command(name: &str) -> bool {
     !common(name)
         && !contains(WORK, name)
         && name != "history"
+        && name != "goal"
         && (contains(AGENT, name) || matches!(name, "resume" | "fork" | "diff"))
 }
 pub(crate) fn add(items: &mut Vec<Choice>, view: Tab, connected: bool) {

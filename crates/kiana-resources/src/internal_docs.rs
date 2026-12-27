@@ -91,6 +91,11 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         content: include_str!("../../../docs/wiki/user/getting-started.md"),
     },
     EmbeddedDoc {
+        name: "github-action.md",
+        slug: "github-action",
+        content: include_str!("../../../docs/wiki/user/github-action.md"),
+    },
+    EmbeddedDoc {
         name: "headless.md",
         slug: "headless",
         content: include_str!("../../../docs/wiki/user/headless.md"),
@@ -119,6 +124,11 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         name: "interactive-mode.md",
         slug: "interactive-mode",
         content: include_str!("../../../docs/wiki/user/interactive-mode.md"),
+    },
+    EmbeddedDoc {
+        name: "jetbrains.md",
+        slug: "jetbrains",
+        content: include_str!("../../../docs/wiki/user/jetbrains.md"),
     },
     EmbeddedDoc {
         name: "keybindings.md",

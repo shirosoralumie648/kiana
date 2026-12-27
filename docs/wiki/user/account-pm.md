@@ -77,6 +77,10 @@ kiana work pm rework TASK_ID "请补上 README 中的安装步骤"
 
 在网页的 **管家设置 → 管家规划模型** 选择支持 Chat Completions 的[托管模型](models-and-providers.md#使用账号中的托管模型)，或运行 `kiana work pm model 模型编号`。设置在同一账号内同步。运行 `kiana work pm model -` 可随时关闭。
 
+部署时 `deploy:setup` 可以配置默认规划模型（`PM_DEFAULT_MODEL`）。从未选择过规划模型的账号会直接使用它；在管家设置里显式关闭后不再回退。没有可用的规划模型时，网页和终端会在第一次派工前提示一次，并给出网页管家设置和 `kiana work pm model 模型编号` 的入口。
+
+旧版账号快照没有 `modelDisabled` 字段：升级后 `model` 为空的账号按已关闭处理，不会自动回退到部署默认模型。反过来，旧版终端读不懂新快照里的 `modelDisabled` 字段，请先升级终端，再部署 Worker。回滚兼容只做到单向：新版 Worker 写出的 `admin_revisions` 配置在 `hostedModels` 为空时省略该字段，旧 Worker 能读；有托管模型时旧 Worker 的 `Config` 因 `deny_unknown_fields` 读不了，回滚前要先在管理后台清空托管模型。快照也一样：选了模型时省略 `modelDisabled`，旧 Worker 能读；`model` 为空或显式关闭的快照仍带该字段，旧 Worker 读不了。
+
 未选择模型时，PM 保留固定问答和按项目、设备、验收条件派工的规则：
 
 - **只读工单**（默认只读且没有明确的写文件、执行动作）：未填验收条件时自动用 `run_answered:non_empty`（执行成功并给出非空回答），机器可直接验收，满足回执核验后工单自动变为 `accepted`。若回复本身为空或缺少可核验回执，仍会进入 `needs_review`。

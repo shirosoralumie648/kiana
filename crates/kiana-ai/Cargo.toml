@@ -100,6 +100,7 @@ wiremock = { workspace = true }
 flate2 = { workspace = true }
 # `tests/build_script.rs` 把 build.rs 当模块引入，`Date.parse` 的本地时区期望值也用它计算。
 chrono = { workspace = true }
+pretty_assertions = { workspace = true }
 
 [[bin]]
 name = "kiana-ai"

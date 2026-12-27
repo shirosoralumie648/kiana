@@ -1,0 +1,54 @@
+# 有写权限的人在 issue 或 PR 评论里 /kiana fix 点名后，Kiana 修改代码并开草稿 PR。
+# 先用 GitHub API 确认评论者有写权限（且不是机器人）；权限不足或查询失败时不 checkout、不调用模型。
+name: Kiana fix
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  fix:
+    if: contains(github.event.comment.body, '/kiana fix')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: kiana-fix-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: 检查评论者权限
+        id: permission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.event.comment.user.login }}
+          ACTOR_TYPE: ${{ github.event.comment.user.type }}
+        run: |
+          if [ "$ACTOR_TYPE" = "Bot" ]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission 2>/dev/null) || permission=""
+          case "$permission" in
+            admin|maintain|write) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "allowed=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: steps.permission.outputs.allowed == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: shirosoralumie648/kiana@v0.1.1
+        if: steps.permission.outputs.allowed == 'true'
+        with:
+          task: fix
+          version: v0.1.1
+          max-cost-usd: "2"
+          max-turns: "30"
+          max-wall-clock-ms: "900000"
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

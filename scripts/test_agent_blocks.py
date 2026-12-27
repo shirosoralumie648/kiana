@@ -209,10 +209,10 @@ class Blocks(BlocksTerminal):
 
     def test_group_then_expand_middle_tool_without_mouse(self):
         done = self.send("BLOCK_TOOLS", "回复已完成")
-        self.assertIn("读了 3 个文件", done)
+        self.assertIn("等 3 个文件", done)
         self.assertNotIn("CONTENT_1", done)
         self.key("\x1b[1;5A", "复制")
-        self.key("\x1b[1;5A", "读了 3 个文件")
+        self.key("\x1b[1;5A", "等 3 个文件")
         self.key("\r", "file1.txt")
         self.key("\x1b[1;5B", "file0.txt")
         self.key("\x1b[1;5B", "file1.txt")

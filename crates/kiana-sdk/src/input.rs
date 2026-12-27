@@ -22,8 +22,11 @@ pub enum InputBlock {
     },
     /// 本地文件附件（发送前按扩展名自动识别为图片或文本块）。
     Attachment {
+        /// 本地附件的文件路径；发送前按扩展名判断是图片还是文本块。
         path: PathBuf,
+        /// 显式覆盖的 MIME 类型；`None` 时按扩展名推断。
         media_type: Option<String>,
+        /// 随文本块发送的附件显示名；`None` 时用文件名。
         label: Option<String>,
     },
 }
@@ -169,6 +172,7 @@ impl From<UserInputBlock> for InputBlock {
 /// 统一表示纯文本或多模态块序列的用户查询输入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryInput {
+    /// 按发送顺序排列的输入块；为空时查询在发送前返回配置错误。
     pub blocks: Vec<InputBlock>,
 }
 

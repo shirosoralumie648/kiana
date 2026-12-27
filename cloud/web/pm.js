@@ -77,8 +77,9 @@ function controls(){
   $('#scope').disabled=busy;
   $('#auto-read').disabled=$('#planner').disabled=$('#project').disabled=busy;
   input.readOnly=busy;
-  $('#mode').textContent=busy?pmText("正在提交…","Submitting…"):view?.preferences.model?
-    pmText("管家 · ","Assistant · ")+view.preferences.model:pmText("任务由你授权的设备执行","Work runs on your authorized devices");
+  $('#mode').textContent=busy?pmText("正在提交…","Submitting…"):
+    window.pmPlannerHint?.modeText?window.pmPlannerHint.modeText(view,pmText):
+    view?.preferences.model?pmText("管家 · ","Assistant · ")+view.preferences.model:pmText("任务由你授权的设备执行","Work runs on your authorized devices");
 }
 function clearDecision(){
   pending=null;
@@ -131,6 +132,7 @@ function retain(next){
   $('#pm-setup').hidden=next.devices.some(d=>d.online && d.ceiling.projects.length)
     || next.tickets.some(t=>t.state==='accepted'||t.state==='accepted_manual');
   $('#pm-setup a').textContent=pmText('配置第一台执行设备','Set up your first executor');
+  window.pmPlannerHint?.sync(next,account);
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=false;
   connection(pmText("已同步","Connected"),true);
   if(delivery&&handledCount(next)>delivery.seen){delivery=null;showDelivery(pmText("设备已处理。","The device handled it."));}
@@ -406,12 +408,17 @@ function preferenceList(el,labels,current,fallback){
   for(const [id,label] of items)el.add(new Option(label,id));
   el.value=current||'';
 }
+function plannerFallback(){
+  return !view?.preferences.model&&view?.plannerAvailable===true&&view.effectiveModel
+    ?pmText("部署默认 · ","Deployment default · ")+view.effectiveModel
+    :pmText("关闭模型规划","Disable planning model");
+}
 $('#settings').onclick=async()=>{
   if(!usable())return;
   const logged=account;
   const projects=view.devices.flatMap(d=>d.ceiling.projects.map(p=>[p,p]));
   preferenceList($('#project'),projects,view.preferences.project,pmText("根据消息选择","Choose from message"));
-  preferenceList($('#planner'),[],view.preferences.model,pmText("关闭模型规划","Disable planning model"));
+  preferenceList($('#planner'),[],view.preferences.model,plannerFallback());
   $('#auto-read').value=view.preferences.autoRead?'on':'off';
   $('#approval-grace').value=String(graceMinutes());
   passkeyAvailable().then(ok=>{
@@ -423,7 +430,7 @@ $('#settings').onclick=async()=>{
   pushSettings();
   try{
     const {models}=await (await fetch('/api/models/providers/kiana?types=chat')).json();
-    if(account===logged)preferenceList($('#planner'),models.filter(m=>m.structuredOutput===true).map(m=>[m.id,m.name]),view.preferences.model,pmText("关闭模型规划","Disable planning model"));
+    if(account===logged)preferenceList($('#planner'),models.filter(m=>m.structuredOutput===true).map(m=>[m.id,m.name]),view.preferences.model,plannerFallback());
   }catch{ /* Allow disabling a model even if discovery is unavailable. */ }
 };
 for(const [selector,field,type] of [['#project','project','preferences'],['#planner','model','model']]){
@@ -435,6 +442,10 @@ for(const [selector,field,type] of [['#project','project','preferences'],['#plan
     }
   };
 }
+$('#planner-off').onclick=async()=>{
+  if(view?.preferences.model===null&&view?.preferences.modelDisabled)return;
+  if(!await send({type:'model',model:null}))$('#preferences').close();
+};
 $('#auto-read').onchange=async()=>{
   const el=$('#auto-read'),before=view.preferences.autoRead;
   if(!await send({type:'auto_read',enabled:el.value==='on'})){

@@ -5,6 +5,7 @@ mod bash;
 pub(crate) mod desk;
 mod groups;
 mod hooks;
+mod labels;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
 mod compaction;
@@ -16,6 +17,7 @@ use crate::terminal_ui::{diff_preview, prose, style::*};
 use kiana_tui::text::visible_width;
 
 pub(super) use bash::one_line;
+pub(super) use labels::*;
 
 #[derive(Default)]
 pub(super) struct Feed {
@@ -35,10 +37,13 @@ pub(super) struct Feed {
     pub(super) unread: bool,
     work: bool,
     view: viewport::Position,
+    locale: Locale,
+    turn: TurnState,
 }
 
 enum Entry {
     User(String),
+    Steer(String),
     Message(String, String),
     Tool(Value),
     Group(groups::Group),
@@ -50,6 +55,7 @@ enum Entry {
         body: String,
         count: usize,
     },
+    Summary(String),
 }
 
 fn text(value: &Value) -> &str {
@@ -88,35 +94,6 @@ fn changes(item: &Value) -> String {
     out.join("\n")
 }
 
-fn tool_title(item: &Value) -> String {
-    let base = match text(&item["type"]) {
-        "commandExecution" => format!("运行  {}", text(&item["command"])),
-        "compaction" => text(&item["label"]).to_string(),
-        "providerFailure" => "错误详情".into(),
-        "fileChange" => {
-            let list = item["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| text(&c["path"]))
-                .collect::<Vec<_>>();
-            format!("文件  {}", list.join(" · "))
-        }
-        _ => {
-            let name = text(&item["tool"]);
-            let arg = ["path", "file_path", "pattern", "query"]
-                .into_iter()
-                .find_map(|key| item["arguments"][key].as_str())
-                .unwrap_or_default();
-            format!("{name}  {arg}")
-        }
-    };
-    match item["scriptStep"].as_u64() {
-        Some(step) => format!("脚本第 {step} 步 · {base}"),
-        None => base,
-    }
-}
-
 // Full output is retained for expansion. The compact preview only reads
 // the lines it needs, even while shell output is streaming.
 fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
@@ -137,6 +114,14 @@ fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
 }
 
 impl Feed {
+    pub(super) fn set_locale(&mut self, locale: Locale) {
+        if self.locale == locale {
+            return;
+        }
+        self.locale = locale;
+        self.mark_changed();
+    }
+
     pub(super) fn set_thinking(
         &mut self,
         display: kiana_config::settings::schema::ThinkingDisplay,
@@ -157,6 +142,7 @@ impl Feed {
         let mut feed = Self {
             archive: archive::Pages::new(session.clone()),
             work,
+            locale: Locale::from_session(session),
             ..Default::default()
         };
         feed.thinking.display = if work {
@@ -233,6 +219,7 @@ impl Feed {
             }
         }
         feed.groups.current = None;
+        feed.turn = TurnState::default();
         feed
     }
     fn history_nested_calls(&mut self, events: &mut Events, value: &Value) {
@@ -274,12 +261,19 @@ impl Feed {
     }
 
     pub(super) fn empty(&self) -> bool {
-        !(0..self.rows.len()).any(|id| self.visible(id))
+        !(0..self.rows.len())
+            .any(|id| self.visible(id) && !matches!(self.rows.get(id), Some(Entry::Summary(_))))
     }
     pub(super) fn user(&mut self, body: String) {
         self.groups.current = None;
+        self.turn = TurnState::default();
         self.mark_changed();
         self.rows.push(Entry::User(body))
+    }
+    /// A steer message joins the open turn without starting a new one.
+    pub(super) fn steer(&mut self, body: String) {
+        self.mark_changed();
+        self.rows.push(Entry::Steer(body))
     }
     pub(super) fn note(&mut self, failed: bool, body: impl Into<String>) {
         self.mark_changed();
@@ -375,7 +369,7 @@ impl Feed {
 
     pub(super) fn conversation(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rows.iter().filter_map(|entry| match entry {
-            Entry::User(body) => Some(("你", body.as_str())),
+            Entry::User(body) | Entry::Steer(body) => Some(("你", body.as_str())),
             Entry::Message(_, body) => Some(("Kiana", body.as_str())),
             _ => None,
         })
@@ -385,7 +379,7 @@ impl Feed {
         self.rows
             .iter()
             .filter_map(|entry| match entry {
-                Entry::User(s) => Some(s.clone()),
+                Entry::User(s) | Entry::Steer(s) => Some(s.clone()),
                 _ => None,
             })
             .collect()
@@ -473,6 +467,18 @@ impl Feed {
 
     pub(super) fn update(&mut self, method: &str, params: &Value) {
         self.mark_changed();
+        if method != "turn/completed" && self.turn.started_ms.is_none() {
+            self.turn.started_ms = Some(
+                params["startedAtMs"]
+                    .as_u64()
+                    .unwrap_or_else(kiana_config::cloud::now_ms),
+            );
+        }
+        if method == "item/completed"
+            && let Some(ms) = params["completedAtMs"].as_u64()
+        {
+            self.turn.ended_ms = Some(ms);
+        }
         let item = &params["item"];
         match method {
             "item/started" if item["type"] == "agentMessage" => {
@@ -513,9 +519,22 @@ impl Feed {
                     "interrupted" => self.note(false, "本轮已停止"),
                     _ => {}
                 }
+                self.finish_turn();
             }
             _ => {}
         }
+    }
+    fn finish_turn(&mut self) {
+        let turn = std::mem::take(&mut self.turn);
+        let ended = turn.ended_ms.unwrap_or_else(kiana_config::cloud::now_ms);
+        let started = turn.started_ms.unwrap_or(ended);
+        self.rows.push(Entry::Summary(turn_summary(
+            started,
+            ended,
+            turn.tools,
+            turn.changed.len(),
+            self.locale,
+        )));
     }
     fn tool(&mut self, id: &Value) -> Option<&mut Value> {
         self.rows.iter_mut().rev().find_map(|row| match row {
@@ -559,6 +578,8 @@ impl Feed {
 mod block_tests;
 #[cfg(test)]
 mod tool_tests;
+#[cfg(test)]
+mod tool_text_tests;
 
 #[cfg(test)]
 mod tests {
