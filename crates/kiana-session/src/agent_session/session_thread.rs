@@ -306,7 +306,7 @@ impl SessionThreadBridge {
             let _guard = abort_on_drop.then(|| stop.clone().drop_guard());
             let (start, started) = tokio::sync::oneshot::channel();
             let (reply, result) = tokio::sync::oneshot::channel();
-            let task = Box::new(move || {
+            let task: LocalTask = Box::new(move || {
                 Box::pin(async move {
                     if start.send(()).is_ok() {
                         let result = tokio::select! {
