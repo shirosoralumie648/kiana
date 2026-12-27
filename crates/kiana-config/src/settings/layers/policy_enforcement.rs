@@ -165,6 +165,7 @@ pub(super) fn apply_forced_settings(
             "enabledModels",
             "enableAnalytics",
             "enableInstallTelemetry",
+            "fallbackDisabled",
             "fallbackModels",
             "hooksRequireApproval",
             "http",

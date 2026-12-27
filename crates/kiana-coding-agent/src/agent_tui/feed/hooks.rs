@@ -22,11 +22,16 @@ impl Feed {
         {
             return None;
         }
+        let event = text(&packet["hookEvent"]).to_string();
+        // 备用模型切换已经有专门的 `fallback_model_switched` 提示，
+        // 不再把同一件事显示成“钩子 fallback_models：…”。
+        if event == "fallback_models" {
+            return None;
+        }
         let message = text(&packet["message"]).trim();
         if message.is_empty() {
             return None;
         }
-        let event = text(&packet["hookEvent"]).to_string();
         let key = format!("{event}\u{0}{}", notice_key(message));
         let body = if event == "Skill" {
             format!("技能：{message}")

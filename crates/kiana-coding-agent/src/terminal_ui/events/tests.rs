@@ -50,6 +50,32 @@ fn one_turn_spans_multiple_assistant_messages_and_tools() {
 }
 
 #[test]
+fn disconnected_partial_answer_reuses_one_item_when_retried() {
+    let mut events = running();
+    let started = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"半截"}}),
+    );
+    let id = started[1]["params"]["itemId"].clone();
+    let ended = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant","stopReason":"error",
+        "content":[{"type":"text","text":"半截"}]}}));
+    assert_eq!(ended[1]["params"]["item"]["id"], id);
+    assert_eq!(ended[1]["params"]["item"]["text"], "半截");
+
+    let retried = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"完整回答"}}),
+    );
+    assert_eq!(retried[0]["method"], "item/started");
+    assert_eq!(retried[0]["params"]["item"]["id"], id);
+    assert_eq!(retried[1]["params"]["itemId"], id);
+    let done = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant","stopReason":"stop",
+        "content":[{"type":"text","text":"完整回答"}]}}));
+    assert_eq!(done[1]["params"]["item"]["id"], id);
+    assert_eq!(done[1]["params"]["item"]["text"], "完整回答");
+}
+
+#[test]
 fn approval_carries_full_command_and_replies_only_once() {
     let mut events = running();
     let command = format!("echo {}tail", "a".repeat(500));

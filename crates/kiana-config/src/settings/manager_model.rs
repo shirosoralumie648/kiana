@@ -216,6 +216,10 @@ impl SettingsManager {
         })
     }
 
+    pub fn get_fallback_disabled(&self) -> Vec<String> {
+        self.with_settings(|settings| settings.fallback_disabled.clone().unwrap_or_default())
+    }
+
     pub fn get_fast_mode(&self) -> bool {
         self.with_settings(|settings| settings.fast_mode.unwrap_or(SETTINGS_DEFAULTS.fast_mode))
     }

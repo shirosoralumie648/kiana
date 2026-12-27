@@ -2,6 +2,40 @@
 //! never private reasoning, arguments or provider error bodies.
 use super::*;
 
+const IDLE_AFTER: Duration = Duration::from_secs(20);
+
+/// 本轮长时间没有新内容时提醒一次；用户选择继续等后不再重复打扰。
+#[derive(Default)]
+pub(super) struct Idle {
+    last: Option<Instant>,
+    snoozed: bool,
+}
+
+impl Idle {
+    pub(super) fn touch(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.snoozed = false;
+    }
+
+    pub(super) fn snooze(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.snoozed = true;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.last = None;
+        self.snoozed = false;
+    }
+
+    pub(super) fn reminder(&self, now: Instant) -> Option<&'static str> {
+        if self.snoozed {
+            return None;
+        }
+        let last = self.last?;
+        (now.saturating_duration_since(last) >= IDLE_AFTER).then_some("已经 20 秒没有新内容")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Progress {
     phase: &'static str,
@@ -66,6 +100,11 @@ impl Progress {
                 return;
             }
             "turn_start" | "compaction_end" => "等待模型",
+            "fallback_model_switched" => {
+                self.retry = None;
+                self.phase = "等待模型";
+                return;
+            }
             _ => return,
         };
         self.retry = None;
@@ -100,9 +139,67 @@ impl Progress {
     }
 }
 
+impl Ui {
+    pub(super) fn idle_reminder(&self) -> Option<&'static str> {
+        self.events
+            .active()
+            .then(|| self.idle.reminder(Instant::now()))
+            .flatten()
+    }
+
+    pub(super) fn idle_wait(&mut self) {
+        self.idle.snooze(Instant::now());
+    }
+
+    pub(super) async fn idle_retry(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        if !self.events.active() {
+            return self.retry_turn(rpc).await;
+        }
+        self.queue.pause();
+        self.idle.snooze(Instant::now());
+        self.interrupt();
+        self.after_abort = Some(AfterAbort::Retry);
+        self.notice = "正在停止当前请求，随后重试…".into();
+        Ok(())
+    }
+
+    pub(super) async fn idle_model(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        if !self.events.active() {
+            return self.command(rpc, "/model").await;
+        }
+        self.queue.pause();
+        self.idle.snooze(Instant::now());
+        self.interrupt();
+        self.after_abort = Some(AfterAbort::Model);
+        self.notice = "正在停止当前请求，随后选择模型…".into();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_reminder_waits_twenty_seconds_and_can_be_snoozed() {
+        let start = Instant::now();
+        let mut idle = Idle::default();
+        idle.touch(start);
+        assert!(idle.reminder(start + Duration::from_secs(19)).is_none());
+        assert_eq!(
+            idle.reminder(start + Duration::from_secs(20)),
+            Some("已经 20 秒没有新内容")
+        );
+        idle.snooze(start + Duration::from_secs(20));
+        assert!(idle.reminder(start + Duration::from_secs(40)).is_none());
+        idle.touch(start + Duration::from_secs(41));
+        assert_eq!(
+            idle.reminder(start + Duration::from_secs(61)),
+            Some("已经 20 秒没有新内容")
+        );
+        idle.reset();
+        assert!(idle.reminder(start + Duration::from_secs(100)).is_none());
+    }
 
     #[test]
     fn progress_exposes_only_the_stage_and_counts_parallel_tools() {

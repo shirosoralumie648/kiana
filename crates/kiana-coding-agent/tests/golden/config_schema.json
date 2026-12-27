@@ -2077,6 +2077,13 @@
       },
       "description": "沙箱模式、后端、文件系统访问权限和网络设置。"
     },
+    "fallbackDisabled": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "按原因关闭备用模型切换：insufficient_balance、quota_exhausted、service_error、network_error、model_offline、overloaded。"
+    },
     "fallbackModels": {
       "type": "array",
       "items": {

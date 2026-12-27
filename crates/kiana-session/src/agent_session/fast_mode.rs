@@ -222,11 +222,7 @@ impl Core {
             None => return Ok(None),
         };
 
-        let failed = AgentMessage::Standard(Message::Assistant(message.clone()));
-        let entry = self
-            .find_persisted_message_entry_id(&failed)
-            .ok_or(AgentSessionError::RecoveryOmissionUnresolved)?;
-        self.omit_context_entries([entry])?;
+        self.discard_failed_attempt(message)?;
         lock(&self.fallback_turn).overloads = 0;
         if delay_ms > 0 {
             let token = CancellationToken::new();

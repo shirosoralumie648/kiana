@@ -104,7 +104,12 @@ const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 5] = [
     },
 ];
 
-pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 8] = [
+pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 9] = [
+    SchemaFieldMeta {
+        key: "fallbackDisabled",
+        description: "按原因关闭备用模型切换：insufficient_balance、quota_exhausted、service_error、network_error、model_offline、overloaded。",
+        ..PLANNING
+    },
     SchemaFieldMeta {
         key: "fallbackModels",
         default_path: Some("fallbackModels"),

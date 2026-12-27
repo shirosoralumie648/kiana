@@ -10,11 +10,13 @@ struct Preview {
     conversation: Conversation,
     stage: String,
     changed: bool,
+    last_activity: Option<Instant>,
 }
 
 impl Preview {
     fn update(&mut self, event: &AgentSessionEvent) {
         self.conversation.push(event);
+        self.last_activity = Some(Instant::now());
         match event {
             AgentSessionEvent::MessageStart { message } if message.role() == "assistant" => {
                 self.stage.clear();
@@ -24,10 +26,15 @@ impl Preview {
             AgentSessionEvent::CompactionStart { .. } => self.stage = "正在整理上下文".into(),
             AgentSessionEvent::AutoRetryStart {
                 attempt,
-                max_attempts,
+                delay_ms,
+                error_message,
                 ..
             } => {
-                self.stage = format!("正在重试 {attempt}/{max_attempts}");
+                self.stage =
+                    kiana_core::provider_diagnostic::retry(error_message, *attempt, *delay_ms);
+            }
+            AgentSessionEvent::FallbackModelSwitched { warning, .. } => {
+                self.stage = warning.clone();
             }
             _ => {}
         }
@@ -67,7 +74,17 @@ impl Reply {
         } else {
             &lock.stage
         };
-        format!("{stage}  {}s", self.started.elapsed().as_secs())
+        let label = format!("{stage}  {}s", self.started.elapsed().as_secs());
+        let idle = lock
+            .last_activity
+            .unwrap_or(self.started)
+            .elapsed()
+            .as_secs();
+        if idle >= 20 {
+            format!("{label}  已经 20 秒没有新内容，可继续等，或按 Esc 停止后重试、换模型")
+        } else {
+            label
+        }
     }
 
     pub(super) fn with_live<T>(&self, paint: impl FnOnce(&mut Conversation) -> T) -> T {

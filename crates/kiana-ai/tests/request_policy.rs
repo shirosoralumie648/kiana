@@ -210,3 +210,22 @@ fn explicit_breakpoints_inject_and_implicit_tolerant_does_not() {
     );
     assert_eq!(tolerant, payload);
 }
+
+#[test]
+fn quota_messages_on_429_and_402_are_not_retryable() {
+    for value in [
+        json!({"status": 429, "message": "insufficient_quota"}),
+        json!({"status": 429, "message": "quota exhausted for this billing period"}),
+        json!({"status": 402, "message": "payment required"}),
+    ] {
+        assert!(!is_retryable_provider_error(None, &value), "{value}");
+    }
+    assert_eq!(
+        classify_provider_error(&json!({"status": 402, "message": "payment required"})),
+        ProviderErrorClass::Quota
+    );
+    assert_eq!(
+        classify_provider_error(&json!({"status": 429, "message": "insufficient_quota"})),
+        ProviderErrorClass::Quota
+    );
+}

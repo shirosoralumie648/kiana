@@ -555,7 +555,7 @@ pub(crate) struct Core {
     next_bash_id: AtomicU64,
     /// 上一次失败的 assistant 消息，交给下一次 `prepare_request` 作为路由/重试输入。
     failed_response: Mutex<Option<AssistantMessage>>,
-
+    pending_failed_assistant: Mutex<Option<post_run::PendingFailedAssistant>>,
     // -- 消息身份与替换 ----------------------------------------------------
     //
     // TS 的 `message_end` 替换是原地改对象；Rust 的消息是值，因此用下面这些表把

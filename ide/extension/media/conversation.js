@@ -184,6 +184,22 @@ function conversationView(host, post) {
       article.append(details);
     } else if (row.role === 'assistant') {
       conversationMarkdown(article, row.text, (path) => action('open', path), action);
+      if (typeof row.errorText === 'string' && row.errorText) {
+        const note = document.createElement('div');
+        note.className = 'message-error-text';
+        note.textContent = row.errorText;
+        article.append(note);
+      }
+      if (typeof row.errorDetail === 'string' && row.errorDetail) {
+        const detail = document.createElement('details');
+        detail.className = 'message-error-detail';
+        const summary = document.createElement('summary');
+        summary.textContent = '错误详情';
+        const body = document.createElement('pre');
+        body.textContent = row.errorDetail;
+        detail.append(summary, body);
+        article.append(detail);
+      }
       const toolbar = document.createElement('div');
       toolbar.className = 'message-actions';
       for (const [title, kind] of [

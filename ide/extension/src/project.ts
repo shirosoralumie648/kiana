@@ -73,6 +73,7 @@ type ConversationState = {
   unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
   failure: string;
   error: string;
+  fallbackNotice: string;
   planningDialogs: Dialog[];
   snapshot: Snapshot | undefined;
   lastEntry: string | undefined;
@@ -149,6 +150,8 @@ export class Project {
   private error = '';
   // Why the last message did not run. Reconnecting must not hide it.
   private failure = '';
+  // The model that actually answered was a fallback, and why.
+  private fallbackNotice = '';
   // A message that never ran. The panel puts it back into the input box.
   private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
   private unsentCount = 0;
@@ -336,6 +339,7 @@ export class Project {
       unsent: this.unsent,
       failure: this.failure,
       error: this.error,
+      fallbackNotice: this.fallbackNotice,
       planningDialogs: this.planningDialogs,
       snapshot: this.snapshot,
       lastEntry: this.lastEntry,
@@ -359,6 +363,7 @@ export class Project {
       this.unsent = saved.unsent;
       this.failure = saved.failure;
       this.error = saved.error;
+      this.fallbackNotice = saved.fallbackNotice ?? '';
       this.planningDialogs = saved.planningDialogs;
       this.snapshot = saved.snapshot;
       this.lastEntry = saved.lastEntry;
@@ -377,6 +382,7 @@ export class Project {
       this.unsent = undefined;
       this.failure = '';
       this.error = '';
+      this.fallbackNotice = '';
       this.planningDialogs = [];
       this.snapshot = undefined;
       this.lastEntry = undefined;
@@ -482,6 +488,7 @@ export class Project {
     try {
       this.error = '';
       this.failure = '';
+      this.fallbackNotice = '';
       this.sessionGeneration++;
       await host.newSession();
       const view = await host.snapshot();
@@ -698,6 +705,16 @@ export class Project {
     const started = !this.waiting;
     if (frame.type === 'run.started' || frame.type === 'run.finished' || settledCommand(code))
       this.waiting = undefined;
+    if (frame.type === 'run.started') this.fallbackNotice = '';
+    if (frame.type === 'run.model_switched') {
+      const warning = typeof p?.warning === 'string' ? p.warning : '';
+      const to = typeof p?.to === 'string' ? p.to : '';
+      this.fallbackNotice =
+        warning && to
+          ? `${warning}（实际模型：${to}）`
+          : warning || (to ? `这次由备用模型 ${to} 回答` : '');
+      if (this.fallbackNotice) this.render();
+    }
     // A failed model request already has its own row in the conversation.
     if (frame.type === 'run.failed' && code !== 'provider_error') this.notRun(runFailure(code, started));
     // The user pressed stop before the turn began.
@@ -1061,6 +1078,7 @@ export class Project {
     if (!text.trim()) return false;
     this.error = '';
     this.failure = '';
+    this.fallbackNotice = '';
     this.unsent = undefined;
     if (!host?.ready) return this.refuse('还没连上 Host，消息没有发出。连上后再发一次。');
     if (text.length > 32000) return this.refuse('消息超过 32000 个字符，没有发出。请分成几条发。');
@@ -2199,6 +2217,7 @@ export class Project {
       canSwitchBack: !!this.previousSessionModel,
       modelSwitching: this.modelSwitching,
       modelSwitchError: this.modelSwitchError,
+      fallbackNotice: agent ? this.fallbackNotice : '',
       sessionModelId: this.sessionModel?.model?.id ?? '',
       thinking: this.active?.effective_thinking,
       hasLevels: (this.active?.supported_thinking_levels?.length ?? 0) > 1,

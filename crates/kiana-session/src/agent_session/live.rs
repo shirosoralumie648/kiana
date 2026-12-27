@@ -25,4 +25,9 @@ impl AgentSession {
     pub fn set_fallback_models_override(&self, fallback_models_override: Option<Vec<String>>) {
         *lock(&self.core.fallback_models_override) = fallback_models_override;
     }
+
+    /// 当前实际回答的模型：本轮切换过备用模型时返回备用模型。
+    pub fn display_model(&self) -> Option<Model> {
+        self.core.display_model()
+    }
 }

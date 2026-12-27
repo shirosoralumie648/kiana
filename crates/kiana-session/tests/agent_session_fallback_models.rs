@@ -42,28 +42,41 @@ struct Fixture {
 
 impl Fixture {
     async fn new(references: &[&str]) -> Self {
-        let sdk = sdk_fixture(Some(settings(json!({
+        Self::new_with(references, json!({}), |_| {}).await
+    }
+
+    async fn new_with(
+        references: &[&str],
+        extra: Value,
+        customize: impl FnOnce(&mut Vec<FauxModelDefinition>),
+    ) -> Self {
+        let mut config = json!({
             "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 1},
             "compaction": {"enabled": false},
             "fallbackModels": references,
-        }))))
-        .await;
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                config[key] = value.clone();
+            }
+        }
+        let sdk = sdk_fixture(Some(settings(config))).await;
+        let mut definitions: Vec<FauxModelDefinition> = [
+            ("primary", "Primary Example"),
+            ("backup", "Backup Example"),
+            ("last", "Last Example"),
+        ]
+        .into_iter()
+        .map(|(id, name)| FauxModelDefinition {
+            id: id.to_owned(),
+            name: Some(name.to_owned()),
+            ..Default::default()
+        })
+        .collect();
+        customize(&mut definitions);
         let faux = faux_provider_with(RegisterFauxProviderOptions {
             provider: Some("fallback-test".to_owned()),
-            models: Some(
-                [
-                    ("primary", "Primary Example"),
-                    ("backup", "Backup Example"),
-                    ("last", "Last Example"),
-                ]
-                .into_iter()
-                .map(|(id, name)| FauxModelDefinition {
-                    id: id.to_owned(),
-                    name: Some(name.to_owned()),
-                    ..Default::default()
-                })
-                .collect(),
-            ),
+            models: Some(definitions),
             ..Default::default()
         });
         let core = faux.core().clone();
@@ -131,7 +144,7 @@ impl Fixture {
                     message,
                 } if level == "warning"
                     && hook_event == "fallback_models"
-                    && !message.starts_with("Switched to ") =>
+                    && !message.ends_with("这次由备用模型回答") =>
                 {
                     Some(message.clone())
                 }
@@ -234,7 +247,7 @@ async fn switches_after_three_consecutive_overloaded_responses() {
             [json!({
                 "type": "fallback_model_switched", "from": PRIMARY, "to": BACKUP,
                 "reason": "overloaded", "attempts": 3,
-                "warning": "Switched to Backup Example due to high demand for Primary Example",
+                "warning": "主模型当前过载，这次由备用模型回答",
             })]
         );
     })
@@ -242,25 +255,38 @@ async fn switches_after_three_consecutive_overloaded_responses() {
 }
 
 #[tokio::test]
-async fn non_overload_errors_do_not_switch() {
+async fn service_and_network_errors_switch_after_retries_but_rate_limit_does_not() {
     run(async {
         let f = Fixture::new(&[BACKUP]).await;
-        for text in [
-            "API error (503): unavailable",
-            "HTTP 429: rate limited",
-            "request timed out after 529 ms",
-            "connection reset by peer",
+        for (text, reason) in [
+            ("API error (503): unavailable", "service_error"),
+            ("request timed out after 529 ms", "network_error"),
+            ("connection reset by peer", "network_error"),
         ] {
             let first_call = f.models().len();
-            f.faux.set_responses(vec![error("", text); 3]);
+            let switches_before = f.switches().len();
+            let mut steps = vec![error("", text); 3];
+            steps.push(done());
+            f.faux.set_responses(steps);
             f.prompt().await;
             let models = f.models();
             let calls = &models[first_call..];
-            assert!(!calls.is_empty(), "{text}");
-            assert!(calls.iter().all(|model| model == "primary"), "{text}");
-            assert!(f.switches().is_empty());
-            assert_eq!(f.last_assistant_reason(), StopReason::Error);
+            assert_eq!(calls, ["primary", "primary", "primary", "backup"], "{text}");
+            let switches = f.switches();
+            assert_eq!(switches.len(), switches_before + 1, "{text}");
+            assert_eq!(switches.last().unwrap()["reason"], reason, "{text}");
+            assert_eq!(f.last_assistant_reason(), StopReason::Stop);
         }
+        let first_call = f.models().len();
+        let switches_before = f.switches().len();
+        f.faux
+            .set_responses(vec![error("", "HTTP 429: rate limited"); 3]);
+        f.prompt().await;
+        let models = f.models();
+        let calls = &models[first_call..];
+        assert_eq!(calls, ["primary", "primary", "primary"]);
+        assert_eq!(f.switches().len(), switches_before);
+        assert_eq!(f.last_assistant_reason(), StopReason::Error);
     })
     .await;
 }
@@ -358,7 +384,7 @@ async fn strips_thinking_blocks_before_fallback() {
         assert!(stored.contains("connector private data"));
         assert!(lock(&f.events).iter().any(|event| matches!(
             event, AgentSessionEvent::HookNotification { message, .. }
-                if message == "Removed 5 model-specific blocks for fallback."
+                if message == "已移除 5 个模型专属块以切换备用模型。"
         )));
     })
     .await;
@@ -402,13 +428,25 @@ async fn drops_partial_turn_state_on_fallback() {
             message, Message::ToolResult(result)
                 if result.tool_call_id == "partial-tool-call" && !result.is_error
         )));
-        let fallback = kiana_json::stringify_native(&json!(calls.last().unwrap().messages));
-        assert!(!fallback.contains("partial-tool-call"));
+        let fallback_messages = &calls.last().unwrap().messages;
+        let fallback = kiana_json::stringify_native(&json!(fallback_messages));
+        assert!(fallback.contains("partial-tool-call"));
         assert!(!fallback.contains("partial from primary"));
+        assert_eq!(
+            fallback_messages
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    Message::ToolResult(result)
+                        if result.tool_call_id == "partial-tool-call" && !result.is_error
+                ))
+                .count(),
+            1
+        );
         let path = f.session.session_file().unwrap();
         let stored = std::fs::read_to_string(path).unwrap();
         assert!(stored.contains("partial-tool-call"));
-        assert!(stored.contains("partial from primary"));
+        assert!(!stored.contains("partial from primary"));
     })
     .await;
 }
@@ -463,7 +501,7 @@ async fn fallback_without_credentials_is_skipped_with_warning() {
         assert_eq!(f.models(), ["primary", "primary", "primary", "backup"]);
         assert_eq!(
             f.candidate_warnings(),
-            ["Skipping fallback model no-auth/candidate: no credentials for no-auth"]
+            ["跳过备用模型 no-auth/candidate：no-auth 没有可用凭据"]
         );
     })
     .await;
@@ -495,10 +533,7 @@ async fn fallback_chain_is_ordered_and_deduplicated() {
         assert_eq!(switches[0]["to"], BACKUP);
         assert_eq!(switches[1]["from"], BACKUP);
         assert_eq!(switches[1]["to"], LAST);
-        assert_eq!(
-            f.candidate_warnings(),
-            ["Unknown fallback model: missing/model"]
-        );
+        assert_eq!(f.candidate_warnings(), ["未知的备用模型：missing/model"]);
     })
     .await;
 }
@@ -564,6 +599,170 @@ async fn cancel_during_fallback_aborts_cleanly() {
         f.prompt().await;
         assert_eq!(f.models().last().unwrap(), "primary");
         assert_eq!(f.last_assistant_reason(), StopReason::Stop);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn balance_quota_and_offline_switch_immediately_without_retry() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        for (text, reason, warning) in [
+            (
+                "HTTP 402: payment required",
+                "insufficient_balance",
+                "主模型余额不足，这次由备用模型回答",
+            ),
+            (
+                "HTTP 429: insufficient_quota",
+                "quota_exhausted",
+                "主模型额度已用完，这次由备用模型回答",
+            ),
+            (
+                "HTTP 404: model not found",
+                "model_offline",
+                "主模型已下线，这次由备用模型回答",
+            ),
+        ] {
+            let first_call = f.models().len();
+            let switches_before = f.switches().len();
+            let retries_before = lock(&f.events)
+                .iter()
+                .filter(|event| matches!(event, AgentSessionEvent::AutoRetryStart { .. }))
+                .count();
+            f.faux
+                .set_responses(vec![error("partial from primary", text), done()]);
+            f.prompt().await;
+            let models = f.models();
+            assert_eq!(&models[first_call..], ["primary", "backup"], "{text}");
+            let switches = f.switches();
+            assert_eq!(switches.len(), switches_before + 1, "{text}");
+            assert_eq!(switches.last().unwrap()["reason"], reason, "{text}");
+            assert_eq!(switches.last().unwrap()["warning"], warning, "{text}");
+            assert_eq!(
+                lock(&f.events)
+                    .iter()
+                    .filter(|event| matches!(event, AgentSessionEvent::AutoRetryStart { .. }))
+                    .count(),
+                retries_before,
+                "{text}"
+            );
+            assert_eq!(f.last_assistant_reason(), StopReason::Stop, "{text}");
+            let stored = std::fs::read_to_string(f.session.session_file().unwrap()).unwrap();
+            assert!(!stored.contains("partial from primary"), "{text}");
+            assert!(stored.contains("done"), "{text}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_disabled_skips_that_reason_only() {
+    run(async {
+        let f = Fixture::new_with(
+            &[BACKUP],
+            json!({"fallbackDisabled": ["insufficient_balance"]}),
+            |_| {},
+        )
+        .await;
+        f.faux
+            .set_responses(vec![error("", "HTTP 402: payment required")]);
+        f.prompt().await;
+        assert_eq!(f.models(), ["primary"]);
+        assert!(f.switches().is_empty());
+        assert_eq!(f.last_assistant_reason(), StopReason::Error);
+
+        let mut steps = vec![error("", "HTTP 503: unavailable"); 3];
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(
+            &f.models()[1..],
+            ["primary", "primary", "primary", "backup"]
+        );
+        assert_eq!(f.switches().len(), 1);
+        assert_eq!(f.switches()[0]["reason"], "service_error");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_skips_candidate_without_image_input() {
+    run(async {
+        let f = Fixture::new_with(&[BACKUP, LAST], json!({}), |models| {
+            models[1].input = Some(vec![kiana_ai::types::ModelInputModality::Text]);
+        })
+        .await;
+        let image = serde_json::from_value::<AgentMessage>(json!({
+            "role": "user",
+            "content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+            "timestamp": 0
+        }))
+        .unwrap();
+        f.append(image);
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(f.models(), ["primary", "primary", "primary", "last"]);
+        assert_eq!(f.switches().len(), 1);
+        assert_eq!(f.switches()[0]["to"], LAST);
+        assert_eq!(
+            f.candidate_warnings(),
+            ["跳过备用模型 fallback-test/backup：不支持图片输入"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_skips_candidate_with_small_context_window() {
+    run(async {
+        let f = Fixture::new_with(&[BACKUP, LAST], json!({}), |models| {
+            models[1].context_window = Some(1);
+        })
+        .await;
+        f.append(AgentMessage::Standard(Message::User(
+            kiana_ai::types::UserMessage {
+                role: Default::default(),
+                content: kiana_ai::types::UserContent::Text("long enough context".into()),
+                timestamp: 0,
+            },
+        )));
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(f.models(), ["primary", "primary", "primary", "last"]);
+        assert_eq!(f.switches().len(), 1);
+        assert_eq!(f.switches()[0]["to"], LAST);
+        assert_eq!(
+            f.candidate_warnings(),
+            ["跳过备用模型 fallback-test/backup：上下文窗口不够"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_switches_display_model_during_run() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        let displayed = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&displayed);
+        let session = f.session.clone();
+        let unsubscribe = f.session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::FallbackModelSwitched { .. }) {
+                lock(&captured).push(session.display_model().map(|model| model.id));
+            }
+        }));
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        unsubscribe();
+        assert_eq!(&*lock(&displayed), &[Some("backup".to_owned())]);
+        assert_eq!(f.session.model().unwrap().id, "primary");
     })
     .await;
 }
