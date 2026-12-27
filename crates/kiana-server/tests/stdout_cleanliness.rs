@@ -7,9 +7,9 @@
 //! 2. `--mode json --help --approve`：exit 0，stdout **为空**，stderr 含 `Usage:`
 //!    （`takeOverStdout` 把普通 stdout 输出重定向到 stderr）。
 //!
-//! Rust 侧等价的被测对象是 stage-8 的 `kiana` 二进制（ca-cli），因此这些用例 `#[ignore]`，
-//! 设置 `KIANA_BIN=/path/to/kiana` 后可用
-//! `cargo test -p kiana-server --tests -- stdout_cleanliness:: --ignored` 验证。
+//! Rust 侧等价的被测对象是 stage-8 的 `kiana` 二进制（ca-cli），因此这些用例保留
+//! `#[ignore]`，由 `.github/workflows/gate-check.yml` 的 `sdk-real-binary` 任务设置
+//! `KIANA_BIN` 后运行（本地也可设置 `KIANA_BIN=/path/to/kiana` 单独跑）。
 //!
 //! **有意省略的断言**：TS 通过临时 `settings.json` 的 `packages` + `npmCommand` 伪造
 //! `changed 1 package in 471ms` / `found 0 vulnerabilities` 两行 npm chatter，用来证明
@@ -86,7 +86,7 @@ fn run_cli(args: &[&str]) -> Output {
 
 /// TS: "prints plain --help to stdout when stdout is redirected"。
 #[test]
-#[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
+#[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
 fn plain_help_goes_to_stdout_when_stdout_is_redirected() {
     let output = run_cli(&["--help"]);
     assert_eq!(output.status.code(), Some(0));
@@ -107,7 +107,7 @@ fn plain_help_goes_to_stdout_when_stdout_is_redirected() {
 
 /// TS: "keeps stdout empty for --mode json --help while routing trusted startup chatter to stderr"。
 #[test]
-#[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
+#[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
 fn json_mode_help_keeps_stdout_empty() {
     let output = run_cli(&["--mode", "json", "--help", "--approve"]);
     assert_eq!(output.status.code(), Some(0));

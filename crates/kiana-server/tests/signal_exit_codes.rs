@@ -12,8 +12,10 @@
 //!   `flushRawStdout`（spec §2.3.2、§4.7），只有 RPC 的 SIGHUP 才 flush（spec §2.6.9）。
 //!
 //! 所有 `run_*_mode` / `run_with_input` future 都是 `!Send`，因此在
-//! `tokio::task::LocalSet` 里驱动。真实 OS 信号在子进程里验证，这些用例全部
-//! `#[ignore]` 且仅 `cfg(unix)`。
+//! `tokio::task::LocalSet` 里驱动。真实 OS 信号在子进程里验证，仅 `cfg(unix)`：
+//! 2 条 JSON 中途信号用例直接在进程内起子进程运行，不依赖 `KIANA_BIN`；需要编译好的
+//! `kiana` 二进制的 4 条信号用例保留 `#[ignore]`，由 `.github/workflows/gate-check.yml`
+//! 的 `sdk-real-binary` 任务设置 `KIANA_BIN` 运行。
 //!
 //! TS 对应：`shutdown()` 的 `process.exit(143/129)` 分支，见 `rpc-mode.ts`
 //! `registerSignalHandlers` 与 `print-mode.ts` 的同一逻辑。Rust 侧不调用
@@ -529,17 +531,21 @@ fn print_signal_seams_match_the_ts_exit_code_matrix() {
 }
 
 // ============================================================================
-// 真实 OS 信号（需要 `kiana` 二进制 -> #[ignore]）
+// 真实 OS 信号（子进程）
 // ============================================================================
 
-/// 子进程场景需要 kiana-coding-agent stage 8 产出的 `kiana` 二进制。默认不运行；设置
-/// `KIANA_BIN=/path/to/kiana` 后可用 `cargo test -p kiana-server --tests -- signal_exit_codes:: --ignored`
-/// 验证。断言 TS 的 `process.exit(143/129)` 语义（信号 -> 主动退出码，而不是被信号杀死）。
+/// 需要编译好的 `kiana` 二进制的 4 条用例保留 `#[ignore]`，由 `.github/workflows/gate-check.yml`
+/// 的 `sdk-real-binary` 任务设置 `KIANA_BIN=/path/to/kiana` 运行。断言 TS 的
+/// `process.exit(143/129)` 语义（信号 -> 主动退出码，而不是被信号杀死）。
+/// 两条 JSON 中途信号用例不依赖 `KIANA_BIN`，默认运行。
 #[cfg(unix)]
 mod real_os_signals {
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::process::{Child, Command, Stdio};
-    use std::time::Duration;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, mpsc};
+    use std::time::{Duration, Instant};
 
     use kiana_server::{
         PrintErrorSink, PrintOutputMode, run_print_mode_with_host_and_signal_handlers,
@@ -549,23 +555,224 @@ mod real_os_signals {
 
     use super::*;
 
+    const READY_TIMEOUT: Duration = Duration::from_secs(10);
+    const FIXTURE_MODEL: &str = "fixture-model";
+
     fn kiana_binary() -> std::path::PathBuf {
         std::env::var_os("KIANA_BIN")
             .map(std::path::PathBuf::from)
             .expect(
-                "set KIANA_BIN to the `kiana` executable (built by the kiana-coding-agent stage-8 unit) \
-             to run this ignored signal test",
+                "set KIANA_BIN to the compiled `kiana` binary (gate-check.yml sdk-real-binary \
+                 sets it) to run this ignored signal test",
             )
     }
 
-    fn spawn_kiana(args: &[&str]) -> Child {
-        Command::new(kiana_binary())
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the kiana binary")
+    /// 本机假模型服务：记录收到的请求，并可在收到请求后挂起不回应，证明 CLI 已进入模型调用。
+    struct MockProvider {
+        port: u16,
+        served: Arc<AtomicUsize>,
+        hold: Arc<(Mutex<bool>, Condvar)>,
+        stop: Arc<AtomicBool>,
+        accept: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockProvider {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking mock provider");
+            let port = listener.local_addr().expect("mock provider address").port();
+            let served = Arc::new(AtomicUsize::new(0));
+            let hold = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let accept = {
+                let served = Arc::clone(&served);
+                let hold = Arc::clone(&hold);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut handlers = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let served = Arc::clone(&served);
+                                let hold = Arc::clone(&hold);
+                                handlers.push(std::thread::spawn(move || {
+                                    handle_mock_connection(stream, &served, &hold);
+                                }));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    for handler in handlers {
+                        let _ = handler.join();
+                    }
+                })
+            };
+            Self {
+                port,
+                served,
+                hold,
+                stop,
+                accept: Some(accept),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+
+        fn request_count(&self) -> usize {
+            self.served.load(Ordering::SeqCst)
+        }
+
+        fn hold(&self) {
+            let (held, ready) = &*self.hold;
+            *held.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            ready.notify_all();
+        }
+
+        fn release(&self) {
+            let (held, ready) = &*self.hold;
+            *held.lock().unwrap_or_else(|p| p.into_inner()) = false;
+            ready.notify_all();
+        }
+    }
+
+    impl Drop for MockProvider {
+        fn drop(&mut self) {
+            self.release();
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+        }
+    }
+
+    fn handle_mock_connection(
+        mut stream: TcpStream,
+        served: &AtomicUsize,
+        hold: &(Mutex<bool>, Condvar),
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(read) => {
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(position) = find_header_end(&buffer) {
+                        break position;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let content_length = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(_) => break,
+            }
+        }
+        served.fetch_add(1, Ordering::SeqCst);
+        {
+            let (held, ready) = hold;
+            let held = held.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = ready.wait_timeout_while(held, Duration::from_secs(30), |held| *held);
+        }
+        let payload = "data: {\"id\":\"signal\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    struct SignalWorkspace {
+        root: tempfile::TempDir,
+        project: std::path::PathBuf,
+    }
+
+    impl SignalWorkspace {
+        fn new(provider: &MockProvider) -> Self {
+            let root = tempfile::tempdir().expect("create temp workspace");
+            let project = root.path().join("project");
+            std::fs::create_dir_all(&project).expect("create project dir");
+            let models = serde_json::json!({
+                "providers": {
+                    "fixture": {
+                        "api": "openai-completions",
+                        "baseUrl": provider.base_url(),
+                        "apiKey": "fixture-key",
+                        "models": [{
+                            "id": FIXTURE_MODEL,
+                            "name": "Fixture Model",
+                            "contextWindow": 32000,
+                            "maxTokens": 1024,
+                            "input": ["text"],
+                            "reasoning": true,
+                            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+                        }]
+                    }
+                }
+            });
+            std::fs::write(
+                root.path().join("models.json"),
+                kiana_json::stringify(&models),
+            )
+            .expect("write models.json");
+            Self { root, project }
+        }
+
+        fn spawn(&self, args: &[&str]) -> Child {
+            let mut command = Command::new(kiana_binary());
+            command
+                .args(args)
+                .args([
+                    "--provider",
+                    "fixture",
+                    "--model",
+                    FIXTURE_MODEL,
+                    "--offline",
+                    "--no-mcp",
+                    "--no-extensions",
+                ])
+                .current_dir(&self.project)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", self.root.path())
+                .env("KIANA_CODING_AGENT_DIR", self.root.path())
+                .env("KIANA_OFFLINE", "1")
+                .env("KIANA_SKIP_VERSION_CHECK", "1")
+                .env("FORCE_COLOR", "0")
+                .env("TERM", "dumb")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().expect("spawn the kiana binary")
+        }
     }
 
     fn send(child: &Child, signal: libc::c_int) {
@@ -574,10 +781,90 @@ mod real_os_signals {
         assert_eq!(result, 0, "kill({signal}) must succeed");
     }
 
-    fn wait_for_signal_exit(args: &[&str], signal: libc::c_int, expected: i32) {
-        let mut child = spawn_kiana(args);
-        // 给 CLI 时间进入模式主循环并安装信号处理器。
-        std::thread::sleep(Duration::from_millis(750));
+    fn read_stderr(child: &mut Child) -> String {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        stderr
+    }
+
+    /// 等 RPC 服务端应答 `get_state`：应答说明它已进入读循环（信号处理器在此之前装好）。
+    fn wait_for_rpc_ready(child: &mut Child) {
+        {
+            let stdin = child.stdin.as_mut().expect("kiana stdin");
+            stdin
+                .write_all(b"{\"type\":\"get_state\",\"id\":\"ready\"}\n")
+                .expect("write get_state probe");
+            stdin.flush().expect("flush get_state probe");
+        }
+        let stdout = child.stdout.take().expect("kiana stdout");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let answered = serde_json::from_str::<serde_json::Value>(&line)
+                            .ok()
+                            .is_some_and(|value| {
+                                value["id"] == "ready" && value["success"] == true
+                            });
+                        if answered {
+                            let _ = ready_tx.send(Ok(()));
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            match ready_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => {
+                    panic!("failed reading kiana stdout while waiting for get_state: {error}")
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = child.try_wait().expect("try_wait kiana") {
+                        panic!(
+                            "kiana exited before answering get_state ({status:?}); stderr:\n{}",
+                            read_stderr(child)
+                        );
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        panic!(
+                            "timed out waiting for get_state response; stderr:\n{}",
+                            read_stderr(child)
+                        );
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!(
+                        "kiana stdout closed before answering get_state; stderr:\n{}",
+                        read_stderr(child)
+                    );
+                }
+            }
+        }
+    }
+
+    fn wait_for_rpc_signal_exit(
+        workspace: &SignalWorkspace,
+        args: &[&str],
+        signal: libc::c_int,
+        expected: i32,
+    ) {
+        let mut child = workspace.spawn(args);
+        wait_for_rpc_ready(&mut child);
         send(&child, signal);
         let status = child.wait().expect("wait for the kiana process");
         assert_eq!(
@@ -587,29 +874,85 @@ mod real_os_signals {
         );
     }
 
+    /// 等 print 模式把首个模型请求发到假服务；服务端挂起不应答，此时信号处理器已装好。
+    fn wait_for_print_request(child: &mut Child, provider: &MockProvider, target: usize) {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while provider.request_count() < target {
+            if let Some(status) = child.try_wait().expect("try_wait kiana") {
+                panic!(
+                    "kiana exited before reaching the model request ({status:?}); stderr:\n{}",
+                    read_stderr(child)
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!(
+                    "timed out waiting for the first model request; stderr:\n{}",
+                    read_stderr(child)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_print_signal_exit(
+        workspace: &SignalWorkspace,
+        provider: &MockProvider,
+        args: &[&str],
+        signal: libc::c_int,
+        expected: i32,
+    ) {
+        provider.hold();
+        let target = provider.request_count() + 1;
+        let mut child = workspace.spawn(args);
+        wait_for_print_request(&mut child, provider, target);
+        send(&child, signal);
+        let status = child.wait().expect("wait for the kiana process");
+        provider.release();
+        assert_eq!(
+            status.code(),
+            Some(expected),
+            "kiana must exit with the TS signal exit code, not die from the signal"
+        );
+    }
+
     #[test]
-    #[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
+    #[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
     fn rpc_sigterm_exits_with_143() {
-        wait_for_signal_exit(&["--mode", "rpc"], libc::SIGTERM, 143);
+        let provider = MockProvider::start();
+        let workspace = SignalWorkspace::new(&provider);
+        wait_for_rpc_signal_exit(&workspace, &["--mode", "rpc"], libc::SIGTERM, 143);
     }
 
     #[test]
-    #[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
+    #[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
     fn rpc_sighup_exits_with_129() {
-        wait_for_signal_exit(&["--mode", "rpc"], libc::SIGHUP, 129);
+        let provider = MockProvider::start();
+        let workspace = SignalWorkspace::new(&provider);
+        wait_for_rpc_signal_exit(&workspace, &["--mode", "rpc"], libc::SIGHUP, 129);
     }
 
     #[test]
-    #[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
+    #[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
     fn print_sigterm_exits_with_143() {
-        wait_for_signal_exit(&["--print", "hi"], libc::SIGTERM, 143);
+        let provider = MockProvider::start();
+        let workspace = SignalWorkspace::new(&provider);
+        wait_for_print_signal_exit(
+            &workspace,
+            &provider,
+            &["--print", "hi"],
+            libc::SIGTERM,
+            143,
+        );
     }
 
     #[test]
-    #[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
+    #[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
     fn print_sighup_and_sigint_exit_codes() {
-        wait_for_signal_exit(&["--print", "hi"], libc::SIGHUP, 129);
-        wait_for_signal_exit(&["--print", "hi"], libc::SIGINT, 130);
+        let provider = MockProvider::start();
+        let workspace = SignalWorkspace::new(&provider);
+        wait_for_print_signal_exit(&workspace, &provider, &["--print", "hi"], libc::SIGHUP, 129);
+        wait_for_print_signal_exit(&workspace, &provider, &["--print", "hi"], libc::SIGINT, 130);
     }
     const SIGNAL_CHILD: &str = "KIANA_WP13_SIGNAL_CHILD";
 
@@ -732,14 +1075,12 @@ mod real_os_signals {
     }
 
     #[test]
-    #[ignore = "sends SIGTERM to a child process"]
     fn headless_json_sigterm_and_sigint_exit_without_result() {
         assert_headless_signal(libc::SIGTERM, 143);
         assert_headless_signal(libc::SIGINT, 130);
     }
 
     #[test]
-    #[ignore = "sends SIGHUP to a child process"]
     fn headless_json_sighup_exits_without_result() {
         assert_headless_signal(libc::SIGHUP, 129);
     }

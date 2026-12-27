@@ -905,11 +905,30 @@ fn stop_kills_after_the_one_second_grace_period() {
 }
 
 // ============================================================================
-// test/rpc.test.ts 的移植：需要真实模型凭据与 stage 8 的 `kiana` 二进制，全部 #[ignore]。
+// test/rpc.test.ts 的移植：用本机假模型驱动真实 `kiana --mode rpc` 子进程，默认运行。
 // ============================================================================
 
 mod live_rpc_mode {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
     use super::*;
+
+    const FIXTURE_MODEL: &str = "fixture-model";
+    const START_TIMEOUT: Duration = Duration::from_secs(10);
+    const ENTRIES_TIMEOUT: Duration = Duration::from_secs(5);
+
+    const STRUCTURED_SUMMARY_RESPONSE: &str = "TASK AS OF THIS BLOCK\n\n\
+## Objective\n- Say hello\n\n\
+## Open objectives\n- None\n\n\
+## Media handles\n- None\n\n\
+## Details\n- None\n\n\
+## Completed\n- None\n\n\
+## Active\n- None\n\n\
+## Blocked\n- None\n\n\
+## Next\n- None";
 
     /// `kiana` 可执行文件：优先 `KIANA_TEST_BIN`，否则取测试二进制所在的 `target/<profile>/kiana`。
     fn kiana_bin() -> PathBuf {
@@ -925,79 +944,320 @@ mod live_rpc_mode {
         PathBuf::from("kiana")
     }
 
-    fn has_credentials() -> bool {
-        std::env::var_os("ANTHROPIC_API_KEY").is_some()
+    /// 本机假模型服务：按请求内容返回摘要、唯一标记或固定文本，支持多次请求。
+    struct MockProvider {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        accept: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockProvider {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking mock provider");
+            let port = listener.local_addr().expect("mock provider address").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let accept = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut handlers = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                handlers.push(std::thread::spawn(move || {
+                                    handle_mock_connection(stream);
+                                }));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    for handler in handlers {
+                        let _ = handler.join();
+                    }
+                })
+            };
+            Self {
+                port,
+                stop,
+                accept: Some(accept),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+    }
+
+    impl Drop for MockProvider {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+        }
+    }
+
+    fn handle_mock_connection(mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(read) => {
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(position) = find_header_end(&buffer) {
+                        break position;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let content_length = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(_) => break,
+            }
+        }
+        let body_end = buffer.len().min(body_start + content_length);
+        let body = String::from_utf8_lossy(&buffer[body_start..body_end]);
+        let payload = completion_sse(&mock_response_text(&body));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    /// 假模型按请求内容决定回复：压缩摘要、`unique-<数字>` 回显、`test123`，其余 `ok`。
+    fn mock_response_text(body: &str) -> String {
+        if body.contains(
+            "Produce a structured summary of the conversation above for continuing the task.",
+        ) {
+            return STRUCTURED_SUMMARY_RESPONSE.to_string();
+        }
+        if let Some(unique) = find_unique_token(body) {
+            return unique;
+        }
+        if body.contains("test123") {
+            return "test123".to_string();
+        }
+        "ok".to_string()
+    }
+
+    fn find_unique_token(body: &str) -> Option<String> {
+        const PREFIX: &str = "unique-";
+        let start = body.find(PREFIX)?;
+        let rest = &body[start + PREFIX.len()..];
+        let digits = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        Some(body[start..start + PREFIX.len() + digits].to_string())
+    }
+
+    fn completion_sse(text: &str) -> String {
+        let first = kiana_json::stringify(&serde_json::json!({
+            "id": "fixture",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": FIXTURE_MODEL,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": null
+            }]
+        }));
+        let second = kiana_json::stringify(&serde_json::json!({
+            "id": "fixture",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": FIXTURE_MODEL,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}
+        }));
+        format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n")
     }
 
     struct LiveSession {
         client: RpcClient,
         dir: TempDir,
+        _provider: MockProvider,
+        project: PathBuf,
     }
 
     impl LiveSession {
         fn new(tag: &str) -> Self {
-            assert!(has_credentials(), "requires ANTHROPIC_API_KEY");
+            let provider = MockProvider::start();
             let dir = TempDir::new(tag);
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(&project).expect("create project dir");
+            let models = serde_json::json!({
+                "providers": {
+                    "fixture": {
+                        "api": "openai-completions",
+                        "baseUrl": provider.base_url(),
+                        "apiKey": "fixture-key",
+                        "models": [{
+                            "id": FIXTURE_MODEL,
+                            "name": "Fixture Model",
+                            "contextWindow": 32000,
+                            "maxTokens": 1024,
+                            "input": ["text"],
+                            "reasoning": true,
+                            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+                        }]
+                    }
+                }
+            });
+            std::fs::write(
+                dir.path().join("models.json"),
+                kiana_json::stringify(&models),
+            )
+            .expect("write models.json");
             let mut env = HashMap::new();
             env.insert(
                 "KIANA_CODING_AGENT_DIR".to_string(),
                 Some(dir.path().to_string_lossy().into_owned()),
             );
+            env.insert(
+                "HOME".to_string(),
+                Some(dir.path().to_string_lossy().into_owned()),
+            );
+            env.insert("KIANA_OFFLINE".to_string(), Some("1".to_string()));
+            env.insert(
+                "KIANA_SKIP_VERSION_CHECK".to_string(),
+                Some("1".to_string()),
+            );
+            env.insert("FORCE_COLOR".to_string(), Some("0".to_string()));
+            env.insert("TERM".to_string(), Some("dumb".to_string()));
+            env.insert("ANTHROPIC_API_KEY".to_string(), None);
             let client = RpcClient::new(RpcClientOptions {
                 cli_path: Some(kiana_bin()),
-                cwd: Some(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../..")
-                        .to_path_buf(),
-                ),
+                cwd: Some(project.clone()),
                 env,
-                provider: Some("anthropic".to_string()),
-                model: Some("claude-sonnet-4-5".to_string()),
-                args: Vec::new(),
+                provider: Some("fixture".to_string()),
+                model: Some(FIXTURE_MODEL.to_string()),
+                args: vec![
+                    "--offline".to_string(),
+                    "--no-mcp".to_string(),
+                    "--no-extensions".to_string(),
+                ],
             });
-            Self { client, dir }
+            Self {
+                client,
+                dir,
+                _provider: provider,
+                project,
+            }
         }
 
         /// 会话文件里的全部 JSON 记录（TS 直接按行 `JSON.parse`）。
         ///
         /// TS 的 `readdirSync(cwdSessionDir).filter(f => f.endsWith(".jsonl"))` 之后断言
-        /// `sessionFiles.length === 1`；这里同样断言恰好一个文件（而不是“随便取一个”）。
-        fn session_entries(&self) -> Vec<Value> {
+        /// `sessionFiles.length === 1`；这里同样只接受恰好一个文件（而不是“随便取一个”）。
+        /// 文件还没落盘、行还没写完或暂时不是恰好一个时返回 `None`，由
+        /// [`wait_for_entries`] 轮询重试。
+        fn session_entries(&self) -> Option<Vec<Value>> {
             let sessions = self.dir.path().join("sessions");
-            let cwd_dir = std::fs::read_dir(&sessions)
-                .expect("read sessions dir")
-                .next()
-                .expect("at least one cwd session dir")
-                .expect("cwd session dir entry")
-                .path();
-            let files: Vec<PathBuf> = std::fs::read_dir(&cwd_dir)
-                .expect("read cwd session dir")
-                .map(|entry| entry.expect("session entry").path())
+            let cwd_dir = std::fs::read_dir(&sessions).ok()?.next()?.ok()?.path();
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&cwd_dir)
+                .ok()?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                 .filter(|path| {
                     path.extension()
                         .is_some_and(|extension| extension == "jsonl")
                 })
                 .collect();
-            assert_eq!(files.len(), 1, "exactly one .jsonl session file: {files:?}");
-            std::fs::read_to_string(&files[0])
-                .expect("read session file")
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(|line| serde_json::from_str(line).expect("parse session line"))
-                .collect()
+            if files.len() != 1 {
+                return None;
+            }
+            let contents = std::fs::read_to_string(files.pop()?).ok()?;
+            let mut entries = Vec::new();
+            for line in contents.lines().filter(|line| !line.is_empty()) {
+                entries.push(serde_json::from_str(line).ok()?);
+            }
+            Some(entries)
+        }
+    }
+
+    /// 启动子进程并等到它应答 `get_state`：说明 RPC 服务端已进入读循环、可接收命令。
+    async fn start_ready(client: &RpcClient) {
+        if let Err(error) = client.start().await {
+            panic!("start failed: {error}\nstderr:\n{}", client.get_stderr());
+        }
+        match tokio::time::timeout(START_TIMEOUT, client.get_state()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!(
+                "get_state readiness probe failed: {error}\nstderr:\n{}",
+                client.get_stderr()
+            ),
+            Err(_) => panic!(
+                "timed out waiting for the RPC server to answer get_state\nstderr:\n{}",
+                client.get_stderr()
+            ),
+        }
+    }
+
+    /// 轮询会话文件直到 `predicate` 成立（替代固定 sleep）。
+    async fn wait_for_entries(
+        live: &LiveSession,
+        what: &str,
+        predicate: impl Fn(&[Value]) -> bool,
+    ) -> Vec<Value> {
+        let deadline = Instant::now() + ENTRIES_TIMEOUT;
+        loop {
+            if let Some(entries) = live.session_entries()
+                && predicate(&entries)
+            {
+                return entries;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {what} in the session file under {}",
+                    live.dir.path().display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_state() {
         run_local(async {
             let live = LiveSession::new("state");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let state = live.client.get_state().await.expect("get_state");
             let model = state.model.expect("model");
-            assert_eq!(model.provider, "anthropic");
-            assert_eq!(model.id, "claude-sonnet-4-5");
+            assert_eq!(model.provider, "fixture");
+            assert_eq!(model.id, FIXTURE_MODEL);
             assert!(!state.is_streaming);
             assert_eq!(state.message_count, 0);
             live.client.stop().await.expect("stop");
@@ -1005,11 +1265,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_save_messages_to_session_file() {
         run_local(async {
             let live = LiveSession::new("save");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let events = live
                 .client
                 .prompt_and_wait("Reply with just the word 'hello'", None)
@@ -1020,9 +1279,15 @@ mod live_rpc_mode {
                 .filter(|event| event["type"] == "message_end")
                 .count();
             assert!(message_ends >= 2, "user + assistant message_end");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-
-            let entries = live.session_entries();
+            let entries = wait_for_entries(&live, "user and assistant messages", |entries| {
+                let roles: Vec<&str> = entries
+                    .iter()
+                    .filter(|entry| entry["type"] == "message")
+                    .map(|entry| entry["message"]["role"].as_str().unwrap_or_default())
+                    .collect();
+                roles.contains(&"user") && roles.contains(&"assistant")
+            })
+            .await;
             assert_eq!(entries[0]["type"], "session");
             let roles: Vec<&str> = entries
                 .iter()
@@ -1037,11 +1302,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_handle_manual_compaction() {
         run_local(async {
             let live = LiveSession::new("compact");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Say hello", None)
                 .await
@@ -1049,8 +1313,10 @@ mod live_rpc_mode {
             let result = live.client.compact(None).await.expect("compact");
             assert!(result.get("summary").is_some());
             assert!(result["tokensBefore"].as_f64().unwrap_or_default() > 0.0);
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let entries = live.session_entries();
+            let entries = wait_for_entries(&live, "compaction entry", |entries| {
+                entries.iter().any(|entry| entry["type"] == "compaction")
+            })
+            .await;
             let compaction_entries: Vec<&Value> = entries
                 .iter()
                 .filter(|entry| entry["type"] == "compaction")
@@ -1067,11 +1333,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_execute_bash_command() {
         run_local(async {
             let live = LiveSession::new("bash");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let result = live.client.bash("echo hello").await.expect("bash");
             assert_eq!(result.output.trim(), "hello");
             assert_eq!(result.exit_code, Some(0));
@@ -1081,11 +1346,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_add_bash_output_to_context() {
         run_local(async {
             let live = LiveSession::new("bash-context");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Say hi", None)
                 .await
@@ -1101,8 +1365,17 @@ mod live_rpc_mode {
                 .bash(format!("echo {unique}"))
                 .await
                 .expect("bash");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let entries = live.session_entries();
+            let entries = wait_for_entries(&live, "bash execution entry", |entries| {
+                entries.iter().any(|entry| {
+                    entry["type"] == "message"
+                        && entry["message"]["role"] == "bashExecution"
+                        && entry["message"]["output"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains(&unique)
+                })
+            })
+            .await;
             let bash_messages: Vec<&Value> = entries
                 .iter()
                 .filter(|entry| {
@@ -1121,11 +1394,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_include_bash_output_in_llm_context() {
         run_local(async {
             let live = LiveSession::new("bash-llm");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let unique = format!(
                 "unique-{}",
                 SystemTime::now()
@@ -1162,11 +1434,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_set_and_get_thinking_level() {
         run_local(async {
             let live = LiveSession::new("thinking-set");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .set_thinking_level(ThinkingLevel::High)
                 .await
@@ -1178,11 +1449,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_cycle_thinking_level() {
         run_local(async {
             let live = LiveSession::new("thinking-cycle");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let initial = live
                 .client
                 .get_state()
@@ -1203,11 +1473,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_available_thinking_levels() {
         run_local(async {
             let live = LiveSession::new("thinking-levels");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let levels = live
                 .client
                 .get_available_thinking_levels()
@@ -1227,11 +1496,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_available_models() {
         run_local(async {
             let live = LiveSession::new("models");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             let models = live.client.get_available_models().await.expect("models");
             assert!(!models.is_empty());
             for model in models {
@@ -1247,11 +1515,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_session_stats() {
         run_local(async {
             let live = LiveSession::new("stats");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Hello", None)
                 .await
@@ -1270,11 +1537,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_create_new_session() {
         run_local(async {
             let live = LiveSession::new("new-session");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Hello", None)
                 .await
@@ -1291,28 +1557,35 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_export_to_html() {
         run_local(async {
             let live = LiveSession::new("export");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Hello", None)
                 .await
                 .expect("prompt_and_wait");
             let result = live.client.export_html(None).await.expect("export_html");
             assert!(result.path.ends_with(".html"));
-            assert!(Path::new(&result.path).exists());
+            let exported = if Path::new(&result.path).is_absolute() {
+                PathBuf::from(&result.path)
+            } else {
+                live.project.join(&result.path)
+            };
+            assert!(
+                exported.exists(),
+                "exported html missing at {}",
+                exported.display()
+            );
             live.client.stop().await.expect("stop");
         });
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_last_assistant_text() {
         run_local(async {
             let live = LiveSession::new("last-text");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             assert!(
                 live.client
                     .get_last_assistant_text()
@@ -1336,11 +1609,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_session_entries_with_since_cursor() {
         run_local(async {
             let live = LiveSession::new("entries");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Reply with just 'ok'", None)
                 .await
@@ -1375,11 +1647,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_get_session_tree() {
         run_local(async {
             let live = LiveSession::new("tree");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Reply with just 'ok'", None)
                 .await
@@ -1407,11 +1678,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_retain_pre_compaction_entries_in_get_entries() {
         run_local(async {
             let live = LiveSession::new("retain");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             live.client
                 .prompt_and_wait("Reply with just 'ok'", None)
                 .await
@@ -1436,11 +1706,10 @@ mod live_rpc_mode {
     }
 
     #[test]
-    #[ignore = "requires ANTHROPIC_API_KEY and the kiana binary (stage 8)"]
     fn should_set_and_get_session_name() {
         run_local(async {
             let live = LiveSession::new("name");
-            live.client.start().await.expect("start");
+            start_ready(&live.client).await;
             assert!(
                 live.client
                     .get_state()
@@ -1459,8 +1728,12 @@ mod live_rpc_mode {
                 .expect("set_session_name");
             let state = live.client.get_state().await.expect("state");
             assert_eq!(state.session_name.as_deref(), Some("my-test-session"));
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let entries = live.session_entries();
+            let entries = wait_for_entries(&live, "session name entry", |entries| {
+                entries.iter().any(|entry| {
+                    entry["type"] == "session_info" && entry["name"] == "my-test-session"
+                })
+            })
+            .await;
             let names: Vec<&Value> = entries
                 .iter()
                 .filter(|entry| entry["type"] == "session_info")
