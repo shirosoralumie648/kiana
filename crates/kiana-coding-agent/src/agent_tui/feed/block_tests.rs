@@ -34,12 +34,13 @@ fn group_keeps_pending_failures_and_refusals_visible() {
     finish(&mut feed, "g", "read", "inProgress");
     let collapsed = screen(&mut feed);
     assert!(
-        collapsed.contains("读了 3 个文件，运行 1 条命令 ▸"),
+        collapsed.contains("读取 a.rs、b.rs、c.rs 等 3 个文件，运行 1 条命令 ▸"),
         "{collapsed}"
     );
     assert!(collapsed.contains("失败") && collapsed.contains("OUTPUT_e"));
     assert!(collapsed.contains("已拒绝") && collapsed.contains("进行中"));
-    assert!(!collapsed.contains("a.rs") && !collapsed.contains("ls -la"));
+    assert!(collapsed.contains("a.rs") && collapsed.contains("b.rs") && collapsed.contains("c.rs"));
+    assert!(!collapsed.contains("ls -la") && !collapsed.contains("OUTPUT_a"));
     feed.toggle_tool(0, 0);
     let open = screen(&mut feed);
     for key in ["a.rs", "b.rs", "c.rs", "ls -la"] {
@@ -52,7 +53,7 @@ fn group_keeps_pending_failures_and_refusals_visible() {
     feed.update("turn/completed", &json!({"turn":{"status":"completed"}}));
     finish(&mut feed, "next", "read", "completed");
     assert!(screen(&mut feed).contains("next.rs"));
-    assert!(screen(&mut feed).contains("读了 3 个文件"));
+    assert!(screen(&mut feed).contains("等 3 个文件"));
 }
 
 #[test]

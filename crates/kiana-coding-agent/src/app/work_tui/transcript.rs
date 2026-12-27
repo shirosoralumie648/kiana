@@ -107,7 +107,10 @@ impl Reader {
         if *key == Key::Live
             && let Some(active) = &ui.pending
         {
-            return active.with_live(|turn| turn.render(ui.theme, w, view));
+            return active.with_live(|turn| {
+                turn.set_locale(ui.locale);
+                turn.render(ui.theme, w, view)
+            });
         }
         if let Key::Home(at) = key
             && let Some((_, _, turn)) = self
@@ -115,6 +118,7 @@ impl Reader {
                 .iter_mut()
                 .find(|(t, q, _)| t == at && q == question)
         {
+            turn.set_locale(ui.locale);
             return turn.render(ui.theme, w, view);
         }
         let name = if ui.page == Page::Home {
@@ -122,7 +126,7 @@ impl Reader {
         } else {
             ui.page_title()
         };
-        Conversation::pair(question, answer, &name).render(ui.theme, w, view)
+        Conversation::pair(question, answer, &name, ui.locale).render(ui.theme, w, view)
     }
 
     pub(super) fn append(

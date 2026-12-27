@@ -136,7 +136,7 @@ impl Ui {
         self.client.begin_terminal(text)?;
         self.sync_chat();
         let preview = Arc::new(Mutex::new(Preview {
-            conversation: Conversation::start(&self.session, text),
+            conversation: Conversation::start(&self.session, text, self.locale),
             ..Preview::default()
         }));
         let sink = preview.clone();
