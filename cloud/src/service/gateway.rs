@@ -206,7 +206,7 @@ async fn reserve(
         search_requested,
         max_searches,
     } = request;
-    let snapshot = logging::price_snapshot(model);
+    let snapshot = model.price_snapshot();
     let price = digest(&snapshot);
     let reserved = model.reserve_cost_micros(max_searches);
     let null = |amount: Option<u64>| amount.map_or(wasm_bindgen::JsValue::NULL, ms);

@@ -257,7 +257,7 @@ async fn buffered(
                 }
                 response
                     .headers_mut()
-                    .set("X-Kiana-Price-Version", &digest(&price_snapshot(&model)))?;
+                    .set("X-Kiana-Price-Version", &digest(&model.price_snapshot()))?;
                 if estimated {
                     response.headers_mut().set("X-Kiana-Cost-Estimated", "1")?;
                 }
@@ -358,8 +358,12 @@ async fn settle(db: &D1Database, id: &str, model: &Model, end: End) -> Api<()> {
                 output,
                 input.map(|_| u64::from(end.meter.cache_read)),
                 input.map(|_| u64::from(end.meter.cache_write)),
-                input.and_then(|_| (end.meter.cache_write_5m > 0).then_some(u64::from(end.meter.cache_write_5m))),
-                input.and_then(|_| (end.meter.cache_write_1h > 0).then_some(u64::from(end.meter.cache_write_1h))),
+                input.and_then(|_| {
+                    (end.meter.cache_write_5m > 0).then_some(u64::from(end.meter.cache_write_5m))
+                }),
+                input.and_then(|_| {
+                    (end.meter.cache_write_1h > 0).then_some(u64::from(end.meter.cache_write_1h))
+                }),
                 output.map(|_| u64::from(end.meter.reasoning)),
             )
         }
@@ -524,14 +528,4 @@ async fn prune(db: &D1Database) -> Api<()> {
     )
     .await?;
     Ok(())
-}
-
-pub(super) fn price_snapshot(model: &Model) -> String {
-    let mut snapshot = json!(model.cost);
-    if let Some(price) = model.search_price()
-        && let Some(object) = snapshot.as_object_mut()
-    {
-        object.insert("searchCostPer1000".into(), json!(price));
-    }
-    kiana_json::stringify_native(&snapshot)
 }

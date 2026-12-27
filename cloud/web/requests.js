@@ -54,6 +54,25 @@ function costTotal(row, cost) {
   if (cost.total == null) return row.searchRequested ? '未知' : '—';
   return cost.estimated ? `${dollars(cost.total)}（估算）` : dollars(cost.total);
 }
+function cacheWriteFeeText(cost) {
+  const total = cost.tokens.cacheWrite;
+  if (total == null) return '—';
+  const write5m = cost.tokens.cacheWrite5m ?? 0;
+  const write1h = cost.tokens.cacheWrite1h ?? 0;
+  const rest = total - write5m - write1h;
+  /** @type {string[]} */
+  const parts = [];
+  if (write5m > 0) parts.push(`${count(write5m)} × ${unitPrice(cost.prices.cacheWrite5m ?? cost.prices.cacheWrite,'百万 token')}`);
+  if (write1h > 0) parts.push(`${count(write1h)} × ${unitPrice(cost.prices.cacheWrite1h ?? cost.prices.cacheWrite,'百万 token')}`);
+  if (rest > 0 || parts.length === 0) parts.push(`${count(rest)} × ${unitPrice(cost.prices.cacheWrite,'百万 token')}`);
+  return `${parts.join(' + ')} = ${costFee(cost.fees.cacheWrite)}`;
+}
+function searchFeeText(row, cost) {
+  if (row.searchRequested && row.searchUses == null) return '次数未知';
+  if (row.searchRequested && cost.prices.searchCostPer1000 == null) return `${count(row.searchUses)} 次 · 缺少搜索单价`;
+  if (cost.fees.search == null) return '—';
+  return `${count(row.searchUses)} 次 × ${unitPrice(cost.prices.searchCostPer1000,'千次')} = ${costFee(cost.fees.search)}`;
+}
 function costBlock(row) {
   const cost = costBreakdown(row);
   const block = document.createElement('div');
@@ -67,11 +86,11 @@ function costBlock(row) {
     {label:'搜索单价',value:unitPrice(cost.prices.searchCostPer1000,'千次')},
     {label:'未缓存输入费',value:`${count(cost.tokens.input)} × ${unitPrice(cost.prices.input,'百万 token')} = ${costFee(cost.fees.input)}`},
     {label:'缓存读取费',value:`${count(cost.tokens.cacheRead)} × ${unitPrice(cost.prices.cacheRead,'百万 token')} = ${costFee(cost.fees.cacheRead)}`},
-    {label:'缓存写入费',value:costFee(cost.fees.cacheWrite)},
+    {label:'缓存写入费',value:cacheWriteFeeText(cost)},
     {label:'输出费（含思考）',value:`${count(cost.tokens.output)} × ${unitPrice(cost.prices.output,'百万 token')} = ${costFee(cost.fees.output)}`},
-    {label:'搜索费',value:cost.fees.search == null ? (row.searchRequested ? '未知' : '—') : dollars(cost.fees.search)},
+    {label:'搜索费',value:searchFeeText(row, cost)},
     {label:'合计（含搜索费）',value:costTotal(row, cost)},
-    {label:'费用估算',value:cost.estimated ? '是（按已收到内容估算）' : '否'}
+    {label:'费用估算',value:cost.total == null ? '—' : cost.estimated ? '是（按已收到内容估算）' : '否'}
   ]);
   return block;
 }
