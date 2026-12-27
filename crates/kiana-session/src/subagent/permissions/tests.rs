@@ -1,6 +1,7 @@
 use super::*;
+use crate::agent_session::private_content;
 use crate::subagent::canonical_tool::ToolSelection;
-use kiana_policy::PermissionRule;
+use kiana_policy::{ActionKind, PermissionRule, RuleDecision};
 use serde_json::json;
 
 fn request(tool: &str, args: serde_json::Value) -> PermissionRequest {
@@ -769,4 +770,103 @@ fn bundled_git_inspection_ask_rules_follow_approval_mode() {
         );
         assert!(decision.reason().contains("ask secret"), "{decision:?}");
     }
+}
+
+#[test]
+fn subagent_private_content_is_shared_with_parent_and_gates_network() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("notes.txt");
+    std::fs::write(&outside_file, "private").unwrap();
+    let policy = PermissionPolicy::new(PermissionMode::Default, workspace.path().to_path_buf())
+        .with_rule(PermissionRule::tool("read", RuleDecision::Allow))
+        .with_rule(PermissionRule::tool("web_fetch", RuleDecision::Allow));
+    let shared = Arc::new(Mutex::new(PrivateTouchState::default()));
+    let interactive = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::Default,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    )
+    .with_private_content(Arc::clone(&shared));
+    let snapshot = interactive.snapshot();
+    assert!(Arc::ptr_eq(
+        &interactive.private_content,
+        &snapshot.private_content
+    ));
+
+    let read = PermissionRequest::from_tool_call_with(
+        "read",
+        &json!({"file_path": outside_file.to_string_lossy()}),
+        workspace.path(),
+        true,
+    );
+    assert!(interactive.evaluate(&read).is_allow());
+    assert!(!private_content::lock_state(&shared).is_empty());
+
+    let web = PermissionRequest::from_tool_call_with(
+        "web_fetch",
+        &json!({"url": "https://example.com"}),
+        workspace.path(),
+        true,
+    );
+    let decision = snapshot.evaluate(&web);
+    assert!(
+        matches!(decision, SubagentPermissionDecision::NeedsApproval { .. }),
+        "{decision:?}"
+    );
+    assert!(decision.reason().contains("私人内容保护"), "{decision:?}");
+    assert!(decision.reason().contains("工作区外文件"), "{decision:?}");
+
+    let headless = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::Default,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Headless,
+    )
+    .with_private_content(Arc::clone(&shared));
+    let decision = headless.evaluate(&web);
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(
+        decision.reason().contains("headless subagent"),
+        "{decision:?}"
+    );
+    assert!(decision.reason().contains("私人内容保护"), "{decision:?}");
+}
+
+#[test]
+fn fresh_subagent_contexts_do_not_inherit_private_content() {
+    let workspace = tempfile::tempdir().unwrap();
+    let policy = PermissionPolicy::new(PermissionMode::Default, workspace.path().to_path_buf())
+        .with_rule(PermissionRule::tool("web_fetch", RuleDecision::Allow));
+    let context = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::Default,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    );
+    assert!(private_content::lock_state(&context.private_content).is_empty());
+    let web = PermissionRequest::from_tool_call_with(
+        "web_fetch",
+        &json!({"url": "https://example.com"}),
+        workspace.path(),
+        true,
+    );
+    assert!(context.evaluate(&web).is_allow());
+
+    let parent = crate::subagent::SubagentParentContext::new(
+        "parent-session",
+        workspace.path(),
+        crate::subagent::ToolPool::new(Vec::new()),
+    );
+    assert!(private_content::lock_state(&parent.private_content).is_empty());
 }

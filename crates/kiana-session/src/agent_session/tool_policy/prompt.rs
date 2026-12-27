@@ -86,6 +86,7 @@ impl Core {
             // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
             if self.auto_approve_ask.load(Ordering::SeqCst)
                 && !self.is_high_risk_space_approval(request)
+                && !self.private_content_gate_applies(engine, request)
             {
                 self.emit(AgentSessionEvent::PermissionDecided {
                     tool_name: request.tool_name.clone(),
@@ -295,11 +296,14 @@ impl Core {
 
     // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的规则一致。
     // `.git`/`.kiana` 安全确认每次都由引擎重新询问，因此也不提供「总是允许」。
-    fn approval_scopes(
+    pub(in crate::agent_session) fn approval_scopes(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
     ) -> Vec<PermissionScopeKind> {
+        if self.private_content_gate_applies(engine, request) {
+            return Vec::new();
+        }
         let annotations = self.tool_annotations(&request.tool_name);
         if !allows_persistent_approval(annotations.as_ref()) {
             return Vec::new();

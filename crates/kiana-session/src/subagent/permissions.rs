@@ -13,20 +13,19 @@
 //! 是否弹审批卡；本模块绝不把 `Ask` 当允许。
 
 mod authorization;
+mod evaluate;
 mod git_inspection;
 mod safety;
 mod standing_grant;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use kiana_ext_api::tool_types::ToolAnnotations;
-use kiana_policy::{
-    ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
-    PermissionRequest, RuleDecision,
-};
-use kiana_resources::mcp_annotations::apply_mcp_annotations;
+use kiana_policy::{PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest};
 
+use crate::agent_session::private_content::PrivateTouchState;
 use crate::workspace_confinement::WorkspaceConfinement;
 
 use super::canonical_tool::{CanonicalToolId, ToolPattern, ToolPermissionSet};
@@ -105,6 +104,8 @@ pub struct SubagentPermissionContext {
     /// 确认来自内置扩展工厂的工具名。只有这份名单里的 `git_diff`/`git_status`
     /// 才允许只读审查自动放行；SDK/扩展注册的同名工具按普通 `Other` 工具处理。
     bundled_extension_tools: HashSet<String>,
+    /// 与父会话共享的私人内容触碰状态。
+    private_content: Arc<Mutex<PrivateTouchState>>,
 }
 
 impl SubagentPermissionContext {
@@ -153,7 +154,14 @@ impl SubagentPermissionContext {
             confinement: None,
             mcp_annotations: BTreeMap::new(),
             bundled_extension_tools: HashSet::new(),
+            private_content: Arc::new(Mutex::new(PrivateTouchState::default())),
         }
+    }
+
+    /// 共享父会话的私人内容触碰状态（默认独立空状态，不继承）。
+    pub(crate) fn with_private_content(mut self, state: Arc<Mutex<PrivateTouchState>>) -> Self {
+        self.private_content = state;
+        self
     }
 
     /// 注入 MCP 工具 annotations 快照（来自父会话的工具注册表）。
@@ -193,70 +201,6 @@ impl SubagentPermissionContext {
     /// 工具集合是否允许（不含引擎规则）。
     pub fn allows_tool(&self, id: &CanonicalToolId, raw_name: &str) -> bool {
         !self.is_denied(id, raw_name) && self.tools.allows(id)
-    }
-
-    /// 对一次调用做完整决策。
-    pub fn evaluate(&self, request: &PermissionRequest) -> SubagentPermissionDecision {
-        let id = CanonicalToolId::parse(&request.tool_name);
-        if self.is_denied(&id, &request.tool_name) {
-            return SubagentPermissionDecision::Deny {
-                reason: format!("tool `{}` is disallowed for this subagent", id.display()),
-            };
-        }
-        if !self.tools.allows(&id) {
-            return SubagentPermissionDecision::Deny {
-                reason: format!(
-                    "tool `{}` is not in the subagent's allowed tool set",
-                    id.display()
-                ),
-            };
-        }
-        if let Some(refusal) = self.boundary_refusal(request) {
-            return refusal;
-        }
-        let Some(engine) = &self.engine else {
-            return SubagentPermissionDecision::Allow {
-                reason: "parent session has no permission layer".to_string(),
-            };
-        };
-        let bundled_git_inspection =
-            matches!(request.tool_name.as_str(), "git_diff" | "git_status")
-                && self.bundled_extension_tools.contains(&request.tool_name);
-        let decision = if bundled_git_inspection {
-            self.evaluate_bundled_git_inspection(engine, request)
-        } else {
-            engine.evaluate(request)
-        };
-        // MCP annotations 只对 MCP 工具生效，且不能把 Deny 翻成 Allow；显式 deny 规则
-        // 优先于任何 hint。父会话在 permission_refusal_inner 里做同样的处理，子代理
-        // 必须保持一致，否则 destructiveHint 工具会在无确认的情况下执行。
-        let decision = if request.action == ActionKind::Mcp {
-            let explicit_deny = engine
-                .policy()
-                .rules
-                .iter()
-                .any(|rule| rule.decision() == RuleDecision::Deny && rule.matches(request));
-            engine.enforce_prompt_policy(apply_mcp_annotations(
-                self.mcp_annotations.get(&request.tool_name),
-                self.mode,
-                decision,
-                explicit_deny,
-            ))
-        } else {
-            decision
-        };
-        match decision {
-            PermissionDecision::Allow { reason } => SubagentPermissionDecision::Allow { reason },
-            PermissionDecision::Deny { reason } => SubagentPermissionDecision::Deny { reason },
-            PermissionDecision::Ask { prompt, reason } => match self.approval {
-                SubagentApprovalMode::Headless => SubagentPermissionDecision::Deny {
-                    reason: format!("headless subagent cannot request approval: {reason}"),
-                },
-                SubagentApprovalMode::Interactive => {
-                    SubagentPermissionDecision::NeedsApproval { prompt, reason }
-                }
-            },
-        }
     }
 }
 

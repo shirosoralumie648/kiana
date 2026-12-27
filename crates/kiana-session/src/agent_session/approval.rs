@@ -542,6 +542,11 @@ impl Core {
         scope: ApprovalScope,
         prefix: Option<&str>,
     ) -> Result<(), String> {
+        if self.private_content_gate_applies(engine, request) {
+            return Err(
+                "本任务读过私人内容，联网或写外部服务只能本次确认，不能记住授权。".to_string(),
+            );
+        }
         if self.is_space_unverified_command(request) {
             return Err(
                 "Commands whose file effects cannot be verified require one-time approval and cannot be remembered."

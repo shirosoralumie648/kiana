@@ -1,6 +1,7 @@
 //! 在子代理执行前检查读取路径和工作区范围，把越界原因交回工具管线。
 
 use super::*;
+use kiana_policy::PermissionDecision;
 
 impl SubagentPermissionContext {
     pub(in crate::subagent) fn with_confinement(

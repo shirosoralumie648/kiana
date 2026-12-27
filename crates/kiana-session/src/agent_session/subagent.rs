@@ -86,7 +86,8 @@ impl AgentSession {
         let mut context =
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
                 .with_project_context(project_context)
-                .with_skills(lock(&self.core.skill_definitions).clone());
+                .with_skills(lock(&self.core.skill_definitions).clone())
+                .with_private_content(Arc::clone(&self.core.private_content));
         self.bind_worker_archives(&mut context);
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
@@ -133,8 +134,7 @@ impl AgentSession {
         self.core.flush_pending_tool_refresh();
         (context.custom_tools, context.bundled_extension_tools) = self.core.subagent_tool_names();
         context.shell_command_prefix = self.settings_manager().get_shell_command_prefix();
-        // MCP annotations 是权限决策的一部分：子代理走自己的权限上下文，必须拿到
-        // 同一份 hints，否则 destructive/openWorld 工具会绕过强制确认。
+        // MCP annotations 是权限决策的一部分：子代理必须拿到同一份 hints，避免绕过强制确认。
         context.mcp_annotations = lock(&self.core.tool_definitions)
             .iter()
             .filter_map(|(name, entry)| {

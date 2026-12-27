@@ -23,6 +23,7 @@
 
 mod archive;
 mod limits;
+mod parent_debug;
 mod prompt;
 mod receipts;
 mod resume_workspace;
@@ -49,6 +50,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acceptance::{ExecutionRecord, is_shell_tool};
 use crate::agent_definition::AgentDefinition;
+use crate::agent_session::private_content::PrivateTouchState;
 use crate::approval_broker::{
     APPROVAL_POLICY_VERSION, ApprovalBinding, ApprovalBrokerHandle, ApprovalOutcome,
     ApprovalRequestInput, args_digest, resource_scope,
@@ -135,36 +137,13 @@ pub struct SubagentParentContext {
     skills: Vec<kiana_resources::skills::SkillDefinition>,
     pub(crate) hook_transcript_path: Option<String>,
     pub(crate) notify_hook_warning: Option<Arc<dyn Fn(HookEvent, String) + Send + Sync>>,
+    /// 父会话的私人内容触碰标记；子代理读到的私人内容也写回同一份状态。
+    pub(crate) private_content: Arc<Mutex<PrivateTouchState>>,
 }
 
 type RunHook = Arc<
     dyn Fn(HookInput) -> BoxFuture<'static, Result<Option<HookOutcome>, HookError>> + Send + Sync,
 >;
-
-impl std::fmt::Debug for SubagentParentContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `GetApiKeyFn` 是 trait object，不实现 Debug；凭据解析器只报告是否存在，
-        // 不能把可执行闭包（及其捕获的凭据）带进日志。
-        f.debug_struct("SubagentParentContext")
-            .field("parent_session_id", &self.parent_session_id)
-            .field("cwd", &self.cwd)
-            .field("tools", &self.tools)
-            .field("allowed_tools", &self.allowed_tools)
-            .field("permission_policy", &self.permission_policy)
-            .field("permission_mode", &self.permission_mode)
-            .field("model", &self.model)
-            .field("thinking_level", &self.thinking_level)
-            .field("get_api_key", &self.get_api_key.is_some())
-            .field("provider_capabilities", &self.provider_capabilities)
-            .field("custom_tools", &self.custom_tools)
-            .field("bundled_extension_tools", &self.bundled_extension_tools)
-            .field("shell_command_prefix", &self.shell_command_prefix)
-            .field("project_context", &self.project_context.is_some())
-            .field("mcp_annotations", &self.mcp_annotations)
-            .field("loop_guard", &self.loop_guard)
-            .finish()
-    }
-}
 
 impl SubagentParentContext {
     fn receipt_signer(&self) -> Result<Option<crate::receipt::ReceiptSigner>, SubagentError> {
@@ -212,7 +191,14 @@ impl SubagentParentContext {
             skills: Vec::new(),
             hook_transcript_path: None,
             notify_hook_warning: None,
+            private_content: Arc::new(Mutex::new(PrivateTouchState::default())),
         }
+    }
+
+    /// 共享父会话的私人内容触碰状态，让子代理和父会话互相看到。
+    pub(crate) fn with_private_content(mut self, state: Arc<Mutex<PrivateTouchState>>) -> Self {
+        self.private_content = state;
+        self
     }
 
     /// 设置父允许集合。
@@ -725,6 +711,7 @@ impl SubagentRuntime {
         )
         .with_confinement(confinement.clone())
         .with_mcp_annotations(parent.mcp_annotations.clone())
+        .with_private_content(Arc::clone(&parent.private_content))
         .with_bundled_extension_tools(parent.bundled_extension_tools.clone())
         .with_tool_authorization(
             parent.parent_permission_engine.as_deref(),

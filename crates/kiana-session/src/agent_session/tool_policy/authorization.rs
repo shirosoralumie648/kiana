@@ -23,7 +23,8 @@ impl Core {
         let requires_approval = decision.is_ask();
         let space_once = self.is_high_risk_space_approval(request);
         if requires_approval {
-            if hook_allowed && !space_once {
+            let private_ask = self.private_content_gate_applies(engine, request);
+            if hook_allowed && !space_once && !private_ask {
                 return None;
             }
             if let Some((tool_use_id, args)) = tool_call {
@@ -40,7 +41,10 @@ impl Core {
                             .await;
                         return Some(self.permission_denied_message(request, reason).await);
                     }
-                    if outcome.decision == kiana_policy::hooks::HookDecision::Allow && !space_once {
+                    if outcome.decision == kiana_policy::hooks::HookDecision::Allow
+                        && !space_once
+                        && !private_ask
+                    {
                         return self
                             .apply_approved_input(
                                 engine,
