@@ -1,5 +1,7 @@
 //! 在审批等待期间协调外部提示与取消信号，释放等待任务时同步处理未完成的交互。
 
+mod force_once;
+
 use super::read_prompt::{self, PromptOutcome, PromptResolution};
 use super::*;
 use kiana_policy::{ActionKind, RuleDecision, ShellRuleSuggestion};
@@ -56,6 +58,7 @@ impl Core {
         request: &PermissionRequest,
         prompt: String,
         reason: String,
+        force_once: bool,
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
@@ -76,6 +79,7 @@ impl Core {
                     engine,
                     request,
                     reason,
+                    force_once,
                     tool_call,
                     signal,
                 )
@@ -84,7 +88,8 @@ impl Core {
         let ui_context = lock(&self.extension_ui_context).clone();
         let Some(ui_context) = ui_context else {
             // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
-            if self.auto_approve_ask.load(Ordering::SeqCst)
+            if !force_once
+                && self.auto_approve_ask.load(Ordering::SeqCst)
                 && !self.is_high_risk_space_approval(request)
                 && !self.private_content_gate_applies(engine, request)
             {
@@ -97,6 +102,9 @@ impl Core {
                     approval_id: None,
                 });
                 return None;
+            }
+            if force_once {
+                return force_once::no_ui_denial(self, request, &prompt).await;
             }
             let message = if self.is_unattended() {
                 unattended_permission_denial_message(engine, request, &reason)
@@ -138,10 +146,10 @@ impl Core {
         let signal_cancelled = signal_flag.as_ref().is_some_and(|s| s.is_cancelled());
         let resolution =
             read_prompt::classify_outcome(outcome, signal_cancelled || session_flag.is_cancelled());
+        let resolution = force_once::downgrade_resolution(resolution, force_once);
         self.apply_prompt_resolution(engine, request, target, resolution, tool_call, network_card)
             .await
     }
-
     /// 用户拒绝的统一收尾：记事件与审计、记录本批拒绝、构造给模型的说明。
     /// 无理由且未开启「拒绝后继续」时在最终文本前加内部停本轮标记。
     pub(in crate::agent_session) async fn finish_user_rejection(
@@ -157,6 +165,7 @@ impl Core {
         };
         self.report_permission_denial(request, "user-reject", &base)
             .await;
+        self.record_denied_effect(request);
         let step = self.record_user_rejection(tool_call_id, &request.tool_name);
         let continue_after_reject = self.continue_after_reject.load(Ordering::SeqCst);
         let stop_turn = reason.is_none() && !continue_after_reject;
@@ -252,8 +261,9 @@ impl Core {
             approval_id: None,
         });
         if network_card {
+            let id = tool_call.map(|(id, _)| id);
             return self
-                .finish_network_card(engine, request, decision, tool_call)
+                .finish_network_domain_card(engine, request, decision, id)
                 .await;
         }
         let refusal = match decision {
@@ -271,27 +281,6 @@ impl Core {
             ApprovalDecision::Reject { reason } => reason.unwrap_or_default(),
         };
         Some(self.permission_denied_message(request, refusal).await)
-    }
-
-    pub(super) fn adjust_network_card(
-        &self,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        reason: String,
-    ) -> (String, Vec<PermissionScopeKind>, bool) {
-        let scopes = self.approval_scopes(engine, request);
-        self.network_card_adjustment(engine, request, reason, scopes)
-    }
-
-    async fn finish_network_card(
-        &self,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        decision: ApprovalDecision,
-        tool_call: Option<(&str, &ToolArguments)>,
-    ) -> Option<String> {
-        self.finish_network_domain_card(engine, request, decision, tool_call.map(|(id, _)| id))
-            .await
     }
 
     // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的规则一致。
@@ -328,16 +317,22 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         reason: String,
+        force_once: bool,
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
+        let decision_reason = if force_once {
+            format!("{reason}\nThis approval applies to this call only and is not remembered.")
+        } else {
+            reason
+        };
         let prompt_request = PermissionPromptRequest {
             tool_name: request.tool_name.clone(),
             input: tool_call.map_or_else(|| request.args.clone(), |(_, args)| args.get()),
             tool_use_id: tool_call.map(|(id, _)| id.to_string()),
             permission_suggestions: Vec::new(),
             blocked_path: request.paths.first().map(|path| path.display().to_string()),
-            decision_reason: Some(reason),
+            decision_reason: Some(decision_reason),
             title: None,
             display_name: None,
             description: None,
@@ -362,6 +357,16 @@ impl Core {
             Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
                 let updated_input = updated_input?;
                 if let Some((_, args)) = tool_call {
+                    let candidate =
+                        self.tool_permission_request(&request.tool_name, updated_input.clone());
+                    if candidate != *request
+                        && let Some(matched) = self.denied_effect_match(&candidate)
+                    {
+                        let reason = matched.describe();
+                        self.report_permission_denial(&candidate, "denied-effect", &reason)
+                            .await;
+                        return Some(self.permission_denied_message(&candidate, reason).await);
+                    }
                     // The external approver explicitly approves the input in its response.
                     return self
                         .apply_approved_input(engine, request, args, Some(updated_input), true)
@@ -411,7 +416,9 @@ fn approval_card_request(
         card_request.dangerous = true;
         return (card_request, false);
     }
-    let (reason, always_scopes, network_card) = core.adjust_network_card(engine, request, reason);
+    let scopes = core.approval_scopes(engine, request);
+    let (reason, always_scopes, network_card) =
+        core.network_card_adjustment(engine, request, reason, scopes);
     let mut card_request = build_permission_card_request(request, reason, always_scopes);
     card_request.read_directory = read_prompt::directory_offer(request, engine);
     card_request.read_mentioned = read_prompt::mentioned_in_user_input(core, request);

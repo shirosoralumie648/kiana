@@ -139,6 +139,7 @@ pub struct SubagentParentContext {
     pub(crate) notify_hook_warning: Option<Arc<dyn Fn(HookEvent, String) + Send + Sync>>,
     /// 父会话的私人内容触碰标记；子代理读到的私人内容也写回同一份状态。
     pub(crate) private_content: Arc<Mutex<PrivateTouchState>>,
+    pub(crate) denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
 }
 
 type RunHook = Arc<
@@ -192,13 +193,8 @@ impl SubagentParentContext {
             hook_transcript_path: None,
             notify_hook_warning: None,
             private_content: Arc::new(Mutex::new(PrivateTouchState::default())),
+            denied_effects: Arc::new(Mutex::new(Default::default())),
         }
-    }
-
-    /// 共享父会话的私人内容触碰状态，让子代理和父会话互相看到。
-    pub(crate) fn with_private_content(mut self, state: Arc<Mutex<PrivateTouchState>>) -> Self {
-        self.private_content = state;
-        self
     }
 
     /// 设置父允许集合。
@@ -712,6 +708,7 @@ impl SubagentRuntime {
         .with_confinement(confinement.clone())
         .with_mcp_annotations(parent.mcp_annotations.clone())
         .with_private_content(Arc::clone(&parent.private_content))
+        .with_denied_effects(Arc::clone(&parent.denied_effects))
         .with_bundled_extension_tools(parent.bundled_extension_tools.clone())
         .with_tool_authorization(
             parent.parent_permission_engine.as_deref(),
@@ -1677,7 +1674,8 @@ impl SubagentToolCall<'_> {
                 }
                 (approval_id, digest)
             }
-            ApprovalOutcome::Denied { reason } => {
+            ApprovalOutcome::Denied { reason, decided_by } => {
+                permissions.record_user_rejection(decided_by.as_deref(), &reason, request);
                 let message = format!("approval denied for `{tool_name}`: {reason}");
                 on_failure(message.clone());
                 return Err(self.permission_denied(message));

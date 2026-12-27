@@ -74,7 +74,7 @@ async fn broker_prompt(
                 tool_use_id: prompt.tool_use_id,
             });
         }
-        Some(ApprovalOutcome::Denied { reason }) => {
+        Some(ApprovalOutcome::Denied { reason, .. }) => {
             let reason = find_run()
                 .and_then(|view| view.decision)
                 .and_then(|decision| decision.reason)

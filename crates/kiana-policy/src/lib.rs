@@ -81,6 +81,7 @@ mod approval;
 pub mod cedar_engine;
 mod command;
 mod domain;
+mod effect;
 pub mod hooks;
 mod mode;
 pub mod oap_passport;
@@ -95,6 +96,7 @@ pub mod tool_fence;
 
 pub use approval::{ApprovalDecision, ApprovalScope, approval_rules};
 pub use domain::normalize_domain_host;
+pub use effect::{DeniedEffect, effects_for_request};
 pub use mode::PermissionMode;
 pub use path_glob::{GlobRoot, GlobRoots, PathGlobPattern};
 pub use policy::{

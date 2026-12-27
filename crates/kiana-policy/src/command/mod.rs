@@ -18,14 +18,17 @@ mod wrappers;
 pub(crate) use destructive::catastrophic_reason_kind;
 pub(crate) use heredoc::scan_heredocs;
 pub(crate) use lexing::{
-    command_is_simple, command_segments, scan_paren_end, shell_words, strip_shell_comments,
+    command_is_simple, command_segments, redirection_prefix, scan_paren_end, shell_words,
+    strip_shell_comments,
 };
 pub(crate) use matching::{
     ExactRestriction, any_segment_matches_exact_kind, any_segment_matches_wildcard_kind,
     any_segment_starts_with_kind, command_starts_with_raw, unsafe_leading_env,
 };
 pub(crate) use network::{looks_like_network, network_targets};
-pub(crate) use paths::{extract_read_paths, extract_write_paths_with_completeness};
+pub(crate) use paths::{
+    extract_read_paths, extract_write_paths_with_completeness, find_delete_targets,
+};
 pub(crate) use read_arguments::{
     find_is_read_only, read_operands, reads_file_list, search_arguments,
 };

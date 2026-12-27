@@ -482,7 +482,7 @@ pub(super) fn is_redirect_operator(word: &str) -> bool {
 }
 
 /// 词是否是重定向前缀；`Some(true)` 表示目标单独成词（`> file`）。
-pub(super) fn redirection_prefix(word: &str) -> Option<bool> {
+pub(crate) fn redirection_prefix(word: &str) -> Option<bool> {
     let rest = word.trim_start_matches(|character: char| character.is_ascii_digit());
     if rest.is_empty() || !rest.starts_with(['<', '>', '&']) {
         return None;
