@@ -75,6 +75,7 @@ export class Panel implements vscode.WebviewViewProvider {
       register('reviewFeedback', (p) => p.reviewAction('feedback')),
       register('reviewCheckpoint', (p) => p.returnToCheckpoint()),
       register('reviewUndoCheckpoint', (p) => p.undoCheckpoint()),
+      register('addSelection', (p) => p.addSelection()),
 
       vscode.workspace.onDidGrantWorkspaceTrust(() => this.sync()),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.sync()),

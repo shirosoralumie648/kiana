@@ -74,7 +74,8 @@ const CONTEXT_TEXT = '当前对话太长，超过了模型上下文；请压缩�
 const BLOCKED_TEXT = '请求内容被服务方拦截，可能触发了内容安全限制；请修改内容后重试或换用其他模型。';
 const REGION_TEXT = '当前地区不支持这个模型或服务；请换用其他模型或服务地址。';
 const OFFLINE_TEXT = '这个模型已下线或在上游不存在；请换用其他模型。';
-const OFFLINE_404_TEXT = '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。';
+const OFFLINE_404_TEXT =
+  '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。';
 const SERVICE_TEXT = '模型服务持续出错，请稍后重试或换用其他模型。';
 const VISION_TEXT = '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
 const MEDIA_TEXT =
@@ -127,7 +128,10 @@ test('model error explanations mirror the shared classification and never leak s
     ['AccessDeniedException: User: arn:aws:iam::123456789012:user/bob is not authorized', AUTH_TEXT],
     ['UnrecognizedClientException: security token invalid', AUTH_TEXT],
     ['Throttling error: Rate exceeded', RATE_TEXT],
-    ['Kiana Cloud weekly quota reached (HTTP 429)', 'Kiana 托管模型本周额度已用完。运行 kiana devices usage 查看用量，或换用自己的上游。'],
+    [
+      'Kiana Cloud weekly quota reached (HTTP 429)',
+      'Kiana 托管模型本周额度已用完。运行 kiana devices usage 查看用量，或换用自己的上游。',
+    ],
     ['400 Invalid image file format', IMAGE_REJECTED],
     ['400 Invalid image attachment', IMAGE_REJECTED],
     ['400 Unsupported image size: dimensions exceed maximum of 8192 pixels', IMAGE_REJECTED],
@@ -894,15 +898,8 @@ test('fallback switch names the real model and reason next to the answer', async
     hostState.emit('run.settled', {});
   };
   await send('hello');
-  await waitFor(
-    () => state().fallbackNotice && !state().busy,
-    'fallback notice was not shown',
-    5000,
-  );
-  assert.equal(
-    state().fallbackNotice,
-    '主模型余额不足，这次由备用模型回答（实际模型：backup-model）',
-  );
+  await waitFor(() => state().fallbackNotice && !state().busy, 'fallback notice was not shown', 5000);
+  assert.equal(state().fallbackNotice, '主模型余额不足，这次由备用模型回答（实际模型：backup-model）');
   assert(state().messages.some((m) => m.id === 'a-fb' && m.text === '备用回答'));
 });
 
@@ -1123,9 +1120,11 @@ test('conversation view renders thumbnails, notes, notice and vision switch butt
   assert.equal(details.open, false);
 });
 
-test('visionAvailable stays true with empty visionModels and switch reports config hint', async (t) => {
+test('an empty visionModels list clears visionAvailable and switch reports config hint', async (t) => {
   const { project, hostState, state, row } = await openVision(t);
   await waitFor(() => row()?.imageNotice === '当前模型看不到这张图', 'initial imageNotice missing', 5000);
+  assert.equal(state().visionAvailable, true);
+  assert.equal(state().hasVisionModels, true);
   hostState.visionModels = [];
   const getsBefore = hostState.modelGetCalls;
   await project.host.sessionModel('s1').catch(() => {});
@@ -1133,11 +1132,13 @@ test('visionAvailable stays true with empty visionModels and switch reports conf
   await waitFor(
     () =>
       hostState.modelGetCalls > getsBefore &&
-      state().visionAvailable === true &&
+      state().visionAvailable === false &&
+      state().hasVisionModels === false &&
       project.sessionModel?.visionModels?.length === 0,
-    'visionAvailable dropped with empty visionModels',
+    'visionAvailable not cleared with empty visionModels',
     5000,
   );
+  assert.equal(row().canSwitchVision, false);
   await project.safe(() => project.receive({ action: 'switchVisionModel' }));
   assert.ok(state().modelSwitchError.includes('配置支持图片的模型'), state().modelSwitchError);
   assert.equal(hostState.modelSetCalls.length, 0);
@@ -1158,6 +1159,8 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
         clientHeight: 0,
         children: [],
         style: {},
+        dataset: {},
+        addEventListener() {},
         setAttribute() {},
         removeAttribute() {},
         append(...nodes) {

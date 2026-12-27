@@ -651,3 +651,104 @@ body.vscode-high-contrast .message-file {
   cursor: pointer;
   font-size: 12px;
 }
+#composer {
+  position: relative;
+}
+#tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 2px 4px;
+}
+#tags:empty {
+  display: none;
+}
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--layer);
+  padding: 1px 4px 1px 6px;
+  font-size: 12px;
+}
+.tag img {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+.tag-label {
+  overflow-wrap: anywhere;
+}
+.tag button {
+  border: none;
+  background: transparent;
+  padding: 0 3px;
+}
+.tag.sensitive {
+  border-color: var(--vscode-editorWarning-foreground, #c60);
+}
+#candidates {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--vscode-editorSuggestWidget-background, var(--layer));
+  max-height: 220px;
+  overflow-y: auto;
+}
+.candidate {
+  display: flex;
+  gap: 8px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.candidate.active {
+  background: var(--vscode-list-activeSelectionBackground, var(--layer));
+}
+.candidate-kind {
+  color: var(--soft);
+}
+#composerNotice {
+  margin: 4px 2px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-editorWarning-foreground, #c60);
+}
+#estimate {
+  color: var(--soft);
+  font-size: 12px;
+  padding: 2px 2px 0;
+}
+#queue {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+}
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+.queue-text {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.queue-paused {
+  color: var(--vscode-editorWarning-foreground, #c60);
+  font-size: 12px;
+}
+.composer-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+#inlineModel {
+  max-width: 160px;
+}
+#stop {
+  border-color: var(--line);
+}

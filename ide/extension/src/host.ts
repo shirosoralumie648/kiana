@@ -167,6 +167,7 @@ export type Approval = {
   decision_scope?: object;
   payload: { truncated: boolean };
 };
+export type PromptAttachment = { attachment_ref: string; media_type: string };
 export type ModelInfo = { provider: string; id: string; name?: string; input: string[] };
 export type SessionModelInfo = {
   model: ModelInfo | null;
@@ -452,13 +453,9 @@ function isRegionRestricted(message: string): boolean {
   const code = effectiveStatusOf(message);
   if (code !== 403 && code !== 451) return false;
   const lower = message.toLowerCase();
-  return [
-    'region',
-    'country',
-    'geographic',
-    'unsupported location',
-    'unsupported_country',
-  ].some((word) => lower.includes(word));
+  return ['region', 'country', 'geographic', 'unsupported location', 'unsupported_country'].some((word) =>
+    lower.includes(word),
+  );
 }
 
 function isContextError(code: number | undefined, lower: string): boolean {
@@ -555,8 +552,7 @@ function isOverloadError(message: string): boolean {
 
 function imageRejected(code: number | undefined, lower: string): boolean {
   return (
-    (code === 400 || code === 415 || code === 422) &&
-    (lower.includes('image') || lower.includes('vision'))
+    (code === 400 || code === 415 || code === 422) && (lower.includes('image') || lower.includes('vision'))
   );
 }
 
@@ -1131,15 +1127,31 @@ export class Host {
       idempotency_key: randomUUID(),
     });
   }
-  prompt(view: Snapshot, text: string) {
+  prompt(view: Snapshot, text: string, attachments: PromptAttachment[] = []) {
     if (!this.ready || view.incomplete || view.active_turn || view.focus.resolution !== 'none')
       throw new HostError('E_CONFLICT');
     return this.rpc<{ turn_id: string; accepted_seq: number }>('session.prompt', {
       session_id: view.session_id,
       text,
-      attachments: [],
+      attachments,
       expected_focus_epoch: view.focus.focus_epoch ?? 0,
       idempotency_key: randomUUID(),
+    });
+  }
+  steer(
+    sessionId: string,
+    text: string,
+    expectedTurnId: string,
+    expectedScope: object,
+    anchors: unknown[] = [],
+  ) {
+    if (!this.ready) throw new HostError('E_UNAVAILABLE');
+    return this.rpc<{ accepted: boolean; queued: boolean; anchors?: unknown[] }>('steer', {
+      session_id: sessionId,
+      text,
+      expected_turn_id: expectedTurnId,
+      expected_scope: expectedScope,
+      anchors,
     });
   }
   recover(view: Snapshot, action: 'continue' | 'discard' | 'restart', interruption: Interruption) {
