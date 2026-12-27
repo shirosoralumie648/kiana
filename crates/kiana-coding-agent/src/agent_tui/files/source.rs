@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BYTES: u64 = 256 * 1024;
-const LINES: usize = 2000;
+pub(super) const BYTES: u64 = 256 * 1024;
+pub(super) const LINES: usize = 2000;
 pub(super) const MAX_SELECTION: usize = 32 * 1024;
 
 pub(super) struct Source {
@@ -120,7 +120,7 @@ pub(super) fn validate(relative: &str) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn open(root: &Path, relative: &Path) -> std::io::Result<File> {
+pub(super) fn open(root: &Path, relative: &Path) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mut dir = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
@@ -142,7 +142,7 @@ fn open(root: &Path, relative: &Path) -> std::io::Result<File> {
     )?))
 }
 #[cfg(not(unix))]
-fn open(root: &Path, relative: &Path) -> std::io::Result<File> {
+pub(super) fn open(root: &Path, relative: &Path) -> std::io::Result<File> {
     let path = root.join(relative);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -165,7 +165,11 @@ fn open(root: &Path, relative: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-fn checked_path(session: &AgentSession, root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(super) fn checked_path(
+    session: &AgentSession,
+    root: &Path,
+    relative: &str,
+) -> Result<PathBuf, String> {
     validate(relative)?;
     if !session.settings_manager().is_project_trusted() {
         return Err("项目未信任，请先用 /trust 确认。".into());
@@ -305,5 +309,32 @@ mod tests {
         let simple = Reference::new("x", 0, 0, "checked");
         assert!(!simple.included("@x:1-10"));
         assert!(!simple.included("a@x:1-1"));
+    }
+
+    #[test]
+    fn range_returns_only_the_selected_lines_within_the_limit() {
+        let source = Source {
+            lines: vec!["a".into(), "b".into(), "c".into()],
+            clipped: false,
+        };
+        assert_eq!(source.range(1, 2).unwrap(), "b\nc");
+        assert_eq!(source.range(0, 3).unwrap_err(), "请选择有效行号。");
+        assert_eq!(source.range(1, 0).unwrap_err(), "请选择有效行号。");
+        let wide = Source {
+            lines: vec!["x".repeat(MAX_SELECTION + 1)],
+            clipped: false,
+        };
+        assert_eq!(
+            wide.range(0, 0).unwrap_err(),
+            "每次最多引用 32 KiB，请缩小选区。"
+        );
+        let control = Source {
+            lines: vec!["a\u{1b}[31m".into()],
+            clipped: false,
+        };
+        assert_eq!(
+            control.range(0, 0).unwrap_err(),
+            "选区包含无法安全显示的控制字符。"
+        );
     }
 }

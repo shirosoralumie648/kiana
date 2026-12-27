@@ -151,23 +151,24 @@ impl Ui {
     pub(in crate::agent_tui) async fn expand_references(
         &self,
         text: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Attached, String> {
         let refs: Vec<_> = self
             .references
             .iter()
             .filter(|r| r.included(text))
             .cloned()
             .collect();
-        if refs.is_empty() {
-            return Ok(text.into());
-        }
         if !self.local_project {
-            return Err("仅本地项目支持行引用。".into());
+            return if refs.is_empty() {
+                Ok(Attached::text_only(text.to_owned()))
+            } else {
+                Err("仅本地项目支持行引用。".into())
+            };
         }
         let session = self.session.clone();
         let cwd = self.cwd.clone();
         let body = text.to_owned();
-        tokio::task::spawn_blocking(move || source::expand(&session, &cwd, refs, body))
+        tokio::task::spawn_blocking(move || expand(&session, &cwd, refs, body))
             .await
             .map_err(|_| "无法读取选中的行。")?
     }

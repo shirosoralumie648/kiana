@@ -7,6 +7,11 @@ use crate::terminal_ui::composer::{self, Action};
 use crate::terminal_ui::style::*;
 use kiana_tui::text::visible_width;
 
+/// Ultra 只接受纯文字：图片、行号引用和句内 `@path` 都不能带。
+pub(super) fn ultra_plain_text(text: &str, images: usize, references: &[files::Reference]) -> bool {
+    images == 0 && !references.iter().any(|r| r.included(text)) && !files::has_inline_mention(text)
+}
+
 impl Ui {
     pub(super) fn compose_action(&mut self, action: Action) -> Result<(), String> {
         self.queue.sync_edit(self.draft.was_cleared());
@@ -55,20 +60,29 @@ impl Ui {
         Ok(())
     }
 
-    async fn ultra_submission(&mut self, text: &str) -> Result<(), String> {
+    /// 打开或恢复 Ultra。返回 true 表示这次开了新任务，提交后要清掉草稿。
+    pub(super) async fn ultra_task(&mut self, text: &str) -> Result<bool, String> {
         self.ensure_writable()?;
         self.idle()?;
-        if !self.images.is_empty() || self.references.iter().any(|r| r.included(text)) {
+        if !ultra_plain_text(text, self.images.len(), &self.references) {
             return Err("Ultra 任务只接受文字，请先移除附件或关闭 Ultra。".into());
         }
         if self.ultra.resume() {
-            return Ok(());
+            return Ok(false);
         }
         let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
         self.ultra.open(project, text.trim()).await?;
-        self.queue.finish_edit();
-        self.draft = Editor::default();
-        self.recalled = None;
+        Ok(true)
+    }
+
+    async fn ultra_submission(&mut self, text: &str) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.idle()?;
+        if self.ultra_task(text).await? {
+            self.queue.finish_edit();
+            self.draft = Editor::default();
+            self.recalled = None;
+        }
         Ok(())
     }
 
@@ -95,7 +109,10 @@ impl Ui {
             self.draft = Editor::default();
             self.recalled = None;
             Box::pin(self.command(rpc, text.trim())).await?;
-        } else if self.ultra_mode && !self.events.active() && !text.trim().is_empty() {
+        } else if self.ultra_mode
+            && !self.events.active()
+            && (!text.trim().is_empty() || !self.images.is_empty())
+        {
             return Box::pin(self.ultra_submission(&text)).await;
         } else if (self.events.active() && !self.session.agent().is_streaming()
             || !self.events.active() && !self.steering.is_empty())
@@ -119,6 +136,9 @@ impl Ui {
         self.ensure_writable()?;
         self.queue.sync_edit(self.draft.was_cleared());
         let body = self.draft.text.trim();
+        if self.references.iter().any(|r| r.included(body)) {
+            return Err("带行号引用的消息不能排队，请等这一轮结束后再发送。".into());
+        }
         if body.is_empty()
             || body.starts_with('/')
             || matches!(body.split_whitespace().next(), Some(":work" | ":runtime"))
@@ -332,50 +352,4 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn queue(items: &[&str]) -> Queue {
-        let mut queue = Queue::default();
-        for item in items {
-            queue.push_for_test("s", item).unwrap();
-        }
-        queue
-    }
-
-    #[test]
-    fn agent_submit_deletes_only_explicitly_emptied_edit() {
-        let mut queue = queue(&["A", "B"]);
-        queue.take(1).unwrap();
-        let blank = Editor::new("");
-        assert!(composer::enter_edit(&mut queue, Some(&blank), false));
-        queue.delete_edit();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn agent_cleared_draft_restores_original_edit() {
-        let mut queue = queue(&["A", "B"]);
-        queue.take(1).unwrap();
-        let cleared = Editor::default();
-        assert!(!composer::enter_edit(&mut queue, Some(&cleared), false));
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A"));
-        queue.sent();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn agent_saving_edit_keeps_manual_pause_and_sends_a2_b_once() {
-        let mut queue = queue(&["A", "B"]);
-        queue.toggle().unwrap();
-        queue.take(1).unwrap();
-        queue.push_for_test("s", "A2").unwrap();
-        assert_eq!(queue.next_for_test("s").unwrap(), None);
-        queue.toggle().unwrap();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A2"));
-        queue.sent();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
-        queue.sent();
-        assert_eq!(queue.next_for_test("s").unwrap(), None);
-    }
-}
+mod tests;

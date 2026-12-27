@@ -87,6 +87,18 @@ impl ReadScope {
         )
     }
 
+    /// 与 [`Self::record_read`] 相同，但使用调用方预先算好的内容指纹与行数。
+    pub fn record_read_digest(
+        &self,
+        absolute_path: &Path,
+        content_hash: u64,
+        line_count: u64,
+        ranges: Vec<LineRange>,
+    ) -> Option<ReadRecord> {
+        self.store_digest(absolute_path, content_hash, line_count, ranges, true, None)
+            .map(|(record, _)| record)
+    }
+
     /// 流式读取使用：预先算好的指纹、行数，以及检测出的编码与规范化基线。
     pub(in crate::read) fn store_digest_encoded(
         &self,

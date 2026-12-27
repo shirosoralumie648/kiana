@@ -7,6 +7,17 @@ pub(super) struct Retry {
     pub(super) ready: bool,
 }
 
+fn attachment_notice(missing: &[String], skipped: &[String]) -> Option<String> {
+    let mut notes = Vec::new();
+    if !missing.is_empty() {
+        notes.push(format!("没找到 {}，已按原文发送。", missing.join("、")));
+    }
+    if !skipped.is_empty() {
+        notes.push(format!("没附上 {}。", skipped.join("、")));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 impl Ui {
     fn background_notice_seen(&mut self, packet: &Value) -> bool {
         if packet["type"] != "hook_notification" || packet["hookEvent"] != "background_model" {
@@ -156,12 +167,27 @@ impl Ui {
         // A turn can settle between the last painted delta and dispatch.
         // Let the host start a normal prompt if it is already idle when it
         // receives the request. An unconditional steer would wait forever.
-        let images: &[Value] = if extension { &[] } else { &self.images };
-        let message = if extension || self.references.is_empty() {
-            text.to_owned()
+        let attached = if extension {
+            files::Attached::text_only(text.to_owned())
         } else {
             self.expand_references(text).await?
         };
+        files::check_images(
+            extension,
+            self.images.len(),
+            attached.images.len(),
+            files::accepts_images(&self.session),
+        )?;
+        let images: Vec<Value> = if extension {
+            Vec::new()
+        } else {
+            self.images
+                .iter()
+                .cloned()
+                .chain(attached.images.iter().cloned())
+                .collect()
+        };
+        let message = attached.text;
         let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
             request["streamingBehavior"] = json!("steer");
@@ -185,6 +211,9 @@ impl Ui {
         if !extension {
             self.interruption = None;
             self.references.retain(|r| !r.included(text));
+            if let Some(notice) = attachment_notice(&attached.missing, &attached.skipped) {
+                self.notice = notice;
+            }
         }
         let mut label = text.to_owned();
         if !images.is_empty() {
@@ -361,3 +390,6 @@ impl Ui {
         self.advance_goal(rpc).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

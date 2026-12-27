@@ -88,6 +88,23 @@ impl Rpc {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn duplex_for_test(
+        runtime: std::rc::Rc<kiana_session::agent_session_runtime::AgentSessionRuntime>,
+    ) -> (Self, DuplexStream) {
+        let (input, reader) = tokio::io::duplex(64 * 1024);
+        let (_sender, output) = mpsc::unbounded_channel();
+        (
+            Self {
+                runtime,
+                input,
+                output,
+                wake: Arc::new(tokio::sync::watch::channel(0u64).0),
+            },
+            reader,
+        )
+    }
+
     pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
     }

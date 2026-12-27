@@ -1,9 +1,11 @@
 //! Browse the local project. A preview stays local. Only an explicitly
 //! inserted line range can attach source text to a prompt.
+mod attach;
 mod controller;
 mod preview;
 mod source;
 use super::*;
+pub(super) use attach::{Attached, accepts_images, check_images, expand, has_inline_mention};
 use kiana_tui::autocomplete::CombinedAutocompleteProvider;
 pub(super) use source::Reference;
 use std::path::{Component, Path};

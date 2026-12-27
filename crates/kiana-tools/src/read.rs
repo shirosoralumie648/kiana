@@ -105,8 +105,8 @@ mod registry;
 mod state;
 mod text;
 
-pub use digest::fingerprint_bytes;
 use digest::fingerprint_file;
+pub use digest::{fingerprint_bytes, fingerprint_file_digest};
 pub use registry::{ReadStateRegistry, with_read_scope};
 pub use state::ReadScope;
 use state::ReadSelection;
