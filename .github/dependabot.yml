@@ -1,0 +1,54 @@
+version: 2
+
+updates:
+  # 三个独立的 Cargo 工作区；third_party/codex 跟着上游走，不由 Dependabot 升级（R06）。
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/cloud"
+      - "/ide/native"
+    exclude-paths:
+      - "third_party/codex/**"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      rust-dependencies:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
+
+  # 五个前端包；desktop 和 ide/extension 目前没有依赖，保留条目以便以后加入依赖时自动生效。
+  - package-ecosystem: "npm"
+    directories:
+      - "/cloud"
+      - "/desktop"
+      - "/ide"
+      - "/ide/extension"
+      - "/sdks/typescript"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      frontend-dependencies:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
+
+  # 工作流里固定到提交号的 GitHub Actions。
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions-dependencies:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
