@@ -297,16 +297,7 @@ impl Ui {
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
-                    self.note_unfinished_plan(&msg["params"]["turn"]["status"]);
-                    let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
-                    self.retry.ready = self.retry.request.is_some()
-                        && (msg["params"]["turn"]["status"] == "failed" || keep_for_retry);
-                    if self.retry.ready {
-                        self.feed
-                            .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-                    } else if !keep_for_retry {
-                        self.retry.request = None;
-                    }
+                    self.finish_turn(&msg["params"]["turn"]["status"]);
                 }
                 if method == "turn/completed"
                     && msg["params"]["turn"]["status"] == "failed"
@@ -323,6 +314,19 @@ impl Ui {
             self.finish_after_settled(rpc).await;
         }
         Ok(())
+    }
+
+    fn finish_turn(&mut self, status: &Value) {
+        self.note_unfinished_plan(status);
+        let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
+        self.retry.ready =
+            self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
+        if self.retry.ready {
+            self.feed
+                .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
+        } else if !keep_for_retry {
+            self.retry.request = None;
+        }
     }
 
     fn steering_response(&mut self, id: &str, packet: &Value) -> bool {

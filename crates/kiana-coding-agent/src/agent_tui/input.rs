@@ -233,13 +233,7 @@ impl Ui {
         if self.side.is_open() {
             return self.side.key(rpc, key).await;
         }
-        if (is("enter") || is("tab"))
-            && if self.picker.is_some() {
-                self.query.rejected
-            } else {
-                self.draft.rejected
-            }
-        {
+        if (is("enter") || is("tab")) && self.submission_rejected() {
             return Err(Editor::TOO_LONG.into());
         }
         if self.picker.is_some() {
@@ -253,6 +247,14 @@ impl Ui {
             self.session.prewarm_background_transport();
         }
         self.composer_key(rpc, key, rows, previous).await
+    }
+
+    fn submission_rejected(&self) -> bool {
+        if self.picker.is_some() {
+            self.query.rejected
+        } else {
+            self.draft.rejected
+        }
     }
 
     async fn composer_key(
