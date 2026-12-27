@@ -7,6 +7,7 @@ use super::super::{
     McpGetClientFn, McpToolCaller, McpToolDefinitionOptions,
     create_mcp_tool_definition_with_effects, effects, text_block,
 };
+use super::contract::WriteMode;
 use super::diff::{MAX_DIFF_ENTRIES, build_diff};
 use super::receipts::{ReadReceipt, ReceiptKey, WriteMetrics, object_key};
 use super::*;
