@@ -458,8 +458,8 @@ impl Ui {
         {
             return frame;
         }
-        if let Some(edit) = &self.plan_editor {
-            return edit.render(t, cols, rows, &self.notice, &mut self.hits);
+        if let Some(frame) = self.plan_or_side_frame(t, cols, rows) {
+            return frame;
         }
         // Preview is local to this frame. Esc needs no saved-theme rollback.
         let current = self.theme;

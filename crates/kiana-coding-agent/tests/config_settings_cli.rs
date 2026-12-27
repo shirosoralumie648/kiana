@@ -147,6 +147,29 @@ fn assert_no_temporary_files(path: &Path) {
     }
 }
 
+/// 不一致的设置名（点分），失败时直接指出该看哪里。
+fn changed_settings(saved: &Value, current: &Value, prefix: &str) -> Vec<String> {
+    let keys: BTreeSet<_> = [saved, current]
+        .into_iter()
+        .filter_map(|schema| schema["properties"].as_object())
+        .flat_map(|properties| properties.keys())
+        .collect();
+    let mut changed = Vec::new();
+    for key in keys {
+        let (old, new) = (&saved["properties"][key], &current["properties"][key]);
+        if old != new {
+            let name = format!("{prefix}{key}");
+            let nested = changed_settings(old, new, &format!("{name}."));
+            changed.extend(if nested.is_empty() {
+                vec![name]
+            } else {
+                nested
+            });
+        }
+    }
+    changed
+}
+
 #[test]
 fn get_reports_value_origin_and_fingerprint() {
     let workspace = Workspace::new();
@@ -773,11 +796,7 @@ fn schema_json_is_deterministic_and_complete() {
     let pretty = workspace.run(&["schema", "--pretty"], 0);
     let current: Value = serde_json::from_slice(&pretty.stdout).unwrap();
     let saved: Value = serde_json::from_slice(golden).unwrap();
-    let changed: BTreeSet<_> = [&current, &saved]
-        .into_iter()
-        .flat_map(|schema| schema["properties"].as_object().unwrap().keys())
-        .filter(|key| current["properties"][key.as_str()] != saved["properties"][key.as_str()])
-        .collect();
+    let changed = changed_settings(&saved, &current, "");
     assert!(
         pretty.stdout == golden,
         "settings schema changed for {changed:?}. Refresh both copies:\n\
@@ -809,6 +828,28 @@ fn schema_json_is_deterministic_and_complete() {
     assert!(String::from_utf8_lossy(&error.stderr).contains("无法写入设置 schema"));
     assert!(directory.is_dir());
     assert_eq!(fs::read_dir(&workspace.cwd).unwrap().count(), before);
+}
+
+#[test]
+fn changed_settings_names_nested_settings() {
+    let saved = json!({"properties": {
+        "theme": {"default": "light"},
+        "ui": {"properties": {
+            "resumeInterrupted": {"type": "boolean", "default": false},
+            "locale": {"type": "string"},
+        }},
+    }});
+    let current = json!({"properties": {
+        "theme": {"default": "dark"},
+        "ui": {"properties": {
+            "resumeInterrupted": {"type": "boolean", "default": true},
+            "locale": {"type": "string"},
+        }},
+    }});
+    assert_eq!(
+        changed_settings(&saved, &current, ""),
+        ["theme".to_string(), "ui.resumeInterrupted".to_string()]
+    );
 }
 
 #[test]

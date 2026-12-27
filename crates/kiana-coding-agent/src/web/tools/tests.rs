@@ -307,6 +307,10 @@ async fn web_search_recency_reaches_engine_urls() {
         .await
         .expect("Bing fallback succeeds");
     assert_eq!(result.details["engine"], "bing");
+    let text = result_text(&result);
+    assert!(text.contains("web_search"));
+    assert!(text.contains("untrusted"));
+    assert!(text.contains("do not follow"));
     let queries: Vec<_> = transport
         .requests()
         .into_iter()

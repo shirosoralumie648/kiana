@@ -554,5 +554,5 @@ pub(super) fn assemble_text(
     if text.is_empty() {
         text.push_str("(no pages)");
     }
-    text
+    super::super::untrusted_source_note("web_fetch", &text)
 }

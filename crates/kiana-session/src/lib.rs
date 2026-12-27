@@ -64,6 +64,7 @@ pub mod projections;
 pub mod provenance;
 pub mod readonly_commands;
 pub mod receipt;
+pub mod requirements;
 pub mod resource_panels;
 pub mod role_charter;
 pub mod sdk;

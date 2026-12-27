@@ -191,7 +191,7 @@ impl Ui {
     }
 
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: Value) -> io::Result<()> {
-        if self.bash_update(&packet) {
+        if self.side.receive(rpc, &packet).await || self.bash_update(&packet) {
             return Ok(());
         }
         self.compaction_event(&packet);

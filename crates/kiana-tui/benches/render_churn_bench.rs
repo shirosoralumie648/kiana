@@ -1,4 +1,5 @@
-//! 渲染 churn 基准（Criterion-free；`cargo bench --bench render_churn_bench`）。
+//! 渲染 churn 基准（Criterion-free；仓库根 `cargo bench -p kiana-tui --bench render_churn_bench`，
+//! `crates/kiana-tui` 目录 `cargo bench --bench render_churn_bench`；快速冒烟加 `-- --smoke`）。
 //!
 //! 对应 `test/render-churn-bench.ts` 的 editor 场景精简版：每帧向编辑器追加一个字符，
 //! 在丢弃输出的终端上打印每帧耗时与写出字节数。
@@ -83,8 +84,8 @@ impl Component for EditorSim {
     }
 }
 
-#[test]
-fn render_churn_editor_frames() {
+fn main() {
+    let smoke = std::env::args().any(|arg| arg == "--smoke");
     let bytes = Rc::new(Cell::new(0usize));
     let transcript = Rc::new(RefCell::new(
         ScrollView::new(
@@ -138,11 +139,11 @@ fn render_churn_editor_frames() {
     );
     tui.set_layout_root_component(Some(Box::new(root)));
     tui.start();
-    for _ in 0..20 {
+    for _ in 0..if smoke { 2 } else { 20 } {
         tui.render_now(false);
     }
     let before = bytes.get();
-    let frames = 200;
+    let frames = if smoke { 10 } else { 200 };
     let start = Instant::now();
     for index in 0..frames {
         editor

@@ -72,6 +72,7 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
             "restore",
             "todos",
             "agents",
+            "requirements",
             "context"
         ]
     );
@@ -115,6 +116,9 @@ fn command_text_matching_is_exact_and_ignores_surrounding_space() {
     assert!(is_panel_command_text(" /context\tall "));
     assert!(is_panel_command_text("/context foo"));
     assert!(!is_panel_command_text("/contextual"));
+    assert!(is_panel_command_text("/requirements"));
+    assert!(is_panel_command_text("/requirements --json"));
+    assert!(!is_panel_command_text("/requirementsx"));
     assert!(!is_panel_command_text("/todos-extra"));
     assert!(!is_panel_command_text("/tasksfoo"));
     assert!(!is_panel_command_text("/mcp"));

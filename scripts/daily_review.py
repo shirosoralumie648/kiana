@@ -251,7 +251,12 @@ def summary(facts):
         lines.append("- 有些日志没有读到，下面的名单不完整。")
     lines += [counted(f) for f in facts["failures"][:20]]
     if facts["retried"]:
-        lines += ["", "## 重试才过的测试", "", *(counted(f) for f in facts["retried"][:10])]
+        lines += ["", "## 重试才过的测试", ""]
+        for item in facts["retried"][:10]:
+            line = counted(item)
+            if len(item["days"]) >= devloop.PROMOTE_AFTER_DAYS:
+                line += f" —— 已经 {len(item['days'])} 天，要修真正的原因，不能调长等待时间"
+            lines.append(line)
     lines += ["", f"## 两天内又改掉的代码（至少 {REWRITTEN} 行）", ""]
     lines += [f"- `{p['sha']}` 改掉了 `{p['older']}` 的 {p['lines']} 行：{json.dumps(p['title'], ensure_ascii=False)}" for p in facts["rework"][:12]]
     if facts["rework_unread"]:

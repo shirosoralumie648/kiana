@@ -1,7 +1,7 @@
 //! 构造 AgentSession，并装配运行时、扩展核心和工具状态。
 //! 会话构造入口与扩展绑定、重载流程使用这里的装配方法。
 
-mod tool_permission;
+pub(super) mod tool_permission;
 
 use super::*;
 use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};

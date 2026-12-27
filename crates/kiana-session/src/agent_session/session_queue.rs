@@ -211,6 +211,21 @@ impl AgentSession {
         self.core.prompt(text, options).await
     }
 
+    /// 定时任务轮次入口：显式记为 `Scheduled` 来源，跳过 PM 导航。
+    pub async fn prompt_scheduled(
+        &self,
+        text: String,
+        options: PromptOptions,
+    ) -> Result<(), AgentSessionError> {
+        Box::pin(self.core.prompt_with_replay_session(
+            text,
+            options,
+            None,
+            Some(crate::requirements::RequirementSource::Scheduled),
+        ))
+        .await
+    }
+
     /// Replays a pending compaction message only in the session that queued it.
     ///
     /// If extensions or preflight checks yield, re-evaluate whether the session
@@ -222,7 +237,7 @@ impl AgentSession {
         options: PromptOptions,
     ) -> Result<(), AgentSessionError> {
         self.core
-            .prompt_with_replay_session(text, options, Some(session_id))
+            .prompt_with_replay_session(text, options, Some(session_id), None)
             .await
     }
 }

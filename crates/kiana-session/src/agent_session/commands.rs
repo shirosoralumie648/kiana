@@ -2,6 +2,7 @@
 //! 会话门面与 Core 的 prompt 流程使用这里的命令和输入处理方法。
 
 use super::*;
+use crate::requirements::RequirementSource;
 
 impl Core {
     // -- prompt / 运行循环 --------------------------------------------------
@@ -279,6 +280,8 @@ impl Core {
         behavior: DeliverMode,
         source: InputSource,
     ) -> Result<QueuedInputDisposition, AgentSessionError> {
+        let original_text = text.clone();
+        let requirement_source = RequirementSource::from_input_source(Some(source));
         if text.starts_with('/') {
             self.throw_if_extension_command(&text)?;
         }
@@ -309,6 +312,7 @@ impl Core {
                 self.queue_message(PendingMessageKind::FollowUp, expanded, images)
             }
         };
+        self.record_requirement_best_effort(&original_text, requirement_source);
         Ok(QueuedInputDisposition::Queued)
     }
 }

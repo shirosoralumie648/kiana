@@ -32,6 +32,7 @@ SOURCE_FILES = (
 
 TEMPLATE_NAMES = (
     "TRUTH_AND_COCKPIT",
+    "SAFETY_AND_BOUNDARIES",
     "AGENT_PRECISION",
     "PERSONAL_FOCUS",
     "PERSONAL_DESK",
@@ -241,18 +242,19 @@ def build_snapshot(root: Path = REPO_ROOT) -> dict:
     language_rule = f"{auto_rule} {preserve}"
     ordered_text = (root / "crates/kiana-resources/src/system_prompt/clarification.txt").read_text(encoding="utf-8").strip()
     pmp_rules = _parse_pmp(root)
+    truth = constants["TRUTH_AND_COCKPIT"] + "\n\n" + constants["SAFETY_AND_BOUNDARIES"]
 
     variants: dict[str, str] = {}
     for role, template_name, include_docs, has_pmp, ordered_applies in ROLES:
         variants[role] = _render(
             role, constants[template_name], include_docs, has_pmp,
-            ordered_text, constants["TRUTH_AND_COCKPIT"], default_docs,
+            ordered_text, truth, default_docs,
             pmp_rules, language_rule, ordered=False,
         )
         if ordered_applies:
             variants[f"{role}_ordered"] = _render(
                 role, constants[template_name], include_docs, has_pmp,
-                ordered_text, constants["TRUTH_AND_COCKPIT"], default_docs,
+                ordered_text, truth, default_docs,
                 pmp_rules, language_rule, ordered=True,
             )
     return {

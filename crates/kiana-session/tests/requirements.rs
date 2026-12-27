@@ -1,0 +1,714 @@
+//! Issue #335：要求清单的折叠、压缩保留、来源区分、更正与 `/requirements` 命令。
+
+use crate::common;
+
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use kiana_agent_core::types::AgentMessage;
+use kiana_ai::providers::faux::FauxResponseStep;
+use kiana_ai::types::{
+    Context, Message, SystemContent, SystemMessage, SystemRole, TextContent, TextKind, UserContent,
+    UserContentBlock, UserMessage, UserRole,
+};
+use kiana_ext_api::events::InputSource;
+use kiana_session::agent_session::PromptOptions;
+use kiana_session::requirements::{
+    REQUIREMENT_ENTRY, REQUIREMENTS_COMMAND_USAGE, RequirementList, RequirementSource,
+    apply_overlays, execute_command, format_json, format_text,
+};
+use kiana_session_core::session_manager::{SessionEntry, SessionManager};
+use serde_json::{Value, json};
+
+fn manager() -> SessionManager {
+    SessionManager::in_memory(env!("CARGO_MANIFEST_DIR"), None, None).expect("in-memory session")
+}
+
+fn requirement_data(text: &str, source: &str, corrects: Option<&str>) -> Value {
+    let mut data = json!({"schemaVersion": 1, "source": source, "text": text});
+    if let Some(id) = corrects {
+        data["corrects"] = json!(id);
+    }
+    data
+}
+
+fn append_requirement(
+    manager: &mut SessionManager,
+    text: &str,
+    source: &str,
+    corrects: Option<&str>,
+) -> String {
+    manager
+        .append_custom_entry(
+            REQUIREMENT_ENTRY,
+            Some(requirement_data(text, source, corrects)),
+        )
+        .expect("append requirement")
+}
+
+fn user_message(text: &str, timestamp: i64) -> AgentMessage {
+    AgentMessage::Standard(Message::User(UserMessage {
+        role: UserRole::User,
+        content: UserContent::Blocks(vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: text.to_string(),
+            text_signature: None,
+        })]),
+        timestamp,
+    }))
+}
+
+fn system_message(text: &str) -> AgentMessage {
+    AgentMessage::Standard(Message::System(SystemMessage {
+        role: SystemRole::System,
+        content: SystemContent::Text(text.to_string()),
+        sections: None,
+        tools_added: None,
+        tools_removed: None,
+        timestamp: 0,
+    }))
+}
+
+fn overlay_texts(messages: &[Message]) -> Vec<String> {
+    user_texts_in_context(&Context {
+        system_prompt: None,
+        messages: messages.to_vec(),
+        tools: None,
+    })
+    .into_iter()
+    .filter(|text| text.trim_start().starts_with("<kiana-requirements"))
+    .collect()
+}
+
+fn standard_messages(messages: &[AgentMessage]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            AgentMessage::Standard(message) => Some(message.clone()),
+            AgentMessage::Custom(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn source_from_input_source_maps_extension_to_system() {
+    assert_eq!(
+        RequirementSource::from_input_source(None),
+        RequirementSource::User
+    );
+    assert_eq!(
+        RequirementSource::from_input_source(Some(InputSource::Interactive)),
+        RequirementSource::User
+    );
+    assert_eq!(
+        RequirementSource::from_input_source(Some(InputSource::Rpc)),
+        RequirementSource::User
+    );
+    assert_eq!(
+        RequirementSource::from_input_source(Some(InputSource::Extension)),
+        RequirementSource::System
+    );
+}
+
+#[test]
+fn fold_ignores_other_custom_types_and_malformed_entries() {
+    let mut manager = manager();
+    manager
+        .append_custom_entry(
+            "kiana.other",
+            Some(requirement_data("ignored", "user", None)),
+        )
+        .expect("other custom");
+    append_requirement(&mut manager, "keep me", "user", None);
+    manager
+        .append_custom_entry(
+            REQUIREMENT_ENTRY,
+            Some(json!({"schemaVersion": 2, "source": "user", "text": "future"})),
+        )
+        .expect("future schema");
+    manager
+        .append_custom_entry(
+            REQUIREMENT_ENTRY,
+            Some(json!({"schemaVersion": 1, "source": "user", "text": "   "})),
+        )
+        .expect("empty text");
+    manager
+        .append_custom_entry(
+            REQUIREMENT_ENTRY,
+            Some(json!({"schemaVersion": 1, "source": "robot", "text": "bad source"})),
+        )
+        .expect("bad source");
+    manager
+        .append_custom_entry(REQUIREMENT_ENTRY, None)
+        .expect("missing data");
+
+    let branch = manager.get_branch(None);
+    let list = RequirementList::fold(&branch);
+    assert_eq!(list.entries().len(), 1);
+    assert_eq!(list.entries()[0].text, "keep me");
+}
+
+#[test]
+fn fold_keeps_old_and_new_entries_and_activates_latest_in_chain() {
+    let mut manager = manager();
+    let first = append_requirement(&mut manager, "use tabs", "user", None);
+    let second = append_requirement(&mut manager, "use spaces", "user", Some(&first));
+    let third = append_requirement(&mut manager, "use four spaces", "user", Some(&second));
+
+    let branch = manager.get_branch(None);
+    let list = RequirementList::fold(&branch);
+    assert_eq!(list.entries().len(), 3);
+    assert_eq!(
+        list.entries()[0].superseded_by.as_deref(),
+        Some(second.as_str())
+    );
+    assert_eq!(list.entries()[1].corrects.as_deref(), Some(first.as_str()));
+    assert_eq!(
+        list.entries()[1].superseded_by.as_deref(),
+        Some(third.as_str())
+    );
+    assert_eq!(list.entries()[2].corrects.as_deref(), Some(second.as_str()));
+    assert!(list.entries()[2].superseded_by.is_none());
+    let active = list.active_user_requirements();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, third);
+    assert_eq!(active[0].text, "use four spaces");
+}
+
+#[test]
+fn fold_ignores_invalid_corrections_but_keeps_new_entries() {
+    let mut manager = manager();
+    let user_id = append_requirement(&mut manager, "user rule", "user", None);
+    let scheduled_id = append_requirement(&mut manager, "nightly task", "scheduled", None);
+    let unknown = append_requirement(&mut manager, "fix missing", "user", Some("missing-id"));
+    let non_user_target =
+        append_requirement(&mut manager, "fix scheduled", "user", Some(&scheduled_id));
+    let non_user_source =
+        append_requirement(&mut manager, "scheduled fix", "scheduled", Some(&user_id));
+    let corrected = append_requirement(&mut manager, "fixed rule", "user", Some(&user_id));
+    let already_corrected = append_requirement(&mut manager, "second fix", "user", Some(&user_id));
+
+    let branch = manager.get_branch(None);
+    let list = RequirementList::fold(&branch);
+    assert_eq!(list.entries().len(), 7);
+
+    let get = |id: &str| list.get(id).expect("entry");
+    assert_eq!(get(&unknown).corrects, None);
+    assert_eq!(get(&non_user_target).corrects, None);
+    assert_eq!(get(&non_user_source).corrects, None);
+    assert_eq!(get(&corrected).corrects.as_deref(), Some(user_id.as_str()));
+    assert_eq!(get(&already_corrected).corrects, None);
+    assert_eq!(
+        get(&user_id).superseded_by.as_deref(),
+        Some(corrected.as_str())
+    );
+    assert_eq!(get(&scheduled_id).superseded_by, None);
+
+    let active = list.active_user_requirements();
+    let active_ids: Vec<&str> = active.iter().map(|entry| entry.id.as_str()).collect();
+    assert!(active_ids.contains(&corrected.as_str()));
+    assert!(active_ids.contains(&unknown.as_str()));
+    assert!(active_ids.contains(&non_user_target.as_str()));
+    assert!(active_ids.contains(&already_corrected.as_str()));
+    assert!(!active_ids.contains(&user_id.as_str()));
+    assert!(!active_ids.contains(&scheduled_id.as_str()));
+    assert!(!active_ids.contains(&non_user_source.as_str()));
+}
+
+#[test]
+fn overlays_do_nothing_without_compaction_or_correction() {
+    let mut manager = manager();
+    let message_id = manager
+        .append_message(user_message("hello", 1))
+        .expect("message");
+    assert!(!message_id.is_empty());
+    append_requirement(&mut manager, "keep me", "user", None);
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = projection.messages.clone();
+    let before = messages.clone();
+    apply_overlays(&mut messages, &branch, &projection);
+    assert_eq!(messages, before);
+}
+
+#[test]
+fn overlay_after_compaction_keeps_first_requirement_and_is_idempotent() {
+    let mut manager = manager();
+    let kept_id = manager
+        .append_message(user_message("first turn", 1))
+        .expect("message");
+    let requirement_id = append_requirement(&mut manager, "always answer in Chinese", "user", None);
+    assert!(!requirement_id.is_empty());
+    manager
+        .append_compaction("summary", Some(&kept_id), 100.0, None, None, None)
+        .expect("compaction");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = projection.messages.clone();
+    apply_overlays(&mut messages, &branch, &projection);
+
+    let overlays = overlay_texts(&standard_messages(&messages));
+    assert_eq!(overlays.len(), 1, "{overlays:?}");
+    assert!(overlays[0].contains("kind=\"compaction\""));
+    assert!(overlays[0].contains("always answer in Chinese"));
+    let summary_index = messages
+        .iter()
+        .position(|message| message.role() == "compactionSummary")
+        .expect("compaction summary");
+    let overlay_index = messages
+        .iter()
+        .position(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 0))
+        .expect("overlay");
+    assert_eq!(overlay_index, summary_index + 1);
+    let AgentMessage::Standard(Message::User(overlay)) = &messages[overlay_index] else {
+        panic!("overlay must be a standard user message");
+    };
+    assert_eq!(overlay.role, UserRole::User);
+
+    let once = messages.clone();
+    apply_overlays(&mut messages, &branch, &projection);
+    assert_eq!(messages, once);
+}
+
+#[test]
+fn three_compactions_keep_first_requirement_once_after_latest_summary() {
+    let mut manager = manager();
+    let kept_id = manager
+        .append_message(user_message("first turn", 1))
+        .expect("message");
+    append_requirement(&mut manager, "never drop requirement", "user", None);
+    for index in 0..3 {
+        manager
+            .append_compaction(
+                &format!("summary {index}"),
+                Some(&kept_id),
+                100.0 + index as f64,
+                None,
+                None,
+                None,
+            )
+            .expect("compaction");
+    }
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = projection.messages.clone();
+    apply_overlays(&mut messages, &branch, &projection);
+
+    let overlays = overlay_texts(&standard_messages(&messages));
+    assert_eq!(overlays.len(), 1, "{overlays:?}");
+    assert!(overlays[0].contains("never drop requirement"));
+    let summary_index = messages
+        .iter()
+        .position(|message| message.role() == "compactionSummary")
+        .expect("compaction summary");
+    let overlay_index = messages
+        .iter()
+        .position(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 0))
+        .expect("overlay");
+    assert_eq!(overlay_index, summary_index + 1);
+}
+
+#[test]
+fn correction_overlay_is_anchored_after_preceding_message() {
+    let mut manager = manager();
+    manager
+        .append_message(user_message("first turn", 1))
+        .expect("message");
+    let first_id = append_requirement(&mut manager, "use tabs", "user", None);
+    manager
+        .append_message(user_message("second turn", 2))
+        .expect("message");
+    let new_id = append_requirement(&mut manager, "use spaces", "user", Some(&first_id));
+    manager
+        .append_message(user_message("third turn", 3))
+        .expect("message");
+
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = projection.messages.clone();
+    apply_overlays(&mut messages, &branch, &projection);
+
+    let overlays = overlay_texts(&standard_messages(&messages));
+    assert_eq!(overlays.len(), 1, "{overlays:?}");
+    assert!(overlays[0].contains("kind=\"correction\""));
+    assert!(overlays[0].contains("当前生效的用户要求："));
+    assert!(overlays[0].contains("use spaces"));
+    assert!(overlays[0].contains(&format!("已被 {new_id} 更正")));
+    let anchor_index = messages
+        .iter()
+        .position(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 2))
+        .expect("second turn");
+    let overlay_index = messages
+        .iter()
+        .position(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 0))
+        .expect("overlay");
+    assert_eq!(overlay_index, anchor_index + 1);
+}
+
+#[test]
+fn corrections_with_same_anchor_merge_to_latest() {
+    let mut manager = manager();
+    manager
+        .append_message(user_message("only turn", 1))
+        .expect("message");
+    let first_id = append_requirement(&mut manager, "one", "user", None);
+    let second_id = append_requirement(&mut manager, "two", "user", Some(&first_id));
+    let third_id = append_requirement(&mut manager, "three", "user", Some(&second_id));
+
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = projection.messages.clone();
+    apply_overlays(&mut messages, &branch, &projection);
+
+    let overlays = overlay_texts(&standard_messages(&messages));
+    assert_eq!(overlays.len(), 1, "{overlays:?}");
+    assert!(overlays[0].contains("当前生效的用户要求：\n[用户]"));
+    assert!(overlays[0].contains("three"));
+    assert!(overlays[0].contains(&format!("已被 {second_id} 更正")));
+    assert!(overlays[0].contains(&format!("已被 {third_id} 更正")));
+    let anchor_index = messages
+        .iter()
+        .position(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 1))
+        .expect("only turn");
+    let overlay_index = messages
+        .iter()
+        .position(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 0))
+        .expect("overlay");
+    assert_eq!(overlay_index, anchor_index + 1);
+}
+
+#[test]
+fn correction_without_preceding_message_lands_after_leading_system_messages() {
+    let mut manager = manager();
+    let first_id = append_requirement(&mut manager, "old", "user", None);
+    append_requirement(&mut manager, "new", "user", Some(&first_id));
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = vec![
+        system_message("leading system"),
+        AgentMessage::Standard(Message::System(SystemMessage {
+            role: SystemRole::System,
+            content: SystemContent::Text("second system".to_string()),
+            sections: None,
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 0,
+        })),
+    ];
+    apply_overlays(&mut messages, &branch, &projection);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].role(), "system");
+    assert_eq!(messages[1].role(), "system");
+    let AgentMessage::Standard(Message::User(overlay)) = &messages[2] else {
+        panic!("expected overlay after leading system messages");
+    };
+    assert_eq!(overlay.timestamp, 0);
+}
+
+#[test]
+fn real_user_message_with_marker_prefix_is_not_stripped() {
+    let mut manager = manager();
+    let kept_id = manager
+        .append_message(user_message("discuss <kiana-requirements format", 1))
+        .expect("message");
+    append_requirement(&mut manager, "keep", "user", None);
+    manager
+        .append_compaction("summary", Some(&kept_id), 100.0, None, None, None)
+        .expect("compaction");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut messages = projection.messages.clone();
+    let original_count = messages.len();
+    apply_overlays(&mut messages, &branch, &projection);
+    assert!(messages.len() >= original_count);
+    assert!(messages.iter().any(|message| message.role() == "user"
+        && get_message_text(message).contains("discuss <kiana-requirements format")));
+}
+
+#[test]
+fn format_text_and_json_describe_active_history_and_sources() {
+    let mut manager = manager();
+    let first_id = append_requirement(&mut manager, "use tabs", "user", None);
+    let second_id = append_requirement(&mut manager, "use spaces", "user", Some(&first_id));
+    append_requirement(&mut manager, "nightly task", "scheduled", None);
+    append_requirement(&mut manager, "extension notice", "system", None);
+    let branch = manager.get_branch(None);
+    let list = RequirementList::fold(&branch);
+
+    let text = format_text(&list);
+    assert!(text.starts_with("Active user requirements"));
+    assert!(text.contains("use spaces"));
+    assert!(text.contains("History (not active)"));
+    assert!(text.contains(&format!("(superseded by {second_id})")));
+    assert!(text.contains("(scheduled; not a user requirement)"));
+    assert!(text.contains("(system; not a user requirement)"));
+    assert!(
+        text.ends_with(
+            "New and old entries are both kept; check against active user requirements."
+        )
+    );
+
+    let parsed: Value = serde_json::from_str(&format_json(&list)).expect("json");
+    assert_eq!(parsed["schemaVersion"], json!(1));
+    let entries = parsed["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 4);
+    assert_eq!(
+        parsed["activeUserRequirementIds"],
+        json!([second_id.clone()])
+    );
+    let first = entries
+        .iter()
+        .find(|entry| entry["id"] == json!(first_id))
+        .expect("first entry");
+    assert_eq!(first["supersededBy"], json!(second_id));
+    assert_eq!(first["active"], json!(false));
+    let second = entries
+        .iter()
+        .find(|entry| entry["id"] == json!(second_id))
+        .expect("second entry");
+    assert_eq!(second["corrects"], json!(first_id));
+    assert_eq!(second["active"], json!(true));
+    let scheduled = entries
+        .iter()
+        .find(|entry| entry["source"] == json!("scheduled"))
+        .expect("scheduled entry");
+    assert_eq!(scheduled["active"], json!(false));
+    assert!(scheduled.get("corrects").is_none());
+    assert!(scheduled.get("supersededBy").is_none());
+}
+
+async fn prompt_and_capture(harness: &Harness, prompt: &str) -> Context {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    let response = match faux_text_response("done") {
+        FauxResponseStep::Message(message) => message,
+        FauxResponseStep::Factory(_) => panic!("fixture expects scripted message"),
+    };
+    harness.set_responses(vec![FauxResponseStep::message_factory(move |request| {
+        sink.lock().unwrap().push(request.context.0);
+        std::future::ready(response.clone())
+    })]);
+    harness
+        .session
+        .prompt(prompt.to_string(), PromptOptions::default())
+        .await
+        .expect("prompt");
+    assert_eq!(harness.get_pending_response_count(), 0);
+    let mut requests = std::mem::take(&mut *captured.lock().unwrap());
+    assert_eq!(requests.len(), 1);
+    requests.remove(0)
+}
+
+#[tokio::test]
+async fn harness_three_compactions_keep_first_round_requirement() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let first_request =
+            prompt_and_capture(&harness, "first requirement: always use tabs").await;
+        assert!(
+            overlay_texts(&first_request.messages).is_empty(),
+            "uncompacted session must not inject requirement overlay"
+        );
+        let list = harness.session.requirement_list();
+        assert_eq!(list.entries().len(), 1);
+        assert_eq!(
+            list.active_user_requirements()[0].text,
+            "first requirement: always use tabs"
+        );
+
+        let kept_id = harness
+            .session_entries()
+            .into_iter()
+            .find_map(|entry| match entry {
+                SessionEntry::Message(message) => Some(message.id),
+                _ => None,
+            })
+            .expect("first user message");
+        for index in 0..3 {
+            harness
+                .session
+                .with_session_manager_mut(|manager| {
+                    manager.append_compaction(
+                        &format!("summary {index}"),
+                        Some(&kept_id),
+                        100.0 + index as f64,
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .expect("compaction");
+        }
+        harness.session.refresh_context();
+
+        let request = prompt_and_capture(&harness, "continue after compaction").await;
+        let overlays = overlay_texts(&request.messages);
+        assert_eq!(overlays.len(), 1, "{overlays:?}");
+        assert!(overlays[0].contains("kind=\"compaction\""));
+        assert!(overlays[0].contains("first requirement: always use tabs"));
+        let summary_index = request
+            .messages
+            .iter()
+            .position(|message| message.role() == "compactionSummary")
+            .expect("compaction summary");
+        let overlay_index = request
+            .messages
+            .iter()
+            .position(|message| matches!(message, Message::User(user) if user.timestamp == 0))
+            .expect("overlay");
+        assert_eq!(overlay_index, summary_index + 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_correction_keeps_old_entry_and_checks_against_new_one() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let _ = prompt_and_capture(&harness, "use tabs").await;
+        let old_id = harness.session.active_user_requirements()[0].id.clone();
+        let events_before = harness.events_of_type("entry_appended").len();
+        let new_id = harness
+            .session
+            .correct_requirement(&old_id, "use spaces")
+            .expect("correct requirement");
+        assert_eq!(
+            harness.events_of_type("entry_appended").len(),
+            events_before + 1
+        );
+
+        let list = harness.session.requirement_list();
+        assert_eq!(list.entries().len(), 2);
+        let old = list.get(&old_id).expect("old entry");
+        assert_eq!(old.text, "use tabs");
+        assert_eq!(old.superseded_by.as_deref(), Some(new_id.as_str()));
+        let active = list.active_user_requirements();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, new_id);
+        assert_eq!(active[0].text, "use spaces");
+
+        let request = prompt_and_capture(&harness, "continue").await;
+        let overlays = overlay_texts(&request.messages);
+        assert_eq!(overlays.len(), 1, "{overlays:?}");
+        assert!(overlays[0].contains("kind=\"correction\""));
+        assert!(overlays[0].contains("当前生效的用户要求：\n[用户]"));
+        assert!(overlays[0].contains("use spaces"));
+        assert!(overlays[0].contains(&format!("已被 {new_id} 更正")));
+
+        assert!(harness.session.correct_requirement("missing", "x").is_err());
+        assert!(harness.session.correct_requirement(&old_id, "x").is_err());
+        assert!(harness.session.correct_requirement(&new_id, "   ").is_err());
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_scheduled_turn_is_not_a_user_requirement() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        harness
+            .session
+            .prompt_scheduled(
+                "nightly report".to_string(),
+                PromptOptions {
+                    source: Some(InputSource::Extension),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("scheduled prompt");
+        assert_eq!(harness.get_pending_response_count(), 0);
+
+        let list = harness.session.requirement_list();
+        assert_eq!(list.entries().len(), 1);
+        assert_eq!(list.entries()[0].source, RequirementSource::Scheduled);
+        assert_eq!(list.entries()[0].text, "nightly report");
+        assert!(list.active_user_requirements().is_empty());
+
+        let kept_id = harness
+            .session_entries()
+            .into_iter()
+            .find_map(|entry| match entry {
+                SessionEntry::Message(message) => Some(message.id),
+                _ => None,
+            })
+            .expect("scheduled message");
+        harness
+            .session
+            .with_session_manager_mut(|manager| {
+                manager.append_compaction("summary", Some(&kept_id), 100.0, None, None, None)
+            })
+            .expect("compaction");
+        harness.session.refresh_context();
+        let request = prompt_and_capture(&harness, "normal user turn").await;
+        let overlays = overlay_texts(&request.messages);
+        assert_eq!(overlays.len(), 1, "{overlays:?}");
+        assert!(overlays[0].contains("当前生效的用户要求：无"));
+        assert!(overlays[0].contains("[定时任务]"));
+        assert!(overlays[0].contains("nightly report"));
+        assert!(!overlays[0].contains("当前生效的用户要求：\n[用户]"));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_requirements_command_views_json_and_corrects() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let _ = prompt_and_capture(&harness, "use tabs").await;
+        let old_id = harness.session.active_user_requirements()[0].id.clone();
+
+        let empty_usage = execute_command(&harness.session, "bogus").unwrap_err();
+        assert_eq!(empty_usage, REQUIREMENTS_COMMAND_USAGE);
+        assert_eq!(
+            execute_command(&harness.session, "correct").unwrap_err(),
+            REQUIREMENTS_COMMAND_USAGE
+        );
+        assert_eq!(
+            execute_command(&harness.session, "--json extra").unwrap_err(),
+            REQUIREMENTS_COMMAND_USAGE
+        );
+
+        let text = execute_command(&harness.session, "").expect("text output");
+        assert!(text.contains("use tabs"));
+        let json_text = execute_command(&harness.session, "--json").expect("json output");
+        let parsed: Value = serde_json::from_str(&json_text).expect("json");
+        assert_eq!(parsed["activeUserRequirementIds"], json!([old_id.clone()]));
+
+        let result = execute_command(&harness.session, &format!("correct {old_id} use spaces"))
+            .expect("correct command");
+        let new_id = harness.session.active_user_requirements()[0].id.clone();
+        assert_eq!(
+            result,
+            format!("Corrected requirement {old_id} with {new_id}.")
+        );
+        let list = harness.session.requirement_list();
+        assert_eq!(list.entries().len(), 2);
+        assert_eq!(list.active_user_requirements()[0].text, "use spaces");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_plain_session_keeps_request_prefix_without_overlay() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let first = prompt_and_capture(&harness, "remember my requirement").await;
+        let second = prompt_and_capture(&harness, "follow up").await;
+        assert!(overlay_texts(&first.messages).is_empty());
+        assert!(overlay_texts(&second.messages).is_empty());
+        assert_eq!(harness.session.requirement_list().entries().len(), 2);
+        assert!(second.messages.len() >= first.messages.len());
+        assert_eq!(
+            &second.messages[..first.messages.len()],
+            &first.messages[..],
+            "requirement recording must not add messages to the cached prefix"
+        );
+        harness.cleanup();
+    })
+    .await;
+}

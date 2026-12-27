@@ -33,6 +33,9 @@ BASELINE_KEYS = {
     "inline_test_lines": "max_inline_test_lines",
 }
 BASELINE_PATH = ".config/arch-ratchet.json"
+STALE_SLACK_LINES = 100
+STALE_SLACK_RATIO_NUM = 11
+STALE_SLACK_RATIO_DEN = 10
 DIRTY_DIRECTORIES = {".git", ".aws", ".codex", ".agents"}
 
 EXEMPTION = re.compile(r"^//[ \t]*@arch-exempt:[ \t]*(data-table|serde-display)(?=\s|$)")
@@ -202,6 +205,18 @@ def exceeded_limits(source: RustFile, limits: dict[str, int]) -> list[str]:
     ]
 
 
+def stale_limits(source: RustFile, limits: dict[str, int]) -> list[str]:
+    return [
+        f"{source.path}: {metric} limit {limits[metric]} is more than 10% and "
+        f"{STALE_SLACK_LINES} lines above actual {value}; "
+        "run python3 scripts/check_architecture.py --update-ratchet"
+        for metric, value in source.metrics.items()
+        if (metric != "prod_lines" or not source.data_table)
+        and limits[metric] - value > STALE_SLACK_LINES
+        and limits[metric] * STALE_SLACK_RATIO_DEN > value * STALE_SLACK_RATIO_NUM
+    ]
+
+
 def write_baseline(path: Path, entries: dict[str, dict[str, int]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
@@ -219,6 +234,8 @@ def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
                 metric: old_limits[key] for metric, key in BASELINE_KEYS.items()
             }
             errors.extend(exceeded_limits(source, limits))
+            if mode is None and old_limits is not None:
+                errors.extend(stale_limits(source, limits))
 
         if mode == "init" or (mode == "update" and old_limits is not None):
             if exceeded_limits(source, NEW_LIMITS):
@@ -228,6 +245,15 @@ def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
                     )
                     for metric, key in BASELINE_KEYS.items()
                 }
+
+    if mode is None:
+        existing = {source.path for source in files}
+        for missing in baseline:
+            if missing not in existing:
+                errors.append(
+                    f"{missing}: listed in {BASELINE_PATH} but file does not exist; "
+                    "run python3 scripts/check_architecture.py --update-ratchet"
+                )
 
     if mode == "init" or (mode == "update" and not errors and next_baseline != baseline):
         write_baseline(path, next_baseline)

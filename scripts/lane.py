@@ -23,6 +23,7 @@ import subprocess
 import sys
 
 import devloop
+import precheck
 
 SPARE = 5 * 1024**3  # Left free after the copy, so that the first build still fits.
 SHARED = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")
@@ -231,6 +232,13 @@ def reuse(seed, lane, target):
             f"另有 {forgotten} 个程序记着原来的目录，用到时重编。")
 
 
+def install_hooks(root):
+    """给工作树把推送钩子装上；小仓库没有 .githooks 就跳过，已有别的钩子目录不动。"""
+    if not (root / ".githooks").is_dir() or not (root / "scripts/precheck.py").is_file():
+        return
+    precheck.install_hooks(root)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("path", type=Path, help="新工作树放在哪里")
@@ -250,6 +258,7 @@ def main(argv=None):
         print(reason, file=sys.stderr)
         return 1
     print(f"工作树：{lane}（{args.branch}，{'接着已有的分支' if started else '新分支'}）", flush=True)
+    install_hooks(seed)
     if (lane / target.relative_to(seed) / "debug").exists():
         print("它已经编过，直接用。")
         return 0
