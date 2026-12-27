@@ -91,7 +91,7 @@ def lesson_errors(root, names, rules, shallow):
             yield f"{page.name}：超过 {MAX_LESSON_BYTES} 字节。按领域拆开，或者归档不再出现的"
         if page.name != "README.md" and f"({page.name})" not in index:
             yield f"{page.name}：没有列在 lessons/README.md 里"
-    for name in duplicates(l.id for l in lessons):
+    for name in duplicates(lesson.id for lesson in lessons):
         yield f"教训编号重复：{name}"
     latest = date.today() + timedelta(days=1)  # Any time zone may already be on the next day.
     for lesson in lessons:

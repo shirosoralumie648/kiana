@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 import check_dev_rules
@@ -185,6 +186,15 @@ class Brief(unittest.TestCase):
         self.assertTrue(devloop.matches("a/c.rs", ["a/**/*.rs"]))
         self.assertFalse(devloop.matches("a/b/c.rs", ["a/*.rs"]))
         self.assertFalse(devloop.matches("a/x/c.rs", ["a/**", "!a/x/**"]))
+
+
+class PythonTools(unittest.TestCase):
+    def test_the_configured_paths_match_real_files(self):
+        """ruff passes when a pattern matches nothing, so a wrong one would hide every mistake."""
+        tools = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]
+        for tool in ("ruff", "pyright"):
+            for pattern in tools[tool]["include"]:
+                self.assertTrue(any(path.is_file() for path in ROOT.glob(pattern)), f"{tool} 的 {pattern} 没有匹配到文件")
 
 
 if __name__ == "__main__":

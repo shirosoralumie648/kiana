@@ -4,10 +4,14 @@
 [tool.ruff]
 target-version = "py312"
 line-length = 120
-include = ["scripts"]
+include = ["scripts/**/*.py"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.format]
+# 还有 125 个脚本没按这个格式排过，一次排好后删掉这一行（#831）。在那之前“Python 格式”查不出问题。
+exclude = ["scripts/**/*.py"]
 
 [tool.pyright]
 typeCheckingMode = "basic"

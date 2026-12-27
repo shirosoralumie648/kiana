@@ -321,7 +321,10 @@ class Candidate(unittest.TestCase):
                    "GITHUB_EVENT_NAME": "workflow_dispatch", "PLATFORM_SIGNING": "false", "GITHUB_OUTPUT": str(output)}
             for automatic, found, pauses in (("true", "22", 2), ("false", "", 0)):
                 replies = iter([[], [], [built]])
-                listed = lambda _sha, event="push": [gate] if event == "push" else next(replies)
+
+                def listed(_sha, event="push", replies=replies):
+                    return [gate] if event == "push" else next(replies)
+
                 output.write_text("")
                 with (patch.dict(os.environ, dict(env, AUTOMATIC=automatic)), patch.object(ci.time, "sleep") as sleep,
                       patch.object(ci, "gh_git_head", return_value=sha), patch.object(ci, "tag_commit", return_value=sha),

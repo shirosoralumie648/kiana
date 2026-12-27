@@ -122,7 +122,10 @@ def born_with_rules(commit, root):
 def check_commit(commit, root=devloop.ROOT):
     if not born_with_rules(commit, root):
         return []
-    show = lambda *how: devloop.git("show", "--format=", *how, commit, root=root)
+
+    def show(*how):
+        return devloop.git("show", "--format=", *how, commit, root=root)
+
     message = devloop.git("log", "-1", "--format=%B", commit, root=root)
     return (problems(message, added(show("--numstat", "--no-renames")), weakened(show("--unified=0", "--no-renames")))
             + still_marked(message, root, commit))
@@ -137,7 +140,10 @@ def main():
     message = "\n".join(line for line in text.splitlines() if not re.match(r"#(?:\s|$)", line)).strip()
     if not message:
         return 0
-    staged = lambda *how: devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
+
+    def staged(*how):
+        return devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
+
     wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0")))
     wrong += still_marked(message, Path.cwd(), "--cached")
     if wrong:
