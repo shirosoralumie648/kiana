@@ -35,7 +35,12 @@ struct Probe {
     model: String,
 }
 
-pub(super) async fn probe(req: &mut Request, db: &D1Database, env: &Env, origin: &str) -> Api {
+pub(in crate::service) async fn probe(
+    req: &mut Request,
+    db: &D1Database,
+    env: &Env,
+    origin: &str,
+) -> Api {
     let probe: Probe = body(req, 4096).await?;
     let model = super::settings::active_models(db, env, origin)
         .await?

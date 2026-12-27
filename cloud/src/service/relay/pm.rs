@@ -465,7 +465,11 @@ impl Account {
         }
         self.default_planner_model().await
     }
-    pub(super) async fn snapshot_with_planner(&self, desk: &Desk, devices: &[Device]) -> Value {
+    pub(super) async fn snapshot_with_planner(
+        &self,
+        desk: &Desk,
+        devices: &[Device],
+    ) -> serde_json::Value {
         let mut snapshot = desk.snapshot(devices);
         let model = self.planner_model(desk).await;
         let available = model.is_some();
