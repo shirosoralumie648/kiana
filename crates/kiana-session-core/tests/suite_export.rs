@@ -25,6 +25,7 @@ mod export_html_unknown_fields;
 mod export_html_whitespace;
 mod export_html_xss;
 mod export_redaction;
+mod export_share;
 mod gate_regressions;
 mod gate_review_round3;
 mod lax_message_content;
