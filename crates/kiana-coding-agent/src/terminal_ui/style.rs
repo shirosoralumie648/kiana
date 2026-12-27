@@ -319,4 +319,27 @@ mod tests {
         assert_eq!(window(0, 0, 0), 0);
         assert_eq!(visible_width(&fill("甲乙", 3)), 3);
     }
+
+    #[test]
+    fn frame_puts_the_hardware_cursor_on_the_requested_cell() {
+        let frame = Theme::Plain.frame(&["问".to_string(), "答".to_string()], 80, 2, Some((4, 1)));
+        assert!(frame.contains("\x1b[2;5H\x1b[?25h"));
+        assert!(frame.ends_with("\x1b[?25h\x1b[?2026l"));
+    }
+
+    #[test]
+    fn frame_hides_the_cursor_outside_the_screen() {
+        for cursor in [None, Some((80, 0)), Some((0, 2)), Some((80, 2))] {
+            let frame = Theme::Plain.frame(&["问".to_string(), "答".to_string()], 80, 2, cursor);
+            assert!(!frame.contains("\x1b[?25h"), "{cursor:?}");
+        }
+    }
+
+    #[test]
+    fn frame_cursor_column_counts_chinese_display_cells() {
+        let cursor = visible_width("测试");
+        assert_eq!(cursor, 4);
+        let frame = Theme::Plain.frame(&["测试".to_string()], 80, 1, Some((cursor, 0)));
+        assert!(frame.contains("\x1b[1;5H\x1b[?25h"));
+    }
 }

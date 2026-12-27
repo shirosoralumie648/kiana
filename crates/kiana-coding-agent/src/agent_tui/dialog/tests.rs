@@ -538,3 +538,44 @@ fn approval_title_marks_the_script_step_and_danger_prefix() {
         "运行命令"
     );
 }
+
+fn cursor_cell(frame: &str) -> Option<(usize, usize)> {
+    let end = frame.find("\x1b[?25h")?;
+    let before = &frame[..end];
+    let start = before.rfind("\x1b[")?;
+    let position = before[start + 2..].strip_suffix('H')?;
+    let (row, col) = position.split_once(';')?;
+    Some((row.parse().ok()?, col.parse().ok()?))
+}
+
+#[test]
+fn approval_draft_composer_cursor_stays_inside_the_dialog() {
+    let (_, mut dialog) = open(json!({
+        "type":"extension_ui_request","method":"permission_card","id":"run",
+        "worker":true,"toolName":"bash","args":{"command":"pwd"},"cwd":"/project"
+    }));
+    dialog.note_draft("草稿");
+    let frame = dialog.render(Theme::Plain, 90, 29, 1);
+    assert!(!frame.contains("\x1b[?25h"), "没有输入框时不显示光标");
+
+    assert!(
+        dialog
+            .key_at("\t", 29, Instant::now() + Duration::from_secs(2))
+            .is_none()
+    );
+    dialog.key("测试123", 29);
+    let frame = dialog.render(Theme::Plain, 90, 29, 1);
+    let (row, col) = cursor_cell(&frame).expect("草稿输入框光标");
+    let rows = frame_rows(&frame, 29);
+    let line = &rows[row - 1];
+    assert!(line.contains('›'), "{row}: {line:?}");
+    let at = line.find("测试123").expect("草稿文本");
+    let end =
+        kiana_tui::text::visible_width(&line[..at]) + kiana_tui::text::visible_width("测试123");
+    assert_eq!(col - 1, end, "光标在草稿末尾: {line:?}");
+    assert!(col <= 90 && row <= 29, "光标越界 {row}:{col}");
+
+    let frame = dialog.render(Theme::Plain, 20, 8, 1);
+    assert!(frame.contains("放大终端"), "{frame:?}");
+    assert!(!frame.contains("\x1b[?25h"), "窄屏不显示光标");
+}

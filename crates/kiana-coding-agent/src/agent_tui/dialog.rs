@@ -488,7 +488,9 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
-        let top = total_rows - rows;
+        // 有草稿横幅时把卡面放回下方 12 行，给横幅和上下文留位置。
+        let top = usize::from(self.guard.banner) * total_rows.saturating_sub(12);
+        let rows = total_rows - top;
         self.visible = cols >= 24 && rows >= 9;
         if self.visible && self.action.is_some() {
             self.present(Instant::now());
