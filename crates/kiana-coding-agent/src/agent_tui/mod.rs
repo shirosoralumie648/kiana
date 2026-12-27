@@ -592,7 +592,7 @@ pub(crate) async fn open(
     wake::record_idle_window(&mut idle, &ui.session);
     ui.finish_requests(rpc).await;
     ui.finish_screen(&mut screen, benchmark).await;
-    Ok(ui.exit.unwrap_or(Exit::Quit))
+    Ok(ui.exit.take().unwrap_or(Exit::Quit))
 }
 
 // Register new picker routes here and add primary ones to the PTY matrix in

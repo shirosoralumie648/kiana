@@ -321,15 +321,14 @@ impl Ui {
         let session = self.session.clone();
         let token = CancellationToken::new();
         let child = token.clone();
+        let (round, max_rounds) = (state.round, state.max_rounds);
         let job = tokio::task::spawn_local(async move {
             collect_goal_evidence(&session, &state, &child).await
         });
         self.goal.cancel = Some(token);
         self.goal.job = Some(job);
-        self.feed.note(
-            false,
-            format!("第 {}/{} 轮结束，正在验收…", state.round, state.max_rounds),
-        );
+        self.feed
+            .note(false, format!("第 {round}/{max_rounds} 轮结束，正在验收…"));
     }
 
     fn cancel_goal_job(&mut self) {
