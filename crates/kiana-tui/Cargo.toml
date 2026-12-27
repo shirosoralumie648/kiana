@@ -56,3 +56,11 @@ name = "suite_theme"
 
 [[test]]
 name = "uninitialized_theme"
+
+[[bench]]
+name = "alt_screen_bench"
+harness = false
+
+[[bench]]
+name = "render_churn_bench"
+harness = false

@@ -628,6 +628,23 @@ python3 scripts/check_i18n_catalog.py
 
 [门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 29 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
 
+## 性能基准
+
+两个 Criterion-free 的 bench 用 `harness = false`，`cargo bench` 会直接运行（加 `-- --smoke` 是 PR 冒烟用的快速档）。本机命令：
+
+```bash
+cargo bench -p kiana-tui --bench alt_screen_bench
+cargo bench -p kiana-tui --bench render_churn_bench
+cargo test --release -p kiana-coding-agent --test suite_terminal -- u3_terminal::compiled_binary_startup_latency --ignored --nocapture
+cargo test --release -p kiana-tui --test suite_screen -- alt_screen_large_transcript_bench:: --ignored --nocapture
+```
+
+PR 入口是 [`gate-check.yml`](../../.github/workflows/gate-check.yml) 的 `perf-smoke` 任务（只跑两个 bench 的 `--smoke`，只看退出码）；每晚入口是 [`perf.yml`](../../.github/workflows/perf.yml)（用正式版编译设置在固定 `ubuntu-24.04` 上量四个数，写进 `perf-trend` 的 30 天表）。汇总、趋势和回退判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)，单测命令：
+
+```bash
+python3 -B scripts/test_check_perf_report.py
+```
+
 ## 验证 wasm 核心库
 
 `gate-check` 的 `wasm-core` 任务运行下面的命令。单独使用 `--strict-all` 只检查直接依赖，增加 `--compile` 后会让 Cargo 构建 `kiana-protocol`、`kiana-ai`、`kiana-agent-core` 和 `kiana-session-core` 的实际目标依赖图。修改锁文件中的 `wasm-bindgen` 时，命令行工具版本也要同步。
