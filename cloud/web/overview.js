@@ -5,6 +5,7 @@ import {recentRequestDays, time, utcRange} from './console-data-page.js';
 const heading = document.getElementById('heading');
 const host = document.getElementById('overview-cards');
 const status = document.getElementById('overview-status');
+const expiry = /** @type {HTMLElement} */ (document.getElementById('overview-expiry'));
 const quotaHost = document.getElementById('overview-quota');
 const login = /** @type {HTMLAnchorElement} */ (document.getElementById('signin'));
 const refresh = /** @type {HTMLButtonElement} */ (document.getElementById('overview-refresh'));
@@ -26,6 +27,7 @@ const cards = [
 let generation = 0;
 let values = [];
 let quota = null;
+let expiring = 0;
 function format(value) { return new Intl.NumberFormat(document.documentElement.lang).format(value); }
 function render() {
   heading.textContent = text('总览','Overview');
@@ -51,6 +53,18 @@ function render() {
     }
     return section;
   }));
+  expiry.hidden = expiring === 0;
+  if (expiring) {
+    const link = document.createElement('a');
+    link.href = '/devices';
+    link.textContent = text('查看设备','View devices');
+    expiry.replaceChildren(text(
+      `${format(expiring)} 台设备将在 14 天内到期。请在对应设备的终端运行 kiana login 重新登录 Kiana。`,
+      `${format(expiring)} device${expiring === 1 ? '' : 's'} will expire within 14 days. Run kiana login in the terminal on each device to sign in to Kiana again.`
+    ), ' ', link);
+  } else {
+    expiry.replaceChildren();
+  }
 }
 function renderQuota() {
   const rows = Array.isArray(quota?.windows) ? quota.windows : [];
@@ -77,6 +91,8 @@ function renderQuota() {
 
 async function load() {
   const ticket = ++generation;
+  expiry.hidden = true;
+  expiring = 0;
   login.hidden = true;
   refresh.disabled = true;
   host.setAttribute('aria-busy','true');
@@ -85,18 +101,26 @@ async function load() {
     await accountStatus();
     const requestDays = recentRequestDays();
     const failedQuery = {...utcRange(requestDays.from,requestDays.to),finish:'failed'};
+    let soon = 0;
     const [data, limits] = await Promise.all([
       Promise.allSettled(cards.map(([, , , path, read]) => path
-        ? request(path,{query:path === '/api/requests' ? failedQuery : undefined}).then(read) : null)),
+        ? request(path,{query:path === '/api/requests' ? failedQuery : path === '/api/devices' ? {history:1} : undefined})
+          .then(result => {
+            if (path === '/api/devices') soon = Array.isArray(result.devices)
+              ? result.devices.filter(device => device.expiresSoon === true).length : 0;
+            return read(result);
+          }) : null)),
       request('/api/usage/quota').catch(() => null)
     ]);
     if (ticket !== generation) return;
     quota = limits;
     failedDays = requestDays;
+    expiring = soon;
     values = data.map(record => record.status === 'fulfilled' ? record.value : null);
     if (data.some(record => record.status === 'rejected' && record.reason.status === 401)) {
       values = [];
       quota = null;
+      expiring = 0;
       login.hidden = false;
       status.textContent = text('登录已过期，请重新登录。','Sign in again to continue.');
     } else {
@@ -107,6 +131,7 @@ async function load() {
     if (ticket !== generation) return;
     values = [];
     quota = null;
+    expiring = 0;
     login.hidden = error.status !== 401;
     status.textContent = describe(error);
   } finally {
