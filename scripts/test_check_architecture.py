@@ -46,7 +46,7 @@ class CheckArchitectureTests(unittest.TestCase):
 
     def check(self, name, *, violations=False):
         result = self.run_guard(
-            f"--check-{name}", "--json", expected_status=int(violations)
+            f"--check-{name.replace('_', '-')}", "--json", expected_status=int(violations)
         )
         report = json.loads(result.stdout)
         self.assertEqual(report["ok"], not violations)
@@ -683,7 +683,64 @@ class CheckArchitectureTests(unittest.TestCase):
         report = json.loads(self.run_guard("--json").stdout)
 
         self.assertTrue(report["ok"])
-        self.assertEqual(set(report["checks"]), {"ratchet", "dag", "serde", "docs", "hygiene"})
+        self.assertEqual(set(report["checks"]), {"ratchet", "dag", "serde", "docs", "hygiene", "test_length"})
+        self.assertEqual(report["checks"]["test_length"]["scanned_files"], 0)
+        self.assertEqual(report["checks"]["test_length"]["baseline_entries"], 0)
+
+    def test_test_length_new_file_over_limit(self):
+        path = "crates/example/tests/too_long.rs"
+        self.write(path, "// line\n" * 2001)
+
+        errors = self.check("test_length", violations=True)
+
+        self.assertEqual(
+            errors,
+            f"{path}: 测试文件 2001 行，超过上限 2000 行（新测试文件上限 2000 行，已有文件只许变短）",
+        )
+
+    def test_test_length_allows_file_at_limit(self):
+        self.write("crates/example/tests/at_limit.rs", "// line\n" * 2000)
+
+        self.check("test_length")
+
+    def test_test_length_baseline_only_allows_shrinking(self):
+        path = "crates/example/tests/legacy.rs"
+        self.write(path, "// line\n" * 2100)
+        self.write(".config/test-length-ratchet.json", json.dumps({path: 2100}))
+
+        self.check("test_length")
+
+        self.write(path, "// line\n" * 2101)
+        errors = self.check("test_length", violations=True)
+        self.assertIn("2101", errors)
+        self.assertIn("2100", errors)
+        self.assertIn("已有文件只许变短", errors)
+
+        self.write(path, "// line\n" * 2099)
+        self.check("test_length")
+
+    def test_init_test_ratchet_records_only_oversized_test_files(self):
+        self.write("crates/example/tests/zz_long.rs", "// line\n" * 2001)
+        self.write("crates/example/tests/aa_long.rs", "// line\n" * 2100)
+        self.write("crates/example/tests/short.rs", "// line\n" * 2000)
+        self.write("crates/example/src/big.rs", "// line\n" * 2001)
+
+        self.run_guard("--init-test-ratchet")
+
+        entries = json.loads((self.root / ".config/test-length-ratchet.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            entries,
+            {"crates/example/tests/aa_long.rs": 2100, "crates/example/tests/zz_long.rs": 2001},
+        )
+        self.assertEqual(list(entries), sorted(entries))
+
+    def test_ratchet_check_does_not_run_test_length(self):
+        self.write("crates/example/tests/long.rs", "// line\n" * 2001)
+
+        report = json.loads(self.run_guard("--check-ratchet", "--json").stdout)
+
+        self.assertEqual(set(report["checks"]), {"ratchet"})
+        self.assertTrue(report["ok"])
 
     def test_standalone_test_submodule_has_zero_production_lines(self):
         path = "crates/example/src/parser/tests.rs"
