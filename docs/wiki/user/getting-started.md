@@ -411,6 +411,8 @@ scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages
 
 在项目目录运行 `kiana --app agent` 进入编程会话。在任意目录运行 `kiana work` 进入个人工作台。首次使用可以按 `Ctrl+P` 查找命令。详见[在终端中使用 Kiana](interactive-mode.md)。
 
+在 Linux 和 macOS 上，普通 `kiana` 默认在[常驻终端](daemon.md#常驻终端与-ssh-续接)里运行：关掉窗口或 SSH 断线后任务继续，重新在同一个项目目录运行 `kiana` 会提示「上次的任务还在进行」，按 Enter 接上。设 `KIANA_KEEP_ALIVE=0` 关掉常驻（关窗就停）。`kiana terminal --list` 列出后台终端，`kiana terminal --stop --name <名称>` 停止。Windows 不支持常驻。
+
 若启动时询问是否信任项目，可先查看项目指令、设置和 MCP 命令的预览；选「查看详情」分页阅读较长内容。预览只覆盖部分项目文件，可能隐藏疑似凭据，也不能代替对项目全部内容和合并配置的检查。「更多…」默认选中返回；信任父文件夹会影响其中的子文件夹。
 
 无需先配置模型就可以试用[浏览器工作台](personal-desk-web.md#选择对话模型)。用 `kiana work --web` 查看项目进展。要先整理个人待办和记忆，可在自己的电脑上使用 `kiana work --web --personal-settings`，持有本次完整链接的人也有读写权限。
@@ -508,6 +510,8 @@ kiana
 ```
 
 在输入框说明任务，按 Enter 发送。遇到审批时，请先核对命令或文件预览，再按当前对话框提示选择操作。具体交互见[终端指南](interactive-mode.md)。
+
+在 Linux 和 macOS 上，普通 `kiana` 默认在[常驻终端](daemon.md#常驻终端与-ssh-续接)里运行：关掉窗口或 SSH 断线后任务继续，重开同一目录的 `kiana` 按 Enter 接上；设 `KIANA_KEEP_ALIVE=0` 关掉常驻。在常驻终端里，只要还有未完成的事（在跑的任务、工具审批卡、项目审批卡等），按 `Ctrl+D` 会问「在后台继续」「停止」「取消」；非持久模式仍按原样退出。
 
 会话默认自动保存（`--no-session` 或 `--ephemeral` 除外）。下次可用 `kiana --continue` 继续当前目录最近的会话，或 `kiana --resume` 从列表选择；详见 [CLI 参考](cli.md#会话) 与 [交互模式（TUI）](interactive-mode.md)。
 

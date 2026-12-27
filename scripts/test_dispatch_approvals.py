@@ -116,6 +116,29 @@ class Approval(unittest.TestCase):
         self.expect("审批已在其他窗口处理或已过期", 4)
         self.assertEqual(self.wait_for_receipt()["state"], "accepted")
 
+    def test_ctrl_d_on_project_approval_card_offers_three_choices(self):
+        self.launch_ticket()
+        self.open_approval()
+        project = Approval()
+        project.master, slave = pty.openpty()
+        self.addCleanup(os.close, project.master)
+        project.size(30, 105)
+        env = {**self.env, "KIANA_KEEP_ALIVE": "1",
+               "KIANA_TERMINAL_SESSION": "ctrl-d-card", "KIANA_TERMINAL_CHILD": "1"}
+        project.proc = subprocess.Popen([*self.cli[:2], "--app", "agent"], env=env,
+                                        cwd=self.site, stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        self.addCleanup(project.terminate)
+        project.expect("需要你 1")
+        project.key("\x1b[200~/approvals\x1b[201~\r", "允许这一次")
+        project.press("\x04")
+        view = project.expect("还有任务在运行")
+        self.assertIn("在后台继续", view)
+        self.assertIn("取消", view)
+        project.press("\x1b")
+        project.expect("允许这一次")
+        self.assertNotEqual(self.tickets()[0]["state"], "accepted")
+
     def test_rule_denial_never_offers_an_override(self):
         self.deny = ["command:printf"]
         self.launch_ticket()

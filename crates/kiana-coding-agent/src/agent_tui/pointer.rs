@@ -30,6 +30,7 @@ pub(super) enum Target {
     IdleWait,
     IdleRetry,
     IdleModel,
+    ExitChoice(usize),
 }
 
 /// Keep a click on a stable, local control if another area changed between
@@ -165,6 +166,12 @@ impl Ui {
             Target::IdleWait => self.idle_wait(),
             Target::IdleRetry => return self.idle_retry(rpc).await,
             Target::IdleModel => return self.idle_model(rpc).await,
+            Target::ExitChoice(index) => {
+                if self.exit_prompt.is_some() {
+                    self.exit_prompt_click(index);
+                    return self.exit_prompt_key(rpc, "\r").await;
+                }
+            }
         }
         Ok(())
     }
