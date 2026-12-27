@@ -508,3 +508,4 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 - [交互模式（TUI）](interactive-mode.md)介绍当前会话操作。可在 Agent 标签用 `/mcp` 管理和登录服务器，也可以在终端用 `kiana mcp` 管理配置和登录。
 - [MCP 写入结果与读回](mcp-write-outcomes.md)：`kianaEffects`、`writeContracts`、读取回执、冲突差异与重确认。
 - [CLI 参考](cli.md)：`--no-mcp`、`--no-extensions` 等启动选项。
+- [CLI 参考](cli.md#kiana-import)：`kiana import` 可把其他工具的 MCP 连接导入为 Kiana 的 `mcp.json`。

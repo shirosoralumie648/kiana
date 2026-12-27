@@ -35,6 +35,7 @@ pub mod ephemeral;
 mod executor;
 pub mod git_tools;
 pub mod ide;
+mod import_cli;
 pub mod install_context;
 pub mod install_telemetry;
 pub mod internal_docs;
