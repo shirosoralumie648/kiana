@@ -15,6 +15,7 @@
   <script defer src="/pm-rich.js"></script>
   <script defer src="/pm-cards.js"></script>
   <script defer src="/pm.js"></script>
+  <script defer src="/pm-planner-hint.js"></script>
   <script defer src="/pm-conversation.js"></script>
   <link rel="stylesheet" href="/pm-details.css">
   <script defer src="/pm-push.js"></script>
@@ -49,6 +50,11 @@
           <p id="date"></p>
           <h1><span id="greeting">你好</span>，从哪件事开始？</h1>
           <p id="pm-setup" hidden><a href="/setup">配置第一台执行设备</a></p>
+          <p id="pm-planner-hint" hidden><span>现在按规则派工，配上规划模型后能拆任务、挑设备。</span><span id="pm-planner-hint-save" hidden>浏览器没能记住这次关闭，下次还会提示。</span>
+            <button type="button" id="pm-planner-hint-settings">配置规划模型</button>
+            <a id="pm-planner-hint-models" href="/models">模型目录</a>
+            <button type="button" id="pm-planner-hint-dismiss">知道了</button>
+          </p>
           <div id="suggestions">
             <button type="button">有哪些项目</button>
             <button type="button">查看进度</button>
@@ -153,6 +159,7 @@
     <div class="prefs">
       <label>账号默认项目<select id="project"></select></label>
       <label>管家规划模型<select id="planner"></select></label>
+      <button type="button" id="planner-off" class="action">关闭模型规划</button>
       <label>只读提案<select id="auto-read"><option value="off">确认后派工</option><option value="on">自动派工</option></select></label>
       <label>审批确认<select id="approval-grace">
         <option value="0">每次都要</option>

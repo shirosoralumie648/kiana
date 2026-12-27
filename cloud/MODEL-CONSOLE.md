@@ -10,6 +10,8 @@ The optional `pricing` field accepts `published`, `unlisted`, or `free`. Publish
 
 A metered request locks the catalog `cost` (and optional `searchCostPer1000`) as its price snapshot; the snapshot's digest is its `priceVersion`, so later price changes do not affect in-flight or past requests. `/api/requests/{id}` returns `priceSnapshot`, `priceVersion`, `costMicros`, `costEstimated`, and the cache write buckets `cacheWrite5mTokens` / `cacheWrite1hTokens`. The request detail page shows the per-item calculation (uncached input, cache read, cache write 5m/1h tiers, output, search) plus the price version; the model list shows `cacheRead`, `cacheWrite`, `cacheWrite5m` and `cacheWrite1h` unit prices only when the catalog entry defines them.
 
+Deployments can set `PM_DEFAULT_MODEL` to a hosted model id as the planning model for accounts that never picked one. It is used only while the model remains in the active catalog and can plan; an account that explicitly turned planning off stays off. The admin console can add or edit hosted models without a deploy, and `POST /api/admin/models/probe` reports whether a model's endpoint accepts a minimal structured request.
+
 For local verification after rebuilding the Worker, run:
 
 ```sh

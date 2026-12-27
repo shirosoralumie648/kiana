@@ -93,6 +93,10 @@ impl PmClient {
         &self.origin
     }
 
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
     pub async fn request(&self, data: Option<&Value>) -> Result<Value, CloudError> {
         let session = signed_in()?;
         self.request_with(&session, data).await
