@@ -22,6 +22,7 @@ test('device console history, rename, permissions and revoke are account-bound',
   assert.equal((await f.send(endpoint,{...owner,method:'PATCH',data:{name:'Renamed laptop'}})).status,200);
   const ticketState=await (await f.send('/api/pm',{...owner,data:{id:'console-dispatch',
     action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}})).json();
+  assert.equal(ticketState.devices.find(row => row.id === device.id)?.name, 'Renamed laptop');
   const ticket=ticketState.tickets[0];
   assert.equal((await ws.read('task_dispatch')).taskId,ticket.taskId);
   const detail = await (await f.send(endpoint,owner)).json();
@@ -30,6 +31,12 @@ test('device console history, rename, permissions and revoke are account-bound',
   assert.equal(detail.device.canAccept,true);
   assert.equal(detail.jobs[0].taskId,ticket.taskId);
   assert.ok(detail.device.lastSeenAt >= detail.device.enrolledAt);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  ws.send({type:'heartbeat'});
+  const ack = await ws.read('heartbeat_ack');
+  assert.ok(ack.at > detail.device.lastSeenAt);
+  const throttled = await (await f.send(endpoint, owner)).json();
+  assert.equal(throttled.device.lastSeenAt, detail.device.lastSeenAt);
   assert.equal((await (await f.send('/api/devices',{token:device.token})).json()).devices[0].name,'Renamed laptop');
   assert.equal((await f.send(endpoint,{...other,method:'DELETE'})).status,404);
   assert.equal((await f.send(endpoint,{...owner,method:'DELETE'})).status,204);
@@ -41,6 +48,7 @@ test('device console history, rename, permissions and revoke are account-bound',
   assert.equal(history.devices[0].online,false);
   const settled=await (await f.send('/api/pm',owner)).json();
   assert.equal(settled.tickets.find(row=>row.taskId===ticket.taskId).state,'needs_review');
+  assert.equal(settled.tickets.find(row=>row.taskId===ticket.taskId).attention,'设备已撤销，远端执行结果尚未核实。');
   assert.equal((await (await f.send('/api/devices',owner)).json()).devices.length,0);
 });
 
