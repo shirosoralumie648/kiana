@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiana_ai::auth::types::{Credential, CredentialStore, OAuthCredential};
+use kiana_config::cloud::CloudError;
 use kiana_json::js_string::js_quote;
 use serde::Deserialize;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -21,8 +22,6 @@ pub const DEVICE_AUTH_PROVIDER: &str = "kiana-device-session";
 const START_ROUTE: &str = "/api/auth/device/start";
 const POLL_ROUTE: &str = "/api/auth/device/poll";
 const BODY_LIMIT: usize = 8 * 1024;
-const EXPIRED: &str = "Device code expired or was already used (410)";
-const INVALID: &str = "Invalid device authorization response";
 
 struct DeviceAuthStartRequest;
 
@@ -98,24 +97,33 @@ impl DeviceAuthResponse {
         }
     }
 
-    fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, &'static str> {
+    fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, CloudError> {
         if self.body.0.len() > BODY_LIMIT {
-            return Err(INVALID);
+            return Err(CloudError::ResponseTooLarge { limit: BODY_LIMIT });
         }
-        serde_json::from_slice(self.body.as_ref()).map_err(|_| INVALID)
+        serde_json::from_slice(self.body.as_ref()).map_err(CloudError::InvalidResponse)
     }
 
-    fn poll(&self) -> Result<DeviceAuthPollResponse, &'static str> {
+    fn poll(&self) -> Result<DeviceAuthPollResponse, CloudError> {
         match self.status {
             200 => self.json().map(DeviceAuthPollResponse::Granted),
             202 => Ok(DeviceAuthPollResponse::RetryAfter(0)),
             429 => Ok(DeviceAuthPollResponse::RetryAfter(
                 self.retry_after.unwrap_or(0),
             )),
-            403 => Err("Device authorization denied (403)"),
-            410 => Err(EXPIRED),
-            _ => Err("Unexpected HTTP status while polling device authorization"),
+            410 => Err(CloudError::SessionExpired),
+            _ => Err(status_error(self.status)),
         }
+    }
+}
+
+fn status_error(status: u16) -> CloudError {
+    match status {
+        401 => CloudError::SessionExpired,
+        403 => CloudError::Forbidden,
+        429 => CloudError::RateLimited,
+        500..=599 => CloudError::Server { status },
+        _ => CloudError::HttpStatus { status },
     }
 }
 
@@ -135,7 +143,7 @@ fn poll_body(code: &str) -> Bytes {
     Bytes::from_owner(SecretBytes(body))
 }
 
-async fn install(mut grant: DeviceAuthGrant, output: &Output) -> Result<(), &'static str> {
+async fn install(mut grant: DeviceAuthGrant, output: &Output) -> Result<(), CloudError> {
     let token_matches = grant
         .access_token
         .0
@@ -155,11 +163,11 @@ async fn install(mut grant: DeviceAuthGrant, output: &Output) -> Result<(), &'st
         || grant.token_type != "Bearer"
         || !(1..=3600).contains(&grant.expires_in)
     {
-        return Err(INVALID);
+        return Err(CloudError::InvalidDeviceAuthResponse);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| "System clock unavailable")?;
+        .map_err(|_| CloudError::Message("System clock unavailable".into()))?;
     let expires = (now.as_secs_f64() + grant.expires_in as f64) * 1000.0;
     let token = std::mem::take(&mut grant.access_token.0);
     EphemeralSessionGuard::store_credential(
@@ -167,7 +175,7 @@ async fn install(mut grant: DeviceAuthGrant, output: &Output) -> Result<(), &'st
         Credential::OAuth(OAuthCredential::new(token, "", expires)),
     )
     .await
-    .map_err(|_| "Temporary credential store unavailable")?;
+    .map_err(|_| CloudError::Message("Temporary credential store unavailable".into()))?;
     output.write_line_stdout(&format!(
         "Temporary device session authorized: {}",
         grant.session_id
@@ -181,9 +189,9 @@ async fn install(mut grant: DeviceAuthGrant, output: &Output) -> Result<(), &'st
 /// credential store when the consumer returns or the operation is cancelled.
 pub async fn with_device_session<T>(
     output: &Output,
-    post: impl AsyncFn(&str, Bytes) -> Result<DeviceAuthResponse, &'static str>,
+    post: impl AsyncFn(&str, Bytes) -> Result<DeviceAuthResponse, CloudError>,
     consume: impl AsyncFnOnce(Arc<dyn CredentialStore>) -> T,
-) -> Result<T, &'static str> {
+) -> Result<T, CloudError> {
     EphemeralSessionGuard::default()
         .run(async {
             let grant = pair(
@@ -194,8 +202,9 @@ pub async fn with_device_session<T>(
             )
             .await?;
             install(grant, output).await?;
-            let store = EphemeralSessionGuard::active_store()
-                .ok_or("Temporary credential store unavailable")?;
+            let store = EphemeralSessionGuard::active_store().ok_or_else(|| {
+                CloudError::Message("Temporary credential store unavailable".into())
+            })?;
             Ok(consume(store).await)
         })
         .await
@@ -203,13 +212,13 @@ pub async fn with_device_session<T>(
 
 async fn pair(
     output: &Output,
-    post: impl AsyncFn(&str, Bytes) -> Result<DeviceAuthResponse, &'static str>,
+    post: impl AsyncFn(&str, Bytes) -> Result<DeviceAuthResponse, CloudError>,
     body: Bytes,
     origin: Option<&str>,
-) -> Result<DeviceAuthGrant, &'static str> {
+) -> Result<DeviceAuthGrant, CloudError> {
     let reply = post(START_ROUTE, body).await?;
     if reply.status != 200 {
-        return Err("Device authorization start request was rejected");
+        return Err(status_error(reply.status));
     }
     let start: DeviceAuthStartResponse = reply.json()?;
     drop(reply);
@@ -221,7 +230,7 @@ async fn pair(
             .strip_prefix("KIAN-")
             .is_some_and(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Err(INVALID);
+        return Err(CloudError::InvalidDeviceAuthResponse);
     }
     output.write_line_stdout(&format!("Device pairing code: {}", start.user_code));
     if let Some(base) = origin {
@@ -257,12 +266,12 @@ async fn pair(
         let wait = Duration::from_secs(delay);
         if wait >= deadline.saturating_duration_since(now) {
             sleep_until(deadline).await;
-            return Err(EXPIRED);
+            return Err(CloudError::SessionExpired);
         }
         sleep_until(now + wait).await;
         let reply = timeout_at(deadline, post(POLL_ROUTE, body.clone()))
             .await
-            .map_err(|_| EXPIRED)??;
+            .map_err(|_| CloudError::SessionExpired)??;
         match reply.poll()? {
             DeviceAuthPollResponse::Granted(grant) => return Ok(grant),
             DeviceAuthPollResponse::RetryAfter(seconds) => {

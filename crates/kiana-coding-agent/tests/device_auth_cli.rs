@@ -120,9 +120,9 @@ async fn polls_pending_with_exponential_backoff_and_stores_the_single_claim_unti
 
 #[tokio::test(start_paused = true)]
 async fn pending_then_denied_or_expired_ends_without_consuming_a_credential() {
-    for (status, code, message) in [
-        (403, "access_denied", "denied (403)"),
-        (410, "expired_token", "expired or was already used (410)"),
+    for (status, code, kind) in [
+        (403, "access_denied", "forbidden"),
+        (410, "expired_token", "session_expired"),
     ] {
         let output = Output::capture();
         let poll_count = std::cell::Cell::new(0);
@@ -143,7 +143,7 @@ async fn pending_then_denied_or_expired_ends_without_consuming_a_credential() {
         .await
         .unwrap_err();
         assert_eq!(poll_count.get(), 2);
-        assert!(error.contains(message), "{error}");
+        assert_eq!(error.kind(), kind);
         assert!(!output.captured_stdout().contains("authorized"));
     }
 }
@@ -164,7 +164,7 @@ async fn rejects_a_bearer_bound_to_a_different_session_without_exposing_it() {
         async |_| panic!("an unbound token must never be installed"),
     )
     .await;
-    assert_eq!(result.unwrap_err(), "Invalid device authorization response");
+    assert_eq!(result.unwrap_err().kind(), "invalid_device_auth_response");
     assert!(!output.captured_stdout().contains(&mismatched));
 }
 
@@ -181,6 +181,10 @@ impl Workspace {
     }
 
     async fn run(&self, args: &[&str], base: &str) -> ProcessOutput {
+        self.run_with_lang(args, base, None).await
+    }
+
+    async fn run_with_lang(&self, args: &[&str], base: &str, lang: Option<&str>) -> ProcessOutput {
         let home = self.0.path().join("home");
         let agent = self.0.path().join("agent");
         let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
@@ -201,6 +205,9 @@ impl Workspace {
             .env("KIANA_LOG", "trace")
             .env("KIANA_TELEMETRY", "1")
             .kill_on_drop(true);
+        if let Some(lang) = lang {
+            command.env("KIANA_LANG", lang);
+        }
         timeout(Duration::from_secs(10), command.output())
             .await
             .unwrap()
@@ -222,6 +229,114 @@ impl Workspace {
 
 fn empty(directory: &Path) -> bool {
     fs::read_dir(directory).unwrap().next().is_none()
+}
+
+const ACCOUNT_ID: &str = "a388609f-025c-44aa-a763-8a9b90efbaa1";
+const EXPIRES_AT_MS: u64 = 4_102_444_800_000;
+
+fn write_device_session(workspace: &Workspace, origin: &str) {
+    let path = workspace.0.path().join("agent/device-session.json");
+    let record = json!({
+        "origin": origin,
+        "accountId": ACCOUNT_ID,
+        "deviceId": SESSION_ID,
+        "expiresAtMs": EXPIRES_AT_MS,
+        "token": format!("kds1.{SESSION_ID}.{}", "C".repeat(43)),
+    });
+    fs::write(&path, stringify(&record)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cli_error_boundaries_show_distinct_next_steps_in_both_languages() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .run(
+            &["login", "--device-code", "--offline"],
+            "https://example.invalid",
+        )
+        .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("离线模式下已禁用云端连接"), "{stderr}");
+    assert!(stderr.contains("关闭离线模式后重试。"), "{stderr}");
+
+    let output = workspace
+        .run(&["devices", "list"], "https://example.invalid")
+        .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("请先运行 kiana login --device-code。"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("运行 kiana login --device-code 登录。"),
+        "{stderr}"
+    );
+
+    let expired = MockServer::start().await;
+    let workspace = Workspace::new();
+    write_device_session(&workspace, &expired.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/devices"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&expired)
+        .await;
+    let output = workspace.run(&["devices", "list"], &expired.uri()).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("设备登录已过期或被吊销"), "{stderr}");
+    assert!(
+        stderr.contains("重新运行 kiana login --device-code。"),
+        "{stderr}"
+    );
+
+    let failing = MockServer::start().await;
+    let workspace = Workspace::new();
+    write_device_session(&workspace, &failing.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/devices"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&failing)
+        .await;
+    let output = workspace.run(&["devices", "list"], &failing.uri()).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("云端请求失败（HTTP 500）"), "{stderr}");
+    assert!(
+        stderr.contains("服务端出错，请稍后重试；反复失败请检查服务地址。"),
+        "{stderr}"
+    );
+
+    let english = MockServer::start().await;
+    let workspace = Workspace::new();
+    write_device_session(&workspace, &english.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/devices"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&english)
+        .await;
+    let output = workspace
+        .run_with_lang(&["devices", "list"], &english.uri(), Some("en"))
+        .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Cloud request failed (HTTP 500)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("The service failed. Try again later"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
@@ -265,16 +380,22 @@ async fn cli_forms_show_help_and_fail_closed_offline_or_on_invalid_endpoint_with
         assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: kiana auth device-code"));
     }
     for (args, reason) in [
-        (&["auth", "device-code", "--offline"][..], "offline mode"),
+        (
+            &["auth", "device-code", "--offline"][..],
+            "离线模式下已禁用云端连接",
+        ),
         (
             &["login", "--ephemeral", "--device-code", "--offline"][..],
-            "offline mode",
+            "离线模式下已禁用云端连接",
         ),
         (
             &["login", "--device-code"][..],
-            "requires an HTTPS Worker URL",
+            "设备授权需要 HTTPS Worker 地址或本机回环 HTTP 地址",
         ),
-        (&["auth", "device-code"][..], "requires an HTTPS Worker URL"),
+        (
+            &["auth", "device-code"][..],
+            "设备授权需要 HTTPS Worker 地址或本机回环 HTTP 地址",
+        ),
     ] {
         let output = workspace.run(args, endpoint).await;
         let stderr = String::from_utf8_lossy(&output.stderr);

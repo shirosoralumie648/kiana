@@ -178,7 +178,9 @@ fn lock(dir: &Path) -> Result<FileLock> {
         .ok_or_else(|| BUSY.into())
 }
 fn device() -> Result<DeviceSession> {
-    load_device_session()?.ok_or_else(|| NEED_SESSION.into())
+    load_device_session()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| NEED_SESSION.into())
 }
 
 #[derive(Default)]
@@ -227,7 +229,7 @@ async fn upload(dir: &Path) -> Result<Progress> {
 
 async fn status(dir: &Path, offline: bool, as_json: bool) -> Result<String> {
     let policy = Policy::load(dir)?;
-    let session = load_device_session()?;
+    let session = load_device_session().map_err(|e| e.to_string())?;
     let local = session
         .as_ref()
         .is_some_and(|s| keys::local(dir, &keys::account(s)));
