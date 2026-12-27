@@ -23,6 +23,7 @@ class CheckCpoRedlinesTests(unittest.TestCase):
         self.script = self.root / "scripts" / SCRIPT.name
         self.script.parent.mkdir()
         shutil.copyfile(SCRIPT, self.script)
+        shutil.copyfile(SCRIPT.with_name("rust_lex.py"), self.script.parent / "rust_lex.py")
         self.write("crates/example/Cargo.toml", '[package]\nname = "example"\nversion = "0.1.0"\n')
         self.write(LIBRARY, "pub fn run() {}\n")
 
@@ -307,6 +308,15 @@ class CheckCpoRedlinesTests(unittest.TestCase):
 
         report = json.loads(self.run_guard("--check", "--json", expected_status=1))
         self.assertFalse(report["ok"])
+
+    def test_rust_lexer_is_shared(self):
+        architecture = Path(__file__).with_name("check_architecture.py").read_text(encoding="utf-8")
+        cpo = SCRIPT.read_text(encoding="utf-8")
+        for name, source in (("check_architecture.py", architecture), ("check_cpo_redlines.py", cpo)):
+            with self.subTest(script=name):
+                self.assertIn("rust_lex", source)
+                self.assertNotIn("RUST_LITERAL_OR_COMMENT = re.compile", source)
+                self.assertNotIn("def block_comment_end", source)
 
 
 if __name__ == "__main__":
