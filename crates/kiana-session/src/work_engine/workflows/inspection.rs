@@ -163,8 +163,19 @@ impl WorkEngine {
         };
         let mut snapshot = run.snapshot()?;
         if cancelled {
+            let node_id = match &snapshot.status {
+                WorkflowStatus::Running { node_id } | WorkflowStatus::Failed { node_id, .. } => {
+                    node_id.clone()
+                }
+                WorkflowStatus::AwaitingHuman(gate) => gate.node_id.clone(),
+                _ => snapshot
+                    .completed
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| id.to_string()),
+            };
             snapshot.status = WorkflowStatus::Failed {
-                node_id: id.into(),
+                node_id,
                 message: "workflow run cancelled".into(),
             };
             snapshot.gate_target = None;

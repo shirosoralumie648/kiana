@@ -41,6 +41,7 @@ routes! {
     Rename => "/rename" | "/name",
     Home => "/home",
     Work => "/work" | ":work",
+    Flow => "/flow" | "/workflow",
     Ultra => "/ultra",
     LocalReport => "/doctor" | "/stats" | "/worktree" | "/release-notes" | "/changelog",
     Integration => "/ide" | "/review" | "/security-review" | "/commit" | "/pr",
@@ -58,7 +59,7 @@ impl Action {
     pub(super) fn needs_project(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Diff | Self::Ultra | Self::Integration
+            Self::Files | Self::Diff | Self::Ultra | Self::Integration | Self::Flow
         )
     }
 }

@@ -37,6 +37,7 @@ impl Ui {
         if let Some(run) = &self.approval {
             deadline = earliest(deadline, run.next_deadline(now));
         }
+        deadline = earliest(deadline, self.flow.next_deadline(now));
         deadline = earliest(deadline, self.sessions.next_deadline(now));
         deadline = earliest(deadline, self.files.next_deadline(now));
         if self.local_project {

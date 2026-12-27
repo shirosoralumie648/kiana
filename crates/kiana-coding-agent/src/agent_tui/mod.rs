@@ -20,6 +20,7 @@ pub(crate) mod answer_brief;
 pub(crate) mod extension_keys;
 pub(crate) use extension_keys::ExtensionKeys;
 mod files;
+mod flow;
 mod init;
 mod input;
 mod inspector;
@@ -160,6 +161,7 @@ struct Ui {
     paths: paths::Paths,
     plan_editor: Option<plan::Edit>,
     approval: Option<plan::Approval>,
+    flow: flow::State,
     approvals: crate::terminal_ui::approvals::Approvals,
     query: Editor,
     selected: usize,
@@ -260,6 +262,7 @@ impl Ui {
             paths: paths::Paths::default(),
             plan_editor: None,
             approval: None,
+            flow: Default::default(),
             query: Editor::default(),
             selected: 0,
             image_prompt: None,
@@ -409,6 +412,7 @@ impl Ui {
         }
         self.stop_compaction();
         self.finish_approval().await;
+        self.finish_flow().await;
         if self.side.is_open() {
             let _ = side::send(rpc, "side_close", json!({})).await;
             self.side.close();
@@ -426,6 +430,7 @@ impl Ui {
         }
         dirty |= self.poll_compaction(rpc).await?;
         dirty |= self.poll_approval().await;
+        dirty |= self.poll_flow().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
         dirty |= self.poll_follower();
         dirty |= self.poll_catalog().await;

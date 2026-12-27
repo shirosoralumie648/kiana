@@ -68,6 +68,11 @@ impl Notifier {
     }
 }
 
+/// 流程停在人工确认时提醒用户（复用 `ui.notify` / `ui.notifyCommand`）。
+pub(super) fn flow_gate(session: &AgentSession) {
+    send(session, "Kiana：流程停在人工确认");
+}
+
 // A command may come only from an explicit user-level command declaration.
 // Project/local overrides can change the selected mode but never command argv.
 fn command_from_user(effective: NotifyMode, user: &serde_json::Value) -> Option<Vec<String>> {

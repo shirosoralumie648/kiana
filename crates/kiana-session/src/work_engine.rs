@@ -45,6 +45,7 @@ pub use read_projection::project_record_receipts;
 pub use records::WorkEngineRecord;
 pub use rework_handoff::ReworkHandoff;
 pub use run_approvals::RunApprovals;
+pub(crate) use workflows::user_flow;
 pub use workflows::{WorkWorkflowTarget, WorkflowCheck, WorkflowInspection};
 
 thread_local! {

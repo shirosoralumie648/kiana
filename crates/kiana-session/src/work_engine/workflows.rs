@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
+use kiana_resources::system_prompt::PromptMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -64,10 +65,12 @@ struct SavedGovernance {
     strategy: Option<WorkStrategy>,
 }
 
+mod flow_control;
 mod focused;
 mod governance;
 mod inspection;
 mod receipts;
+pub(crate) mod user_flow;
 pub use focused::WorkWorkflowTarget;
 pub use inspection::WorkflowInspection;
 pub use receipts::WorkflowCheck;
@@ -106,7 +109,6 @@ impl WorkEngine {
         Ok(definition)
     }
 
-    /// Starts a workflow with the session Fleet as its execution host.
     pub fn start_workflow(
         &self,
         fleet: &Fleet,
@@ -114,18 +116,23 @@ impl WorkEngine {
         run_id: &str,
         inputs: Value,
     ) -> Result<WorkflowRun, WorkEngineError> {
-        if self.on_pm_home()
-            || self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm
-        {
-            return Err(WorkEngineError::Refused(
-                "Select a Work and start a governed workflow with its authorized budget.".into(),
-            ));
+        let owner = Some(self.session.session_id());
+        self.start_with_owner(fleet, definition, run_id, inputs, owner)
+    }
+
+    pub(super) fn start_with_owner(
+        &self,
+        fleet: &Fleet,
+        definition: WorkflowDefinition,
+        run_id: &str,
+        inputs: Value,
+        owner: Option<String>,
+    ) -> Result<WorkflowRun, WorkEngineError> {
+        if self.on_pm_home() || self.prompt_mode() == PromptMode::WorkMasterPm {
+            let message = "Select a Work and start a governed workflow with its authorized budget.";
+            return Err(WorkEngineError::Refused(message.into()));
         }
-        let host = Rc::new(FleetWorkflowHost::for_session(
-            fleet.clone(),
-            self.session.clone(),
-            self.root()?,
-        ));
+        let host = Rc::new(self.workflow_host(fleet)?);
         self.start_run(
             definition,
             run_id,
@@ -133,6 +140,7 @@ impl WorkEngine {
             self.authority().rules.write_scope,
             host,
             None,
+            owner,
         )
     }
 
@@ -195,6 +203,7 @@ impl WorkEngine {
                     strategy: Some(project.strategy()),
                 },
             )),
+            Some(self.session.session_id()),
         )
     }
 
@@ -206,6 +215,7 @@ impl WorkEngine {
         scope: Vec<String>,
         host: Rc<dyn WorkflowHost>,
         governed: Option<(&WorkProject, SavedGovernance)>,
+        owner: Option<String>,
     ) -> Result<WorkflowRun, WorkEngineError> {
         self.ensure_execution()?;
         let path = self.run_path(run_id)?;
@@ -240,7 +250,7 @@ impl WorkEngine {
             inputs: inputs.clone(),
             scope: scope.clone(),
             work_uid,
-            owner: Some(self.session.session_id()),
+            owner,
             governance,
             created_at_ms: crate::approval_broker::now_ms(),
             cancelled: false,
@@ -352,20 +362,28 @@ impl WorkEngine {
             .reject_change(change_id, approval)?)
     }
 
+    /// Marks the run cancelled. A run held by another host (no lease) still
+    /// records the flag: the owning loop polls it and stops at the next node.
     pub fn cancel_workflow(&self, id: &str) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let (id, saved) = self.find_run(id)?;
-        self.require_saved_owner(&id, &saved)?;
         if saved.cancelled {
             return Ok(());
         }
         let live = self.live_run(&id)?;
-        let _lease = match &live {
-            Some((owner, _)) => {
-                self.require_run_owner(&id, owner)?;
-                None
+        if let Some((owner, _)) = &live
+            && saved.owner.is_some()
+        {
+            self.require_run_owner(&id, owner)?;
+        }
+        let _lease = if live.is_none() {
+            match self.run_lease(&id) {
+                Ok(lease) => Some(lease),
+                Err(WorkEngineError::State(_)) => None,
+                Err(error) => return Err(error),
             }
-            None => Some(self.run_lease(&id)?),
+        } else {
+            None
         };
         if matches!(self.workflow_status(&id)?, WorkflowStatus::Finished { .. }) {
             return Err(WorkEngineError::State(format!(
@@ -379,20 +397,6 @@ impl WorkEngine {
             run.cancel();
         }
         Ok(())
-    }
-
-    /// Drives a workflow until it blocks or reaches a terminal state.
-    pub async fn advance_workflow(
-        &self,
-        run: &WorkflowRun,
-    ) -> Result<WorkflowStatus, WorkEngineError> {
-        self.ensure_execution()?;
-        self.ensure_workflow_scope(run.allowed_scope())?;
-        let status = run.run_until_blocked().await?;
-        if let WorkflowStatus::Finished { outcome, .. } = &status {
-            self.publish_command_receipts(run, *outcome).await?;
-        }
-        Ok(status)
     }
 
     fn ensure_workflow_scope(&self, allowed: &[String]) -> Result<(), WorkEngineError> {

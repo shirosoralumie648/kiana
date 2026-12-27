@@ -169,9 +169,9 @@ const fn panel_with_policy(name: &'static str, policy: HeadlessPolicy) -> Comman
     }
 }
 
-// The registry has 61 entries: 48 built-ins with presentation, 12 panels, and
-// the interactive /queue command. Panel descriptions live in kiana-session.
-// Extensions such as /mcp register independently.
+// The registry has 63 entries: 48 built-ins with presentation, 13 panels, and
+// the interactive /queue and /agent commands. Panel descriptions live in
+// kiana-session. Extensions such as /mcp register independently.
 const COMMANDS: &[CommandRegistration] = &[
     builtin("settings", "Open settings menu", None, Prompt),
     builtin(
@@ -411,7 +411,8 @@ const COMMANDS: &[CommandRegistration] = &[
     panel("tasks"),
     panel("work"),
     panel_with_policy("fleet", Unsupported),
-    panel_with_policy("workflow", Unsupported),
+    panel("workflow"),
+    panel("flow"),
     panel_with_policy("charter", Unsupported),
     panel("restore"),
     panel("todos"),

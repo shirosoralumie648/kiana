@@ -12,6 +12,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("plan edit", "编辑计划正文"),
     ("plan approve", "提交当前计划审批"),
     ("status", "查看当前会话"),
+    ("flow", "运行项目里的流程  ·  预览、人工确认、继续"),
     ("init", "分析项目并预览 AGENTS.md 草稿"),
     ("trust", "更改信任并重载项目资源"),
     ("login", "登录模型渠道  ·  API 密钥"),
