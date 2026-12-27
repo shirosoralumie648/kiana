@@ -183,7 +183,38 @@ pub(in crate::project_environment) fn range_matches(installed: Version, range: &
                 _ => true,
             };
         }
-        part.split_whitespace()
-            .all(|token| comparator_matches(installed, token))
+        comparators(part).all(|token| comparator_matches(installed, &token))
     })
+}
+
+/// `>= 18 < 20` 和 `>=18 <20` 是同一个意思：单独写开的比较符归到后面的版本号上。
+fn comparators(part: &str) -> impl Iterator<Item = String> + '_ {
+    let mut words = part.split_whitespace();
+    std::iter::from_fn(move || {
+        let mut token = words.next()?.to_owned();
+        if token.bytes().all(|b| b"<>=^~".contains(&b)) {
+            token.push_str(words.next().unwrap_or_default());
+        }
+        Some(token)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range_matches;
+
+    #[test]
+    fn operators_apply_to_the_version_after_a_space() {
+        for (range, installed, expected) in [
+            ("< 20", [20, 0, 0], false),
+            ("< 20", [18, 0, 0], true),
+            (">= 18", [20, 1, 0], true),
+            (">= 18 < 20", [18, 2, 0], true),
+            (">= 18 < 20", [20, 0, 0], false),
+            (">=18 <20", [20, 0, 0], false),
+            ("^ 20.1", [20, 0, 0], false),
+        ] {
+            assert_eq!(range_matches(installed, range), expected, "{range}");
+        }
+    }
 }

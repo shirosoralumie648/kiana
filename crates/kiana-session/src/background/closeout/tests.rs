@@ -569,6 +569,26 @@ fn unknown_cost_never_reads_as_zero_or_billing_stopped() {
 #[test]
 fn command_classification_covers_preview_external_and_unknown() {
     assert_eq!(classify_command("npm run dev"), ChargeSource::LocalOnly);
+    for local in [
+        "npm run dev > dev.log 2>&1 &",
+        "npm run dev & python3 -m http.server 8000",
+    ] {
+        assert_eq!(classify_command(local), ChargeSource::LocalOnly, "{local}");
+    }
+    for external in [
+        "npm run dev & codex exec 'review this'",
+        "python3 -m http.server 8000 & claude -p 'review this'",
+    ] {
+        assert_eq!(
+            classify_command(external),
+            ChargeSource::ExternalCredentials,
+            "{external}"
+        );
+    }
+    assert_eq!(
+        classify_command("npm run dev && ./unknown-tool"),
+        ChargeSource::Unknown
+    );
     assert_eq!(
         classify_command("python3 -m http.server 8000"),
         ChargeSource::LocalOnly

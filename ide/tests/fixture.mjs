@@ -233,8 +233,22 @@ export async function fixture(fresh = false, visionScenario = false) {
         model: body.model,
         authenticated: req.headers.authorization === 'Bearer ' + key,
       });
-      const serialized = JSON.stringify(messages);
-      if (serialized.includes('VISION_E2E_READ_PNG') && !hasToolAfterUser) {
+      const lastUser = lastUserIdx >= 0 ? messages[lastUserIdx] : null;
+      const lastUserText = !lastUser
+        ? ''
+        : typeof lastUser.content === 'string'
+          ? lastUser.content
+          : Array.isArray(lastUser.content)
+            ? lastUser.content
+                .filter((p) => p && p.type === 'text')
+                .map((p) => p.text || '')
+                .join('\n')
+            : '';
+      // 工具结果里的图片在 openai-completions 里会追加一条带图的 user 消息，
+      // 它成为最后一条 user 后不能再把历史里的读图标记当成当前指令，否则会反复
+      // 返回同一个 read 调用，被 agent loop 的循环检测判成 StopReason::Error。
+      const pendingRead = lastUserText.includes('VISION_E2E_READ_PNG') && !hasToolAfterUser;
+      if (pendingRead) {
         delta = tool('read', { path: 'pic.png' });
       } else if (hasImage) {
         delta = { role: 'assistant', content: 'VISION_SAW_IMAGE' };

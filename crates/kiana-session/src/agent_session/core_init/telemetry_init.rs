@@ -76,9 +76,13 @@ pub(super) fn create(
 }
 
 /// 记录会话初始化各阶段（config / hooks / session）的耗时。
+///
+/// `AgentSession::new` 要求初始化一步都不等，而写一个 span 至少要等一次。所以这里只记下
+/// 时间，初始化完成后再在后台写入。
 pub(super) struct StartupTimer {
     last: std::time::Instant,
     telemetry: Arc<SessionTelemetry>,
+    phases: Vec<(&'static str, f64, f64)>,
 }
 
 impl StartupTimer {
@@ -86,14 +90,32 @@ impl StartupTimer {
         Self {
             last: started,
             telemetry,
+            phases: Vec::with_capacity(3),
         }
     }
 
     /// 记录从上一阶段结束到现在的耗时。
-    pub(super) async fn phase(&mut self, name: &str) {
+    pub(super) fn phase(&mut self, name: &'static str) {
         let now = std::time::Instant::now();
         let duration_ms = now.duration_since(self.last).as_secs_f64() * 1_000.0;
         self.last = now;
-        let _ = self.telemetry.record_startup_phase(name, duration_ms).await;
+        let end_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1_000.0);
+        self.phases.push((name, end_ms - duration_ms, end_ms));
+    }
+
+    pub(super) fn finish(self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            for (name, start_ms, end_ms) in self.phases {
+                let _ = self
+                    .telemetry
+                    .record_startup_phase_between(name, start_ms, end_ms)
+                    .await;
+            }
+        });
     }
 }

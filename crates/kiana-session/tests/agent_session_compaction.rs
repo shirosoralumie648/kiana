@@ -661,7 +661,7 @@ async fn compaction_keeps_latest_user_message_even_with_tiny_keep_recent_tokens(
             text_signature: None,
         })];
         harness.append_session_message(AgentMessage::Standard(Message::Assistant(assistant)));
-        let _ = use_summary_stream_fn(&harness, "summary without the user question", None);
+        let _ = use_summary_stream_fn(&harness, "摘要里没有写用户的问题", None);
 
         harness.session.compact(None).await.unwrap();
 

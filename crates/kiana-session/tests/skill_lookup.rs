@@ -211,7 +211,7 @@ async fn missing_dependency_is_marked_in_index_and_model_cannot_select_it() {
             "{prompt}"
         );
         assert!(prompt.contains("do not select them"), "{prompt}");
-        assert_eq!(prompt.matches("<missing>").count(), 1, "{prompt}");
+        assert_eq!(prompt.matches("</missing>").count(), 1, "{prompt}");
         assert!(prompt.contains("<name>legacy-skill</name>"), "{prompt}");
 
         let refused = ask(&h, "use github", vec![step(&[("name", "needs-github")])]).await;

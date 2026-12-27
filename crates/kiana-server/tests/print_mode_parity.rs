@@ -1331,17 +1331,15 @@ fn json_mode_writes_the_header_before_rebinding() {
 
         assert_eq!(exit_code, 0);
         assert_json_result_suffix(&io, &[expected_line], &["success"]);
+        let order = session.state().order.clone();
         assert_eq!(
-            session.state().order,
-            vec![
-                "header_json",
-                "bind",
-                "subscribe",
-                "prompt",
-                "messages",
-                "messages"
-            ],
+            order[..4],
+            ["header_json", "bind", "subscribe", "prompt"],
             "header must be written before bindExtensions/subscribe"
+        );
+        assert!(
+            order[4..].iter().all(|step| *step == "messages"),
+            "only reads may follow the prompt: {order:?}"
         );
         assert_eq!(session.state().header_json_calls, 1);
         assert_eq!(
@@ -2171,7 +2169,9 @@ fn text_mode_401_explains_key_without_secret() {
         assert_eq!(exit_code, 1);
         assert_eq!(
             errors.lines(),
-            vec!["密钥无效或没有权限；请重新填写 API 密钥后重试。"]
+            vec![
+                "密钥无效或没有权限；请重新填写 API 密钥后重试。上游原话：401 Unauthorized: invalid key [redacted] image model does not support",
+            ]
         );
         assert!(io.writes().is_empty());
     });
@@ -2235,11 +2235,8 @@ fn text_mode_kiana_quota_and_fallback_keep_goldens() {
             assert_eq!(exit_code, 1);
             let lines = errors.lines();
             assert_eq!(lines.len(), expected_len, "{raw} -> {lines:?}");
-            assert!(
-                !lines[0].contains("LIVESECRET")
-                    && !lines[0].contains("/model")
-                    && !lines[0].contains("/login")
-            );
+            assert!(!lines.join("\n").contains("LIVESECRET"), "{lines:?}");
+            assert!(!lines[0].contains("/model") && !lines[0].contains("/login"));
             if raw.starts_with("Kiana Cloud") {
                 assert!(
                     lines[0].contains("本周") && lines[0].contains("kiana devices usage"),

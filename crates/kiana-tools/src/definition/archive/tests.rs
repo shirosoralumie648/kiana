@@ -82,6 +82,23 @@ fn shell_archives_unabridged_redacted_text_and_keeps_status() {
     );
 }
 
+/// 正文只显示末尾一段，但全部输出都存下来了：不能告诉用户和模型“原文已截断”。
+#[test]
+fn shell_output_cut_only_for_display_is_archived_as_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(store, "one".into(), 350);
+    let mut result = output("tail only");
+    result.details = json!({"truncation": {"truncated": true}});
+    result.structured_content = Some(json!({
+        "output": "line\n".repeat(3000), "truncated": false, "exit_code": 0, "wall_time_seconds": 0.2
+    }));
+    assert!(archive.budget("bash", &mut result));
+    assert!(text(&result).contains("完整输出已存档"));
+    assert_eq!(result.details["outputArchive"]["complete"], true);
+    assert_eq!(result.details["outputArchive"]["lines"], 3000);
+}
+
 #[test]
 fn large_spool_reads_the_descriptor_and_ignores_untrusted_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -296,4 +313,21 @@ fn details_marking_an_already_truncated_output_are_not_labeled_complete() {
         assert!(!text(&result).contains("完整输出已存档"));
         assert_eq!(result.details["outputArchive"]["complete"], false);
     }
+}
+
+#[test]
+fn truncated_text_block_with_complete_structured_output_is_still_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let archive = OutputArchive::new(store, "one".into(), 100);
+    let original = "第一段".repeat(400);
+    let mut result = output(&original);
+    result.structured_content = Some(json!({
+        "output": original, "truncated": false, "exit_code": 0, "wall_time_seconds": 0.2
+    }));
+    result.details = json!({"truncation": {"truncated": true}});
+
+    assert!(archive.budget("bash", &mut result));
+    assert!(text(&result).contains("完整输出已存档"));
+    assert_eq!(result.details["outputArchive"]["complete"], true);
 }

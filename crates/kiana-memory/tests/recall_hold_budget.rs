@@ -698,18 +698,13 @@ impl MemorySelector for PrioritySelector {
         _query: &str,
         candidates: &[RecallCandidate],
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut ordered: Vec<String> = self
+        // 只返回调用方点名的候选，按 priority 顺序；没点名的候选不参与这次召回。
+        Ok(self
             .priority
             .iter()
             .filter(|id| candidates.iter().any(|candidate| &candidate.id == *id))
             .cloned()
-            .collect();
-        for candidate in candidates {
-            if !ordered.contains(&candidate.id) {
-                ordered.push(candidate.id.clone());
-            }
-        }
-        Ok(ordered)
+            .collect())
     }
 }
 

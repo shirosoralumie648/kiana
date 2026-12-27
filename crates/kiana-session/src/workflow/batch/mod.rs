@@ -1,5 +1,6 @@
 //! Batch read-only document processing with per-item persistence and recovery.
 
+mod claim;
 mod command;
 mod fleet_worker;
 mod manifest;
@@ -13,6 +14,7 @@ mod tests;
 
 use thiserror::Error;
 
+pub use claim::BatchClaim;
 pub use command::{
     export_to_path, format_preview, format_recheck, format_run_report, format_status, parse_limits,
     parse_run_options,

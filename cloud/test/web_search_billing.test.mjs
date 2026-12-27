@@ -299,7 +299,7 @@ function searchRequest(protocol,model,marker,stream,overrides={}) {
     data:{model,input:marker,stream,tools:[{type:'web_search'}],...overrides},
   };
   return {
-    path:`/v1beta/models/${model}:${stream?':streamGenerateContent?alt=sse':':generateContent'}`,
+    path:`/v1beta/models/${model}${stream?':streamGenerateContent?alt=sse':':generateContent'}`,
     data:{contents:[{role:'user',parts:[{text:marker}]}],tools:[{google_search:{}}],...overrides},
   };
 }
@@ -364,9 +364,11 @@ test('four protocols account search uses and fees for fixed samples',{timeout:24
         assert.equal(detail.deviceId,device.id,label);
         assert.equal(detail.admitted,1,label);
         assert.equal(detail.searchRequested,1,label);
-        assert.equal(detail.searchUses,sample.uses,label);
-        assert.equal(detail.searchCostMicros,sample.uses*10000,label);
-        assert.equal(detail.costMicros,4700+sample.uses*10000,label);
+        // Chat 接口每次请求只搜一次，也不报次数。引用几处来源都只算一次。
+        const uses=protocol.key==='chat'?Math.min(sample.uses,1):sample.uses;
+        assert.equal(detail.searchUses,uses,label);
+        assert.equal(detail.searchCostMicros,uses*10000,label);
+        assert.equal(detail.costMicros,4700+uses*10000,label);
         assert.equal(detail.inputTokens,1000,label);
         assert.equal(detail.outputTokens,1000,label);
         assert.equal(detail.cacheReadTokens,0,label);

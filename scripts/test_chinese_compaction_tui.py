@@ -42,7 +42,9 @@ class ChineseProvider(agent.Model):
         else:
             self.server.turns += 1
             count = 54 if by_json else 120
-            text = "这是一段中文回复，用于检验上下文压缩。" * count + f"\n回合回复{self.server.turns:02}"
+            # 每段编号不同：一模一样的句子重复十次会被当成模型卡住，回答会被停掉。
+            text = "".join(f"这是第{n:03}段中文回复，用于检验压缩。" for n in range(count))
+            text += f"\n回合回复{self.server.turns:02}"
         output_tokens = len(json.dumps(text)) // 4 if by_json else estimate(text)
         self.server.usages.append((summary, input_tokens + output_tokens))
         self.send_response(200)

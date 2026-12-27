@@ -287,7 +287,7 @@ impl Core {
                 permission_cwd,
             ))));
         }
-        startup.phase("config").await;
+        startup.phase("config");
         // 第 10 周：持久记忆。默认关闭；只有显式配置/环境变量才创建目录与 service。
         // 构造失败（目录不可写、快照损坏）不让会话启动失败：记忆是增强能力，不是
         // 主循环的依赖；失败通过诊断可见，下一次显式 `/memory` 操作会重新报错。
@@ -398,10 +398,11 @@ impl Core {
             origins: config_origins,
             diagnostics: config_diagnostics,
         };
-        startup.phase("hooks").await;
+        startup.phase("hooks");
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
-        startup.phase("session").await;
+        startup.phase("session");
+        startup.finish();
         let root_instructions = resource_loader.get_instructions();
         Ok(Core {
             provenance_sink: Mutex::default(),

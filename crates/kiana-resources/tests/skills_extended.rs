@@ -908,7 +908,7 @@ fn prompt_marks_missing_dependencies_without_changing_legacy_output() {
         "{marked}"
     );
     assert!(marked.contains("do not select them"), "{marked}");
-    assert_eq!(marked.matches("<missing>").count(), 1, "{marked}");
+    assert_eq!(marked.matches("</missing>").count(), 1, "{marked}");
 
     let legacy_output =
         format_skill_definitions_for_prompt(&definitions, SkillReader::Read, 8_000, &[]);

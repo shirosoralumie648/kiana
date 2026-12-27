@@ -216,6 +216,15 @@ fn messages_tools(body: &mut Object, limit: Option<u32>) -> Result<ToolScan, Rej
 }
 
 fn responses_tools(body: &mut Object, limit: Option<u32>) -> Result<ToolScan, Reject> {
+    let requested = match body.get("max_tool_calls") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|calls| *calls >= 1)
+                .ok_or(Reject::Invalid)?,
+        ),
+    };
     let Some(tools) = body.get("tools") else {
         return Ok(ToolScan::default());
     };
@@ -235,7 +244,6 @@ fn responses_tools(body: &mut Object, limit: Option<u32>) -> Result<ToolScan, Re
                     return Err(Reject::Invalid);
                 }
                 scan.search = true;
-                scan.max_uses = limit;
                 if obj.keys().any(|key| {
                     !matches!(
                         key.as_str(),
@@ -270,6 +278,16 @@ fn responses_tools(body: &mut Object, limit: Option<u32>) -> Result<ToolScan, Re
             }
             _ => return Err(Reject::ToolDenied),
         }
+    }
+    // Search is the only built-in tool let through, so the response-wide cap on
+    // built-in calls is the search cap. Reserving for it alone would not stop
+    // the upstream from searching more.
+    if let Some(limit) = limit.filter(|_| scan.search) {
+        let effective = requested.map_or(limit, |calls| {
+            u32::try_from(calls.min(u64::from(limit))).unwrap_or(limit)
+        });
+        body.insert("max_tool_calls".into(), json!(effective));
+        scan.max_uses = Some(effective);
     }
     Ok(scan)
 }
@@ -715,6 +733,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.search, Some(SearchPlan { max_uses: 4 }));
+        assert_eq!(result.payload["max_tool_calls"], 4);
+        for (asked, sent) in [(100, 4), (2, 2)] {
+            let result = responses
+                .prepare(
+                    r,
+                    json!({"model":"one","input":"hi","max_tool_calls":asked,"tools":[{"type":"web_search"}]}),
+                    Some(4),
+                )
+                .unwrap();
+            assert_eq!(result.payload["max_tool_calls"], sent);
+            assert_eq!(result.search, Some(SearchPlan { max_uses: sent }));
+        }
         assert_eq!(
             responses
                 .prepare(

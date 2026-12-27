@@ -29,7 +29,7 @@ struct ExternalPromptCancellation<'a> {
 impl Drop for ExternalPromptCancellation<'_> {
     fn drop(&mut self) {
         if self.pending {
-            let reason = ExternalPermissionError::Aborted.to_string();
+            let reason = read_prompt::CANCELLED_TEXT.to_string();
             self.core.record_permission_denial_event(
                 self.request,
                 &reason,

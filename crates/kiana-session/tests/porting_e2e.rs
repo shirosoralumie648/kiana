@@ -540,7 +540,8 @@ fn read_arguments(path: &Path) -> IndexMap<String, Value> {
 
 /// 走 `AgentSession` 的默认 `read`/`edit` 工具表：
 /// 1. 没有读过文件就 edit → `ReadBeforeEdit`，文件不变；
-/// 2. read 之后外部进程改写文件 → edit 返回 `FileChangedSinceRead`，文件仍保持外部内容。
+/// 2. read 之后外部进程改了要改的那一段 → edit 返回 `FileChangedSinceRead`，文件仍保持外部内容；
+/// 3. 外部只改了别处 → edit 成功，外部的改动也还在（#419）。
 #[tokio::test]
 async fn edit_requires_a_fresh_read_and_detects_external_modification() {
     run(async {
@@ -593,7 +594,7 @@ async fn edit_requires_a_fresh_read_and_detects_external_modification() {
             "read must return the file"
         );
 
-        std::fs::write(&file, "hello changed elsewhere\n").expect("external write");
+        std::fs::write(&file, "howdy\n").expect("external write");
         harness.set_responses(vec![
             tool_call_step("edit", edit_arguments(&file, "hello", "world")),
             text_step("done"),
@@ -616,8 +617,28 @@ async fn edit_requires_a_fresh_read_and_detects_external_modification() {
         );
         assert_eq!(
             std::fs::read_to_string(&file).expect("read"),
-            "hello changed elsewhere\n",
+            "howdy\n",
             "a stale edit must not overwrite the external change"
+        );
+
+        // 3. 要改的那一段还在，外部只在别处加了一行。
+        std::fs::write(&file, "hello\nadded elsewhere\n").expect("external write");
+        harness.set_responses(vec![
+            tool_call_step("edit", edit_arguments(&file, "hello", "world")),
+            text_step("done"),
+        ]);
+        harness
+            .session
+            .prompt("edit it once more".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "edit");
+        let text = get_message_text(&AgentMessage::Standard(Message::ToolResult(result.clone())));
+        assert!(!result.is_error, "the target text is unchanged: {text}");
+        assert!(text.contains("external changes were preserved"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "world\nadded elsewhere\n"
         );
         harness.cleanup();
     })

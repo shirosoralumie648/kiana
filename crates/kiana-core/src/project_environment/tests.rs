@@ -165,9 +165,18 @@ fn resolves_python_from_uv_poetry_conda_and_version_files() {
     let conda_env = tools.path().join("conda/envs/myenv");
     fs::create_dir_all(conda_env.join("conda-meta")).unwrap();
     python_bin(&conda_env);
-    let poetry_env = tools.path().join("poetry/myproj-abc123-py3.12");
-    write_file(&poetry_env.join("pyvenv.cfg"), "version = 3.12.4\n");
-    python_bin(&poetry_env);
+    let poetry_project = tempfile::tempdir().unwrap();
+    let prefix = toolchains::python::poetry_env_prefix("myproj", poetry_project.path());
+    let poetry_env = tools.path().join(format!("poetry/{prefix}py3.12"));
+    // 名字对得上、目录对不上的环境是别的项目的。
+    for env in [
+        poetry_env.clone(),
+        tools.path().join("poetry/myproj-abcdefgh-py3.12"),
+        tools.path().join("poetry/myproj-tools-abcdefgh-py3.12"),
+    ] {
+        write_file(&env.join("pyvenv.cfg"), "version = 3.12.4\n");
+        python_bin(&env);
+    }
     let pyenv_install = python_install(tools.path(), "pyenv/versions/3.12.1");
     let roots = toolchains::InstallRoots {
         python_roots: vec![
@@ -202,7 +211,6 @@ fn resolves_python_from_uv_poetry_conda_and_version_files() {
         uv_install.join(if cfg!(windows) { "Scripts" } else { "bin" })
     );
 
-    let poetry_project = tempfile::tempdir().unwrap();
     write_file(
         &poetry_project.path().join("pyproject.toml"),
         "[tool.poetry]\nname = \"myproj\"\n",

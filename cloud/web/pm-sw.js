@@ -43,25 +43,20 @@ async function showItem(item){
       kind:clean.kind,requestId:clean.requestId}
   });
 }
+const showNotice=()=>self.registration.showNotification('Kiana',{
+  body:'通知中心有更新。打开后查看。',icon:'/kiana-192.png',tag:'kiana-notices',data:{notices:true}
+});
+const showQuota=()=>self.registration.showNotification('Kiana',{
+  body:'托管模型额度接近上限。打开用量页查看。',icon:'/kiana-192.png',tag:'kiana-quota',data:{quota:true}
+});
 async function announce(){
   try{
     const response=await fetch('/api/notices/wake',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
-    if(response.ok&&(await response.json()).notification===true){
-      await self.registration.showNotification('Kiana',{
-        body:'通知中心有更新。打开后查看。',icon:'/kiana-192.png',tag:'kiana-notices',data:{notices:true}
-      });
-      return;
-    }
+    if(response.ok&&(await response.json()).notification===true)return showNotice();
   }catch{}
   try{
     const response=await fetch('/api/usage/quota/alert',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
-    if(response.ok&&(await response.json()).notification===true){
-      await self.registration.showNotification('Kiana',{
-        body:'托管模型额度接近上限。打开用量页查看。',
-        icon:'/kiana-192.png',tag:'kiana-quota',data:{quota:true}
-      });
-      return;
-    }
+    if(response.ok&&(await response.json()).notification===true)return showQuota();
   }catch{}
   let status;
   try{
@@ -76,11 +71,14 @@ async function announce(){
       icon:'/kiana-192.png',tag:'kiana-work-test',data:{tab:'chat',test:true}
     });
   }
+  // A trusted device keeps getting these after its login has expired.
+  if(status.notice===true)await showNotice();
+  if(status.quota===true)await showQuota();
   if(Array.isArray(status.items)&&status.items.length){
     for(const item of status.items)await showItem(item);
     return;
   }
-  if(status.test===true)return;
+  if(status.test===true||status.notice===true||status.quota===true)return;
   // Older servers or upgraded pending batches only returned one category.
   const category=status.urgent||status.event;
   const delivered=status.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';

@@ -11,6 +11,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(10);
+const PROMPT_CANCELLED: &str = "Permission check was cancelled before a decision was made (approval dialog dismissed or operation aborted). The user did not reject this action.";
 
 struct Project(tempfile::TempDir);
 
@@ -451,7 +452,7 @@ async fn permission_stdio_error_and_host_cancel() {
         assert_eq!(
             result["permission_denials"][0]["reason"],
             if cancelled {
-                "Permission prompt was aborted."
+                PROMPT_CANCELLED
             } else {
                 "Tool permission request failed: host stopped"
             }
@@ -479,10 +480,7 @@ async fn permission_stdio_abort_race_and_eof() {
                 .await;
             let result = stream.receive("result").await;
             assert_result(&result, "error_during_execution", "aborted");
-            assert_eq!(
-                result["permission_denials"][0]["reason"],
-                "Permission prompt was aborted."
-            );
+            assert_eq!(result["permission_denials"][0]["reason"], PROMPT_CANCELLED);
             let ack = stream.receive("control_response").await;
             assert_eq!(ack["response"]["request_id"], "abort");
             assert_eq!(ack["response"]["subtype"], "success");
@@ -498,10 +496,7 @@ async fn permission_stdio_abort_race_and_eof() {
             drop(stream.input.take());
             let result = stream.receive("result").await;
             assert_result(&result, "success", "stop");
-            assert_eq!(
-                result["permission_denials"][0]["reason"],
-                "Permission prompt was aborted."
-            );
+            assert_eq!(result["permission_denials"][0]["reason"], PROMPT_CANCELLED);
             assert_exit(&stream.finish().await, 0);
         }
         assert!(!project.root().join("project/a.txt").exists());

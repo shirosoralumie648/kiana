@@ -126,6 +126,19 @@ pub(super) fn align(
     let file_unit = detect_indent_unit(content)?;
     let old_unit = detect_indent_unit(&old_text)?;
     let new_unit = detect_indent_unit(&new_text)?;
+    // oldText 的缩进和文件逐行相同，说明模型是照着文件写的，newText 也按文件的缩进理解。
+    let copied = target.lines().count() == old_text.lines().count()
+        && target.lines().zip(old_text.lines()).all(|(file, old)| {
+            old.trim().is_empty() || leading_indent(file) == leading_indent(old)
+        });
+    let in_file_unit = |text: &str| {
+        indented_lines(text).all(|line| indent_level(leading_indent(line), file_unit).is_some())
+    };
+    let (old_unit, new_unit) = if copied && in_file_unit(&new_text) {
+        (file_unit, file_unit)
+    } else {
+        share_unit(&old_text, old_unit, &new_text, new_unit)
+    };
     let target_prefix = leading_indent(target.lines().next().unwrap_or_default());
     let target_first_level = indent_level(target_prefix, file_unit).ok_or(IndentError)?;
     let old_first_prefix = leading_indent(old_text.lines().next().unwrap_or_default());
@@ -149,6 +162,43 @@ pub(super) fn align(
         text.push('\n');
     }
     Ok(text)
+}
+
+fn indented_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty() && !leading_indent(line).is_empty())
+}
+
+/// 只有一种缩进深度的片段看不出一级是几格：8 格可能是一级，也可能是四格缩进的两级。
+/// 这时跟着另一段走，否则换掉整块时会悄悄少缩进一级。
+fn share_unit(
+    old_text: &str,
+    old_unit: Option<IndentUnit>,
+    new_text: &str,
+    new_unit: Option<IndentUnit>,
+) -> (Option<IndentUnit>, Option<IndentUnit>) {
+    let (Some(IndentUnit::Spaces(old)), Some(IndentUnit::Spaces(new))) = (old_unit, new_unit)
+    else {
+        return (old_unit, new_unit);
+    };
+    let one_depth = |text: &str| {
+        let mut depths = indented_lines(text).map(|line| leading_indent(line).len());
+        let first = depths.next();
+        depths.all(|depth| Some(depth) == first)
+    };
+    let shared = gcd(old, new);
+    let unsure = match (one_depth(old_text), one_depth(new_text)) {
+        (true, true) => shared > 1,
+        (true, false) => shared == new,
+        (false, true) => shared == old,
+        (false, false) => false,
+    };
+    if unsure {
+        let unit = Some(IndentUnit::Spaces(shared));
+        (unit, unit)
+    } else {
+        (old_unit, new_unit)
+    }
 }
 
 fn detect_indent_unit(text: &str) -> Result<Option<IndentUnit>, IndentError> {

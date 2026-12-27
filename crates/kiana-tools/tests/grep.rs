@@ -1241,7 +1241,7 @@ exit 1
 "#;
         let temp = TempDir::new().unwrap();
         let (_guard, rg_path, filtered_def) = fake_rg_definition(temp.path(), script, true);
-        let (_unfiltered_guard, _unfiltered_rg, unfiltered_def) =
+        let (_unfiltered_guard, unfiltered_rg, unfiltered_def) =
             fake_rg_definition(temp.path(), script, false);
         let _offline = OfflineOverride::enable();
         let ctx = TestContext::new(temp.path());
@@ -1313,7 +1313,7 @@ exit 1
         );
 
         // 未开启路径过滤时保持原有行为（直接回显 stderr）。
-        write_mode(&rg_path, script, "bare-error-no-header");
+        write_mode(&unfiltered_rg, script, "bare-error-no-header");
         let error = execute(&unfiltered_def, json!({ "pattern": "foo(" }), &ctx)
             .await
             .expect_err("rg exits 2");

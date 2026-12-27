@@ -60,19 +60,20 @@ impl ChargeReceipt {
         }
     }
 
+    /// 能确定的费用。看不到账单的来源即使报了数字也不算，合计和逐条说明才不会互相矛盾。
+    fn known_cost(&self) -> Option<f64> {
+        self.estimated_cost_usd
+            .filter(|cost| self.charge_source.observable() && cost.is_finite() && *cost >= 0.0)
+    }
+
     /// 费用说明：未知费用不显示 0 元，也不显示已停止计费。
     pub fn cost_description(&self) -> String {
         if self.charge_source == ChargeSource::LocalOnly {
             return "费用说明：本地命令，不调用付费模型".to_string();
         }
-        if !self.charge_source.observable() {
-            return "费用未知（仍可能产生费用）".to_string();
-        }
-        match self.estimated_cost_usd {
-            Some(cost) if cost.is_finite() && cost >= 0.0 => {
-                format!("估算费用：{cost:.4} USD")
-            }
-            Some(_) | None => "费用未知（仍可能产生费用）".to_string(),
+        match self.known_cost() {
+            Some(cost) => format!("估算费用：{cost:.4} USD"),
+            None => "费用未知（仍可能产生费用）".to_string(),
         }
     }
 
@@ -137,8 +138,11 @@ impl ChargeReceiptBook {
             existing.charge_source = receipt.charge_source;
         }
         if receipt.status.is_terminal() || !existing.status.is_terminal() {
+            // 第一份终态的用量算数。迟到的重复回执常常不带用量，不能拿它盖掉。
+            if !existing.status.is_terminal() || existing.usage == TaskUsage::default() {
+                existing.usage = receipt.usage;
+            }
             existing.status = receipt.status;
-            existing.usage = receipt.usage;
             existing.estimated_cost_usd =
                 existing.estimated_cost_usd.or(receipt.estimated_cost_usd);
         }
@@ -165,8 +169,7 @@ impl ChargeReceiptBook {
     pub fn known_cost_usd(&self) -> f64 {
         self.receipts
             .values()
-            .filter_map(|receipt| receipt.estimated_cost_usd)
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+            .filter_map(ChargeReceipt::known_cost)
             .sum()
     }
 
@@ -175,10 +178,7 @@ impl ChargeReceiptBook {
         self.receipts
             .values()
             .filter(|receipt| {
-                receipt.charge_source.may_incur_charges()
-                    && receipt
-                        .estimated_cost_usd
-                        .is_none_or(|cost| !cost.is_finite() || cost < 0.0)
+                receipt.charge_source.may_incur_charges() && receipt.known_cost().is_none()
             })
             .count()
     }

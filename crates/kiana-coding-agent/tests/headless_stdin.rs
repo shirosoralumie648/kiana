@@ -461,7 +461,7 @@ impl wiremock::Respond for ErrorCountModel {
         let prompt = messages
             .iter()
             .filter(|m| m["role"] == "user")
-            .map(|m| m["content"].as_str().unwrap_or(""))
+            .map(|m| message_text(&m["content"]))
             .collect::<Vec<_>>()
             .join("\n");
 

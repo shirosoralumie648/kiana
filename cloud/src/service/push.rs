@@ -11,6 +11,7 @@ mod notify;
 mod route;
 
 use deliver::Target;
+use device::Table;
 pub(super) use notify::notify;
 pub(super) use route::route;
 
@@ -117,6 +118,9 @@ pub(super) fn endpoint(raw: &str, env: &Env) -> Api<String> {
     Ok(raw.into())
 }
 
+/// How long a browser may take to fetch a notice alert before it is stale.
+pub(super) const NOTICE_WAKE_MS: u64 = 2 * 60 * 60_000;
+
 pub(super) enum NoticeWake {
     Sent,
     NoTarget,
@@ -131,7 +135,7 @@ pub(super) async fn quota_wake(env: &Env, account: &str, raised_at: u64) -> Api<
         .durable_object("ACCOUNTS")?
         .id_from_name(account)?
         .to_string();
-    let targets: Vec<Target> = stmt(&db, "UPDATE model_quota_push SET pending=1
+    let mut targets: Vec<Target> = stmt(&db, "UPDATE model_quota_push SET pending=1
         WHERE pending=0 AND opted_at<=?1 AND EXISTS (
             SELECT 1 FROM pm_push JOIN browser_sessions ON browser_sessions.digest=pm_push.session_digest
             WHERE pm_push.session_digest=model_quota_push.session_digest
@@ -139,8 +143,19 @@ pub(super) async fn quota_wake(env: &Env, account: &str, raised_at: u64) -> Api<
               AND pm_push.expires_at>?4 AND browser_sessions.expires_at>?5
         ) RETURNING session_digest,(SELECT endpoint FROM pm_push
             WHERE pm_push.session_digest=model_quota_push.session_digest) AS endpoint",
-        &[ms(raised_at),desk.into(),account.into(),ms(now()),ms(now())])?
+        &[ms(raised_at),desk.as_str().into(),account.into(),ms(now()),ms(now())])?
         .all().await?.results()?;
+    let devices: Vec<Target> = stmt(
+        &db,
+        "UPDATE pm_push_device SET quota_pending=1
+        WHERE quota_pending=0 AND quota_opted_at<=? AND desk=? AND account_id=? AND expires_at>?
+        RETURNING session_digest,endpoint,1 AS trusted",
+        &[ms(raised_at), desk.into(), account.into(), ms(now())],
+    )?
+    .all()
+    .await?
+    .results()?;
+    targets.extend(devices);
     let targets = targets
         .into_iter()
         .filter(|target| endpoint(&target.endpoint, env).is_ok())
@@ -156,9 +171,11 @@ pub(super) async fn notice_wake(env: &Env, account: &str, at: u64) -> Api<Notice
     let db = env.d1("DB")?;
     let targets: Vec<Target> = stmt(
         &db,
-        "SELECT p.session_digest,p.endpoint FROM pm_push p
+        "SELECT p.session_digest,p.endpoint,0 AS trusted FROM pm_push p
         JOIN browser_sessions s ON s.digest=p.session_digest
-        WHERE s.account_id=?1 AND s.expires_at>?2 AND p.expires_at>?2 LIMIT 20",
+        WHERE s.account_id=?1 AND s.expires_at>?2 AND p.expires_at>?2
+        UNION ALL SELECT session_digest,endpoint,1 FROM pm_push_device
+        WHERE account_id=?1 AND expires_at>?2 LIMIT 20",
         &[account.into(), ms(at)],
     )?
     .all()
@@ -174,13 +191,14 @@ pub(super) async fn notice_wake(env: &Env, account: &str, at: u64) -> Api<Notice
     let pending = targets
         .iter()
         .map(|target| {
-            stmt(
-                &db,
+            let sql = if target.trusted != 0 {
+                "UPDATE pm_push_device SET notice_at=max(coalesce(notice_at,0),?2) WHERE session_digest=?1"
+            } else {
                 "INSERT INTO notice_push_pending(session_digest,at_ms)
         SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM pm_push WHERE session_digest=?1)
-        ON CONFLICT(session_digest) DO UPDATE SET at_ms=max(at_ms,excluded.at_ms)",
-                &[target.session_digest.as_str().into(), ms(at)],
-            )
+        ON CONFLICT(session_digest) DO UPDATE SET at_ms=max(at_ms,excluded.at_ms)"
+            };
+            stmt(&db, sql, &[target.session_digest.as_str().into(), ms(at)])
         })
         .collect::<Api<Vec<_>>>()?;
     db.batch(pending).await?;
@@ -191,19 +209,27 @@ pub(super) async fn notice_wake(env: &Env, account: &str, at: u64) -> Api<Notice
             .is_ok_and(|status| (200..300).contains(status));
         super::ops::dependency(super::ops::Dependency::Push, accepted);
         if !accepted {
-            let _ = run(
-                &db,
-                "DELETE FROM notice_push_pending WHERE session_digest=?1 AND at_ms=?2",
-                &[target.session_digest.as_str().into(), ms(at)],
-            )
-            .await;
+            let sql = if target.trusted != 0 {
+                "UPDATE pm_push_device SET notice_at=NULL WHERE session_digest=?1 AND notice_at=?2"
+            } else {
+                "DELETE FROM notice_push_pending WHERE session_digest=?1 AND at_ms=?2"
+            };
+            let _ = run(&db, sql, &[target.session_digest.as_str().into(), ms(at)]).await;
         }
         match delivery {
             Ok(200..=299) => NoticeWake::Sent,
             Ok(404 | 410) => {
+                let table = if target.trusted != 0 {
+                    Table::Device
+                } else {
+                    Table::Legacy
+                };
                 let _ = run(
                     &db,
-                    "DELETE FROM pm_push WHERE session_digest=? AND endpoint=?",
+                    &format!(
+                        "DELETE FROM {} WHERE session_digest=? AND endpoint=?",
+                        table.name()
+                    ),
                     &[
                         target.session_digest.as_str().into(),
                         target.endpoint.as_str().into(),
@@ -242,7 +268,13 @@ pub(super) async fn notice_wake(env: &Env, account: &str, at: u64) -> Api<Notice
 pub(super) async fn quota_push_settings(req: &mut Request, env: &Env, user: &Principal) -> Api {
     user.browser()?;
     let db = env.d1("DB")?;
-    let sid = hash(&cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?);
+    let desk = env
+        .durable_object("ACCOUNTS")?
+        .id_from_name(&user.account_id)?
+        .to_string();
+    let selection = device::select(req, &db, user, &desk).await?;
+    let sid = selection.sid.as_str();
+    let trusted = selection.table == Table::Device;
     if req.method() == Method::Put {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -254,35 +286,48 @@ pub(super) async fn quota_push_settings(req: &mut Request, env: &Env, user: &Pri
             if keys(env).is_none() {
                 return Err(Fault(503, "push_not_configured"));
             }
-            let inserted = run(&db,"INSERT OR IGNORE INTO model_quota_push(session_digest,opted_at)
+            if trusted {
+                run(
+                    &db,
+                    "UPDATE pm_push_device SET quota_opted_at=? WHERE session_digest=? AND quota_opted_at IS NULL",
+                    &[ms(now()), sid.into()],
+                )
+                .await?;
+            } else {
+                run(&db,"INSERT OR IGNORE INTO model_quota_push(session_digest,opted_at)
                 SELECT p.session_digest,? FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
                 WHERE p.session_digest=? AND b.account_id=? AND p.expires_at>? AND b.expires_at>?",
-                &[ms(now()),sid.as_str().into(),user.account_id.as_str().into(),ms(now()),ms(now())]).await?;
-            if inserted == 0 && !quota_push_enabled(&db, &sid).await? {
+                &[ms(now()),sid.into(),user.account_id.as_str().into(),ms(now()),ms(now())]).await?;
+            }
+            if !quota_push_enabled(&db, &selection).await? {
                 return Err(Fault(409, "push_subscription_required"));
             }
         } else {
-            run(
-                &db,
-                "DELETE FROM model_quota_push WHERE session_digest=?",
-                &[sid.as_str().into()],
-            )
-            .await?;
+            let sql = if trusted {
+                "UPDATE pm_push_device SET quota_opted_at=NULL,quota_pending=0 WHERE session_digest=?"
+            } else {
+                "DELETE FROM model_quota_push WHERE session_digest=?"
+            };
+            run(&db, sql, &[sid.into()]).await?;
         }
     }
-    json(json!({"enabled":quota_push_enabled(&db,&sid).await?,"configured":keys(env).is_some()}))
+    json(
+        json!({"enabled":quota_push_enabled(&db,&selection).await?,"configured":keys(env).is_some()}),
+    )
 }
 
-async fn quota_push_enabled(db: &D1Database, sid: &str) -> Api<bool> {
-    let row: Option<Value> = one(
-        db,
-        "SELECT 1 AS enabled FROM model_quota_push WHERE session_digest=?",
-        &[sid.into()],
-    )
-    .await?;
+async fn quota_push_enabled(db: &D1Database, selection: &device::Selection) -> Api<bool> {
+    let sql = if selection.table == Table::Device {
+        "SELECT 1 AS enabled FROM pm_push_device WHERE session_digest=? AND quota_opted_at IS NOT NULL"
+    } else {
+        "SELECT 1 AS enabled FROM model_quota_push WHERE session_digest=?"
+    };
+    let row: Option<Value> = one(db, sql, &[selection.sid.as_str().into()]).await?;
     Ok(row.is_some())
 }
 
+/// Browsers without a trusted device ask here; a trusted one gets the same
+/// answer with its wake, see `device::take_alerts`.
 pub(super) async fn quota_alert(db: &D1Database, req: &Request, user: &Principal) -> Api {
     user.browser()?;
     let sid = hash(&cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?);

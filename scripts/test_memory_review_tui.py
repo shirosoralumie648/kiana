@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Drive scoped local memory review via the real keyboard and mouse handlers."""
 import json
+import time
 import unittest
 
 from test_terminal_mouse import Mouse
+from test_work_team_tui import drain_pty
 
 DOWN = "\x1b[B"
 ESC = "\x1b"
@@ -56,7 +58,7 @@ class Review(Mouse):
 
     def test_scope_and_masked_negative_query_stay_local(self):
         before = {p: p.read_bytes() for p in [self.original, self.child, self.other]}
-        self.send("/memory", "先选择一个范围")
+        self.send("/memory check", "先选择一个范围")
         self.key(DOWN + "\r", "个人记忆  ·  区分大小写")
         self.key("\x1b[200~" + PRIVATE + "\x1b[201~", "••••")
         self.key(ESC, "描述任务")
@@ -97,6 +99,47 @@ class Review(Mouse):
         self.assertTrue(self.child.exists())
         self.key(ESC, "描述任务")
         self.finish_local()
+
+
+class Remember(Mouse):
+    """Only a message that is nothing but "remember this" may stay away from the model."""
+
+    args = ["--app", "agent", "--trust-project", "--permission-mode", "default"]
+
+    def turns(self):
+        """Requests that answer the user. Picking relevant memories asks the model without tools."""
+        return [request for request in self.requests if request.get("tools")]
+
+    def ask(self, text, needle, sent):
+        """Type one message and check how many answers the model was asked for."""
+        before = len(self.turns())
+        self.send(text, needle)
+        limit = time.monotonic() + 8
+        while time.monotonic() < limit and (
+            len(self.turns()) - before < sent or "Enter 发送" not in "".join(self.rows().values())
+        ):
+            self.output += drain_pty(self.master, lambda: False, time.monotonic() + 0.1)
+        self.output += drain_pty(self.master, lambda: False, time.monotonic() + 0.5)
+        self.assertEqual(len(self.turns()) - before, sent, text)
+        if sent:
+            self.assertIn(text, json.dumps(self.turns()[-1]["messages"], ensure_ascii=False))
+
+    def saved(self):
+        return "\n".join(p.read_text() for p in self.root.rglob("topics/*.md"))
+
+    def test_only_a_pure_request_to_remember_skips_the_model(self):
+        self.ask("把 check.py 的报错修好，修完不要再改别的文件", "本地回复", 1)
+        self.ask("登录页每次都要点两下才能进，帮我查查", "本地回复", 1)
+        self.assertEqual(self.saved(), "")
+
+        self.ask("记住：提交信息写英文", "已记住：提交信息写英文", 0)
+        self.assertIn("提交信息写英文", self.saved())
+
+        # A standing rule is saved with its "never again" and still reaches the model.
+        self.ask("别再往 main 分支推代码", "已记住：别再往 main 分支推代码", 1)
+        self.assertIn("别再往 main 分支推代码", self.saved())
+        self.assertIn("already in memory", json.dumps(self.turns()[-1]["messages"]))
+        self.quit()
 
 
 if __name__ == "__main__":

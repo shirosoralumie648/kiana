@@ -31,17 +31,7 @@ const EXTERNAL_MODEL_CLIS: &[&str] = &[
 
 /// 根据命令行文本判断扣费来源。保守默认 `Unknown`。
 pub fn classify_command(command: &str) -> ChargeSource {
-    let tokens: Vec<String> = command
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`')
-        })
-        .map(|token| token.trim_matches(|c| c == '\'' || c == '"').to_string())
-        .filter(|token| !token.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return ChargeSource::Unknown;
-    }
-    if tokens.iter().any(|token| {
+    if tokens(command).iter().any(|token| {
         EXTERNAL_CREDENTIAL_ENV_MARKERS
             .iter()
             .any(|marker| token.contains(marker))
@@ -49,6 +39,37 @@ pub fn classify_command(command: &str) -> ChargeSource {
     }) {
         return ChargeSource::ExternalCredentials;
     }
+    // `npm run dev & codex exec …` 里每一段都会运行：有一段花钱就算花钱，
+    // 每一段都确定只在本机跑，才说不花钱。
+    let command = command.replace("&>", ">").replace(">&", ">");
+    let mut sources = command
+        .split([';', '|', '&', '(', ')', '`', '\n'])
+        .filter(|segment| !segment.trim().is_empty())
+        .map(classify_segment)
+        .collect::<Vec<_>>();
+    sources.dedup();
+    match sources.as_slice() {
+        [only] => *only,
+        _ if sources.contains(&ChargeSource::ExternalCredentials) => {
+            ChargeSource::ExternalCredentials
+        }
+        _ => ChargeSource::Unknown,
+    }
+}
+
+fn tokens(command: &str) -> Vec<String> {
+    command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`')
+        })
+        .map(|token| token.trim_matches(|c| c == '\'' || c == '"').to_string())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// 只含一条命令的片段。
+fn classify_segment(segment: &str) -> ChargeSource {
+    let tokens = tokens(segment);
     let mut index = 0;
     while index < tokens.len() && is_env_assignment(&tokens[index]) {
         index += 1;

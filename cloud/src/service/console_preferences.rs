@@ -104,6 +104,6 @@ pub(in crate::service) async fn web_search_disabled(db: &D1Database, account: &s
     )
     .await?;
     Ok(value
-        .and_then(|value| value.as_i64())
+        .and_then(|row| row["web_search_disabled"].as_i64())
         .is_some_and(|value| value != 0))
 }

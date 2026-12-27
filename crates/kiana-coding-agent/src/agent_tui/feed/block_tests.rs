@@ -152,7 +152,7 @@ fn replayed_provider_errors_redact_secrets_and_live_tips_keep_tui_commands() {
 
     let mut feed = Feed::default();
     feed.update("turn/completed", &json!({"turn":{"status":"failed","error":{"message":"weird boom api_key=sk-replaySecret42 failed"}}}));
-    feed.replay_provider_failure(&json!("weird boom api_key=sk-replaySecret42 failed"));
+    feed.provider_failure(&json!("weird boom api_key=sk-replaySecret42 failed"));
     let replayed = screen(&mut feed);
     assert!(!replayed.contains("sk-replaySecret42"), "{replayed}");
     for entry in &feed.rows {
@@ -205,7 +205,7 @@ fn no_answer_failure_shows_chinese_guidance_in_live_and_replayed_paths() {
     assert!(bare.contains("/model"), "{bare}");
 
     let mut feed = Feed::default();
-    feed.replay_provider_failure(&json!("模型没有给出回答"));
+    feed.provider_failure(&json!("模型没有给出回答"));
     let replayed = wide_screen(&mut feed);
     assert!(replayed.contains("模型没有给出回答"), "{replayed}");
     assert!(replayed.contains("重试"), "{replayed}");

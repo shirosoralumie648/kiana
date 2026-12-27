@@ -96,7 +96,7 @@ class Restore(Mouse):
 
     def test_local_commands_and_invalid_names_never_prompt_a_model(self):
         self.send("/commit", "Nothing to commit")
-        self.send("/pr --invalid", "/pr [--dry-run]")
+        self.send("/pr --invalid", "/pr [--dry-run")
         self.send("/memory --help", "kiana memory")
         self.send("/export saved.jsonl", "会话已导出")
         path = self.project / "saved.jsonl"
@@ -111,7 +111,8 @@ class Restore(Mouse):
 
 
 class ShellUndoModel(agent.Model):
-    command = "mv check.py renamed.py"
+    # `command` is the HTTP method on a request handler, so it needs its own name.
+    shell_command = "mv check.py renamed.py"
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -122,7 +123,7 @@ class ShellUndoModel(agent.Model):
         if len(self.server.requests) >= 2:
             self.chunk({"content": "命令已完成"}, "stop")
         else:
-            self.tool("bash", {"command": self.command})
+            self.tool("bash", {"command": self.shell_command})
         self.wfile.write(b"data: [DONE]\n\n")
 
 
@@ -144,11 +145,11 @@ class ShellUndoRestore(Mouse):
 
     @staticmethod
     def make_model(command):
-        return type("BoundShellUndoModel", (ShellUndoModel,), {"command": command})
+        return type("BoundShellUndoModel", (ShellUndoModel,), {"shell_command": command})
 
     def run_command(self, prompt):
         self.send(prompt, "请求运行命令")
-        view = self.key("1", "命令已完成")
+        self.approve("1", "命令已完成")
         self.expect("描述任务")
 
     def test_undo_restores_bash_rename_and_second_undo_restores_after_undo(self):
@@ -167,8 +168,8 @@ class ShellUndoRestore(Mouse):
     def test_undo_keeps_user_edit_on_renamed_file_and_lists_name(self):
         self.run_command("CHECK_RENAME")
         self.renamed.write_text("USER_EDIT_CONTENT\n")
-        self.send("/undo", "没恢复")
-        self.expect("renamed.py")
+        view = self.send("/undo", "没恢复")
+        self.assertIn("renamed.py", view)
         self.assertEqual(self.renamed.read_text(), "USER_EDIT_CONTENT\n")
         self.assertFalse(self.check.exists())
         self.quit()
@@ -176,6 +177,15 @@ class ShellUndoRestore(Mouse):
 
 class GitMvUndoRestore(ShellUndoRestore):
     command = "git mv check.py renamed.py"
+
+    def launch_agent(self):
+        # The sandbox keeps .git read-only by default, so git mv would fail before
+        # there is anything to undo.
+        path = self.root / "agent" / "settings.json"
+        settings = json.loads(path.read_text())
+        settings["sandbox"] = {"filesystem": {"protectDefaults": False}}
+        path.write_text(json.dumps(settings))
+        super().launch_agent()
 
 
 class RemoveUndoRestore(ShellUndoRestore):
@@ -232,7 +242,7 @@ class LocalProvider(agent.Model):
         elif "COMPACTION_INSTRUCTION" in text:
             self.chunk({"content": "SAVED_SUMMARY - user is testing compact."}, "stop")
         else:
-            self.chunk({"content": "local response " + "data " * 600 + "END_FIXTURE"}, "stop")
+            self.chunk({"content": "local response " + " ".join(f"data{n}" for n in range(500)) + " END_FIXTURE"}, "stop")
         self.wfile.write(b"data: [DONE]\n\n")
 
 

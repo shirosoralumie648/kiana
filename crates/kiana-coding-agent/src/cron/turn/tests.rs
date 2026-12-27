@@ -153,8 +153,9 @@ async fn run_context_case(sessions: &[(&str, Vec<String>)], context_from: &[&str
     };
     execute_cron_turn(&host, &request).await.unwrap();
     assert_eq!(faux.state().call_count(), 1);
+    // 每次的临时目录不同，换成固定的名字，不同次的提示词才能直接比。
     let prompt = captured.lock().unwrap().clone();
-    prompt
+    prompt.replace(&*root_path.to_string_lossy(), "/fixture")
 }
 
 fn source_report_line<'a>(prompt: &'a str, source: &str) -> &'a str {

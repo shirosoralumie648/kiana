@@ -170,7 +170,7 @@ fn options_control_body_length_and_duplicate_thresholds() {
     let temp = tempfile::tempdir().unwrap();
     let skill_dir = temp.path().join("tiny");
     write_skill(
-        &skill_dir,
+        temp.path(),
         "tiny",
         "This body is definitely longer than ten characters.",
     );

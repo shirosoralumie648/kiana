@@ -182,32 +182,34 @@ impl OutputArchive {
             acc.to_mut().push_str(s);
             acc
         });
-        let output = match tool {
+        // 正文只留了末尾一段时，命令的全部输出仍在结构化结果里，存的是那一份。
+        let whole = match tool {
             "bash" | "powershell" | "shell" => result
                 .structured_content
                 .as_ref()
                 .filter(|v| v["truncated"] == false)
-                .and_then(|v| v["output"].as_str())
-                .unwrap_or(&text),
-            _ => &text,
+                .and_then(|v| v["output"].as_str()),
+            _ => None,
         };
+        let output = whole.unwrap_or(&text);
         let tokens = estimate_plain_text_tokens(output);
         if tokens <= self.limit {
             return false;
         }
-        let complete = !matches!(
-            result
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.get("truncated"))
-                .and_then(JsonValue::as_bool),
-            Some(true)
-        ) && !result
-            .details
-            .get("truncation")
-            .is_some_and(|value| !value.is_null())
-            && result.details.get("truncated").and_then(JsonValue::as_bool) != Some(true)
-            && result.details["outputArchive"]["complete"].as_bool() != Some(false);
+        let complete = whole.is_some()
+            || (!matches!(
+                result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|value| value.get("truncated"))
+                    .and_then(JsonValue::as_bool),
+                Some(true)
+            ) && !result
+                .details
+                .get("truncation")
+                .is_some_and(|value| !value.is_null())
+                && result.details.get("truncated").and_then(JsonValue::as_bool) != Some(true)
+                && result.details["outputArchive"]["complete"].as_bool() != Some(false));
         let id = format!("{}-{}", self.scope, uuid::Uuid::new_v4().simple());
         let stored = self.store.save_with_id(&id, tool, output);
         let safe = if stored.as_ref().is_ok_and(|h| !h.redacted) {

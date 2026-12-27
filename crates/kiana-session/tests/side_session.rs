@@ -52,7 +52,8 @@ async fn side_session_discards_transcript_and_restores_parent_tools() {
         let original = std::fs::read(&parent_file).unwrap();
         let parent_mtime = std::fs::metadata(&parent_file).unwrap().modified().unwrap();
         let tools = session.get_active_tool_names();
-        assert_eq!(tools, ["wait"]);
+        // 可信项目默认打开记忆（#289），所以还有 memory。
+        assert_eq!(tools, ["wait", "memory"]);
 
         let started = session.start_side().unwrap();
         let side_file = session.session_file().unwrap();

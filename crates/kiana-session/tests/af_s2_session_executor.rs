@@ -845,7 +845,8 @@ async fn work_engine_exposes_fleet_delivery_status_and_waiting() {
         assert_eq!(waiting.agent_queued, 1);
         assert_eq!(waiting.oldest_queued_at_ms, queued.queued_at_ms);
         assert!(waiting.oldest_waiting_ms.is_some());
-        assert_eq!(harness.faux.state().call_count(), 0);
+        // 第一次请求正卡在模型那边，查询状态没有多发请求。
+        assert_eq!(harness.faux.state().call_count(), 1);
         release.notify_one();
         let state = tokio::time::timeout(Duration::from_secs(10), fleet.wait(agent))
             .await

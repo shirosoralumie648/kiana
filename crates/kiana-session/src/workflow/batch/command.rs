@@ -149,17 +149,15 @@ pub fn format_status(store: &BatchStore, batch_id: &str) -> Result<String, Batch
             }
         }
     }
-    let paused = if store.is_paused(batch_id)? {
-        "是"
-    } else {
-        "否"
-    };
+    let yes = |on: bool| if on { "是" } else { "否" };
+    let running = yes(store.is_running(batch_id));
+    let paused = yes(store.is_paused(batch_id)?);
     let mut lines = vec![
         format!("Batch {}", spec.batch_id),
         format!(
             "已保存 {saved} · 失败 {failed} · 待核对 {reconciliation} · 待运行 {pending} · 已移除 {removed}"
         ),
-        format!("暂停：{paused} · 费用：${cost:.4} · token：{tokens}"),
+        format!("后台运行：{running} · 暂停：{paused} · 费用：${cost:.4} · token：{tokens}"),
     ];
     for (row, record) in spec.rows.iter().zip(items.iter()) {
         let removed_flag = if row.removed || record.removed {
@@ -216,8 +214,15 @@ pub fn format_run_report(report: &BatchRunReport) -> String {
         Some(BatchStopReason::BudgetExhausted) => "预算耗尽",
         Some(BatchStopReason::Cancelled) => "已取消",
     };
+    let outdated = match report.outdated {
+        0 => String::new(),
+        count => format!(
+            "\n{count} 项的材料在导入后改过，没有派出去。先运行 /work batch recheck {} <清单> 再跑。",
+            report.batch_id
+        ),
+    };
     format!(
-        "Batch {} {stop} · 本次派发 {} · 已保存 {} · 失败 {} · 待核对 {} · 待运行 {} · 恢复保存 {} · 恢复待核对 {} · 费用 ${:.4} · token {}",
+        "Batch {} {stop} · 本次派发 {} · 已保存 {} · 失败 {} · 待核对 {} · 待运行 {} · 恢复保存 {} · 恢复待核对 {} · 费用 ${:.4} · token {}{outdated}",
         report.batch_id,
         report.dispatched,
         report.saved,

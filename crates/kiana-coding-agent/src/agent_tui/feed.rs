@@ -198,7 +198,7 @@ impl Feed {
                         feed.rows.push(Entry::Message(String::new(), body))
                     }
                     if value["stopReason"] == "error" {
-                        feed.replay_provider_failure(&value["errorMessage"]);
+                        feed.provider_failure(&value["errorMessage"]);
                     }
                     for call in value["content"]
                         .as_array()
@@ -247,6 +247,17 @@ impl Feed {
     pub(super) fn note(&mut self, failed: bool, body: impl Into<String>) {
         self.mark_changed();
         self.rows.push(Entry::Notice(failed, body.into()))
+    }
+    /// Rewrites notices that no longer apply, so they stop offering dead commands.
+    pub(super) fn replace_notes(&mut self, prefix: &str, body: &str) {
+        for row in &mut self.rows {
+            if let Entry::Notice(_, old) = row
+                && old.starts_with(prefix)
+            {
+                body.clone_into(old);
+            }
+        }
+        self.mark_changed();
     }
     pub(super) fn last_answer(&self) -> Option<&str> {
         self.rows.iter().rev().find_map(|entry| match entry {
@@ -343,17 +354,9 @@ impl Feed {
         })
     }
     fn provider_failure(&mut self, message: &Value) {
-        self.show_provider_failure(message, false);
-    }
-
-    fn replay_provider_failure(&mut self, message: &Value) {
-        self.show_provider_failure(message, true);
-    }
-
-    fn show_provider_failure(&mut self, message: &Value, replay: bool) {
         use kiana_core::provider_diagnostic::{
-            classified_request_failure, endpoint_network_hint, explain_request_failure, hint,
-            is_vision_capability_error, kiana_quota_hint, status_code,
+            classified_request_failure, endpoint_network_hint, hint, is_vision_capability_error,
+            kiana_quota_hint, safe_detail, status_code,
         };
         let raw = message.as_str().unwrap_or("请求失败");
         if kiana_core::content_retry::is_no_answer_failure(raw) {
@@ -372,11 +375,8 @@ impl Feed {
             );
             return;
         }
-        let detail = if replay {
-            explain_request_failure(raw)
-        } else {
-            literal(raw)
-        };
+        // 当场失败和重开会话看到的一样：上游原话留着，密钥遮掉。
+        let detail = safe_detail(raw);
         let classified = if let Some(quota) = kiana_quota_hint(raw) {
             Some(quota)
         } else if let Some(net) = endpoint_network_hint(raw) {
@@ -569,5 +569,20 @@ mod tests {
                 .is_none()
         );
         assert_eq!(feed.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_finished_batch_is_news_and_not_a_hook_warning() {
+        let mut feed = Feed::default();
+        feed.hook_notification(&json!({
+            "type":"hook_notification","hookEvent":"work_batch","level":"info",
+            "message":"Batch m 完成 · 已保存 2"
+        }));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("Batch m 完成"), "{screen}");
+        assert!(!screen.contains("钩子"), "{screen}");
     }
 }

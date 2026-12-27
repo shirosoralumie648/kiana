@@ -168,7 +168,7 @@ class Interrupted(Terminal):
                     entry = json.loads(line)
                 except ValueError:
                     continue
-                if entry.get("custom_type") == "kiana.interruption-auto":
+                if entry.get("customType") == "kiana.interruption-auto":
                     count += 1
         return count
 
@@ -176,7 +176,8 @@ class Interrupted(Terminal):
         return list(self.root.rglob("*.jsonl.partial"))
 
     def draft_lines(self, frame):
-        return [line for line in frame.splitlines() if "›" in line]
+        """Only the text in the input box: the frame is one long line that also holds the history."""
+        return [frame.rsplit("›", 1)[-1].split("Enter 发送")[0]]
 
     # --- 原有测试 ---
 
@@ -286,14 +287,29 @@ class Interrupted(Terminal):
             self.pump(0.05)
         self.assertEqual(len(self.requests), 2)
         self.expect("第二段到达", 8)
+        self.wait_frame(["Enter 发送"], timeout=5.0)
+        self.server.release.clear()
 
         # 预填后改发别的用户消息并完成后重开，不再预填旧 restart 草稿。
-        self.send("SLOW_TURN second", "正在等待第二段")
+        # 屏幕上还留着上一轮的同一句话，要等到第三次请求真的发出。
+        self.send("SLOW_TURN second", "SLOW_TURN second")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(self.requests) < 3:
+            self.pump(0.05)
+        self.pump(0.3)
+        self.assertEqual(len(self.requests), 3)
         self.reopen(marker="SLOW_TURN second")
         self.send("/recover restart", "已取回原问题")
         self.server.release.set()
         self.key("\x03", "描述任务")
-        self.send("别的指令", "本地回复")
+        # 历史里有 SLOW_TURN，模拟模型仍答“第二段到达”；看请求数和界面空闲来判断做完。
+        self.send("别的指令", "别的指令")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(self.requests) < 4:
+            self.pump(0.05)
+        self.assertEqual(len(self.requests), 4)
+        self.assertIn("别的指令", str(self.requests[-1]["messages"][-1]))
+        self.wait_frame(["别的指令", "Enter 发送"], timeout=5.0)
         self.quit()
         self.args = [*Interrupted.args, "--continue"]
         self.launch_agent()
@@ -354,7 +370,10 @@ class Interrupted(Terminal):
     def test_ten_kills_during_foreground_command(self):
         self.server.RequestHandlerClass = LongBashModel
         self.send("FOREGROUND_BASH 执行长命令", "仅允许这一次")
+        self.pump(0.45)  # 批准卡刚出现时按的键不算数。
         self.press("1")
+        self.pump(0.05)
+        self.press("\r")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (self.project / "started.marker").exists():
             self.pump(0.05)
@@ -449,6 +468,7 @@ class Interrupted(Terminal):
             self.pump(0.1)
         self.assertEqual(len(self.requests), 1)
         self.assertIn("上次在这里中断", self.current_frame())
+        self.key("\x03", "描述任务")  # 有草稿时 Ctrl+D 不退出，先清空。
         self.quit()
 
 

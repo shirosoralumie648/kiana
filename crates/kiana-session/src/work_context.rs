@@ -167,6 +167,20 @@ pub(crate) fn work_branch_rev(manager: &SessionManager) -> impl Iterator<Item = 
     .take(manager.get_entry_count())
 }
 
+/// 最近一条决定会话位置的标记；最近的是旧式范围标记时返回 `None`。
+pub(crate) fn latest_scope_marker(manager: &SessionManager) -> Option<&JsonValue> {
+    work_branch_rev(manager).find_map(|entry| {
+        let SessionEntry::Custom(custom) = entry else {
+            return None;
+        };
+        match custom.custom_type.as_str() {
+            ACTIVE_WORK_CUSTOM_TYPE => Some(custom.data.as_ref()),
+            LEGACY_SCOPE_CUSTOM_TYPE => Some(None),
+            _ => None,
+        }
+    })?
+}
+
 fn legacy_marker(entry: &SessionEntry) -> Option<bool> {
     let SessionEntry::Custom(custom) = entry else {
         return None;

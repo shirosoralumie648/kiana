@@ -229,8 +229,12 @@ pub(crate) async fn run_command(
 
     let (stdout, stdout_invalid_utf8) = take_output(&stdout_buffer);
     let (stderr, _) = take_output(&stderr_buffer);
+    let exit_code = match status.and_then(|status| status.code()) {
+        Some(2) if stdout.total_bytes == 0 && is_missing_script(&stderr.text) => Some(127),
+        code => code,
+    };
     CommandRun {
-        exit_code: status.and_then(|status| status.code()),
+        exit_code,
         stdout,
         stdout_invalid_utf8,
         stderr,
@@ -239,6 +243,17 @@ pub(crate) async fn run_command(
         spawn_error: wait_error,
         duration: started.elapsed(),
     }
+}
+
+/// `sh`（dash）和 `python3` 找不到脚本文件时也返回 2，但 2 在 hook 里表示“阻断”。
+/// 只认它们自己那一行报错；这种情况按脚本不存在（127）处理，否则路径写错会拦下所有操作。
+fn is_missing_script(stderr: &str) -> bool {
+    let line = stderr.trim_end();
+    !line.contains('\n')
+        && ((line.contains(": 0: cannot open ") && line.ends_with(": No such file"))
+            || line.contains(": 0: Can't open ")
+            || (line.contains(": can't open file '")
+                && line.ends_with(": [Errno 2] No such file or directory")))
 }
 
 fn cancelled_run(started: Instant) -> CommandRun {
@@ -451,5 +466,24 @@ mod tests {
         assert!(!output.truncated);
         assert_eq!(output.text, "hello");
         assert_eq!(output.total_bytes, 5);
+    }
+
+    #[test]
+    fn only_the_interpreter_saying_the_script_is_missing_counts() {
+        for missing in [
+            "sh: 0: cannot open ./gone.sh: No such file\n",
+            "/bin/sh: 0: Can't open ./gone.sh\n",
+            "python3: can't open file '/p/gone.py': [Errno 2] No such file or directory\n",
+        ] {
+            assert!(is_missing_script(missing), "{missing}");
+        }
+        for block in [
+            "",
+            "blocked: do not push to main\n",
+            "cannot open ./gone.sh: No such file\n",
+            "checked\nsh: 0: cannot open ./gone.sh: No such file\n",
+        ] {
+            assert!(!is_missing_script(block), "{block}");
+        }
     }
 }

@@ -632,10 +632,15 @@ async fn prompt_and_tools_write_full_text_only_when_changed() {
     telemetry.begin_api_call(&changed, "openai", "gpt-5").await;
     telemetry.finish_api_call(&api_record()).await;
 
-    let spans = telemetry.recorded_spans().await;
-    let chats: Vec<_> = spans.iter().filter(|s| s.name == "chat gpt-5").collect();
+    let mut chats = telemetry.recorded_spans().await;
+    chats.retain(|span| span.name == "chat gpt-5");
+    // 三次请求可能落在同一毫秒里，按编号排才是发生的先后。
+    chats.sort_by_key(|span| {
+        let (_, number) = span.id.rsplit_once(':').expect("scope:number");
+        number.parse::<u64>().expect("span number")
+    });
     assert_eq!(chats.len(), 3);
-    assert!(string_attr(chats[0], "gen_ai.system.instructions").contains("prompt v1"));
+    assert!(string_attr(&chats[0], "gen_ai.system.instructions").contains("prompt v1"));
     assert!(chats[0].attributes.contains_key("gen_ai.tool.definitions"));
     // 第二次：系统提示和工具定义都没变，只写哈希。
     assert!(
@@ -645,18 +650,18 @@ async fn prompt_and_tools_write_full_text_only_when_changed() {
     );
     assert!(!chats[1].attributes.contains_key("gen_ai.tool.definitions"));
     assert_eq!(
-        string_attr(chats[1], "gen_ai.system.instructions.sha256"),
-        string_attr(chats[0], "gen_ai.system.instructions.sha256")
+        string_attr(&chats[1], "gen_ai.system.instructions.sha256"),
+        string_attr(&chats[0], "gen_ai.system.instructions.sha256")
     );
     assert_eq!(
-        string_attr(chats[1], "gen_ai.tool.definitions.sha256"),
-        string_attr(chats[0], "gen_ai.tool.definitions.sha256")
+        string_attr(&chats[1], "gen_ai.tool.definitions.sha256"),
+        string_attr(&chats[0], "gen_ai.tool.definitions.sha256")
     );
     // 第三次：系统提示变了写新全文，工具定义仍只写哈希。
-    assert!(string_attr(chats[2], "gen_ai.system.instructions").contains("prompt v2"));
+    assert!(string_attr(&chats[2], "gen_ai.system.instructions").contains("prompt v2"));
     assert_ne!(
-        string_attr(chats[2], "gen_ai.system.instructions.sha256"),
-        string_attr(chats[0], "gen_ai.system.instructions.sha256")
+        string_attr(&chats[2], "gen_ai.system.instructions.sha256"),
+        string_attr(&chats[0], "gen_ai.system.instructions.sha256")
     );
     assert!(!chats[2].attributes.contains_key("gen_ai.tool.definitions"));
     assert!(
@@ -668,7 +673,7 @@ async fn prompt_and_tools_write_full_text_only_when_changed() {
 
 #[tokio::test]
 async fn tool_content_is_scrubbed_truncated_and_kept_on_failure() {
-    let capture = ContentCapture::from_settings(true, 32, None);
+    let capture = ContentCapture::from_settings(true, 60, None);
     let telemetry = SessionTelemetry::new().with_capture(capture);
     let args = serde_json::json!({"command": "echo sk-abcdef1234567890"});
     telemetry
@@ -701,7 +706,7 @@ async fn tool_content_is_scrubbed_truncated_and_kept_on_failure() {
     let output = string_attr(tool, "gen_ai.tool.call.result");
     assert!(output.contains("[REDACTED]"), "result: {output}");
     assert!(!output.contains("sk-abcdef1234567890"));
-    assert!(output.chars().count() <= 32, "result too long: {output}");
+    assert!(output.chars().count() <= 60, "result too long: {output}");
     assert_eq!(
         tool.attributes.get("truncated"),
         Some(&AttributeValue::Boolean(true))

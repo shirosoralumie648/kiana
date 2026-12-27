@@ -363,11 +363,10 @@ mod tests {
                 .approved_domain_proxy(&patterns, &["*.example.com".into()])
                 .is_err()
         );
-        // Original offline policy and network Access stay Disabled.
-        assert!(matches!(
-            manager.policy().network_policy(),
-            NetworkPolicy::Disabled
-        ));
+        // The original policy still lets nothing through: its proxy has no allowed domain.
+        let original = manager.policy().managed_proxy().unwrap();
+        assert!(original.allowed_domains().is_empty());
+        assert!(!original.allows_domain("registry.npmjs.org"));
         // FullAccess policies are tightened to ProxyOnly by with_managed_proxy;
         // pure IP literals and non-bubblewrap backends never gain a domain proxy.
         let full = manager.policy().clone().with_network_access(true);

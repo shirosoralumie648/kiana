@@ -42,11 +42,16 @@ def fill(template, *args, **named):
     return out.replace("\x00", "{").replace("\x01", "}")
 
 
-def item_key():
+def fragment(name):
+    """取出 items.rs 里返回一段固定 SQL 的函数内容。"""
     source = (PUSH / "items.rs").read_text()
-    match = re.search(r'fn item_key\(\) -> &\'static str \{\s*"(.*?)"\s*\}', source, re.S)
-    assert match, "items.rs 里找不到 item_key"
+    match = re.search(r'fn ' + name + r'\(\) -> &\'static str \{\s*"(.*?)"\s*\}', source, re.S)
+    assert match, "items.rs 里找不到 " + name
     return match.group(1)
+
+
+def item_key():
+    return fragment("item_key")
 
 
 def add_account(conn, account_id):
@@ -256,7 +261,7 @@ class PushDeviceTrustTest(unittest.TestCase):
 
         insert_values = (
             "new-token", "11111111-1111-4111-8111-111111111111", "acct-a", "desk-a",
-            "手机", "ios", "https://push.example/new", 100, 100, 10**12,
+            "手机", "ios", "https://push.example/new", 100, 100, 10**12, None,
         )
         conn.execute(insert, insert_values)
         self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 2)
@@ -320,7 +325,7 @@ class PushDeviceTrustTest(unittest.TestCase):
         # 撤销后下一条通知的 RETURNING 不再包含这台设备。
         urgent = fill(
             sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"),
-            "pm_push_device", "1",
+            "pm_push_device", "1", waiting=fragment("waiting_items"),
         )
         rows = conn.execute(
             urgent, ("approval", "approval", 120100, 1, '[{"kind":"approval","ticketId":"task-2","requestId":"req-2"}]',
@@ -364,29 +369,29 @@ class PushItemsSqlTest(unittest.TestCase):
             conn, "sid-d", "11111111-1111-4111-8111-111111111111",
             "acct-a", "desk-a", "https://push.example/d", 10**12,
         )
-        sql = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=CASE"), "pm_push_device")
+        sql = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=CASE"), "pm_push_device", keep=item_key())
         day = 24 * 60 * 60 * 1000
         first = '{"approval:t1:r1":{"kind":"approval","ticketId":"t1","requestId":"r1"}}'
         second = '{"review:t2":{"kind":"review","ticketId":"t2"}}'
-        conn.execute(sql, (1000 - day, first, first, 1000, "desk-a", 1000))
+        conn.execute(sql, (1000 - day, first, first, 1000, first, "desk-a", 1000))
         row = conn.execute("SELECT resolved,resolved_at FROM pm_push_device").fetchone()
         self.assertEqual(row["resolved_at"], 1000)
         self.assertEqual(set(eval_json(row["resolved"])), {"approval:t1:r1"})
 
-        conn.execute(sql, (2000 - day, second, second, 2000, "desk-a", 2000))
+        conn.execute(sql, (2000 - day, second, second, 2000, second, "desk-a", 2000))
         row = conn.execute("SELECT resolved,resolved_at FROM pm_push_device").fetchone()
         self.assertEqual(set(eval_json(row["resolved"])), {"approval:t1:r1", "review:t2"})
         self.assertEqual(row["resolved_at"], 2000)
 
         # 超过 24 小时重新开始，只保留这一次的已处理项。
-        conn.execute(sql, (2000 + day + 1 - day, second, second, 2000 + day + 1, "desk-a", 2000 + day + 1))
+        conn.execute(sql, (2000 + day + 1 - day, second, second, 2000 + day + 1, second, "desk-a", 2000 + day + 1))
         row = conn.execute("SELECT resolved,resolved_at FROM pm_push_device").fetchone()
         self.assertEqual(set(eval_json(row["resolved"])), {"review:t2"})
         self.assertEqual(row["resolved_at"], 2000 + day + 1)
 
         # 过期设备不更新。
         conn.execute("UPDATE pm_push_device SET resolved='{}',resolved_at=0")
-        conn.execute(sql, (0, first, first, 10**13, "desk-a", 10**13))
+        conn.execute(sql, (0, first, first, 10**13, first, "desk-a", 10**13))
         self.assertEqual(conn.execute("SELECT resolved FROM pm_push_device").fetchone()["resolved"], "{}")
 
     def test_prune_deferred_removes_resolved_items_and_clears_empty(self):
@@ -707,7 +712,7 @@ class PushNotifySqlTest(unittest.TestCase):
             "acct-a", "desk-a", "https://push.example/device", 1000,
             revision=0, delivered_count=3, items='[{"kind":"accepted","ticketId":"old"}]',
         )
-        sql = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET\n            deferred=CASE"), "pm_push_device")
+        sql = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET\n            deferred=CASE"), "pm_push_device", waiting=fragment("waiting_items"))
         params = lambda event, items, until, at, revision: (
             at, event, event, items, '{"urgent":"' + event + '","items":' + items + '}',
             at, until, until, event, at, event, event, at, event, items, revision,
@@ -724,7 +729,8 @@ class PushNotifySqlTest(unittest.TestCase):
         self.assertEqual((row["event"], row["urgent"], row["urgent_until"]), ("review", "review", 0))
         self.assertEqual(row["revision"], 1)
         self.assertEqual(row["delivered_count"], 0)
-        self.assertEqual([i["ticketId"] for i in eval_json(row["items"])], ["task-1"])
+        # 还没被浏览器取走的旧事项留着，不被这次覆盖。
+        self.assertEqual([i["ticketId"] for i in eval_json(row["items"])], ["task-1", "old"])
 
         approval_items = '[{"kind":"approval","ticketId":"task-2","requestId":"req-2"}]'
         conn.execute(sql, params("approval", approval_items, 3000, 200, 2))
@@ -757,7 +763,7 @@ class PushNotifySqlTest(unittest.TestCase):
             conn, "sid-d", "11111111-1111-4111-8111-111111111111",
             "acct-a", "desk-a", "https://push.example/d", 1000, revision=0,
         )
-        urgent = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"), "pm_push_device", "1")
+        urgent = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"), "pm_push_device", "1", waiting=fragment("waiting_items"))
         items = '[{"kind":"approval","ticketId":"task-1","requestId":"req-1"}]'
         rows = conn.execute(
             urgent, ("approval", "approval", 120100, 1, items, "task-1", "desk-a", 100, 1)
@@ -775,7 +781,7 @@ class PushNotifySqlTest(unittest.TestCase):
             urgent, ("approval", "approval", 120100, 1, items, "task-1", "desk-a", 100, 1)
         ).fetchall(), [])
 
-        accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"), "pm_push_device", "1")
+        accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"), "pm_push_device", "1", waiting=fragment("waiting_items"))
         conn.execute("UPDATE pm_push_device SET revision=1,combine=1,hold_until=0")
         self.assertEqual(conn.execute(
             accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
@@ -792,6 +798,135 @@ class PushNotifySqlTest(unittest.TestCase):
         row = conn.execute("SELECT * FROM pm_push_device").fetchone()
         self.assertEqual((row["event"], row["revision"], row["delivered_count"], row["ticket_hint"]),
                          ("accepted", 2, 1, "task-2"))
+
+
+    def test_items_wait_until_the_browser_takes_them(self):
+        """连着两次通知，浏览器只来取一次：两件都要在；处理完的不再提醒。"""
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12, revision=0,
+        )
+        waiting = fragment("waiting_items")
+        urgent = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"),
+                      "pm_push_device", "1", waiting=waiting)
+        accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"),
+                        "pm_push_device", "1", waiting=waiting)
+        ask = lambda n: '[{"kind":"approval","requestId":"r%d","ticketId":"t%d"}]' % (n, n)
+        conn.execute(urgent, ("approval", "approval", 9, 1, ask(1), "t1", "desk-a", 100, 1)).fetchall()
+        conn.execute(urgent, ("approval", "approval", 9, 2, ask(2), "t2", "desk-a", 100, 2)).fetchall()
+        conn.execute(accepted, (3, 1, '[{"kind":"accepted","ticketId":"t3"}]', "t3", "desk-a", 100, 3, 100)).fetchall()
+        waits = lambda: [i["ticketId"] for i in eval_json(
+            conn.execute("SELECT items FROM pm_push_device").fetchone()["items"])]
+        self.assertEqual(sorted(waits()), ["t1", "t2", "t3"])
+
+        # 在电脑上批掉 t1 后，手机醒来不再说它要审批。
+        done = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=CASE"), "pm_push_device", keep=item_key())
+        patch = '{"approval:t1:r1":{"kind":"approval","ticketId":"t1","requestId":"r1"}}'
+        conn.execute(done, (0, patch, patch, 200, patch, "desk-a", 200))
+        self.assertEqual(sorted(waits()), ["t2", "t3"])
+
+        # 一直没人来取也不会越攒越多，留最新的 20 件。
+        for n in range(4, 40):
+            conn.execute(urgent, ("approval", "approval", 9, n, ask(n), "t", "desk-a", 100, n)).fetchall()
+        self.assertEqual(len(waits()), 20)
+        self.assertEqual(waits()[0], "t39")
+
+    def test_a_review_that_comes_back_is_no_longer_resolved(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12,
+            resolved='{"review:t1":{"kind":"review","ticketId":"t1"},"review:t2":{"kind":"review","ticketId":"t2"}}',
+            resolved_at=100,
+        )
+        sql = fill(sql_of(PUSH / "items.rs", "UPDATE {} SET resolved=(SELECT"), "pm_push_device", key=item_key())
+        conn.execute(sql, ('[{"kind":"review","ticketId":"t1"}]', "desk-a"))
+        row = conn.execute("SELECT resolved FROM pm_push_device").fetchone()
+        self.assertEqual(eval_json(row["resolved"]), {"review:t2": {"kind": "review", "ticketId": "t2"}})
+        conn.execute(sql, ('[{"kind":"review","ticketId":"t2"}]', "desk-a"))
+        self.assertEqual(conn.execute("SELECT resolved FROM pm_push_device").fetchone()["resolved"], "{}")
+
+
+class PushDeviceAlertsTest(unittest.TestCase):
+    """额度和公告提醒也要送到常用设备，登录过期后照样送。"""
+
+    def setUp(self):
+        self.conn = conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_device(
+            conn, "sid", "11111111-1111-4111-8111-111111111111",
+            "acct-a", "desk-a", "https://push.example/d", 10**12,
+        )
+        add_device(
+            conn, "sid-b", "22222222-2222-4222-8222-222222222222",
+            "acct-b", "desk-b", "https://push.example/b", 10**12,
+        )
+
+    def row(self):
+        return self.conn.execute(
+            "SELECT quota_opted_at,quota_pending,notice_at FROM pm_push_device WHERE session_digest='sid'"
+        ).fetchone()
+
+    def test_quota_wake_reaches_a_device_that_opted_in(self):
+        conn = self.conn
+        wake = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET quota_pending=1")
+        opt = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET quota_opted_at=?")
+        params = (500, "desk-a", "acct-a", 500)
+        self.assertEqual(conn.execute(wake, params).fetchall(), [])
+        conn.execute(opt, (400, "sid"))
+        rows = conn.execute(wake, params).fetchall()
+        self.assertEqual([(r["session_digest"], r["trusted"]) for r in rows], [("sid", 1)])
+        self.assertEqual(self.row()["quota_pending"], 1)
+        # 还没取走时不重复叫醒；别的账号不受影响。
+        self.assertEqual(conn.execute(wake, params).fetchall(), [])
+        self.assertEqual(conn.execute(
+            "SELECT quota_pending FROM pm_push_device WHERE session_digest='sid-b'").fetchone()[0], 0)
+        # 开启之前发生的超额不补发。
+        conn.execute("UPDATE pm_push_device SET quota_pending=0,quota_opted_at=600")
+        self.assertEqual(conn.execute(wake, params).fetchall(), [])
+
+    def test_notice_wake_reaches_both_kinds_of_browser(self):
+        conn = self.conn
+        add_legacy(conn, "login", "desk-a", "https://push.example/l", 10**12)
+        find = sql_of(SERVICE / "push.rs", "SELECT p.session_digest,p.endpoint,0 AS trusted")
+        rows = conn.execute(find, ("acct-a", 500)).fetchall()
+        self.assertEqual(sorted((r["session_digest"], r["trusted"]) for r in rows), [("login", 0), ("sid", 1)])
+        mark = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET notice_at=max")
+        conn.execute(mark, ("sid", 500))
+        conn.execute(mark, ("sid", 400))
+        self.assertEqual(self.row()["notice_at"], 500)
+        # 送不出去就撤掉，但不撤后来新的一条。
+        undo = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET notice_at=NULL")
+        conn.execute(undo, ("sid", 400))
+        self.assertEqual(self.row()["notice_at"], 500)
+
+        waiting = sql_of(PUSH / "device.rs", "SELECT quota_pending,notice_at")
+        take = sql_of(PUSH / "device.rs", "UPDATE pm_push_device SET quota_pending=0,notice_at=NULL")
+        self.assertIsNotNone(conn.execute(waiting, ("sid",)).fetchone())
+        # 读完又来了一条新的：这次不算取走，留给下一次。
+        self.assertEqual(conn.execute(take, ("sid", 0, 499)).rowcount, 0)
+        self.assertEqual(conn.execute(take, ("sid", 0, 500)).rowcount, 1)
+        self.assertIsNone(conn.execute(waiting, ("sid",)).fetchone())
+        conn.execute("UPDATE pm_push_device SET quota_pending=1 WHERE session_digest='sid'")
+        self.assertEqual(conn.execute(take, ("sid", 1, None)).rowcount, 1)
+
+    def test_trusting_a_browser_keeps_its_quota_choice(self):
+        conn = self.conn
+        add_legacy(conn, "login", "desk-a", "https://push.example/l", 10**12)
+        choice = sql_of(PUSH / "device.rs", "SELECT min(at) AS at")
+        self.assertIsNone(conn.execute(choice, ("login", "", "acct-a")).fetchone()["at"])
+        conn.execute("INSERT INTO model_quota_push(session_digest,opted_at) VALUES('login',300)")
+        self.assertEqual(conn.execute(choice, ("login", "", "acct-a")).fetchone()["at"], 300)
+        # 重新信任同一台设备时沿用它自己的选择，不拿别的账号的。
+        conn.execute("DELETE FROM model_quota_push")
+        conn.execute("UPDATE pm_push_device SET quota_opted_at=200 WHERE session_digest='sid-b'")
+        self.assertIsNone(conn.execute(choice, ("login", "sid-b", "acct-a")).fetchone()["at"])
+        conn.execute("UPDATE pm_push_device SET quota_opted_at=250 WHERE session_digest='sid'")
+        self.assertEqual(conn.execute(choice, ("login", "sid", "acct-a")).fetchone()["at"], 250)
 
 
 class PushRouteSqlTest(unittest.TestCase):

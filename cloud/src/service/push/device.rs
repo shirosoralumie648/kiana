@@ -44,6 +44,61 @@ struct Count {
     n: i64,
 }
 
+#[derive(Deserialize)]
+struct QuotaChoice {
+    at: Option<u64>,
+}
+
+/// Quota and notice alerts waiting for this device, taken once. They travel
+/// with the wake because a trusted device may have no signed-in session left
+/// to ask the two session endpoints.
+#[derive(Default)]
+pub(super) struct Alerts {
+    pub(super) quota: bool,
+    pub(super) notice: bool,
+}
+
+pub(super) async fn take_alerts(db: &D1Database, selection: &Selection) -> Api<Alerts> {
+    #[derive(Deserialize)]
+    struct Waiting {
+        quota_pending: i64,
+        notice_at: Option<u64>,
+    }
+    if selection.table != Table::Device {
+        return Ok(Alerts::default());
+    }
+    let waiting: Option<Waiting> = one(
+        db,
+        "SELECT quota_pending,notice_at FROM pm_push_device
+        WHERE session_digest=? AND (quota_pending=1 OR notice_at IS NOT NULL)",
+        &[selection.sid.as_str().into()],
+    )
+    .await?;
+    let Some(waiting) = waiting else {
+        return Ok(Alerts::default());
+    };
+    let taken = run(
+        db,
+        "UPDATE pm_push_device SET quota_pending=0,notice_at=NULL
+        WHERE session_digest=? AND quota_pending=? AND notice_at IS ?",
+        &[
+            selection.sid.as_str().into(),
+            ms(u64::from(waiting.quota_pending != 0)),
+            waiting.notice_at.map_or(JsValue::NULL, ms),
+        ],
+    )
+    .await?;
+    if taken != 1 {
+        return Ok(Alerts::default());
+    }
+    Ok(Alerts {
+        quota: waiting.quota_pending != 0,
+        notice: waiting
+            .notice_at
+            .is_some_and(|at| now().saturating_sub(at) < NOTICE_WAKE_MS),
+    })
+}
+
 pub(super) async fn select(
     req: &Request,
     db: &D1Database,
@@ -189,6 +244,20 @@ pub(super) async fn trust(ctx: TrustContext<'_>, input: TrustInput) -> Api<Trust
     if count.is_some_and(|row| row.n >= 8) {
         return Err(LIMIT);
     }
+    // Turning a browser into a trusted device keeps its quota alert choice.
+    let quota: Option<QuotaChoice> = one(
+        db,
+        "SELECT min(at) AS at FROM (
+            SELECT opted_at AS at FROM model_quota_push WHERE session_digest=?1
+            UNION ALL SELECT quota_opted_at FROM pm_push_device
+              WHERE session_digest=?2 AND account_id=?3)",
+        &[
+            legacy_sid.into(),
+            old_push_sid.unwrap_or_default().into(),
+            user.account_id.as_str().into(),
+        ],
+    )
+    .await?;
     let token = nonce();
     let sid = digest(&token);
     let id = uuid::Uuid::new_v4().to_string();
@@ -222,8 +291,8 @@ pub(super) async fn trust(ctx: TrustContext<'_>, input: TrustInput) -> Api<Trust
     run(
         db,
         "INSERT INTO pm_push_device(session_digest,id,account_id,desk,name,platform,
-            endpoint,created_at,last_used_at,expires_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)",
+            endpoint,created_at,last_used_at,expires_at,quota_opted_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         &[
             sid.as_str().into(),
             id.as_str().into(),
@@ -235,6 +304,7 @@ pub(super) async fn trust(ctx: TrustContext<'_>, input: TrustInput) -> Api<Trust
             ms(at),
             ms(at),
             ms(expires),
+            quota.and_then(|row| row.at).map_or(JsValue::NULL, ms),
         ],
     )
     .await?;

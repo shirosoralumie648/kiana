@@ -6,6 +6,8 @@ use kiana_session::agent_session::{
 };
 use kiana_tui::text::visible_width;
 
+const HEADLINE: &str = "上次在这里中断。尚未重新发送。";
+
 pub(super) struct Pending {
     task: InterruptedTask,
     automatic: Option<Instant>,
@@ -114,7 +116,9 @@ impl Ui {
                 self.feed.note(false, describe(&task, partial.as_deref()));
             }
             "discard" => {
+                let closed = self.closed_card(&task);
                 self.session.dismiss_interrupted_task(&task)?;
+                self.feed.replace_notes(HEADLINE, &closed);
                 self.interruption = None;
                 self.restart_draft = false;
                 self.feed
@@ -127,7 +131,9 @@ impl Ui {
                 {
                     return Err("请先保存当前草稿或移除附件，再取回原问题。".into());
                 }
+                let closed = self.closed_card(&task);
                 self.session.restart_interrupted_task(&task)?;
+                self.feed.replace_notes(HEADLINE, &closed);
                 self.draft = Editor::new(task.original);
                 self.recalled = None;
                 self.interruption = None;
@@ -158,6 +164,12 @@ impl Ui {
             }
         }
         Ok(())
+    }
+
+    /// 用户选完以后的卡片：留下做到哪了供核对，不再列已经用不了的三个命令。
+    fn closed_card(&self, task: &InterruptedTask) -> String {
+        let partial = self.session.interrupted_partial(task);
+        format!("之前做到这里。{}", progress(task, partial.as_deref()))
     }
 
     pub(super) fn auto_resume_ready(&self) -> bool {
@@ -204,8 +216,17 @@ fn clean_inline(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// 等用户决定时的卡片：标题、做到哪了、三个选择。
 fn describe(task: &InterruptedTask, partial: Option<&str>) -> String {
-    let mut text = String::from("上次在这里中断。尚未重新发送。");
+    format!(
+        "{HEADLINE}{}\n/recover continue 继续 · /recover restart 取回草稿 · /recover discard 不用了",
+        progress(task, partial)
+    )
+}
+
+/// 做到哪了：每一步的结果，和中断前收到的文字。
+fn progress(task: &InterruptedTask, partial: Option<&str>) -> String {
+    let mut text = String::new();
     if task.steps.is_empty() {
         text.push_str("没有记录到工具执行。");
     }
@@ -241,7 +262,6 @@ fn describe(task: &InterruptedTask, partial: Option<&str>) -> String {
             clean_inline(part, 120)
         ));
     }
-    text.push_str("\n/recover continue 继续 · /recover restart 取回草稿 · /recover discard 不用了");
     text
 }
 

@@ -88,7 +88,8 @@ mod tests {
             );
         }
         gate.handle(&AgentSessionEvent::AgentSettled { aborted: false }, &sink);
-        let lines = sink.0.lock().unwrap();
+        // 复制出来再看：拿着锁再发一条会把自己锁死。
+        let lines = sink.0.lock().unwrap().clone();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("PreToolUse") && lines[0].contains("timed out after 1s"));
         assert!(lines[1].contains("19"));

@@ -13,6 +13,7 @@ use super::BatchError;
 use super::manifest::BatchSpec;
 use super::store::{BatchItemRecord, BatchItemStatus, BatchStore, confirm_received, now_ms};
 use super::worker::{BatchItem, BatchWorkOutput, BatchWorker, BatchWorkerError};
+use crate::subagent::result::sha256_hex;
 
 type ItemFuture =
     Pin<Box<dyn Future<Output = (usize, String, Result<BatchWorkOutput, BatchWorkerError>)>>>;
@@ -27,9 +28,14 @@ pub struct BatchControl {
 impl BatchControl {
     /// Creates an unpaused, uncancelled control handle.
     pub fn new() -> Self {
+        Self::bound_to(CancellationToken::new())
+    }
+
+    /// Creates a control handle that ends together with `cancel`.
+    pub fn bound_to(cancel: CancellationToken) -> Self {
         Self {
             paused: Rc::new(Cell::new(false)),
-            cancel: CancellationToken::new(),
+            cancel,
         }
     }
 
@@ -85,6 +91,8 @@ pub struct BatchRunReport {
     pub failed: usize,
     pub needs_reconciliation: usize,
     pub pending: usize,
+    /// Held back because the source changed after the import.
+    pub outdated: usize,
     pub recovered_saved: usize,
     pub recovered_reconciliation: usize,
     pub stop: Option<BatchStopReason>,
@@ -101,6 +109,7 @@ impl BatchRunReport {
             failed: 0,
             needs_reconciliation: 0,
             pending: 0,
+            outdated: 0,
             recovered_saved: 0,
             recovered_reconciliation: 0,
             stop: None,
@@ -198,6 +207,14 @@ impl BatchRun {
                 }
                 let position = candidates[next];
                 next += 1;
+                if let Some(problem) = source_problem(&self.spec, position) {
+                    let record = &mut records[position];
+                    record.error = Some(problem);
+                    record.updated_at_ms = now_ms();
+                    self.store.save_item(&batch_id, record)?;
+                    report.outdated += 1;
+                    continue;
+                }
                 let item = self.item(position);
                 self.begin_attempt(&batch_id, &mut records[position])?;
                 report.dispatched += 1;
@@ -333,6 +350,20 @@ impl BatchRun {
         }
         Ok(())
     }
+}
+
+/// The preview and the recorded versions describe the source as it was at
+/// import. A changed file waits for a recheck instead of running under them.
+fn source_problem(spec: &BatchSpec, position: usize) -> Option<String> {
+    let row = &spec.rows[position];
+    let found = std::fs::read(&row.source_path);
+    if found.is_ok_and(|bytes| sha256_hex(&bytes) == row.source_version) {
+        return None;
+    }
+    Some(format!(
+        "材料在导入后改过或读不到了：{}。先运行 /work batch recheck {} {} 再跑",
+        row.source, spec.batch_id, spec.manifest_path
+    ))
 }
 
 fn spent(records: &[BatchItemRecord]) -> (f64, u64) {

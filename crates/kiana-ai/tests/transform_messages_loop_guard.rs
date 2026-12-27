@@ -125,7 +125,7 @@ fn non_loop_detected_error_assistant_is_still_skipped() {
     let tool_call = json!([
         { "type": "toolCall", "id": "call_1", "name": "bash", "arguments": {} }
     ]);
-    // 普通模型错误（没有 loopDetected）仍整条跳过，后面的结果按原样保留。
+    // 普通模型错误（没有 loopDetected）仍整条跳过，它的结果也跟着跳过，不留下没有调用的结果。
     let provider_error = assistant_message(
         tool_call,
         json!({ "stopReason": "error", "errorMessage": "provider failed" }),
@@ -138,9 +138,8 @@ fn non_loop_detected_error_assistant_is_still_skipped() {
         ],
         &model,
     );
-    assert_eq!(transformed.len(), 2);
+    assert_eq!(transformed.len(), 1);
     assert!(matches!(&transformed[0], Message::User(_)));
-    assert!(matches!(&transformed[1], Message::ToolResult(_)));
 
     // 没有 tool call 的 loopDetected 消息不是完整工具轮次，同样不重放。
     let loop_detected_text_only = assistant_message(
@@ -165,4 +164,29 @@ fn non_loop_detected_error_assistant_is_still_skipped() {
         panic!("newer assistant message must remain");
     };
     assert_eq!(assistant.stop_reason, StopReason::Stop);
+}
+
+/// 同一批里两个调用用了同一个 id、只有一条结果时，缺的那条也要补上，否则服务商会拒绝整个请求。
+#[test]
+fn two_calls_sharing_an_id_each_get_a_result() {
+    let model = target_model();
+    let calls = assistant_message(
+        json!([
+            { "type": "toolCall", "id": "call_1", "name": "bash", "arguments": {} },
+            { "type": "toolCall", "id": "call_1", "name": "bash", "arguments": {} }
+        ]),
+        json!({ "stopReason": "toolUse" }),
+    );
+    let results = |messages: &[Message]| {
+        transform_messages(messages, &model)
+            .iter()
+            .filter(|message| matches!(message, Message::ToolResult(_)))
+            .count()
+    };
+    let one = tool_result_message("call_1");
+    assert_eq!(
+        results(&[user_message("go"), calls.clone(), one.clone()]),
+        2
+    );
+    assert_eq!(results(&[user_message("go"), calls, one.clone(), one]), 2);
 }

@@ -150,6 +150,8 @@ try {
     { timeout: 8500 },
   );
   await shot('term');
+  // 审批终端刚显示卡片时会忽略按键，等过冷却再按拒绝。
+  await delay(600);
   await page.keyboard.press('n');
   await chat
     .locator('#messages')

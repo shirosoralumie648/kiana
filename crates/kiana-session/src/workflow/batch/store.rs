@@ -136,6 +136,16 @@ impl BatchStore {
         self.root.join(batch_id)
     }
 
+    /// Reserves the batch for one run, or `None` while another one is going.
+    pub fn claim(&self, batch_id: &str) -> Option<super::BatchClaim> {
+        super::BatchClaim::take(self.batch_dir(batch_id))
+    }
+
+    /// Returns whether a run of this batch is going in this process.
+    pub fn is_running(&self, batch_id: &str) -> bool {
+        super::BatchClaim::held(&self.batch_dir(batch_id))
+    }
+
     fn spec_path(&self, batch_id: &str) -> PathBuf {
         self.batch_dir(batch_id).join("spec.json")
     }
@@ -380,6 +390,9 @@ impl BatchStore {
         record.task_version = row.task_version.clone();
         record.input_version = row.input_version.clone();
         record.removed = false;
+        if record.status == BatchItemStatus::Pending {
+            record.error = None;
+        }
         if has_result {
             if record.result_input_version.is_none() {
                 record.result_input_version = Some(old_input_version);

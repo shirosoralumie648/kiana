@@ -3614,7 +3614,8 @@ async fn session_gc_isolated_between_sessions_and_fallback() {
         .map(|i| {
             (
                 unique_url(&format!("gc-b-note-{i}")),
-                format!("session B note page {i}\n{}", "b".repeat(3_000)),
+                // 长到放不下，才会存文件并说明清理规则。
+                format!("session B note page {i}\n{}", "b".repeat(60_000)),
                 "text/plain",
             )
         })
@@ -3653,12 +3654,17 @@ async fn session_gc_isolated_between_sessions_and_fallback() {
 
         for (tag, batch_count) in [("fb-sess-a", 1usize), ("fb-sess-b", 4usize)] {
             for b in 0..batch_count {
-                let count = if tag == "fb-sess-a" { 5 } else { 20 };
+                // 页数少的那次要用长页，放不下才会存文件。
+                let (count, size) = if tag == "fb-sess-a" {
+                    (5, 60_000)
+                } else {
+                    (20, 3_000)
+                };
                 let entries: Vec<(String, String, &str)> = (0..count)
                     .map(|i| {
                         (
                             unique_url(&format!("{tag}-{b}-{i}")),
-                            format!("fallback session {tag} page {i}\n{}", "c".repeat(3_000)),
+                            format!("fallback session {tag} page {i}\n{}", "c".repeat(size)),
                             "text/plain",
                         )
                     })

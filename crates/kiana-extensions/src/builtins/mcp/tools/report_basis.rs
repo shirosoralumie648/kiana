@@ -91,11 +91,11 @@ impl ReportBasis {
         let Some(items) = object.get("items").and_then(Value::as_array) else {
             return insufficient("缺少商品明细");
         };
-        if let Some(reason) = incomplete_reason(object, items.len()) {
-            return insufficient(reason);
-        }
         if items.is_empty() {
             return insufficient("缺少商品明细");
+        }
+        if let Some(reason) = incomplete_reason(object, items.len()) {
+            return insufficient(reason);
         }
         let items_total = match sum_items(items, currency) {
             Ok(total) => total,
@@ -122,7 +122,11 @@ impl ReportBasis {
         if !tax_rule_is_clear(object) {
             return insufficient("含税规则不清");
         }
-        let Some(expected) = items_total.checked_sub(discount) else {
+        // 有符号整数减成负数不算溢出，要单独拦。
+        let Some(expected) = items_total
+            .checked_sub(discount)
+            .filter(|expected| *expected >= 0)
+        else {
             return insufficient("商品折扣大于商品明细合计");
         };
         let Some(difference) = amount.checked_sub(expected) else {

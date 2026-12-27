@@ -4,6 +4,7 @@
 mod config;
 mod dns;
 mod http;
+mod package_tools;
 mod socks;
 mod tls_hello;
 
@@ -24,6 +25,7 @@ pub use config::{
     BoxProxyStream, ManagedProxyConfig, PROXY_PRESET_VERSION, ProxyPreset, ProxyStream,
     ProxyTlsConnector,
 };
+pub use package_tools::package_tools;
 
 const MAX_CONNECTIONS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

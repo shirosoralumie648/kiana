@@ -3,7 +3,7 @@
 //! 本模块只做纯逻辑：把「仍在运行」「已开始的调用在收尾」「还允许启动新的付费调用」
 //! 分开，记录每次调用的扣费来源和起止时间，并按调用去重回执。受管入口
 //! （`BackgroundTaskManager::prepare` 与 bash 后台工具）调用
-//! [`closeout_blocks_launch`] 拦截新的付费调用；普通本地预览服务不会被自动终止。
+//! `closeout_blocks_launch` 拦截新的付费调用；普通本地预览服务不会被自动终止。
 
 use serde::{Deserialize, Serialize};
 

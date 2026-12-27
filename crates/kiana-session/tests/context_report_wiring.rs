@@ -40,6 +40,17 @@ fn seed_two_messages(harness: &common::Harness) {
     harness.append_session_message(AgentMessage::Standard(Message::Assistant(assistant)));
 }
 
+fn seed_short_turn(harness: &common::Harness) {
+    harness.append_session_message(AgentMessage::Standard(Message::User(UserMessage {
+        role: UserRole::User,
+        content: UserContent::Text("next".to_string()),
+        timestamp: 2,
+    })));
+    harness.append_session_message(AgentMessage::Standard(Message::Assistant(
+        kiana_ai::providers::faux::faux_assistant_message("ok", Default::default()),
+    )));
+}
+
 #[tokio::test]
 async fn context_report_api_uses_the_current_context_and_model() {
     run(async {
@@ -119,6 +130,8 @@ async fn manual_compaction_emits_condensation_with_matching_saved_tokens() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
         seed_two_messages(&harness);
+        // The latest user message is always kept word for word, so only older turns shrink.
+        seed_short_turn(&harness);
         harness.set_responses(vec![faux_text_response("summary text")]);
 
         let before = harness.session.context_tokens();

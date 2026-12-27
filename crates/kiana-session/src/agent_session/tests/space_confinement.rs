@@ -263,9 +263,9 @@ async fn sandboxed_unverified_command_cannot_write_outside_space() {
             let outside_target = outside.path().join("pwned.txt");
             let inside_target = root.join("inside.txt");
             let command = format!(
-                "python3 -c \"import pathlib; pathlib.Path('{}').write_text('x'); pathlib.Path('{}').write_text('ok'); print('$USER')\"",
-                outside_target.display(),
+                "python3 -c \"import pathlib; pathlib.Path('{}').write_text('ok'); pathlib.Path('{}').write_text('x'); print('$USER')\"",
                 inside_target.display(),
+                outside_target.display(),
             );
             let args = json!({"command": command});
             assert!(
