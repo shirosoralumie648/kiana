@@ -124,7 +124,8 @@ jobs:
           npm ci --ignore-scripts --no-fund --no-audit
           # The panel tests open real pages, and are skipped without a browser.
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            export KIANA_CHROME="$(command -v google-chrome)"
+            KIANA_CHROME="$(command -v google-chrome)"
+            export KIANA_CHROME
             test -x "$KIANA_CHROME"
           fi
           npm test

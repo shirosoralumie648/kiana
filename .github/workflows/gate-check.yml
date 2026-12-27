@@ -575,11 +575,13 @@ jobs:
       - name: Exercise Work and its web pages against the compiled CLI
         run: |
           npm ci --prefix cloud --ignore-scripts --no-fund --no-audit
-          export KIANA_TEST_BIN="$KIANA_BIN" KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_TEST_BIN="$KIANA_BIN"
+          KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_CHROME
           export KIANA_PLAYWRIGHT="$GITHUB_WORKSPACE/cloud/node_modules/playwright/index.mjs"
           test -f "$KIANA_PLAYWRIGHT" && test -x "$KIANA_CHROME"
           # Two of them need files that this repository does not hold. check_tests_wired.py says why.
-          ls scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
+          printf '%s\n' scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
             | xargs node --test --test-concurrency=2
       - name: Build and test the TypeScript SDK
         working-directory: sdks/typescript
