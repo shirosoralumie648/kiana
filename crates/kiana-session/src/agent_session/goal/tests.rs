@@ -327,7 +327,7 @@ fn record_evidence_treats_file_change_as_progress() {
             detail: "exit 1".to_string(),
         }];
         let fingerprint = format!("head:{round}");
-        assert!(state.record_evidence(evidence, 1000 + round, Some(&fingerprint)));
+        assert!(state.record_evidence(evidence, 1000 + i64::from(round), Some(&fingerprint)));
     }
     assert!(!state.stalled());
 }
@@ -346,7 +346,7 @@ fn record_evidence_without_change_or_new_pass_stalls() {
             source: GoalEvidenceSource::Auto,
             detail: "exit 1".to_string(),
         }];
-        assert!(!state.record_evidence(evidence, 1000 + round, Some("head:base")));
+        assert!(!state.record_evidence(evidence, 1000 + i64::from(round), Some("head:base")));
     }
     assert!(state.stalled());
 }
