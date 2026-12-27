@@ -26,7 +26,9 @@ WORKFLOW_NAME = "gate-check"
 OTHERS = ("cloud.yml", "ide.yml")  # They also run on every push to the shared branch.
 LABEL = "gate-red"
 REPORT_JOB = "gate-red"
-RETRY_JOBS = ("verify",)  # Jobs that run nextest with retries.
+# 跑 nextest 并带重试（--profile ci，retries = 2）的任务；desktop 是 --retries 0，不算。
+# 绿色 run 也会读这几个任务的日志来收集重试才过的测试，每个 run 最多 4 次 logs 请求。
+RETRY_JOBS = ("verify", "check-windows", "verify-seatbelt-macos", "sdk-real-binary")
 FIXES = re.compile(r"^Fixes-red[:：]\s*(\S.*)$", re.M)
 OVERRIDE = re.compile(r"^Red-ok[:：]\s*(\S.*)$", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
