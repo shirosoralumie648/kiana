@@ -87,8 +87,9 @@ async fn paths_visibility_uses_the_session_cwd() {
             .prompt("hi".to_string(), PromptOptions::default())
             .await
             .expect("idle prompt");
+        let before_prompt = harness.agent.system_prompt();
         assert!(
-            !harness.session.system_prompt().contains("path-skill"),
+            !before_prompt.contains("path-skill"),
             "paths-scoped skill must stay hidden before touching the path"
         );
 
@@ -112,11 +113,21 @@ async fn paths_visibility_uses_the_session_cwd() {
             .prompt("again".to_string(), PromptOptions::default())
             .await
             .expect("second prompt");
+        // 系统提示词前缀保持不变，新可见的技能通过请求末尾的短说明告诉模型。
         let prompt = harness.agent.system_prompt();
-        assert!(
-            prompt.contains("path-skill"),
-            "the touched path must make the skill visible; prompt={prompt}"
+        assert_eq!(
+            prompt.as_bytes(),
+            before_prompt.as_bytes(),
+            "the frozen system prompt must stay byte-identical"
         );
+        let note = harness
+            .session
+            .messages()
+            .iter()
+            .map(get_message_text)
+            .find(|text| text.contains("Available skills changed"))
+            .unwrap_or_else(|| panic!("missing skills change note"));
+        assert!(note.contains("path-skill"), "note={note}");
         harness.cleanup();
     })
     .await;

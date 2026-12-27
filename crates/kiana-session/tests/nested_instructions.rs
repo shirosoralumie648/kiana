@@ -236,13 +236,14 @@ async fn read_tool_loads_subdirectory_instructions_once() {
         assert_eq!(overlays(&second[0]), expected);
         assert_eq!(overlays(&second[1]), expected);
         assert_eq!(harness.session.instruction_snapshot(), snapshot);
-        assert!(
-            harness
-                .session
-                .messages()
-                .iter()
-                .all(|message| !get_message_text(message).starts_with("Contents of "))
-        );
+        let persisted: Vec<String> = harness
+            .session
+            .messages()
+            .iter()
+            .map(|message| get_message_text(message))
+            .filter(|text| text.starts_with("Contents of "))
+            .collect();
+        assert_eq!(persisted, expected);
         harness.cleanup();
     })
     .await;
@@ -319,14 +320,17 @@ async fn nested_instructions_ignore_failed_reads_outside_cwd_and_are_cleared_on_
         reload(&harness).await;
         assert!(harness.session.instruction_snapshot().files.is_empty());
         let requests = read_requests(&harness, "sub/ok.txt").await;
-        assert!(overlays(&requests[0]).is_empty());
-        assert_eq!(overlays(&requests[1]), [overlay(&nested, "new nested instructions")]);
+        assert_eq!(overlays(&requests[0]), old);
+        assert_eq!(
+            overlays(&requests[1]),
+            [old[0].clone(), overlay(&nested, "new nested instructions")]
+        );
         harness.cleanup();
     }).await;
 }
 
 #[tokio::test]
-async fn nested_overlays_survive_run_start_and_clear_on_reload() {
+async fn nested_overlays_survive_run_start_and_stay_in_history_after_reload() {
     run(async {
         let memory = tempfile::tempdir().unwrap();
         let store = MemoryStore::open(
@@ -400,7 +404,7 @@ async fn nested_overlays_survive_run_start_and_clear_on_reload() {
         let entries = harness.session_entries();
         let stored = kiana_json::stringify(&serde_json::to_value(&entries).unwrap());
         assert!(!stored.contains("<memory-context>"));
-        assert!(!stored.contains("Contents of "));
+        assert!(stored.contains("Contents of "));
 
         reload(&harness).await;
         let requests = prompt_requests(
@@ -409,14 +413,14 @@ async fn nested_overlays_survive_run_start_and_clear_on_reload() {
             vec![faux_text_response("done")],
         )
         .await;
-        assert!(overlays(&requests[0]).is_empty());
+        assert_eq!(overlays(&requests[0]), expected);
         harness.cleanup();
     })
     .await;
 }
 
 #[tokio::test]
-async fn instruction_overlays_are_never_persisted() {
+async fn instruction_overlays_are_persisted_in_conversation_once() {
     run(async {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path();
@@ -436,7 +440,7 @@ async fn instruction_overlays_are_never_persisted() {
         assert_eq!(overlays(&read_requests(&harness, "sub/file.txt").await[1]), [overlay(&nested, "nested instructions")]);
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("Contents of "));
+        assert_eq!(raw.matches("Contents of ").count(), 1);
         let lines: Vec<_> = raw.lines().map(|line| kiana_json::parse(line).unwrap()).collect();
         let entries = load_entries_from_file(path.to_str().unwrap()).unwrap();
         assert_eq!(entries.len(), lines.len());
@@ -446,7 +450,7 @@ async fn instruction_overlays_are_never_persisted() {
         assert_eq!(lines[1]["legacyEntry"]["preserved"], true);
         assert!(lines[1]["id"].is_string());
         assert_eq!(lines[1]["id"], lines[2]["parentId"]);
-        assert!(entries.iter().all(|entry| matches!(entry.kind(), "session" | "message" | "usage" | "turn" | "systemPrompt" | "system_prompt" | "model_change" | "thinking_level_change")));
+        assert!(entries.iter().all(|entry| matches!(entry.kind(), "session" | "message" | "usage" | "turn" | "systemPrompt" | "system_prompt" | "model_change" | "thinking_level_change" | "custom")));
         harness.cleanup();
     }).await;
 }
@@ -504,7 +508,7 @@ async fn reload_refreshes_instructions() {
         let cwd = temp.path();
         let root = write(cwd, "AGENTS.md", "old root instructions");
         let omitted = write(cwd, "omit.md", "instructions to exclude");
-        write(cwd, "sub/AGENTS.md", "nested instructions");
+        let nested = write(cwd, "sub/AGENTS.md", "nested instructions");
         write(cwd, "sub/file.txt", "file contents");
         let settings_path = write(
             cwd,
@@ -555,7 +559,10 @@ async fn reload_refreshes_instructions() {
         assert!(system.contains("added instructions"));
         assert!(!system.contains("old root instructions"));
         assert!(!system.contains("instructions to exclude"));
-        assert!(overlays(&after[0]).is_empty());
+        assert_eq!(
+            overlays(&after[0]),
+            [overlay(&nested, "nested instructions")]
+        );
         harness.cleanup();
     })
     .await;

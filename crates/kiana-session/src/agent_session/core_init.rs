@@ -183,8 +183,7 @@ impl Core {
         let subagent_stream_is_builtin =
             Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
-        let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> = Arc::default();
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
         let last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
@@ -575,6 +574,7 @@ impl Core {
             turn_tracker: Mutex::new(None),
             base_system_prompt_options: Mutex::new(None),
             run_system_prompt_options: Mutex::new(None),
+            prompt_snapshot: Mutex::new(Default::default()),
             nested_tool_calls: Mutex::new(None),
             nested_result_replacements: Mutex::new(HashMap::new()),
             self_ref,
@@ -633,31 +633,12 @@ impl Core {
                 .any(|pending| pending.message == *message)
     }
 
-    /// 把本轮召回消息追加到请求副本（已存在同键消息时不重复）。
+    /// 把本轮召回消息和子目录指令/变更说明追加到请求副本（已存在同键消息时不重复）。
     ///
-    /// 只修改请求副本，不写 canonical；`prepare_request` 的每条返回分支都要调用。
-    /// 召回按 run 更新，子目录指令继续附加到后续 run，直到资源重载。
+    /// 召回只修改请求副本；子目录指令与变更说明同时写入 canonical 和 agent state，
+    /// 避免后续轮次被挤到末尾破坏提示词缓存前缀。`prepare_request` 的每条返回分支都要调用。
     pub(super) fn attach_pending_memory_overlays(&self, context: &mut AgentContext) {
-        let mut overlays: Vec<AgentMessage> = lock(&self.pending_memory_contexts)
-            .iter()
-            .map(|pending| pending.message.clone())
-            .collect();
-        overlays.extend(
-            lock(&self.pending_instruction_overlays)
-                .iter()
-                .map(|pending| pending.message.clone()),
-        );
-        for overlay in overlays {
-            let key = message_key(&overlay);
-            if !context
-                .messages
-                .iter()
-                .any(|message| message_key(message) == key)
-            {
-                context.messages.push(overlay);
-            }
-        }
-        lock(&self.rules).clear_pending_visible();
+        self.attach_prompt_overlays(context);
     }
 
     // -- 会话访问 -----------------------------------------------------------

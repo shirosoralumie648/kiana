@@ -618,7 +618,6 @@ pub(crate) struct Core {
     /// 不能存进 `Core`，因此保存注册 id，并在每次读取命令/技能/上下文文件时按 id 取回
     /// 加载器重新快照（宿主直接调用 `resourceLoader.reload()` 后也能看到新数据）。
     resource_loader_id: Option<usize>,
-
     /// 扩展后的技能定义（第 5 周）：从 live loader 的技能快照重新读取正文/frontmatter。
     /// 与 `commands.skills`（冻结契约的 `Skill` 记录）并存：`Skill` 只含索引字段，
     /// `SkillDefinition` 含正文、`allowed-tools`、`paths` 等前端/权限所需信息。
@@ -666,6 +665,7 @@ pub(crate) struct Core {
     turn_tracker: Mutex<Option<TurnTracker>>,
     base_system_prompt_options: Mutex<Option<NormalizedBuildSystemPromptOptions>>,
     run_system_prompt_options: Mutex<Option<NormalizedBuildSystemPromptOptions>>,
+    prompt_snapshot: Mutex<tool_registry::prompt_snapshot::PromptSnapshotState>,
     nested_tool_calls: Mutex<Option<Arc<NestedToolCallRunner<SessionNestedHost>>>>,
     /// `message_start` 时为 toolResult 算好的替换消息（`nestedCalls` + 合并 usage），
     /// 等 `message_end` 把消息放进 agent state 后再应用；按 `tool_call_id` 索引。

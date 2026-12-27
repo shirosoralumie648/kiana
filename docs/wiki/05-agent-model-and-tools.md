@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Agent 多轮执行、模型/provider 调用与目录、工具注册和执行边界 |
 | 负责维护者 | `kiana-agent-core`、`kiana-ai`、`kiana-config`、`kiana-session`、`kiana-tools` 模块维护者，按各自源码目录维护对应章节 |
-| 最后核对 | 2026-12-27，补充主会话 `<environment>` 动态段与系统提示 patch |
+| 最后核对 | 2026-12-27，补充提示词前缀快照、工具参数说明、动态工具表、验收策略，以及主会话 `<environment>` 动态段与系统提示 patch |
 | 权威性 | 描述当前 Rust 实现。遇到文档和实现冲突时，以对应源码与协议契约为准，并更新本页 |
 
 ## 当前行为
@@ -147,6 +147,8 @@ AgentSession
 [Work 请求编译器](../../crates/kiana-session/src/agent_session/request_compile.rs)在符合条件的 PM 和子 Agent 请求发送前核对最终记录的 Work、权限及版本。`work.context.compiler` 默认是 `shadow`，计算结果供回执观察，实际发送原请求。`on` 使用编译后的上下文，`off` 停用编译。Worker 只获得自身任务和工具范围。焦点、权限或工作版本变化时，被绑定的请求会被拒绝并提示重发。编译器核对预算时使用按当前模型投影图片后的请求上下文，纯文字模型不会因原图体积被误判超出窗口，投影后的请求仍受同一预算约束。
 
 [`compile.report`](reference/control-protocol-v3.md) 按 Work 与 Run 返回编译策略、推理预留量、失效计数以及缓存和未缓存输入。缓存读入取上游响应的读缓存 token，未缓存输入含普通输入和缓存写入。账本另外记录编译前后的本地输入估算。终端 `/status` 查看当前会话缓存读入与命中率，`/usage` 查看累计输入、输出和缓存读写，`/context` 查看下次请求估算以及最近一次读缓存。命中率以普通输入、缓存读取和缓存写入合计为分母，缓存统计依赖上游上报。
+
+同一个会话的系统提示词和工具表只定一次：首次构造请求时，会话把系统提示词各段的文本、工具名顺序、git status 快照、指令文件（AGENTS.md、CLAUDE.md）内容和 skills 段存为 `kiana.prompt.snapshot` 记录（`schemaVersion: 1`，`revision` 递增），之后续聊原样重放这份系统提示词和工具表，不再重新编译，也不按名字重排工具。续聊之间的变化（git 状态、规则文件改了哪几行、技能与工具的增删、系统段变化）只在请求末尾追加一条 `Session context changed (the earlier system prompt and messages are unchanged):` 的短说明，不改写前面的消息；没有变化就不加。用户主动换系统提示词、换模型或压缩后允许重建快照。子目录 AGENTS.md 第一次读到时写进对话记录，之后不再挪动；压缩后规则不在上下文里会再补一次。没有这份快照的旧会话照常编译一次并补上。
 
 ### 不认识的新 Claude 型号、最少思考与提醒保留
 

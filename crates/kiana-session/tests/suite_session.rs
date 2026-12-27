@@ -32,6 +32,7 @@ mod open_diff_wiring;
 mod output_language_prompt;
 mod porting_e2e;
 mod precheck_cost_wiring;
+mod prompt_prefix;
 mod radiance_runtime_contract;
 mod regression_11227_recovery_omits_tool_results;
 mod regression_1717_2113_event_settlement;

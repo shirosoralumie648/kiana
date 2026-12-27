@@ -409,6 +409,7 @@ impl Core {
         &self,
         tool_names: &[String],
     ) -> Option<NormalizedBuildSystemPromptOptions> {
+        self.invalidate_prompt_snapshot();
         self.flush_pending_tool_refresh();
         // TS `_rebuildSystemPrompt` 每次从 live `ResourceLoader` 读取技能/上下文/系统提示。
         self.refresh_command_sources_from_loader();
@@ -496,11 +497,11 @@ impl Core {
         messages: &[AgentMessage],
     ) -> Option<SystemMessage> {
         let mut options = options.clone();
-        options.selected_tools = self
-            .apply_tool_loadout(&options.selected_tools)
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect();
+        self.ensure_prompt_snapshot_loaded();
+        let declared = self.apply_tool_loadout(&options.selected_tools);
+        let declared = self.order_tools_with_prompt_snapshot(declared);
+        self.agent.set_tools(declared.clone());
+        options.selected_tools = declared.into_iter().map(|tool| tool.name).collect();
         options.hidden_tools = self.prompt_hidden_tools();
         self.update_planning_section(&mut options);
         // 每一轮都按当前已触达路径重建技能索引：`paths` 技能在第一次 read 之后的
@@ -514,12 +515,18 @@ impl Core {
                 options.sections.insert("skills".to_string(), text);
             }
         }
+        let current = self.compile_main_system_prompt(&options)?;
+        if self.prompt_snapshot_frozen() {
+            self.apply_frozen_prompt_snapshot(&options, &current);
+            return None;
+        }
         let llm: Vec<Message> = convert_to_llm(messages);
         let previous = get_current_system_message(&llm)
             .and_then(|message| message.sections)
             .unwrap_or_default();
-        let current = self.compile_main_system_prompt(&options)?;
-        let sections = diff_system_prompt_sections(&previous, &current.sections)?;
+        let sections = diff_system_prompt_sections(&previous, &current.sections);
+        self.save_prompt_snapshot(&options, &current);
+        let sections = sections?;
         Some(SystemMessage {
             role: SystemRole::System,
             content: SystemContent::Text(String::new()),

@@ -295,19 +295,17 @@ pub fn collapse_system_messages(context: &TranscriptContext) -> TranscriptContex
     })
 }
 
-/// Prepare system messages for the provider and sort each tool declaration batch.
+/// Prepare system messages for the provider while keeping tool declaration order.
 /// Keep incremental batches when supported, or fold them into one system message.
 pub fn resolve_transcript(
     context: &TranscriptContext,
     supports_mid_convo_system_messages: Option<bool>,
 ) -> TranscriptContext {
-    let mut resolved = if supports_mid_convo_system_messages == Some(true) {
+    if supports_mid_convo_system_messages == Some(true) {
         context.clone()
     } else {
         collapse_system_messages(context)
-    };
-    crate::cache_engineering::sort_transcript_tools(&mut resolved.0.messages);
-    resolved
+    }
 }
 
 /// `toToolDeclaration(tool)`：去掉可执行与仅显示的字段，供比较或持久化。
