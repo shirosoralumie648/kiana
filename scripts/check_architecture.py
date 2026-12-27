@@ -16,6 +16,8 @@ import re
 from typing import Iterable, Iterator
 from urllib.parse import unquote
 
+from rust_lex import lex_rust as rust_tokens
+
 
 MAX_NEW_PROD_LINES = 600
 MAX_NEW_FN_LINES = 120
@@ -33,17 +35,8 @@ BASELINE_KEYS = {
 BASELINE_PATH = ".config/arch-ratchet.json"
 DIRTY_DIRECTORIES = {".git", ".aws", ".codex", ".agents"}
 
-RUST_LITERAL_OR_COMMENT = re.compile(
-    r"(?P<line>//[^\n]*)|(?P<block>/\*)"
-    r'|(?<!\w)(?:br|cr|r)(?P<hashes>\#*)"'
-    r'|(?P<string>(?:(?<!\w)[bc])?")'
-    r"|(?P<char>(?:(?<!\w)b)?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n])|[^\\'\n])')"
-)
-BLOCK_DELIMITER = re.compile(r"/\*|\*/")
-STRING_DELIMITER = re.compile(r'"|\\[\s\S]')
 EXEMPTION = re.compile(r"^//[ \t]*@arch-exempt:[ \t]*(data-table|serde-display)(?=\s|$)")
 TODO_MARKER = "TODO: 按 TS 源"
-NON_NEWLINES = re.compile(r"[^\n]")
 RUST_STRUCTURE = re.compile(
     r"(?P<test>#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\])"
     r"|(?P<function>\bfn\s+(?:r#)?[^\W\d]\w*)"
@@ -73,48 +66,19 @@ class RustLex:
     strings: dict[int, int]
 
 
-def block_comment_end(source: str, start: int) -> int:
-    depth = 1
-    for marker in BLOCK_DELIMITER.finditer(source, start):
-        depth += 1 if marker[0] == "/*" else -1
-        if depth == 0:
-            return marker.end()
-    return len(source)
-
-
 def lex_rust(source: str, line_number: Callable[[int], int]) -> RustLex:
     """Blank Rust comments and literals while preserving offsets and newlines."""
-    parts = []
+    code, tokens = rust_tokens(source)
     exemptions = {"data-table": set(), "serde-display": set()}
-    has_todo_comment = False
     strings = {}
-    position = 0
-    while match := RUST_LITERAL_OR_COMMENT.search(source, position):
-        start, end = match.span()
-        if match["block"]:
-            end = block_comment_end(source, end)
-        elif match["hashes"] is not None:
-            delimiter = '"' + match["hashes"]
-            closing = source.find(delimiter, end)
-            end = len(source) if closing == -1 else closing + len(delimiter)
-        elif match["string"]:
-            end = next(
-                (token.end() for token in STRING_DELIMITER.finditer(source, end) if token[0] == '"'),
-                len(source),
-            )
-
-        if match["line"] or match["block"]:
-            has_todo_comment = has_todo_comment or TODO_MARKER in source[start:end]
-        if match["line"] and (marker := EXEMPTION.match(match[0])):
-            exemptions[marker[1]].add(line_number(start))
-        if (match["string"] == '"'
-                or (match["hashes"] is not None and source[start] == "r")):
-            strings[start] = end
-        parts.append(source[position:start])
-        parts.append(NON_NEWLINES.sub(" ", source[start:end]))
-        position = end
-    parts.append(source[position:])
-    return RustLex("".join(parts), exemptions, has_todo_comment, strings)
+    for token in tokens:
+        if token.kind == "line" and (marker := EXEMPTION.match(token.text)):
+            exemptions[marker[1]].add(line_number(token.start))
+        if (token.kind == "string" and not token.prefix
+                or token.kind == "raw" and token.prefix == "r"):
+            strings[token.start] = token.end
+    has_todo = any(token.kind in {"line", "block"} and TODO_MARKER in token.text for token in tokens)
+    return RustLex(code, exemptions, has_todo, strings)
 
 
 @dataclass(frozen=True)

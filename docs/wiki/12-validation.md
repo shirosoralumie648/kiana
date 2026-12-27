@@ -32,6 +32,8 @@ python3 -B scripts/check_settings_lists.py
 
 `check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据、例子、检查里写的脚本路径是否存在和适用路径，以及[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑；检查写成 `` `测试文件路径::测试函数名` `` 时还会核对文件里确实有该测试函数（Python 找 `def 名字(`，Rust 找 `fn 名字`），测试改名会让规则表报错指出哪条规则没人守。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
 
+仓库根 `pyproject.toml` 配置 Python 检查：`ruff` 管格式和常见错误（先覆盖 `scripts/`），`pyright` 以 basic 档检查 `scripts/check_*.py`、发布脚本和 `scripts/rust_lex.py`；固定版本在 `scripts/requirements-dev.txt`。`scripts/precheck.json` 的快档已接入 `ruff check`、`ruff format --check` 和 `pyright`，机器没装工具时显示跳过，不阻断其他检查。`sdks/python/` 和 `evals/` 的 Python 文件后续分批接入；#514/#519 合入后再删除编译器已能检查的脚本项并同步更新 R01。
+
 ## 检查未使用的依赖和公开函数
 
 CI 的 `usage-report` 任务上传 `unused-code` 附件，并阻止新增未说明的公开函数或未使用依赖合入。在仓库根目录运行以下检查。
