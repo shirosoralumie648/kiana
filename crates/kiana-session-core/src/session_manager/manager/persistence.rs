@@ -123,6 +123,7 @@ impl SessionManager {
         &mut self,
         path: &str,
     ) -> Result<(), SessionManagerError> {
+        self.invalidate_projection();
         let entries = load_stored_entries_from_file(path)?;
         let Some(header) = entries.iter().find(|entry| entry.kind() == "session") else {
             return Err(SessionManagerError::SessionFileConflict {

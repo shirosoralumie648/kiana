@@ -42,7 +42,7 @@ pub struct Snapshot {
 pub enum Action {
     Reconnect,
     Login {
-        sender: tokio::sync::mpsc::UnboundedSender<RedirectRequest>,
+        sender: tokio::sync::mpsc::Sender<RedirectRequest>,
         cancel: CancellationToken,
     },
     Logout,

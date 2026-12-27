@@ -443,6 +443,10 @@ async fn extract_pages_detailed(
     outcome
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "pdftotext 子进程需保留参数与输出/错误语义"
+)]
 async fn run_poppler(
     program: &str,
     path_env: Option<&OsStr>,

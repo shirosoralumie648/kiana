@@ -72,6 +72,8 @@
 
 会话里的提示词前缀快照保存为自定义记录 `kiana.prompt.snapshot`（`schemaVersion: 1`，`revision` 递增）；没有这条记录的旧会话照常编译一次并补写。
 
+会话管理器在进程内缓存当前分支的只读投影，任何写入（追加、替换、分支、重置、切换会话）都会使缓存失效；请求构造、压缩检查和提示词快照共享这份 `Arc` 投影。缓存不改变会话文件格式和已有记录。
+
 ### 同名会话与跨项目恢复
 
 以同一用户的两个项目 `a-b` 和 `a/b` 为例，默认目录编码会把路径分隔符转换成连字符。项目可能映射到相同目录。项目内的[列表和精确查找](../../crates/kiana-session-core/src/session_manager/manager/listing.rs)以及[继续最近会话](../../crates/kiana-session-core/src/session_manager/manager/construction.rs)还要核对头部的 `cwd`。显式文件路径和跨项目分叉另走 [CLI 会话选择](../../crates/kiana-coding-agent/src/app/session_selection.rs)。
@@ -84,7 +86,7 @@
 
 会话层在每轮结束时检查模型窗口和当前压缩边界。达到配置的触发线时，`kiana-session::agent_session::compaction` 使用 `kiana-session-core::compaction` 生成摘要并保留最近消息。发送前的窗口预检发现输入将超限时，会先按同一作用域运行压缩，再用新的投影重建请求。若关闭自动压缩或重建后仍然超限，预检返回窗口错误。发送前还会用同一套估算和 4096 token 输出安全余量计算剩余回答空间：低于最低值（窗口的八分之一，最高 4096 token；模型自身 `max_tokens` 更小时以模型为准）时同样先按作用域压缩。压缩后仍不足或自动压缩关闭时不发送只能输出极少 token 的请求，而是返回包含窗口、输入、系统提示词、工具说明、历史消息、安全余量、剩余空间、最低值和差额的说明，并建议减少启用的工具（精简模式）、换更大窗口的模型或新开会话；系统提示词与工具说明合计超过窗口一半时优先提示精简工具。实现入口为 [`answer_room.rs`](../../crates/kiana-session-core/src/compaction/answer_room.rs) 和 [`request.rs`](../../crates/kiana-session/src/agent_session/request.rs)。工具调用链中的未完成调用不会被轮末压缩切开。
 
-压缩参数由 `compaction.enabled`、`compaction.trigger`、`reserveTokens`、`keepRecentTokens` 和精确的 provider/model 覆盖共同决定。已知窗口时，默认在 80% 触发，最高为 90%，隐式近期保留量为窗口的四分之一且最多 20,000 token。近期消息选择和 Work checkpoint 都按当前可见作用域计算。本地估算分别计量字符宽度与图片，并在有可用的上游 usage 时校准。压缩会在会话里留下边界和摘要记录，UI 通过 `/compact`、`/autocompact` 和 `/context` 显示状态，细节见[会话、分支与恢复](user/sessions.md#上下文压缩)。
+压缩参数由 `compaction.enabled`、`compaction.trigger`、`reserveTokens`、`keepRecentTokens` 和精确的 provider/model 覆盖共同决定。已知窗口时，默认在 80% 触发，最高为 90%，隐式近期保留量为窗口的四分之一且最多 20,000 token。近期消息选择和 Work checkpoint 都按当前可见作用域计算。压缩触发检查复用请求构造时已解析的作用域投影，不在同一轮重复解析。本地估算分别计量字符宽度与图片，并在有可用的上游 usage 时校准。请求前缀摘要按消息前缀增量缓存，只序列化新增消息，与整份重算逐字节一致。压缩会在会话里留下边界和摘要记录，UI 通过 `/compact`、`/autocompact` 和 `/context` 显示状态，细节见[会话、分支与恢复](user/sessions.md#上下文压缩)。
 
 有持久会话存储的 Agent 在工具结果第一次进入历史前应用 `tools.outputTokenLimit`。超过默认 8,000 个估算 token 的文本会保留开头和结尾预览、行数及 `artifact://` 引用，完整内容写入当前会话的 artifact store。`read` 以该引用和从第 1 行开始的行号区间分页取回，取回内容作为新的工具结果追加，原先的工具结果不改写。引用绑定会话、当前 Work 和执行者范围，PM 或替换了 `read` 工具的运行时不会自动获得 Agent 存档读取器。界面展开只在本机显示当前页，`/context` 汇总归档数量与估算大小。这两种查看都不会把原文附加到模型请求。
 
@@ -94,9 +96,9 @@
 
 PM、Project PM、Worker 和 Reviewer 的请求在会话边界经过 `request_compile`。`work.context.compiler` 可设为 `off`、`shadow` 或 `on`，默认 `shadow`。`shadow` 生成作用域、预算、工具遮蔽和前缀摘要的对照结果，但发送原请求。`on` 发送经过校验的编译结果，编译失败、Work/Run/权限/版本绑定变化或最终摘要不一致时拒绝发送。普通 Agent 请求不因该设置自动变成 Work 编译请求。
 
-编译器分别计算共享前缀和含冻结目标、约束的 Work 前缀摘要，并记录策略、估算 token、遮蔽数量和上游 usage 中的缓存命中及未命中 token。成功收到 usage 的非内部请求可将报告写为 `kiana.work.compile`，其中不含完整请求正文。Host 的 [`compile.report`](reference/control-protocol-v3.md) 只返回当前会话分支内 Work 与 Run 匹配的报告。未收到 usage、未成功持久化或请求超出编译范围时，可能查不到报告。
+编译器分别计算共享前缀和含冻结目标、约束的 Work 前缀摘要，并记录策略、估算 token、遮蔽数量和上游 usage 中的缓存命中及未命中 token。编译器复用会话投影和增量前缀摘要，不重复序列化已有消息。成功收到 usage 的非内部请求可将报告写为 `kiana.work.compile`，其中不含完整请求正文。Host 的 [`compile.report`](reference/control-protocol-v3.md) 只返回当前会话分支内 Work 与 Run 匹配的报告。未收到 usage、未成功持久化或请求超出编译范围时，可能查不到报告。
 
-`/status` 显示本会话累计缓存命中率，`/usage` 显示输入、输出、缓存读取和缓存写入，`/context` 显示下一次请求估算、归档数量和最近一次请求的缓存读取量。`/context all` 可查看详细分段及其来源。缓存命中数字来自上游 usage。实现参见 [`request_compile/report.rs`](../../crates/kiana-session/src/agent_session/request_compile/report.rs)、[`inspector.rs`](../../crates/kiana-coding-agent/src/agent_tui/inspector.rs) 和 [Work 上下文编译决定](decisions/ADR-W03.md)。
+`/status` 显示本会话累计缓存命中率、Kiana 自身耗时（首次、最新、最大）和空闲 CPU，`/usage` 显示输入、输出、缓存读取和缓存写入，`/context` 显示下一次请求估算、归档数量和最近一次请求的缓存读取量。`/context all` 可查看详细分段及其来源。缓存命中数字来自上游 usage。自身耗时只统计非内部模型请求，空闲 CPU 在界面至少空闲 1 秒后采样，样本不足或平台不支持时显示暂无数据。实现参见 [`request_compile/report.rs`](../../crates/kiana-session/src/agent_session/request_compile/report.rs)、[`inspector.rs`](../../crates/kiana-coding-agent/src/agent_tui/inspector.rs) 和 [Work 上下文编译决定](decisions/ADR-W03.md)。
 
 ## Work 数据
 

@@ -72,6 +72,7 @@ struct FakeState {
     session_manager: Arc<dyn ReadonlySessionManager>,
     model_registry: Arc<ModelRegistry>,
     execute_tool: bool,
+    update_count: usize,
     execute_scope_seen: Option<bool>,
     execute_signal_cancelled: Option<bool>,
     compact_error: bool,
@@ -110,6 +111,7 @@ impl FakeHost {
                 session_manager: Arc::new(FakeSessionManager),
                 model_registry,
                 execute_tool: false,
+                update_count: 1,
                 execute_scope_seen: None,
                 execute_signal_cancelled: None,
                 compact_error: false,
@@ -412,23 +414,29 @@ impl ContextHost for FakeHost {
         let state = Arc::clone(&self.state);
         let future: BoxFuture<'static, kiana_agent_core::AgentToolCallOutcome> =
             Box::pin(async move {
-                state.lock().expect("fake host").execute_scope_seen =
-                    Some(kiana_extensions::runner::current_nested_tool_scope().is_some());
+                let update_count = {
+                    let mut state = state.lock().expect("fake host");
+                    state.execute_scope_seen =
+                        Some(kiana_extensions::runner::current_nested_tool_scope().is_some());
+                    state.update_count
+                };
                 if let Some(on_update) = on_update {
-                    on_update(kiana_agent_core::AgentToolResult {
-                        content: vec![kiana_ai::types::UserContentBlock::Text(
-                            kiana_ai::types::TextContent {
-                                kind_text: kiana_ai::types::TextKind::Text,
-                                text: "partial".to_owned(),
-                                text_signature: None,
-                            },
-                        )],
-                        details: serde_json::json!({ "partial": true }),
-                        structured_content: None,
-                        usage: None,
-                        is_error: None,
-                        terminate: None,
-                    });
+                    for _ in 0..update_count {
+                        on_update(kiana_agent_core::AgentToolResult {
+                            content: vec![kiana_ai::types::UserContentBlock::Text(
+                                kiana_ai::types::TextContent {
+                                    kind_text: kiana_ai::types::TextKind::Text,
+                                    text: "partial".to_owned(),
+                                    text_signature: None,
+                                },
+                            )],
+                            details: serde_json::json!({ "partial": true }),
+                            structured_content: None,
+                            usage: None,
+                            is_error: None,
+                            terminate: None,
+                        });
+                    }
                 }
                 nested_call_fallback(&tool_call_id, &name, JsonValue::Null)
             });
@@ -2133,6 +2141,49 @@ async fn execute_tool_forwards_explicit_signal_and_on_update() {
             harness.eval::<String>("JSON.stringify(__partials)"),
             r#"["partial"]"#
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn execute_tool_bounded_update_channel_drops_excess_updates_from_fast_sender() {
+    let harness = new_engine();
+    let registry = new_model_registry().await;
+    let host = FakeHost::new(registry);
+    host.update(|state| {
+        state.execute_tool = true;
+        state.update_count = 10_000;
+    });
+
+    run_local(async {
+        set_js_tool_context(&harness, host.clone(), "call-4", None);
+        harness.eval::<()>("globalThis.__partials = [];");
+        let result = settle_call(
+            &harness,
+            "__ctx.executeTool('bash', { command: 'ls' }, { \
+               onUpdate: (partial) => __partials.push(partial.content[0].text) })",
+        )
+        .await;
+        assert_eq!(
+            result,
+            Ok(NESTED_CALL_FALLBACK_JSON.replace("call-1/0", "call-4/0"))
+        );
+        assert!(harness.settle_all().await);
+        let partials: Vec<String> =
+            serde_json::from_str(&harness.eval::<String>("JSON.stringify(__partials)"))
+                .expect("parse partials");
+        // 同步循环发送 10_000 次时接收任务无法在循环中 drain，有界队列（容量 64）之外
+        // 的更新被丢弃；工具调用仍然正常完成。
+        assert!(
+            !partials.is_empty(),
+            "at least one partial should be delivered"
+        );
+        assert!(
+            partials.len() <= 64,
+            "bounded update queue should drop excess updates, got {}",
+            partials.len()
+        );
+        assert!(partials.iter().all(|partial| partial == "partial"));
     })
     .await;
 }

@@ -124,6 +124,7 @@ kiana --tools +find,-bash
 - 配置分层合并时，项目层的普通名单替换全局名单；项目层只有修饰符时追加到继承来的名单之后。
 - `defaultTools` 的普通名单决定初始激活集合：列出的内建工具会替换内建默认集合，列出的扩展工具名也会被点名激活。没有列出的扩展工具是否激活仍由扩展自己的 `default_active` 决定（例如 `web_fetch` 在默认情况下仍会激活）。要一并关闭扩展工具，使用 `--exclude-tools` 或 `--no-tools`。
 - 例外：只要对应 MCP 服务器启用，且 `codemode`/`tool_search` 没有被工具过滤排除，内置 MCP 扩展会自动激活它们（前者可用 `mcp.json` 顶层 `autoEnableCodemode: false` 关闭），见 [MCP 服务器](mcp.md)。
+- `codemode` 按模型默认开启的名单目前为空：未列入名单的模型默认不激活；可用 `--tools +codemode` 或 `defaultTools` 显式开启。`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 和不含 `codemode` 的 `defaultTools` 都会保持关闭。名单由真实模型对比结果决定，不是设置项。
 
 ### `tool_search` 的可信字段前置提示
 
@@ -243,6 +244,14 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 
 工具随标准会话的默认工具集激活。已有显式 `defaultTools` 配置的会话需要在普通名单中加上 `notebook_edit`，或在修饰符名单中加入 `+notebook_edit`。命令行普通名单也需按名选择。使用 `kiana --tools read,notebook_edit` 可以同时启用先读后写所需的两个工具。
 
+### codemode（脚本模式）
+
+`codemode` 是内置扩展工具，普通改代码会话可用：未列入模型默认名单的模型默认不激活；用 `--tools +codemode` 或 `defaultTools` 显式开启。按模型默认开启的名单由真实模型对比决定，目前为空；`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 和不含 `codemode` 的 `defaultTools` 都会保持关闭。已有历史或冻结的提示词快照不会在打开旧会话时改变原有工具集合。
+
+脚本里独立步骤用 `Promise.allSettled` 批量并发，依赖前一步结果的步骤按顺序 `await` 链式执行，大输出在脚本内过滤或汇总后再返回，避免把整份内容回灌给模型。
+
+嵌套调用仍逐个经过权限审批和检查点。脚本中途失败时，结果会列出之前已执行的步骤（写操作等已发生，不会自动撤销）。脚本内的大输出返回头尾预览、总行数、退出码和 `artifact` 存档地址。TUI 工具列表、审批卡标题和历史回放会把嵌套调用标为“脚本第 N 步”；每步独立撤销和每步独立会话记录当前尚未支持，检查点仍按 turn/工作目录，会话记录只保存父工具结果。
+
 ### bash
 
 执行 shell 命令，合并 stdout 与 stderr 返回。
@@ -259,6 +268,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - 完整输出单文件上限 64 MiB：超过时保留开头和结尾，中间写入 `[... N bytes omitted ...]` 标记，模型仍能看到头尾和退出码。运行期间文件持有独占锁；启动时和 `kiana sessions purge --apply` 会按 `sessionRetention.cleanupPeriodDays` 清理过期输出文件，正在使用的文件不会被删。
 - 非零退出码不是工具级错误：结果带 `is_error: true`，文本末尾追加 `Command exited with code <N>`，同时保留结构化输出。
 - 模型可见的 `structuredContent` 字段为 `output`、`truncated`、`full_output_path`（仅截断时）、`exit_code`、`wall_time_seconds`。
+- 在 codemode 脚本里调用 `bash` 时，超过存档阈值的输出仍以头尾预览作为 `output`，同时返回总行数 `lines`、退出码 `exit_code` 和完整存档地址 `artifact`（`artifact://...`）；脚本可直接检查预览里的最后一行，不需要再发一次请求。
 
 超时与后台行为：
 

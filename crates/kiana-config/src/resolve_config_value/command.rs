@@ -368,6 +368,10 @@ impl Drop for HelperChild {
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "命令替换子进程需保留 shell 参数、环境透传与输出语义"
+)]
 fn spawn_helper(
     args: &[String],
     environment: Vec<(String, String)>,

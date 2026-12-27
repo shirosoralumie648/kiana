@@ -48,6 +48,10 @@ impl KianaOptions {
         (spec.command, spec.permission_handler)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-sdk 不依赖 kiana-core；启动规格需保留 executable/args/env 语义"
+    )]
     fn build_launch_spec(mut self, executable: PathBuf) -> LaunchSpec {
         let mut command = Command::new(&self.executable);
         command.args([

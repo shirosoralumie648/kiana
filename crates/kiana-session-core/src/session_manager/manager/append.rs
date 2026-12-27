@@ -24,6 +24,7 @@ impl SessionManager {
         &mut self,
         entry: SessionEntry,
     ) -> Result<String, SessionManagerError> {
+        self.invalidate_projection();
         let id = entry.id().to_string();
         // TS `parentId: this.leafId`：leaf 为 `undefined` 时该键被 `JSON.stringify` 省略，
         // `null` 时写 `"parentId":null`。typed 视图两者都是 `None`，因此 undefined 情形
@@ -523,6 +524,7 @@ impl SessionManager {
         target_id: &str,
         message: AgentMessage,
     ) -> Result<(), SessionManagerError> {
+        self.invalidate_projection();
         self.with_refreshed_writer(|manager| {
             let Some(SessionEntry::Message(existing)) = manager.by_id.get(target_id) else {
                 return Err(SessionManagerError::EntryNotFound {

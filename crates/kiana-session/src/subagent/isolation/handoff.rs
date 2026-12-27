@@ -50,14 +50,17 @@ pub(crate) fn ensure_subagents_excluded(repo_root: &Path) {
     }
     text.push_str(line);
     text.push('\n');
-    let tmp = exclude.with_extension(format!("kiana-{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &exclude).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        });
-    }
+    let _ = kiana_core::atomic_file::write_atomic(
+        &exclude,
+        text.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    );
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git rev-parse 定位 info/exclude，需保留参数与输出解析"
+)]
 fn git_info_exclude(repo_root: &Path) -> Option<PathBuf> {
     if symlink_metadata_is_symlink(&repo_root.join(".kiana"))
         || symlink_metadata_is_symlink(&repo_root.join(".kiana").join("subagents"))

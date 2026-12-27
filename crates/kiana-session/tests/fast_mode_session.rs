@@ -207,7 +207,7 @@ impl Fixture {
                 .iter()
                 .filter(|entry| matches!(entry, SessionEntry::ContextEdit(edit) if edit.replacement.is_none()))
                 .count(),
-            1
+            0
         );
     }
 
@@ -436,7 +436,7 @@ async fn overload_uses_fallback_not_cooldown() {
             (BACKUP, false),
         ]);
         let backup = f.faux.get_model(Some(BACKUP)).unwrap();
-        let expected = format!("Fast mode disabled: {} does not support it", backup.name);
+        let expected = format!("快速模式已关闭：{} 不支持快速模式", backup.name);
         assert_eq!(
             lock(&f.events)
                 .iter()

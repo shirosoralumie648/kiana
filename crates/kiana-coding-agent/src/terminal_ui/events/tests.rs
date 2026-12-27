@@ -50,6 +50,32 @@ fn one_turn_spans_multiple_assistant_messages_and_tools() {
 }
 
 #[test]
+fn disconnected_partial_answer_reuses_one_item_when_retried() {
+    let mut events = running();
+    let started = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"半截"}}),
+    );
+    let id = started[1]["params"]["itemId"].clone();
+    let ended = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant","stopReason":"error",
+        "content":[{"type":"text","text":"半截"}]}}));
+    assert_eq!(ended[1]["params"]["item"]["id"], id);
+    assert_eq!(ended[1]["params"]["item"]["text"], "半截");
+
+    let retried = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"完整回答"}}),
+    );
+    assert_eq!(retried[0]["method"], "item/started");
+    assert_eq!(retried[0]["params"]["item"]["id"], id);
+    assert_eq!(retried[1]["params"]["itemId"], id);
+    let done = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant","stopReason":"stop",
+        "content":[{"type":"text","text":"完整回答"}]}}));
+    assert_eq!(done[1]["params"]["item"]["id"], id);
+    assert_eq!(done[1]["params"]["item"]["text"], "完整回答");
+}
+
+#[test]
 fn approval_carries_full_command_and_replies_only_once() {
     let mut events = running();
     let command = format!("echo {}tail", "a".repeat(500));
@@ -814,4 +840,49 @@ fn auto_retry_end_without_final_error_keeps_the_model_error() {
         .find(|node| node["method"] == "turn/completed")
         .expect("turn/completed");
     assert_eq!(completed["params"]["turn"]["status"], "failed");
+}
+
+#[test]
+fn nested_codemode_calls_carry_their_step_into_items_and_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gone"), "gone\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"cm","toolName":"codemode","args":{}}),
+    );
+    let command_args = json!({"command":"echo step"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/1",
+        "toolName":"bash","args":command_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 1);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r1","method":"permission_card",
+        "toolName":"bash","args":command_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/commandExecution/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 1);
+    let patch_args = json!({"patch":"*** Begin Patch\n*** Delete File: gone\n*** End Patch"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/2",
+        "toolName":"apply_patch","args":patch_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["type"], "fileChange");
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 2);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r2","method":"permission_card",
+        "toolName":"apply_patch","args":patch_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/fileChange/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 2);
+    let network_args = json!({"url":"https://example.com"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/3",
+        "toolName":"web_fetch","args":network_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["type"], "dynamicToolCall");
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 3);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r3","method":"permission_card",
+        "toolName":"web_fetch","args":network_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/network/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 3);
 }

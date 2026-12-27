@@ -213,6 +213,10 @@ impl NestedToolCallHost for SessionNestedHost {
             .unwrap_or(false)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "on_update_sink 每次发送 partial 后都等待 ack 才允许下一条更新，最多只有一个未完成更新；发送回调是同步的无法 await，有界 try_send 满时会丢失工具进度，故保留无界通道，队列长度由单次工具调用的更新节奏约束"
+    )]
     fn run_tool_call<'a, F>(
         &'a self,
         tool_call: AgentToolCall,
@@ -273,13 +277,12 @@ impl NestedToolCallHost for SessionNestedHost {
             let Some(assistant_message) = core.find_last_assistant_message() else {
                 return nested_no_assistant_outcome(tool_call);
             };
-            let state = core.agent.state();
             // 工具按调用时解析（TS 的 `getTools` 是活回调），不依赖 runner 创建时的快照。
             let tools = core.get_callable_tools();
-            let context = AgentContext {
-                messages: state.messages,
-                tools: Some(state.tools),
-            };
+            let context = core.agent.with_state(|state| AgentContext {
+                messages: state.messages.clone(),
+                tools: Some(state.tools.clone()),
+            });
 
             let weak = self.core.clone();
             let hooks = tool_call_hooks::session_tool_hooks(

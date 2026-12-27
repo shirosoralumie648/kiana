@@ -101,6 +101,10 @@ impl KeyringBackend for UnsupportedKeyring {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "keyring 子进程需保留平台命令行参数、输出解析与超时语义"
+)]
 pub(super) async fn run_command(
     program: &str,
     args: &[&str],

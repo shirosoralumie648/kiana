@@ -200,16 +200,21 @@ fn spawn_virtual_tasks<W, R, Fut>(
                 "Virtual stdout task failed: {error}"
             ))))
         });
-        let mut routes = crate::lock_unpoisoned(&transport.routes);
-        let outcome = virtual_outcome(exit_code, stdout_result, &stderr_tail, &routes);
-        routes.finish(
-            outcome
-                .as_ref()
-                .err()
-                .map_or(SdkError::Closed, SdkError::duplicate),
-        );
-        drop(routes);
+        let (outcome, pending) = {
+            let mut routes = crate::lock_unpoisoned(&transport.routes);
+            let outcome = virtual_outcome(exit_code, stdout_result, &stderr_tail, &routes);
+            let pending = routes.finish(
+                outcome
+                    .as_ref()
+                    .err()
+                    .map_or(SdkError::Closed, SdkError::duplicate),
+            );
+            (outcome, pending)
+        };
         exit_tx.send_replace(Some(outcome));
+        if let Some(pending) = pending {
+            pending.deliver().await;
+        }
     });
 }
 

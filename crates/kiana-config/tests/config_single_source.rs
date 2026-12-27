@@ -87,6 +87,11 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("defaultProvider", "local-provider", default_provider),
         key_case!("fastModel", "local/fast", fast_model),
         key_case!("defaultModel", "local-model", default_model),
+        key_case!(
+            "fallbackDisabled",
+            ["insufficient_balance"],
+            fallback_disabled
+        ),
         key_case!("fallbackModels", ["backup/model"], fallback_models),
         key_case!("fastMode", true, fast_mode),
         key_case!(

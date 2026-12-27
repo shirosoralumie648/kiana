@@ -5,6 +5,8 @@ use crate::terminal_ui::{
 };
 use kiana_tui::text::visible_width;
 
+mod context;
+
 impl Ui {
     fn head(&self, w: usize) -> String {
         let t = self.theme;
@@ -146,33 +148,6 @@ impl Ui {
         lines.extend(out.into_iter().take(h));
         lines
     }
-    fn context_caption(&self) -> Option<&(String, bool)> {
-        self.context_percent
-            .get_or_init(|| {
-                let model = self.session.model()?;
-                readonly_commands::selected_model_id(&self.session)?;
-                let origins = self.session.model_runtime().model_profile(&model).origins;
-                if origins.context_window == kiana_config::models::runtime::FieldSource::Unknown
-                    || model.context_window.is_none_or(|n| n == 0)
-                {
-                    return Some((self.locale.text("native.agent.context_unknown"), false));
-                }
-                self.session
-                    .get_context_usage()
-                    .and_then(|u| u.percent)
-                    .map(|p| {
-                        (
-                            self.locale.format(
-                                "native.agent.context_use",
-                                &[("percent", &format!("{p:.0}"))],
-                            ),
-                            p > 80.0,
-                        )
-                    })
-            })
-            .as_ref()
-    }
-
     fn compact_shell(&self, cols: usize, rows: usize) -> bool {
         let Some(link) = &self.nav.link else {
             return false;
@@ -397,6 +372,8 @@ impl Ui {
         }
         if self.interruption.is_some() && self.picker.is_none() && rows >= 7 {
             self.recovery_actions(w, &mut before, &mut menu_hits);
+        } else if self.picker.is_none() && rows >= 7 {
+            self.idle_actions(w, &mut before, &mut menu_hits);
         }
         if rows >= 14
             && self.picker.is_none()

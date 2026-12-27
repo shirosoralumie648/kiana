@@ -47,6 +47,8 @@ use chrono::{Datelike, Local, Timelike};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 
+use crate::atomic_file::{AtomicWriteMode, write_atomic};
+
 /// 一个 ZIP 条目（TS `interface ZipEntry { name: string; data: string | Uint8Array }`）。
 ///
 /// 条目顺序即写入归档的顺序；不做路径规范化或去重。
@@ -159,11 +161,14 @@ pub fn create_zip_archive(entries: &[ZipEntry]) -> io::Result<Vec<u8>> {
 
 /// TS: `writeZipArchive(filePath, entries)` —— 创建 bug report 使用的小型经典 ZIP 归档。
 ///
-/// 先在内存组装完整归档，再 `std::fs::write` 写出：创建或截断目标文件，**不创建父目录**。
+/// 先在内存组装完整归档，再用 [`write_atomic`] 原子替换目标文件（保留已有权限，新文件
+/// `0644`；拒绝符号链接目标/父目录并 fsync），**不创建父目录**。
 /// 空 `entries` 也会写出一个只有 EOCD 的 22 字节归档（测试断言）。
-/// 错误：deflate 编码错误与文件 I/O 错误都原样以 `io::Error` 返回，没有额外包装。
+/// 错误：deflate 编码错误与文件 I/O 错误都原样以 `io::Error` 返回，没有额外包装（错误文本
+/// 可能包含同目录临时文件路径）。
 pub fn write_zip_archive(path: &Path, entries: &[ZipEntry]) -> io::Result<()> {
-    std::fs::write(path, create_zip_archive(entries)?)
+    let archive = create_zip_archive(entries)?;
+    write_atomic(path, &archive, AtomicWriteMode::ProjectShared)
 }
 
 #[cfg(test)]

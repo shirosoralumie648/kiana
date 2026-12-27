@@ -340,6 +340,10 @@ impl JsEngine {
     /// 声明逆序析构（`ctx` 先于 `rt`）。
     ///
     /// 配置里的限制只在这里生效；`watchdog` 例外，它在每次 `with_js` 时读取。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "HostCompletionSender::send 以入队结果表示引擎是否仍存活，改有界会把 Full 误报为关闭；completion 只对应未完成的宿主操作/JS 回调，engine/activity.rs 每 tick 用 pump_completions/try_drain_completions 全部 drain，不随发送次数堆积"
+    )]
     pub fn with_config(config: EngineConfig) -> EngineResult<Self> {
         let rt = Runtime::new()?;
 

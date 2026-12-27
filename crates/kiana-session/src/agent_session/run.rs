@@ -657,6 +657,7 @@ impl Core {
             Ok(messages) => messages,
             Err(error) => {
                 self.is_agent_run_active.store(false, Ordering::SeqCst);
+                self.flush_pending_failed_assistant();
                 self.flush_pending_bash_messages();
                 self.flush_pending_custom_messages();
                 // TS 的 catch 分支里 flush 抛出的错误会替换掉原始错误。
@@ -667,6 +668,7 @@ impl Core {
                 return Err(error);
             }
         };
+        self.flush_pending_failed_assistant();
         self.flush_pending_bash_messages();
         self.flush_pending_custom_messages();
         // TS 在 try 之前 flush，写失败会中断 run（这里同样返回错误；额外复位 run 状态，
@@ -756,6 +758,7 @@ impl Core {
         }
         lock(&self.failed_response).take();
         *lock(&self.run_system_prompt_options) = None;
+        self.flush_pending_failed_assistant();
         self.flush_pending_bash_messages();
         self.flush_pending_custom_messages();
         let persistence_error = self.take_persistence_error();

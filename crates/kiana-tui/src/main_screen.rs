@@ -1612,6 +1612,10 @@ impl Tui for TuiMainScreen {
 // ============================================================================
 
 /// `KIANA_TUI_DEBUG === "1"` 时写 `render-<Date.now()>-<random>.log`。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "KIANA_TUI_DEBUG 诊断 dump 直接写日志文件，不需要原子替换"
+)]
 fn write_debug_dump(
     debug_dir: &Path,
     new_lines: &[String],

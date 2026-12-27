@@ -150,6 +150,8 @@ AgentSession
 
 同一个会话的系统提示词和工具表只定一次：首次构造请求时，会话把系统提示词各段的文本、工具名顺序、git status 快照、指令文件（AGENTS.md、CLAUDE.md）内容和 skills 段存为 `kiana.prompt.snapshot` 记录（`schemaVersion: 1`，`revision` 递增），之后续聊原样重放这份系统提示词和工具表，不再重新编译，也不按名字重排工具。续聊之间的变化（git 状态、规则文件改了哪几行、技能与工具的增删、系统段变化）只在请求末尾追加一条 `Session context changed (the earlier system prompt and messages are unchanged):` 的短说明，不改写前面的消息；没有变化就不加。用户主动换系统提示词、换模型或压缩后允许重建快照。子目录 AGENTS.md 第一次读到时写进对话记录，之后不再挪动；压缩后规则不在上下文里会再补一次。没有这份快照的旧会话照常编译一次并补上。
 
+请求构造不再每步复制整份会话：会话管理器缓存当前分支投影并在任何写入后失效，请求构造、压缩检查和提示词快照共享同一份 `Arc` 投影；前缀摘要按消息前缀增量缓存，只序列化新增消息，输出与整份重算逐字节一致。没有扩展处理 `context` 或 `context_with_system` 时直接复用原消息，不再走整份转换；读取当前模型只读取状态中的模型字段，不复制对话。
+
 ### 不认识的新 Claude 型号、最少思考与提醒保留
 
 - 目录解析对 Claude 的 opus/sonnet/haiku/fable/mythos 按族内版本比较：`claude-opus-5-6` 按 `claude-opus-5-5` 的规则处理，`claude-sonnet-5-6` 按 `claude-sonnet-5-5`，`claude-fable-5-2` 按 `claude-fable-5-1`。未知型号的兼容标记、思考级别、mid-convo effort 与 system message 判定覆盖 5.6/5.2 及以后的小版本，并保留 `-YYYYMMDD` 日期后缀。`disabled` 思考只发给确认支持的型号（`claude-opus-5`、`claude-haiku-5-5`）。
@@ -161,7 +163,7 @@ AgentSession
 
 ### 确认实际模型和遥测
 
-在 Agent 或 Work 输入 `/runtime` 或 `/runtime --json`，无界面运行 `kiana --offline --app agent -p '/status --runtime --json'`。原 `/status --json` 字段不变。新视图读取当前模型的 provider、模型 ID、API、目录来源、窗口、最大输出、推理能力，以及会话实际装配的 OTLP 信号、内容采集、日志桥、安装统计偏好、分析偏好与派工预算。不包含模型 URL、认证头、目录和会话标识。该查询本身不触发模型发现。离线启动会关闭当前会话的网络导出，核对在线运行时应在该会话中查看。
+在 Agent 或 Work 输入 `/runtime` 或 `/runtime --json`，无界面运行 `kiana --offline --app agent -p '/status --runtime --json'`。原 `/status --json` 字段不变。新视图读取当前模型的 provider、模型 ID、API、目录来源、窗口、最大输出、推理能力，以及会话实际装配的 OTLP 信号、内容采集、日志桥、安装统计偏好、分析偏好与派工预算。不包含模型 URL、认证头、目录和会话标识。该查询本身不触发模型发现。离线启动会关闭当前会话的网络导出，核对在线运行时应在该会话中查看。文本模式 `/status` 另显示 Kiana 自身耗时（首次、最新、最大）和空闲 CPU；`/status --json` 仍只有原有 7 个键。
 
 来源 `seed` 指基础目录，`discovered` 指网关发现，`override`、`define` 指覆盖或新增，`unlisted` 指选择的模型不在运行时目录。来源仅表示最高优先级的一层。没有选定模型时为 null。没有导出信号、未捕获内容、没有安装统计授权是三个独立状态。已配置导出不证明服务收到数据。Doctor 检查开关策略，运行时视图检查会话实际装配。
 

@@ -201,7 +201,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `enabledModels` | string[] | — | 可用 glob 与模糊匹配，影响 Kiana 新会话的默认模型候选和会话模型循环范围；显式 `--model` 覆盖此范围，当前 Agent 会话的 `/model` 菜单不按此键过滤 |
 | `thinkingBudgets` | object | — | 各思考等级的 token 预算，见下表 |
 | `alwaysThinkingEnabled` | bool | `true` | `false` 将隐式默认思考等级设为 `off`，必需推理的模型使用所支持的最低档。显式思考等级或正数预算优先 |
-| `fallbackModels` | string[] | `[]` | 按顺序尝试的 `provider/model` 引用，连续 3 次过载后进入候选链。CLI 可用 `--fallback-model` 全量覆盖 |
+| `fallbackDisabled` | string[] | `[]` | 关闭对应原因的备用模型切换：`insufficient_balance`、`quota_exhausted`、`service_error`、`network_error`、`model_offline`、`overloaded` |
+| `fallbackModels` | string[] | `[]` | 按顺序尝试的 `provider/model` 引用；余额不足、额度用完、服务持续出错、连不上、模型下线或连续 3 次过载时切换，短期 429 限流不切换。CLI 可用 `--fallback-model` 全量覆盖 |
 | `fastMode` | bool | `false` | 为支持快速模式的模型请求更快的服务档位 |
 | `fastModel` | string | 未设置 | `/fast` 可临时切到指定的 `provider/model`。`/fast off` 恢复切换前的模型和推理强度。缺省时使用当前模型支持的快速服务档位。 |
 | `fastModePerSessionOptIn` | bool | `false` | 为 `true` 时，新会话需要显式启用快速模式 |
@@ -293,7 +294,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `tools` | object | 见下表 | 内建工具的单项配置 |
 | `web` | object | 见下表 | 网页抓取与搜索设置 |
 | `sandbox` | object | 见下表 | 操作系统沙箱模式、后端、文件系统与网络 |
-| `codemode` | object | 见下表 | codemode 工具描述与内联预算 |
+| `codemode` | object | 见下表 | codemode 工具描述与内联预算。按模型默认开启 `codemode` 不是设置项，由内置模型名单控制，当前名单为空；显式配置优先 |
 | `instructions` | object | 见下表 | 项目指令的加载与提示视图 |
 
 ### 沙箱
@@ -730,6 +731,8 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | --- | --- | --- | --- |
 | `mode` | `on` / `only` | `on` | codemode 工具描述的呈现方式 |
 | `inlineBudget` | number | `3000` | 内联工具声明的 token 预算 |
+
+按模型默认开启 `codemode` 不是设置项：由内置模型名单控制，当前名单为空（未列出模型默认不激活）。显式配置优先：`defaultTools`、`--tools +codemode`、`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 都会覆盖默认名单。`codemode.mode` 仍只有 `on` / `only`，不新增设置项。
 
 ### `sessionRetention`
 

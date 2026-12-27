@@ -24,6 +24,10 @@ const POLL: Duration = Duration::from_millis(25);
 const STARTUP_GRACE: Duration = Duration::from_secs(5);
 const READY: u8 = 1;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-env 不依赖 kiana-core；脱离终端重启自身需保留 setsid/stdio 与参数语义"
+)]
 pub(super) fn launch(token: &str, silence_ms: u64, grace_ms: u64) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command

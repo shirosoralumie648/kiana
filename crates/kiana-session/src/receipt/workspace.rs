@@ -23,6 +23,10 @@ pub(crate) fn valid_revision(value: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "receipt git 子进程需保留参数与输出解析语义"
+)]
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     // A hook or an IDE may have selected an unrelated repository. Bind
     // every observation, including the index and object store, to cwd.

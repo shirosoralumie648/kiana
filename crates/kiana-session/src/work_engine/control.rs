@@ -169,7 +169,7 @@ impl RuntimeControl {
             .agent
             .as_ref()
             .and_then(WeakAgent::upgrade)
-            .is_some_and(|agent| !agent.state().pending_tool_calls.is_empty())
+            .is_some_and(|agent| agent.with_state(|state| !state.pending_tool_calls.is_empty()))
     }
 }
 

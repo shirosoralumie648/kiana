@@ -914,6 +914,10 @@ fn mkdtemp_update(staging_root: &str) -> std::io::Result<String> {
 ///
 /// 下载地址是 `{installer_api_base}/{encode_uri_component(version)}/...`；未配置 API base
 /// 时在第 3 步之后立即失败。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "在临时 stage 目录写 package.json/package-lock.json，错误经 node_fs_error_message(..., \"open\", ...) 精确映射为 Node 错误文本与 syscall；write_atomic 会改变错误与临时文件路径语义"
+)]
 async fn run_managed_self_update(managed_root: &str, version: &str) -> Result<(), String> {
     if !MANAGED_RELEASE_VERSION_RE.is_match(version) {
         return Err(format!("Invalid managed release version: {version}"));

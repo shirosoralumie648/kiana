@@ -211,3 +211,123 @@ fn no_answer_failure_shows_chinese_guidance_in_live_and_replayed_paths() {
     assert!(replayed.contains("重试"), "{replayed}");
     assert!(replayed.contains("/model"), "{replayed}");
 }
+
+#[test]
+fn retried_partial_message_stays_in_one_row() {
+    let mut feed = Feed::default();
+    feed.update(
+        "item/started",
+        &json!({"item":{"id":"m1","type":"agentMessage"}}),
+    );
+    feed.update(
+        "item/agentMessage/delta",
+        &json!({"itemId":"m1","delta":"半截"}),
+    );
+    feed.update(
+        "item/completed",
+        &json!({"item":{"id":"m1","type":"agentMessage","text":"半截","status":"failed"}}),
+    );
+    feed.update(
+        "item/started",
+        &json!({"item":{"id":"m1","type":"agentMessage"}}),
+    );
+    feed.update(
+        "item/agentMessage/delta",
+        &json!({"itemId":"m1","delta":"完整回答"}),
+    );
+    feed.update(
+        "item/completed",
+        &json!({"item":{"id":"m1","type":"agentMessage","text":"完整回答","status":"completed"}}),
+    );
+    let rows: Vec<_> = feed
+        .rows
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Message(id, _) if id == "m1"))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let shown = screen(&mut feed);
+    assert!(shown.contains("完整回答"), "{shown}");
+    assert!(!shown.contains("半截"), "{shown}");
+}
+
+#[test]
+fn provider_failures_explain_common_cases_without_raw_json() {
+    let cases = [
+        (
+            "402 Payment Required: insufficient balance",
+            "账户余额不足",
+            "充值或换用其他模型",
+        ),
+        ("429 quota exceeded", "请求额度已用完", "等待额度重置"),
+        (
+            "400 context_length_exceeded: maximum context length",
+            "当前对话太长",
+            "压缩上下文",
+        ),
+        (
+            "400 content_policy_violation: blocked by safety",
+            "请求内容被服务方拦截",
+            "修改内容",
+        ),
+        (
+            "403 region not supported in your country",
+            "当前地区不支持",
+            "换用其他模型",
+        ),
+        (
+            "404 model not found: model_offline",
+            "这个模型在上游不存在",
+            "换一个模型",
+        ),
+        ("429 rate limit exceeded", "上游限流", "稍后重试"),
+    ];
+    for (raw, explanation, next_step) in cases {
+        let mut feed = Feed::default();
+        feed.provider_failure(&json!(raw));
+        let shown = wide_screen(&mut feed);
+        assert!(shown.contains(explanation), "{raw}: {shown}");
+        assert!(shown.contains(next_step), "{raw}: {shown}");
+        assert!(!shown.contains("Payment Required"), "{raw}: {shown}");
+        assert!(!shown.contains("quota exceeded"), "{raw}: {shown}");
+        assert!(!shown.contains("context_length"), "{raw}: {shown}");
+        assert!(!shown.contains("content_policy"), "{raw}: {shown}");
+        assert!(!shown.contains("region not supported"), "{raw}: {shown}");
+        assert!(!shown.contains("model_offline"), "{raw}: {shown}");
+        assert!(!shown.contains("rate limit"), "{raw}: {shown}");
+        let detail = feed
+            .rows
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Tool(item) if item["type"] == "providerFailure" => item["detail"].as_str(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(!detail.is_empty(), "{raw} 应有错误详情");
+    }
+}
+
+#[test]
+fn fallback_switch_is_announced_once_without_hook_duplicate() {
+    let mut feed = Feed::default();
+    let packet = json!({
+        "type":"fallback_model_switched",
+        "from":"primary","to":"backup",
+        "reason":"insufficient_balance","attempts":0,
+        "warning":"主模型余额不足，这次由备用模型回答"
+    });
+    assert!(feed.fallback_switched(&packet));
+    assert!(!feed.fallback_switched(&json!({"type":"message_update"})));
+    assert!(
+        feed.hook_notification(&json!({
+            "type":"hook_notification","hookEvent":"fallback_models",
+            "level":"warning","message":"switched"
+        }))
+        .is_none()
+    );
+    let shown = screen(&mut feed);
+    assert_eq!(
+        shown.matches("主模型余额不足，这次由备用模型回答").count(),
+        1
+    );
+    assert!(!shown.contains("钩子 fallback_models"), "{shown}");
+}

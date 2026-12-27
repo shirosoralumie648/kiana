@@ -196,6 +196,10 @@ pub fn node_arch() -> &'static str {
 ///
 /// **没有超时控制**：`Command::output()` 会一直等到子进程退出；若探测程序挂起，首次 UA
 /// 生成也会挂起（结果由 [`runtime_description`] 缓存，后续调用不会再探测）。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-ai 依赖方向禁止依赖 kiana-core（会成环）；探测运行时版本需保留 executable 参数与输出解析"
+)]
 fn probe_runtime_version(executable: &str) -> Option<String> {
     let output = std::process::Command::new(executable)
         .arg("--version")

@@ -43,6 +43,10 @@ pub(super) fn selected_api_key(path: &Path, provider: &str) -> Result<String, Do
 
 /// Docker receives exactly one selected key on stdin. A root-only bootstrap consumes it before
 /// starting the unprivileged runtime and injects it only on the fixed upstream model route.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "docker login 需经 stdin 传入密钥并保留输出/错误语义"
+)]
 pub(super) fn execute_with_key(
     args: &[String],
     key: String,

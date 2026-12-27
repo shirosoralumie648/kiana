@@ -87,6 +87,10 @@ impl Repository {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "IDE 集成 git 子进程需保留参数、工作目录与输出解析"
+)]
 fn git_command(directory: &Directory) -> Command {
     // Only trust absolute executable search directories supplied by the host.
     let paths: Vec<_> = env::var_os("PATH")

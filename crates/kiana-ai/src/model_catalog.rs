@@ -3975,6 +3975,10 @@ pub mod hydrate {
     /// `.manifest.json`，再跑 [`super::model_data::validate_model_data_directory`]。
     /// 解析/校验失败原样返回；`validate_only` 对应 TS 的 `{ validateOnly: true }`：
     /// 暂存并校验后不替换。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-ai 依赖方向禁止依赖 kiana-core（kiana-core 依赖 kiana-ai 会成环）；保留 Node fs 错误文本与暂存校验后替换的语义"
+    )]
     pub fn hydrate_model_catalog(
         package_root: &Path,
         catalog_path: &Path,
@@ -9566,6 +9570,10 @@ pub mod generator {
     }
 
     /// [`generate_models`] 的落盘 / JSON 输出 / 统计阶段（catalog 已生成）。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-ai 依赖方向禁止依赖 kiana-core（kiana-core 依赖 kiana-ai 会成环）；保留 Node fs 错误文本与 staged shard/manifest 写入语义"
+    )]
     fn generate_models_after_catalog(
         inputs: &GeneratorInputs,
         options: &GeneratorOptions,
@@ -9773,6 +9781,10 @@ pub mod generator {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-ai 依赖方向禁止依赖 kiana-core（kiana-core 依赖 kiana-ai 会成环）；保留 Node fs 的 open 错误文本与 syscall"
+    )]
     fn write_json_file(path: &Path, value: &Value, pretty: bool) -> Result<(), CatalogError> {
         std::fs::write(path, serialize_json(value, pretty))
             .map_err(|error| node_fs_error(&error, "open", path, None))
@@ -9820,6 +9832,10 @@ pub mod generator {
             .collect())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-ai 依赖方向禁止依赖 kiana-core（kiana-core 依赖 kiana-ai 会成环）；回滚写入尽力而为、错误全部忽略，保留 Node fs 语义"
+    )]
     fn restore_generated_catalog(
         providers_dir: &Path,
         package_root: &Path,

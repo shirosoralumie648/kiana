@@ -3,8 +3,9 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kiana_agent_core::budget::{
@@ -955,6 +956,76 @@ fn user(content: Value) -> Value {
 
 fn control(id: &str, subtype: &str) -> Value {
     json!({"type": "control_request", "requestId": id, "request": {"subtype": subtype}})
+}
+
+#[test]
+fn stream_input_backpressures_fast_producer_while_host_turn_is_blocked() {
+    run(async {
+        let gate = Arc::new(Notify::new());
+        let mut turns = vec![Turn {
+            reply: Some("reply zero"),
+            wait: Wait::Gate(gate.clone()),
+            ..Default::default()
+        }];
+        turns.extend((1..1000).map(|_| Turn {
+            reply: Some("reply rest"),
+            ..Default::default()
+        }));
+        let session = Arc::new(ScriptedSession::scripted(turns));
+        let output = Arc::new(Output::default());
+        let (mut input, task) = stream(session.clone(), output.clone(), false, None);
+        let written = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let written = Arc::clone(&written);
+            let done = Arc::clone(&done);
+            tokio::task::spawn_local(async move {
+                for index in 0..1000 {
+                    send(&mut input, user(json!(index.to_string()))).await;
+                    written.fetch_add(1, Ordering::SeqCst);
+                }
+                done.store(true, Ordering::SeqCst);
+                input
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), session.prompt_started.notified())
+            .await
+            .expect("first prompt should start");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "fast producer should be backpressured while the host turn is blocked"
+        );
+        let written_before = written.load(Ordering::SeqCst);
+        assert!(written_before > 0);
+        assert!(
+            written_before < 500,
+            "input queues should bound accepted frames, got {written_before}"
+        );
+
+        gate.notify_one();
+        let mut input = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer should finish after gate release")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.prompts().len() < 1000 {
+            assert!(
+                Instant::now() < deadline,
+                "accepted frames were not all processed, got {}",
+                session.prompts().len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            session.prompts(),
+            (0..1000).map(|index| index.to_string()).collect::<Vec<_>>()
+        );
+        send(&mut input, control("end", "end_session")).await;
+        assert_eq!(task.await.unwrap(), 0);
+        assert_eq!(output.results().len(), 1000);
+        assert!(output.errors().is_empty());
+    });
 }
 
 #[test]

@@ -92,8 +92,8 @@ enum ConfigOutcome {
 /// - `on_close` / `on_exit` 共享一个 `Rc<RefCell<Option<Sender>>>`，发送前 `take()`，
 ///   因此先到的那个回调生效、`receiver` 只 resolve 一次；两个回调都不触发时驱动循环会
 ///   继续泵输入直到 stdin EOF。
-/// - `request_render` 向无界 mpsc 通道发送重绘请求（发送不会阻塞 UI 回调），由
-///   `drive_until_settled_with_render` 消费。
+/// - `request_render` 向容量 1 的有界 mpsc 通道非阻塞发送重绘请求（已有待处理请求时合并），
+///   由 `drive_until_settled_with_render` 消费。
 /// - 回调只持有 sender 槽，不借用 `Tui`，避免与驱动循环的 `borrow_mut()` 冲突。
 pub async fn select_config(options: ConfigSelectorOptions) -> CliResult<()> {
     // 显示 TUI 之前先初始化主题。
@@ -113,7 +113,7 @@ pub async fn select_config(options: ConfigSelectorOptions) -> CliResult<()> {
     let (sender, mut receiver) = tokio::sync::oneshot::channel::<ConfigOutcome>();
     let settled: Rc<RefCell<Option<tokio::sync::oneshot::Sender<ConfigOutcome>>>> =
         Rc::new(RefCell::new(Some(sender)));
-    let (render_tx, mut render_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<()>(1);
 
     // 两个回调共享同一个 sender 槽：先触发者 take() 后发送，后触发者拿不到 sender，
     // 因此 receiver 只会 resolve 一次。
@@ -133,9 +133,10 @@ pub async fn select_config(options: ConfigSelectorOptions) -> CliResult<()> {
     });
     let request_render: Rc<dyn Fn()> = {
         let render_tx = render_tx.clone();
-        // 无界通道：组件在同步回调里发送重绘请求不会阻塞；接收端在驱动循环中消费。
+        // 容量 1 的有界通道：组件在同步回调里用 try_send 发重绘请求不会阻塞；
+        // 队列里已有待处理请求时合并，接收端在驱动循环中消费。
         Rc::new(move || {
-            let _ = render_tx.send(());
+            let _ = render_tx.try_send(());
         })
     };
 

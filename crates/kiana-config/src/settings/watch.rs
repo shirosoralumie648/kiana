@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -11,7 +13,7 @@ use kiana_core::fs_watch::{
     FS_WATCH_RETRY_DELAY_MS, WatchEventType, WatchHandle, watch_with_error_handler,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
@@ -191,8 +193,9 @@ pub struct SettingsWatcher {
     handles: Vec<(PathBuf, WatchHandle)>,
     identities: HashMap<PathBuf, DirectoryIdentity>,
     missing: BTreeSet<PathBuf>,
-    raw_tx: UnboundedSender<RawEvent>,
-    raw_rx: UnboundedReceiver<RawEvent>,
+    raw_tx: Sender<RawEvent>,
+    raw_rx: Receiver<RawEvent>,
+    raw_overflow: Arc<AtomicBool>,
     debouncer: Debouncer,
     suppressed: HashMap<PathBuf, SuppressedWrite>,
     last_keys: BTreeMap<String, String>,
@@ -233,8 +236,7 @@ impl SettingsWatcher {
                 files.insert(resolved, WatchedFile { standard, scope });
             }
         }
-        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
-        let started_at = timestamp_now();
+        let (raw_tx, raw_rx) = mpsc::channel(64);
         let mut watcher = Self {
             cwd: cwd.to_path_buf(),
             agent_dir: agent_dir.to_path_buf(),
@@ -246,22 +248,34 @@ impl SettingsWatcher {
             missing,
             raw_tx,
             raw_rx,
+            raw_overflow: Arc::new(AtomicBool::new(false)),
             debouncer: Debouncer::new(),
             suppressed: HashMap::new(),
             last_keys: merged_keys(load_merged(cwd, paths).as_ref()),
-            started_at,
+            started_at: timestamp_now(),
         };
         watcher.refresh_heartbeat(&watcher.started_at);
         watcher.retry_watches();
         watcher
     }
 
-    pub async fn run(mut self, sink: UnboundedSender<ConfigChange>, cancel: CancellationToken) {
+    pub async fn run(mut self, sink: Sender<ConfigChange>, cancel: CancellationToken) {
         let mut poll = delayed_interval(POLL_INTERVAL_MS);
         let mut heartbeat = delayed_interval(HEARTBEAT_INTERVAL_MS);
         let mut retry = delayed_interval(WATCH_RETRY_MS);
-
+        let mut pending = None;
         loop {
+            if sink.is_closed() {
+                return;
+            }
+            if self.raw_overflow.swap(false, Ordering::AcqRel) {
+                self.rescan_after_overflow();
+            }
+            if let Some(change) = pending.take()
+                && let Err(mpsc::error::TrySendError::Full(change)) = sink.try_send(change)
+            {
+                pending = Some(change);
+            }
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 Some(raw) = self.raw_rx.recv() => self.on_raw_event(raw),
@@ -272,8 +286,9 @@ impl SettingsWatcher {
                             continue;
                         }
                         let change = self.reload(event);
-                        if sink.send(change).is_err() {
-                            return;
+                        if let Err(mpsc::error::TrySendError::Full(change)) = sink.try_send(change) {
+                            pending = Some(change);
+                            break;
                         }
                         self.refresh_heartbeat(&timestamp_now());
                     }
@@ -281,6 +296,15 @@ impl SettingsWatcher {
                 _ = heartbeat.tick() => self.refresh_heartbeat(&timestamp_now()),
                 _ = retry.tick() => self.retry_watches(),
             }
+        }
+    }
+
+    fn rescan_after_overflow(&mut self) {
+        let now = Instant::now();
+        let mut paths = self.files.keys().cloned().collect::<Vec<_>>();
+        paths.extend(self.dropin_dirs.keys().cloned());
+        for path in paths {
+            self.debouncer.on_change(now, path);
         }
     }
 
@@ -305,14 +329,17 @@ impl SettingsWatcher {
             };
             let event_dir = dir.clone();
             let sender = self.raw_tx.clone();
+            let overflow = Arc::clone(&self.raw_overflow);
             let handle = watch_with_error_handler(
                 dir,
                 move |kind, filename| {
-                    let _ = sender.send(RawEvent {
+                    if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(RawEvent {
                         dir: event_dir.clone(),
                         kind,
                         filename,
-                    });
+                    }) {
+                        overflow.store(true, Ordering::Release);
+                    }
                 },
                 || {},
             );

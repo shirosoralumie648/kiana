@@ -89,7 +89,7 @@ fn changes(item: &Value) -> String {
 }
 
 fn tool_title(item: &Value) -> String {
-    match text(&item["type"]) {
+    let base = match text(&item["type"]) {
         "commandExecution" => format!("运行  {}", text(&item["command"])),
         "compaction" => text(&item["label"]).to_string(),
         "providerFailure" => "错误详情".into(),
@@ -110,6 +110,10 @@ fn tool_title(item: &Value) -> String {
                 .unwrap_or_default();
             format!("{name}  {arg}")
         }
+    };
+    match item["scriptStep"].as_u64() {
+        Some(step) => format!("脚本第 {step} 步 · {base}"),
+        None => base,
     }
 }
 
@@ -215,19 +219,52 @@ impl Feed {
                         );
                     }
                 }
-                Some("toolResult") => feed.history_tool(
-                    &mut tools,
-                    json!({
-                        "type":"tool_execution_end", "toolCallId":value["toolCallId"],
-                        "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
-                    }),
-                ),
+                Some("toolResult") => {
+                    feed.history_nested_calls(&mut tools, &value);
+                    feed.history_tool(
+                        &mut tools,
+                        json!({
+                            "type":"tool_execution_end", "toolCallId":value["toolCallId"],
+                            "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
+                        }),
+                    );
+                }
                 _ => {}
             }
         }
         feed.groups.current = None;
         feed
     }
+    fn history_nested_calls(&mut self, events: &mut Events, value: &Value) {
+        let calls = value["nestedCalls"]["calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for call in calls {
+            let args = if call["arguments"].is_object() {
+                call["arguments"].clone()
+            } else {
+                json!({})
+            };
+            self.history_tool(
+                events,
+                json!({
+                    "type":"tool_execution_start", "toolName":call["name"],
+                    "toolCallId":call["id"], "args":args,
+                    "parentToolCallId":value["toolCallId"],
+                }),
+            );
+            self.history_tool(
+                events,
+                json!({
+                    "type":"tool_execution_end", "toolCallId":call["id"],
+                    "isError":call["status"] != "ok", "durationMs":call["durationMs"],
+                    "result": {"content":[{"type":"text","text":call["error"].as_str().unwrap_or_default()}],"details":{}},
+                }),
+            );
+        }
+    }
+
     // Replay only tool start/end metadata through the normal projection.
     // This does not dispatch requests or attach an interactive UI.
     fn history_tool(&mut self, events: &mut Events, event: Value) {
@@ -258,6 +295,19 @@ impl Feed {
             }
         }
         self.mark_changed();
+    }
+    /// 备用模型接替时在对话流里写一行提示，说明是谁在回答以及原因。
+    pub(in crate::agent_tui) fn fallback_switched(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "fallback_model_switched" {
+            return false;
+        }
+        let warning = text(&packet["warning"]).trim();
+        if warning.is_empty() {
+            return false;
+        }
+        self.groups.current = None;
+        self.note(false, warning.to_owned());
+        true
     }
     pub(super) fn last_answer(&self) -> Option<&str> {
         self.rows.iter().rev().find_map(|entry| match entry {
@@ -354,9 +404,12 @@ impl Feed {
         })
     }
     fn provider_failure(&mut self, message: &Value) {
+        self.show_provider_failure(message);
+    }
+
+    fn show_provider_failure(&mut self, message: &Value) {
         use kiana_core::provider_diagnostic::{
-            classified_request_failure, endpoint_network_hint, hint, is_vision_capability_error,
-            kiana_quota_hint, safe_detail, status_code,
+            FailureKind, diagnose, endpoint_network_hint, hint, safe_detail,
         };
         let raw = message.as_str().unwrap_or("请求失败");
         if kiana_core::content_retry::is_no_answer_failure(raw) {
@@ -377,35 +430,45 @@ impl Feed {
         }
         // 当场失败和重开会话看到的一样：上游原话留着，密钥遮掉。
         let detail = safe_detail(raw);
-        let classified = if let Some(quota) = kiana_quota_hint(raw) {
-            Some(quota)
-        } else if let Some(net) = endpoint_network_hint(raw) {
-            Some(net)
-        } else {
-            classified_request_failure(raw)
-        };
-        if let Some(explained) = classified {
-            let extra = if is_vision_capability_error(raw) || explained.contains("拒绝了图片输入")
-            {
-                " 输入 /model vision 换一个能看图的模型。"
-            } else if matches!(status_code(raw), Some(401 | 403)) {
-                " 输入 /login 重新填写。"
-            } else if status_code(raw) == Some(404) {
-                " 输入 /model 换一个模型。"
-            } else {
-                ""
-            };
-            self.note(true, format!("{explained}{extra}"));
-        } else if let Some(hint) = hint(raw) {
-            self.note(true, hint);
-        } else {
-            self.note(true, detail.clone());
+        let diagnosis = diagnose(raw);
+        if diagnosis.kind == FailureKind::RequestAborted {
+            self.note(true, diagnosis.explanation);
             return;
         }
+        let body = if kiana_core::provider_diagnostic::kiana_quota_hint(raw).is_some() {
+            hint(raw).unwrap_or_else(|| diagnosis.explanation.clone())
+        } else if let Some(net) = endpoint_network_hint(raw) {
+            format!("{net} 检查网络或代理后重试，或输入 /model 换一个模型。")
+        } else {
+            let extra = match diagnosis.kind {
+                FailureKind::InsufficientBalance => " 输入 /model 换一个模型，或充值后重试。",
+                FailureKind::QuotaExhausted
+                | FailureKind::ModelOffline
+                | FailureKind::RateLimited
+                | FailureKind::ServiceError
+                | FailureKind::Overloaded
+                | FailureKind::RegionRestricted
+                | FailureKind::InvalidRequest => " 输入 /model 换一个模型。",
+                FailureKind::ContextTooLong => {
+                    " 输入 /compact 压缩上下文，或输入 /model 换一个模型。"
+                }
+                FailureKind::Auth => " 输入 /login 重新填写。",
+                FailureKind::VisionUnsupported | FailureKind::ImageRejected => {
+                    " 输入 /model vision 换一个能看图的模型。"
+                }
+                FailureKind::ModalityUnsupported => " 输入 /model 换一个支持该类型的模型。",
+                _ => "",
+            };
+            format!("{}{extra}", diagnosis.explanation)
+        };
+        self.note(true, body);
         let id = format!("provider-failure-{}", self.rows.len());
-        self.rows.push(Entry::Tool(
-            json!({"type":"providerFailure","id":id,"status":"failed","detail":detail}),
-        ));
+        self.rows.push(Entry::Tool(json!({
+            "type":"providerFailure",
+            "id":id,
+            "status":"failed",
+            "detail":detail
+        })));
     }
 
     pub(super) fn update(&mut self, method: &str, params: &Value) {
@@ -413,8 +476,12 @@ impl Feed {
         let item = &params["item"];
         match method {
             "item/started" if item["type"] == "agentMessage" => {
-                self.rows
-                    .push(Entry::Message(text(&item["id"]).to_owned(), String::new()));
+                let id = text(&item["id"]).to_owned();
+                if let Some(s) = self.message(&id) {
+                    s.clear();
+                } else {
+                    self.rows.push(Entry::Message(id, String::new()));
+                }
             }
             "item/started" => self.start_tool(item),
             "item/completed" if item["type"] == "agentMessage" => {

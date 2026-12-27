@@ -2212,7 +2212,6 @@ pub fn create_bash_tool_definition(
 pub fn create_bash_tool(cwd: impl Into<String>, options: Option<BashToolOptions>) -> AgentTool {
     wrap_tool_definition(create_bash_tool_definition(cwd, options), None)
 }
-
 #[cfg(test)]
 mod environment_tests;
 

@@ -19,6 +19,28 @@ pub(super) struct Reminders {
 }
 
 impl Reminders {
+    pub(super) fn next_deadline(&self, now: Instant, active: bool) -> Option<Instant> {
+        let mut deadline = None;
+        if active && self.owner.is_some() {
+            deadline = if self.pending.is_some() {
+                Some(now + Duration::from_millis(25))
+            } else {
+                Some(self.next.unwrap_or(now))
+            };
+        }
+        let expiries = self
+            .visible
+            .iter()
+            .map(|(at, _)| *at)
+            .chain(self.replies.iter().map(|(at, _)| *at))
+            .chain(self.shown.iter().map(|(at, _)| *at));
+        for at in expiries {
+            let expire = at + SHOWN + Duration::from_millis(1);
+            deadline = Some(deadline.map_or(expire, |d| d.min(expire)));
+        }
+        deadline
+    }
+
     pub(super) fn new(session: &AgentSession) -> Self {
         Self {
             owner: session

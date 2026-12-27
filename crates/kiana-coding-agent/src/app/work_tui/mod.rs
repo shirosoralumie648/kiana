@@ -9,6 +9,7 @@ mod reminders;
 mod reply;
 mod transcript;
 mod unlocks;
+mod wake;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 mod forms;
 mod keys;
@@ -23,6 +24,7 @@ mod handoff;
 mod progress;
 mod projects;
 mod render;
+use crate::terminal_ui::wait::Wakes;
 use crate::terminal_ui::{Editor, Screen, style::Theme};
 use crate::terminal_ui::{matches_key, model_catalog};
 use forms::Form;
@@ -399,6 +401,21 @@ impl Ui {
         draw
     }
 
+    fn busy(&self) -> bool {
+        self.client.busy()
+            || self.pending.is_some()
+            || self.local.busy()
+            || self.controls.is_some()
+            || self.ultra.visible()
+            || self.approvals.active()
+            || self.help.is_some()
+            || self.form.is_some()
+            || self.cmd.is_some()
+            || self.search.is_some()
+            || self.browser.is_some()
+            || self.progress.working > 0
+    }
+
     fn apply(&mut self, action: Action) -> Result<String> {
         let id = self.office.apply(Change {
             revision: self.board.revision,
@@ -500,12 +517,17 @@ pub(super) async fn open(
     let stall_monitor = crate::app::MainThreadStallMonitor::start("work_idle");
     let mut next = Instant::now();
     let mut draw = true;
+    let mut idle = None;
     while !ui.quit {
+        let mut wakes = Wakes::new(screen.subscribe_wake(), None, screen.link_wake());
         stall_monitor.beat("work_updates");
         draw |= ui.shared_updates().await;
         stall_monitor.beat("work_input");
         let (resized, batch) = screen.poll();
         draw |= resized;
+        if idle.is_some() && (draw || !batch.is_empty() || ui.busy()) {
+            wake::record_idle_window(&mut idle, &ui.session);
+        }
         let stale = draw;
         draw = handle_work_inputs(&mut ui, &mut screen, batch, stale, draw).await;
         if screen.eof() {
@@ -515,10 +537,7 @@ pub(super) async fn open(
         draw |= ui.poll_updates(screen.size()).await;
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(850);
-            if let Err(e) = ui.refresh() {
-                ui.refresh_error = Some(e);
-            }
-            draw = true;
+            draw |= ui.refresh_due();
         }
         stall_monitor.beat("work_draw");
         if (draw || screen.repaint_requested()) && !ui.quit {
@@ -526,8 +545,9 @@ pub(super) async fn open(
             draw = false;
         }
         stall_monitor.beat("work_idle");
-        tokio::time::sleep(Duration::from_millis(17)).await;
+        wake::idle_wait(&ui, &screen, &mut wakes, next, &mut idle).await;
     }
+    wake::record_idle_window(&mut idle, &ui.session);
     _guard.disarm().cancel();
     ui.local.stop().await;
     ui.close_web().await;

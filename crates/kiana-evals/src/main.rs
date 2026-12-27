@@ -55,6 +55,10 @@
 //! 本文件（进程外壳）→ [`kiana_evals::cli`]（八个阶段、产物与失败模式）→
 //! `kiana_evals::plan` / `kiana_evals::docker` / `kiana_evals::report`。
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "evals CLI 外壳把运行时构建失败映射为 1、把评测结果作为进程退出码返回"
+)]
 fn main() {
     // 手动构造运行时：`build()` 的失败被当作普通错误处理（打印后退出 1），而不是 panic；
     // `enable_all()` 启用 I/O 与时间驱动。

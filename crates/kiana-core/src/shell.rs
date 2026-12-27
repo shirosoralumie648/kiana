@@ -801,6 +801,10 @@ fn unix_kill(pid: i32, signal: KillSignal) -> std::io::Result<()> {
 /// `DEBUG_ONLY_THIS_PROCESS`，本进程从不处理调试事件，taskkill 会卡在初始断点，
 /// 取消命令时进程树不会被清理。
 /// 返回 `Ok` 只代表进程启动成功。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows taskkill 保留参数与忽略失败语义"
+)]
 fn spawn_taskkill(program: &str, args: &[String]) -> std::io::Result<()> {
     let mut command = std::process::Command::new(program);
     command

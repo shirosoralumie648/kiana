@@ -55,6 +55,12 @@ impl Controls {
         }
         ui.poll_catalog().await
     }
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if let Some(wizard) = &self.0.upstream {
+            return wizard.next_deadline(now);
+        }
+        self.0.catalog.next_deadline(now)
+    }
     pub(crate) async fn input(&mut self, input: Input) -> Option<String> {
         let result = match input {
             Input::Key(key) => self.key(&key).await,

@@ -60,6 +60,18 @@ fn state(s: &ServerRow) -> String {
 }
 
 impl Manager {
+    pub(super) fn next_deadline(&self, now: Instant, active: bool) -> Option<Instant> {
+        if self.login.is_some() || self.job.is_some() {
+            return Some(now + Duration::from_millis(25));
+        }
+        let interval = if active {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(3)
+        };
+        Some(self.last.map_or(now, |at| at + interval))
+    }
+
     fn current(&self) -> Option<&ServerRow> {
         self.data.mcp.servers.iter().find(|s| s.name == self.server)
     }

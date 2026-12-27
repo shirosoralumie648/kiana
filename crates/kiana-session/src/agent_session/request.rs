@@ -28,7 +28,16 @@ impl Core {
     // -- 模型辅助 -----------------------------------------------------------
 
     pub(super) fn current_model(&self) -> Option<Model> {
-        self.agent.state().model
+        self.agent.with_state(|state| state.model.clone())
+    }
+
+    /// 当前实际回答的模型：本轮切换过备用模型时返回备用模型，否则按路由/当前选择。
+    pub(super) fn display_model(&self) -> Option<Model> {
+        lock(&self.fallback_turn)
+            .model
+            .clone()
+            .or_else(|| self.routed_model().map(|routed| routed.model))
+            .or_else(|| self.current_model())
     }
 
     pub(super) fn fast_mode_model(&self) -> Option<Model> {
@@ -59,7 +68,9 @@ impl Core {
         if !is_virtual_model(&model) {
             return None;
         }
-        let latest = find_latest_response(&self.agent.messages())?;
+        let latest = self
+            .agent
+            .with_state(|state| find_latest_response(&state.messages))?;
         let physical = self
             .model_runtime
             .get_physical_model(&latest.provider, &latest.model)?;
@@ -307,7 +318,6 @@ impl Core {
             if turn.sequence != Some(sequence) {
                 *turn = post_run::FallbackTurn::default();
                 turn.sequence = Some(sequence);
-                turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
                 let references = lock(&self.fallback_models_override)
                     .clone()
                     .unwrap_or_else(|| self.settings_manager.get_fallback_models());
@@ -410,7 +420,7 @@ impl Core {
                 let dropped = strip_signature_blocks(&mut context.messages);
                 if report_strip {
                     self.emit(AgentSessionEvent::HookNotification {
-                        message: format!("Removed {dropped} model-specific blocks for fallback."),
+                        message: format!("已移除 {dropped} 个模型专属块以切换备用模型。"),
                         level: "info".to_owned(),
                         hook_event: "fallback_models".to_owned(),
                     });
@@ -497,7 +507,7 @@ impl Core {
                 Err(error) => self.record_persistence_error(&error),
             }
         }
-        if self.exceeds_compaction_threshold(&route.model, &projection) {
+        if self.exceeds_compaction_threshold_with_scoped(&route.model, &projection, &scoped) {
             self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =

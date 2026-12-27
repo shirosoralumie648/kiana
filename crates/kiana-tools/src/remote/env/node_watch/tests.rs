@@ -42,6 +42,7 @@ fn state_for(
         shared: Arc::new(Shared {
             mode: AtomicU8::new(mode_to_u8(mode)),
             closed: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         }),
         targets: roots
@@ -134,7 +135,7 @@ async fn the_driver_keeps_polling_after_the_native_watcher_is_dropped() {
     state.sync(false).expect("initial sync");
     let shutdown = Arc::clone(&state.shared);
 
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let (sender, receiver) = mpsc::channel(64);
     let keepalive = sender.clone();
     // 模拟 watcher 被 drop：除 driver 的克隆外没有 sender。
     drop(sender);

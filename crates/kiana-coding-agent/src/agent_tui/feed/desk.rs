@@ -41,6 +41,7 @@ impl Conversation {
         };
         self.feed.compaction_event(&packet);
         self.feed.thinking_packet(&packet);
+        let _ = self.feed.fallback_switched(&packet);
         self.feed.history_tool(&mut self.events, packet);
     }
 

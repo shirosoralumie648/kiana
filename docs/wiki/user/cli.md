@@ -236,8 +236,8 @@ kiana --list-models sonnet
   `--permission-mode read-only`。
 - `--tools` 的普通名单与 `+name` / `-name` 修饰符不能混用；`+name` / `-name` 只接受精确工具名，
   不接受 `*` 模式。
-- `codemode` 与 `tool_search` 是内建扩展工具，默认不激活；用 `--tools +codemode` 或
-  `--tools tool_search` 显式启用。
+- `codemode` 与 `tool_search` 是内建扩展工具；未列入模型默认名单的模型默认不激活 `codemode`
+  （当前默认名单为空），用 `--tools +codemode` 或 `--tools tool_search` 显式启用。
 - `web_fetch` 默认激活；`web_search` 只有在注册时检测到 `BRAVE_API_KEY`、`BING_API_KEY` 或
   `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` 才默认激活。两者都可用 `--tools` / `--exclude-tools`
   覆盖。

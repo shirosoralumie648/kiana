@@ -439,6 +439,10 @@ fn checksum_for<'a>(sums: &'a [u8], archive: &str) -> Result<&'a str, String> {
     found.ok_or_else(|| format!("SHA256SUMS has no entry for {archive}"))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "在 fresh staging 临时目录写 archive 与 .archive-sha256，随后解压/校验，保留路径与错误文本语义"
+)]
 fn install_verified(
     root: &Path,
     version: &str,

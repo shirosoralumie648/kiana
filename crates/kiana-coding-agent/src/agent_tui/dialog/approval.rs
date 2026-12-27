@@ -55,6 +55,29 @@ pub(in crate::agent_tui) fn type_draft_key(draft: &mut Editor, key: &str) {
     draft.key(key);
 }
 
+pub(super) fn approval_title(
+    locale: Locale,
+    params: &Value,
+    title: &str,
+    source: &Value,
+) -> String {
+    let title = match params["scriptStep"].as_u64() {
+        Some(step) => {
+            let step = step.to_string();
+            locale.format(
+                "native.approval.script_step",
+                &[("step", &step), ("title", title)],
+            )
+        }
+        None => title.to_owned(),
+    };
+    if source["dangerous"] == true {
+        locale.format("native.approval.danger", &[("title", &title)])
+    } else {
+        title
+    }
+}
+
 // Translate only complete policy messages that we recognize. A custom policy
 // can add conditions, so an approximate match must never replace the reason.
 pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {

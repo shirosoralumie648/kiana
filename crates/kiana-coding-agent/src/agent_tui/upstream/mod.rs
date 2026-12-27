@@ -74,6 +74,10 @@ impl Drop for Wizard {
 }
 
 impl Wizard {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.job.as_ref().map(|_| now + Duration::from_millis(25))
+    }
+
     pub(super) fn failed_login(&mut self, message: &str) {
         self.error = message.to_owned();
     }

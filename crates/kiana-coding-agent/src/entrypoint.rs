@@ -7,6 +7,10 @@ use kiana_coding_agent::Output;
 use kiana_coding_agent::cli::args::{print_full_help, print_help};
 use kiana_core::config::VERSION;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "启动最早期、尚未起线程/运行时，按 R09 环境注册表设置一次性进程环境；Linux 的 /proc/self/comm 是 procfs 伪文件，不能用临时文件加 rename 原子替换"
+)]
 pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> ExitCode {
     let mut args: Vec<String> = args
         .map(|argument| argument.to_string_lossy().into_owned())

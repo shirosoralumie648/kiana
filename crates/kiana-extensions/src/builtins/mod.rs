@@ -164,7 +164,7 @@ fn bridge_lifetime(
 
 async fn receive_bridge_request<T>(
     stop: &tokio_util::sync::CancellationToken,
-    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+    receiver: &mut tokio::sync::mpsc::Receiver<T>,
 ) -> Option<T> {
     tokio::select! {
         biased;

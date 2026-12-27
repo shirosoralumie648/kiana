@@ -226,11 +226,39 @@ impl SessionManager {
     /// 输入的入口。
     /// TS: session-manager.ts#SessionManager.buildSessionProjection
     pub fn build_session_projection(&self) -> SessionProjection {
-        build_session_projection(
+        (*self.build_session_projection_shared()).clone()
+    }
+
+    /// 返回共享缓存中的会话投影；未命中时构建并缓存。
+    pub fn build_session_projection_shared(&self) -> std::sync::Arc<SessionProjection> {
+        if let Some(cached) = self.cached_projection() {
+            return cached;
+        }
+        let projection = std::sync::Arc::new(build_session_projection(
             &self.get_entries_ref(),
             self.leaf_selection(),
             Some(&self.by_id),
-        )
+        ));
+        let mut cache = self
+            .projection_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(std::sync::Arc::clone(&projection));
+        projection
+    }
+
+    pub(super) fn cached_projection(&self) -> Option<std::sync::Arc<SessionProjection>> {
+        self.projection_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(super) fn invalidate_projection(&mut self) {
+        *self
+            .projection_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// `buildSessionContext()`。

@@ -191,6 +191,10 @@ struct Server {
     keepalive_grace_ms: Option<u64>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Node 兼容 daemon 退出时请求线程可能仍阻塞在系统调用（如打开 FIFO），不能等待它们收尾"
+)]
 fn main() {
     // After serving, request threads may still be blocked in a system call (e.g. opening a FIFO).
     std::process::exit(cli::run(std::env::args_os().skip(1)));

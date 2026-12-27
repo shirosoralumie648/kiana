@@ -28,6 +28,10 @@ impl PendingKey {
     fn matches(&self, action: Confirmation) -> bool {
         self.action == action && self.at.elapsed() < Duration::from_secs(2)
     }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.at + Duration::from_secs(2)
+    }
 }
 
 impl Ui {
@@ -73,6 +77,7 @@ impl Ui {
     fn cancel_or_quit(&mut self, ctrl_c: bool, previous: Option<PendingKey>) {
         if !ctrl_c && self.events.active() {
             self.queue.pause();
+            self.after_abort = None;
             self.interrupt();
             self.notice = "正在停止…".into();
         } else if !ctrl_c && self.scroll != 0 {

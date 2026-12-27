@@ -35,6 +35,10 @@ impl EphemeralPolicy {
     ///
     /// # Safety
     /// Call this before starting any threads. The binary owns its process environment until exit.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "启动最早期、尚未起线程/运行时，按 R09 环境注册表一次性设置 KIANA_TELEMETRY=0"
+    )]
     pub unsafe fn configure_process(args: &[String]) {
         if Self::requested(args) {
             // SAFETY: the caller guarantees single-threaded startup.

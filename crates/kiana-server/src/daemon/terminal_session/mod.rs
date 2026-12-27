@@ -113,6 +113,10 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "重启自身 attach 终端会话，需保留进程组与 stdio 语义"
+)]
 fn attach(opts: &Options, path: &Path) -> io::Result<UnixStream> {
     match connect(path) {
         Ok(stream) => return Ok(stream),

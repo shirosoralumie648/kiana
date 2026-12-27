@@ -142,6 +142,10 @@ fn repository_fingerprint(workspace: &Path) -> Option<String> {
     Some(format!("sha256:{}", content_digest(identity.as_bytes())))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-memory 不依赖 kiana-core；git 子进程需保留参数、工作目录与输出解析"
+)]
 fn git_output(workspace: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)

@@ -83,6 +83,10 @@ pub(super) async fn read_outcome(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git worktree 子进程需保留参数与输出解析语义"
+)]
 async fn worktree_summary(context: &FleetContext) -> Option<String> {
     let mut git = tokio::process::Command::new("git");
     git.args([

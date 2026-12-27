@@ -49,6 +49,11 @@ export type Frame = {
     output?: string;
     error?: { code?: string };
     aborted?: boolean;
+    from?: string;
+    to?: string;
+    reason?: string;
+    attempts?: number;
+    warning?: string;
   };
 };
 export type Interruption = {
@@ -166,6 +171,8 @@ export type Message = {
   images?: { entryId: string; blockIndex: number; dataUrl?: string; note?: string }[];
   imageNotice?: string;
   canSwitchVision?: boolean;
+  errorText?: string;
+  errorDetail?: string;
   usage?:
     | {
         input: number | undefined;
@@ -352,31 +359,208 @@ export function isVisionCapabilityError(raw: string): boolean {
   );
 }
 
-export function describeModelError(raw: string): string {
-  const code = effectiveStatusOf(raw);
-  if (code === 401 || code === 403) return '密钥无效或没有权限；请重新填写 API 密钥后重试。';
-  if (code === 429) return '模型请求被限流或额度不足；请稍后重试或检查套餐额度。';
-  if (isVisionCapabilityError(raw)) {
-    return '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
-  }
-  const lower = raw.toLowerCase();
-  if (
-    (code === 400 || code === 415 || code === 422) &&
-    (lower.includes('image') || lower.includes('vision'))
-  ) {
-    return IMAGE_REJECTED_TEXT;
-  }
-  if (code === undefined || code === 400 || code === 415 || code === 422) {
-    const modality =
-      ['audio', 'sound', 'voice', 'pdf', 'attachment', 'modality'].some((w) => lower.includes(w)) ||
-      hasWord(lower, 'file');
-    const rejected = ['not support', 'unsupported', 'not allowed', 'invalid', 'cannot process'].some((w) =>
-      lower.includes(w),
-    );
-    if (modality && rejected) {
-      return '当前模型不支持该附件类型（如声音或文件）；对话中的内容已保留，可换用支持该类型的模型或改用文字描述后重试。';
+function quotaWindow(message: string): string | undefined {
+  if (message.startsWith('Kiana Cloud ')) {
+    const rest = message.slice('Kiana Cloud '.length);
+    const at = rest.indexOf(' quota reached (HTTP 429)');
+    if (at >= 0) {
+      const name = rest.slice(0, at);
+      const mapped =
+        name === 'daily'
+          ? '今日请求'
+          : name === 'five-hour'
+            ? '当前五小时'
+            : name === 'weekly'
+              ? '本周'
+              : name === 'monthly'
+                ? '本月'
+                : undefined;
+      if (mapped) return mapped;
     }
   }
+  if (message.includes('kiana_daily_limit') || message.includes('Kiana 托管模型今日请求额度已用完')) {
+    return '今日请求';
+  }
+  return undefined;
+}
+
+export function kianaQuotaHint(message: string): string | undefined {
+  const window = quotaWindow(message);
+  if (!window) return undefined;
+  return `Kiana 托管模型${window}额度已用完。运行 kiana devices usage 查看用量，或换用自己的上游。`;
+}
+
+function isBalanceError(code: number | undefined, lower: string): boolean {
+  return (
+    code === 402 ||
+    [
+      'insufficient balance',
+      'insufficient_balance',
+      'payment required',
+      'credit balance',
+      'available balance',
+      'out of budget',
+      'billing',
+    ].some((word) => lower.includes(word))
+  );
+}
+
+function isQuotaError(code: number | undefined, lower: string): boolean {
+  const phrase = [
+    'insufficient_quota',
+    'insufficient quota',
+    'quota exceeded',
+    'quota_exceeded',
+    'quota exhausted',
+    'quota_exhausted',
+    'quota reached',
+    'quota_reached',
+    'quota depleted',
+    'quota_depleted',
+  ].some((word) => lower.includes(word));
+  return phrase && (code === undefined || code === 429 || code === 402 || code === 403);
+}
+
+function isContentBlocked(message: string): boolean {
+  const code = effectiveStatusOf(message);
+  if (code !== 400 && code !== 403 && code !== 451) return false;
+  const lower = message.toLowerCase();
+  return [
+    'content policy',
+    'content filter',
+    'content_filter',
+    'moderation',
+    'safety',
+    'blocked',
+    'inappropriate',
+    'policy violation',
+  ].some((word) => lower.includes(word));
+}
+
+function isRegionRestricted(message: string): boolean {
+  const code = effectiveStatusOf(message);
+  if (code !== 403 && code !== 451) return false;
+  const lower = message.toLowerCase();
+  return [
+    'region',
+    'country',
+    'geographic',
+    'unsupported location',
+    'unsupported_country',
+  ].some((word) => lower.includes(word));
+}
+
+function isContextError(code: number | undefined, lower: string): boolean {
+  if (code !== undefined && code !== 400 && code !== 413 && code !== 422) return false;
+  return [
+    'context window',
+    'context_window',
+    'context length',
+    'context_length',
+    'too many tokens',
+    'maximum context',
+    'max context',
+    'prompt is too long',
+  ].some((word) => lower.includes(word));
+}
+
+function isOfflineError(code: number | undefined, lower: string): boolean {
+  return (
+    code === 404 ||
+    [
+      'model not found',
+      'no such model',
+      'model does not exist',
+      'decommissioned',
+      'deprecated',
+      'model_not_found',
+    ].some((word) => lower.includes(word))
+  );
+}
+
+function isNetworkError(code: number | undefined, lower: string, raw: string): boolean {
+  if (code !== undefined) return false;
+  if (lower.includes('aborted')) return false;
+  return (
+    [
+      'timed out',
+      'timeout',
+      'connection refused',
+      'refused connection',
+      'connection reset',
+      'reset by peer',
+      'dns',
+      'error sending request',
+      'network error',
+      'network is unreachable',
+      'tls certificate',
+      'tls negotiation',
+      'broken pipe',
+      'unexpected eof',
+      'stream ended',
+      'ended without',
+      'without finish_reason',
+      'stream disconnected',
+      'connection closed',
+      'socket hang up',
+      'other side closed',
+      'lost connection',
+      'fetch failed',
+      'getaddrinfo',
+      'enotfound',
+      'eai_again',
+      'upstream connect',
+      'reset before headers',
+      'pending stream canceled',
+      'http2 stream failed',
+    ].some((word) => lower.includes(word)) || raw.includes('Target endpoint ')
+  );
+}
+
+function isOverloadError(message: string): boolean {
+  const lower = message.trim().toLowerCase();
+  let previous = '';
+  let status: number | undefined;
+  for (const word of lower.split(/[\s():,{}[\]"]+/).filter(Boolean)) {
+    const prefix = previous;
+    previous = word;
+    if (
+      word.length === 3 &&
+      (['', 'error', 'status', 'code', 'statuscode', 'status_code', 'http'].includes(prefix) ||
+        prefix.startsWith('http/')) &&
+      /^\d{3}$/.test(word)
+    ) {
+      const parsed = Number(word);
+      if (parsed >= 400 && parsed <= 599) {
+        status = parsed;
+        break;
+      }
+    }
+  }
+  if (status === 529) return true;
+  if (status === 429 || status === 503) return false;
+  return lower.includes('overloaded');
+}
+
+function imageRejected(code: number | undefined, lower: string): boolean {
+  return (
+    (code === 400 || code === 415 || code === 422) &&
+    (lower.includes('image') || lower.includes('vision'))
+  );
+}
+
+function modalityUnsupported(code: number | undefined, lower: string): boolean {
+  if (code !== undefined && code !== 400 && code !== 415 && code !== 422) return false;
+  const modality =
+    ['audio', 'sound', 'voice', 'pdf', 'attachment', 'modality'].some((w) => lower.includes(w)) ||
+    hasWord(lower, 'file');
+  const rejected = ['not support', 'unsupported', 'not allowed', 'invalid', 'cannot process'].some((w) =>
+    lower.includes(w),
+  );
+  return modality && rejected;
+}
+
+function invalidRequestReason(code: number | undefined): string | undefined {
   if (code === 400 || code === 415 || code === 422) {
     return `模型拒绝了本次请求的内容或参数（HTTP ${code}）；请调整输入或换用其他模型后重试。`;
   }
@@ -389,31 +573,59 @@ export function describeModelError(raw: string): string {
   if (code !== undefined) {
     return `模型服务返回错误（HTTP ${code}）；请稍后重试或换用其他模型。`;
   }
-  if (!lower.includes('aborted')) {
-    const networkWords = [
-      'timed out',
-      'timeout',
-      'connection refused',
-      'refused connection',
-      'connection reset',
-      'dns',
-      'error sending request',
-      'network error',
-      'network is unreachable',
-      'tls certificate',
-      'tls negotiation',
-    ];
-    if (networkWords.some((word) => lower.includes(word))) {
-      return '网络连接失败或超时；请检查网络连接、代理和服务地址后重试。';
-    }
+  return undefined;
+}
+
+// Mirror kiana_ai::provider_failure::diagnose and explain so the IDE, Agent TUI
+// and script mode tell the user the same thing for the same provider failure.
+export function describeModelError(raw: string): string {
+  const code = effectiveStatusOf(raw);
+  const lower = raw.toLowerCase();
+  const aborted = lower.includes('aborted');
+  const quota = kianaQuotaHint(raw);
+  if (quota) return quota;
+  if (isBalanceError(code, lower)) return '账户余额不足，无法继续请求；请充值或换用其他模型。';
+  if (isQuotaError(code, lower)) return '请求额度已用完，请等待额度重置或换用其他模型。';
+  if (isContentBlocked(raw)) {
+    return '请求内容被服务方拦截，可能触发了内容安全限制；请修改内容后重试或换用其他模型。';
   }
+  if (isRegionRestricted(raw)) return '当前地区不支持这个模型或服务；请换用其他模型或服务地址。';
+  if (isContextError(code, lower)) {
+    return '当前对话太长，超过了模型上下文；请压缩上下文或换用上下文更大的模型。';
+  }
+  if (isOfflineError(code, lower)) {
+    if (code === 404) {
+      return '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。';
+    }
+    return '这个模型已下线或在上游不存在；请换用其他模型。';
+  }
+  if (code === 401 || code === 403) return '密钥无效或没有权限；请重新填写 API 密钥后重试。';
+  if (isVisionCapabilityError(raw)) {
+    return '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
+  }
+  if (imageRejected(code, lower)) return IMAGE_REJECTED_TEXT;
+  if (modalityUnsupported(code, lower)) {
+    return '当前模型不支持该附件类型（如声音或文件）；对话中的内容已保留，可换用支持该类型的模型或改用文字描述后重试。';
+  }
+  if (code === 429) return '上游限流，请稍后重试或换用其他模型。';
+  if (isOverloadError(raw)) return '模型服务当前过载，请稍后重试或换用其他模型。';
+  if (code !== undefined && code >= 500 && code <= 599) {
+    return '模型服务持续出错，请稍后重试或换用其他模型。';
+  }
+  if (isNetworkError(code, lower, raw)) {
+    return '无法连接到模型服务，请检查网络、代理和服务地址后重试。';
+  }
+  if (aborted) return sanitizedModelFallback(raw);
+  const invalid = invalidRequestReason(code);
+  if (invalid) return invalid;
   return sanitizedModelFallback(raw);
 }
 
 const IMAGE_REJECTED_TEXT =
   '当前模型或上游拒绝了图片输入；原图已保留，可换用支持图片的模型重试，或调整图片尺寸/格式后重试。';
 
-function sanitizedModelFallback(message: string): string {
+/** 脱敏并截断原始失败信息，只作为“错误详情”展示。 */
+export function sanitizeModelDetail(message: string): string {
   const cleaned = message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
   const cBraces = [cleaned.indexOf('{'), cleaned.indexOf('[')].filter((n) => n >= 0);
   const cCut = cBraces.length ? Math.min(...cBraces) : cleaned.length;
@@ -452,8 +664,11 @@ function sanitizedModelFallback(message: string): string {
   const cut = braces.length ? Math.min(...braces) : joined.length;
   const trimmed = joined.slice(0, cut).trimEnd();
   const head = Array.from(trimmed).slice(0, 120).join('').trim();
-  const base = head || '模型请求未完成';
-  return `${base}；请根据上述原因调整后重试，或换用其他模型`;
+  return head || '模型请求未完成';
+}
+
+function sanitizedModelFallback(message: string): string {
+  return `${sanitizeModelDetail(message)}；请根据上述原因调整后重试，或换用其他模型`;
 }
 
 export function asMessage(entry: Entry): Message[] {
@@ -487,12 +702,13 @@ export function asMessage(entry: Entry): Message[] {
     role === 'assistant' && entry.message.rawStopReason === 'loopDetected' && entry.message.errorMessage
       ? String(entry.message.errorMessage)
       : '';
-  const body =
-    loopStopError ||
-    text ||
-    (role === 'assistant' && entry.message.errorMessage
-      ? describeModelError(entry.message.errorMessage)
-      : '');
+  const modelError =
+    role === 'assistant' && !loopStopError && entry.message.errorMessage
+      ? String(entry.message.errorMessage)
+      : '';
+  const errorText = modelError ? describeModelError(modelError) : '';
+  const errorDetail = modelError ? sanitizeModelDetail(modelError) : '';
+  const body = loopStopError || text || errorText;
   const messages: Message[] = [];
   if (body || imageRefs.length > 0) {
     const raw = entry.message;
@@ -514,6 +730,10 @@ export function asMessage(entry: Entry): Message[] {
       timestamp: entry.message.timestamp,
     };
     if (imageRefs.length) msg.images = images;
+    if (errorText) {
+      if (text) msg.errorText = errorText;
+      msg.errorDetail = errorDetail;
+    }
     messages.push(msg);
   }
   if (role === 'assistant') {

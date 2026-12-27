@@ -198,6 +198,10 @@ fn terminal_write_error(error: io::Error) -> ClipboardOutcome {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "剪贴板程序需保留参数、stdin 与超时语义"
+)]
 fn run_native(program: &str, args: &[&str], text: &str, deadline: Instant) -> bool {
     if Instant::now() >= deadline {
         return false;

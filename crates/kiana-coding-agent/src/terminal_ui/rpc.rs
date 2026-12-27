@@ -24,6 +24,17 @@ pub(crate) struct Launch {
 struct Output {
     sender: mpsc::UnboundedSender<Value>,
     mcp_recovery_commands: bool,
+    wake: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+fn bump(wake: &tokio::sync::watch::Sender<u64>) {
+    wake.send_modify(|generation| *generation = generation.wrapping_add(1));
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        bump(&self.wake);
+    }
 }
 
 impl RawStdout for Output {
@@ -39,6 +50,7 @@ impl RawStdout for Output {
                 serde_json::from_str(line).unwrap_or_else(|_| json!({"type":"invalid_frame"}));
             let _ = self.sender.send(packet);
         }
+        bump(&self.wake);
     }
     fn wait_for_backpressure(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -53,6 +65,7 @@ pub(crate) struct Rpc {
     runtime: std::rc::Rc<AgentSessionRuntime>,
     input: DuplexStream,
     pub(crate) output: mpsc::UnboundedReceiver<Value>,
+    wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Rpc {
@@ -71,7 +84,12 @@ impl Rpc {
             runtime,
             input,
             output,
+            wake: Arc::new(tokio::sync::watch::channel(0u64).0),
         }
+    }
+
+    pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
     }
 
     pub(crate) async fn send(&mut self, value: &Value) -> io::Result<()> {
@@ -148,6 +166,10 @@ async fn run_desk(mut rpc: Rpc, desk: impl Future<Output = Result<(), String>>) 
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "RawStdout::write_raw 是同步回调，协议帧不能 try_send 丢弃也不能 await，因此输出队列保留无界通道；接收端由终端/外部兼容客户端任务持续消费，服务端 transport 写出后会 await wait_for_backpressure，但同步 raw 写入可能领先于背压，客户端长时间不读时帧会在内存排队，剩余风险已列入遗留项"
+)]
 pub(crate) async fn run(
     runtime: AgentSessionRuntime,
     opts: Launch,
@@ -156,6 +178,7 @@ pub(crate) async fn run(
 ) -> io::Result<i32> {
     let (input, reader) = tokio::io::duplex(64 * 1024);
     let (sender, output) = mpsc::unbounded_channel();
+    let wake = Arc::new(tokio::sync::watch::channel(0u64).0);
     let stop = CancellationToken::new();
     let runtime = std::rc::Rc::new(runtime);
     let session = runtime.session();
@@ -169,6 +192,7 @@ pub(crate) async fn run(
         Arc::new(Output {
             sender,
             mcp_recovery_commands: !opts.work && !external,
+            wake: Arc::clone(&wake),
         }),
         None,
         stop.clone(),
@@ -178,6 +202,7 @@ pub(crate) async fn run(
         input,
         output,
         runtime,
+        wake,
     };
     // An external client is an explicit compatibility choice only. Its
     // installation, environment and startup cannot affect a normal launch.

@@ -318,6 +318,18 @@ impl AgentSession {
         self.core.get_context_usage_inner()
     }
 
+    /// 当前会话的运行时性能快照，供 `/status` 和性能测试读取。
+    pub fn runtime_metrics(
+        &self,
+    ) -> kiana_agent_core::session_telemetry::runtime_metrics::RuntimeMetricsSnapshot {
+        self.core.telemetry.runtime_metrics()
+    }
+
+    /// 记录 TUI 空闲窗口实测的单核 CPU 百分比。
+    pub fn record_idle_cpu_percent(&self, percent: f64) {
+        self.core.telemetry.record_idle_cpu_percent(percent);
+    }
+
     /// `exportToJsonl(outputPath?)`。
     pub fn export_to_jsonl(
         &self,

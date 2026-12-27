@@ -28,6 +28,7 @@ pub(crate) struct Events {
     sequence: usize,
     text: String,
     text_id: Option<String>,
+    retry_reuse: Option<String>,
     tools: BTreeMap<String, Tool>,
     announced: BTreeMap<String, Value>,
     pending: BTreeMap<String, Dialog>,
@@ -117,7 +118,9 @@ impl Events {
     pub(crate) fn local_result(&mut self, result: Result<String, String>) -> Vec<Value> {
         let mut output = vec![];
         match result {
-            Ok(text) => self.end_message(&text, &mut output),
+            Ok(text) => {
+                let _ = self.end_message(&text, &mut output);
+            }
             Err(error) => self.failure = Some(error),
         }
         self.finish(&mut output);
@@ -153,8 +156,12 @@ impl Events {
             return;
         }
         if self.text_id.is_none() {
-            self.sequence += 1;
-            let id = format!("{}-message-{}", self.turn, self.sequence);
+            let id = self.retry_reuse.take().unwrap_or_else(|| {
+                self.sequence += 1;
+                format!("{}-message-{}", self.turn, self.sequence)
+            });
+            // Reusing the id of a partial answer keeps one message row in
+            // the client while a retry replaces its text in place.
             output.push(self.item(&self.agent_message(&id, ""), false));
             self.text_id = Some(id);
         }
@@ -165,7 +172,7 @@ impl Events {
         ));
     }
 
-    fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) {
+    fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) -> Option<String> {
         let claimed_unsaved = self.memory_context
             && self.memory_writes == 0
             && kiana_session::memory_intent::claims_memory_saved(complete);
@@ -181,15 +188,17 @@ impl Events {
         if let Some(rest) = complete.strip_prefix(&self.text) {
             self.append(rest, output);
         }
-        if let Some(id) = self.text_id.take() {
+        let ended = self.text_id.take();
+        if let Some(id) = &ended {
             let text = if complete.is_empty() {
                 &self.text
             } else {
                 complete
             };
-            output.push(self.item(&self.agent_message(&id, text), true));
+            output.push(self.item(&self.agent_message(id, text), true));
         }
         self.text.clear();
+        ended
     }
 
     fn finish(&mut self, output: &mut Vec<Value>) {
@@ -197,7 +206,7 @@ impl Events {
             return;
         }
         self.active = false;
-        self.end_message("", output);
+        let _ = self.end_message("", output);
         self.pending.retain(|id, dialog| {
             if matches!(dialog, Dialog::WorkerCommand) {
                 return true;
@@ -274,7 +283,11 @@ impl Events {
             "message_end" if event["message"]["role"] == "assistant" => {
                 let message = &event["message"];
                 self.last_assistant = Some(message.clone());
-                self.end_message(&content(message), &mut output);
+                let partial = !content(message).trim().is_empty();
+                let ended = self.end_message(&content(message), &mut output);
+                self.retry_reuse = (message["stopReason"] == "error" && partial)
+                    .then_some(ended)
+                    .flatten();
                 for call in message["content"].as_array().into_iter().flatten() {
                     if call["type"] == "toolCall"
                         && let Some(id) = call["id"].as_str()
@@ -351,6 +364,16 @@ impl Events {
         let Some(name) = event["toolName"].as_str() else {
             return;
         };
+        let script_step = event["parentToolCallId"].as_str().and_then(|parent| {
+            let tool = self.tools.get(parent)?;
+            if tool.name != "codemode" {
+                return None;
+            }
+            id.strip_prefix(parent)?
+                .strip_prefix('/')?
+                .parse::<u64>()
+                .ok()
+        });
         if name == "memory" {
             self.memory_context = true;
         }
@@ -364,7 +387,7 @@ impl Events {
             _ => None,
         };
         let args = prepared.unwrap_or(args);
-        let item = if let Some(command) = shell_command(name, &args) {
+        let mut item = if let Some(command) = shell_command(name, &args) {
             json!({
                 "type":"commandExecution","id":id,"command":command,"cwd":self.cwd,
                 "source":"agent","status":"inProgress","pluginId":null,"scriptPath":null,
@@ -379,6 +402,9 @@ impl Events {
                 "status":"inProgress","arguments":args,"contentItems":null,"success":null,"durationMs":null
             })
         };
+        if let Some(step) = script_step {
+            item["scriptStep"] = json!(step);
+        }
         output.push(self.item(&item, false));
         self.tools.insert(
             id.to_owned(),

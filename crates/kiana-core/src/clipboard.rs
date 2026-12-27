@@ -152,6 +152,7 @@ pub struct ClipboardCommandOptions {
 /// `stdio: ["pipe", input === undefined ? "pipe" : "ignore", "ignore"]`——stdin **永远是 pipe**
 /// （有 input 时仍要能写进去），stdout 仅在**没有** input 时才 pipe；POSIX `detached`
 /// （`process_group(0)`，否则 Ctrl+Z 会停掉剪贴板所有者，#11179）；Windows `windowsHide`。
+#[expect(clippy::disallowed_methods, reason = "剪贴板命令参数与输出语义")]
 pub async fn run_clipboard_command(
     command: &str,
     args: &[String],
@@ -851,6 +852,7 @@ pub fn open_browser_with(target: &str, platform: &str, launch: &dyn Fn(&str, &[S
 /// 启动失败（例如目标机器没有 `xdg-open`）静默忽略，函数立即返回；POSIX 下子进程进入新的
 /// 进程组（父进程退出不会波及它），Windows 下 `CREATE_NO_WINDOW`。成功时用一个后台线程
 /// `wait()` 回收，避免僵尸进程；该线程只做等待，不参与任何剪贴板逻辑。
+#[expect(clippy::disallowed_methods, reason = "脱离终端进程参数与输出")]
 fn launch_detached(command: &str, args: &[String]) {
     let mut process = std::process::Command::new(command);
     process.args(args);

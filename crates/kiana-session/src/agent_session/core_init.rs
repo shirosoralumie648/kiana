@@ -140,10 +140,9 @@ impl Core {
             continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
-        // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
-        // tool result；Busy 路径必须零写入。`acquire_existing_writer_lease` 只对已存在
-        // 的会话文件取锁，新会话在第一次 append 时再取。
+        // I-02：先取 writer lease，再取 execution claim，最后才允许 canonical 恢复修复。
+        // 顺序不可交换：被拒绝的进程绝不能写合成 tool result；Busy 路径必须零写入。
+        // `acquire_existing_writer_lease` 只对已存在的会话文件取锁，新会话首次 append 再取。
         let writer_lease_refusal = session_manager
             .acquire_existing_writer_lease()
             .err()
@@ -258,8 +257,7 @@ impl Core {
             })));
         }
         // 权限和工作区根来自设置管理器的有效配置。环境、钩子和目录来源使用同一快照的
-        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行
-        // 权限选项。
+        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行权限选项。
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
                 &config_layers,
@@ -524,6 +522,7 @@ impl Core {
             bash_abort: Mutex::new(Vec::new()),
             next_bash_id: AtomicU64::new(1),
             failed_response: Mutex::new(None),
+            pending_failed_assistant: Mutex::new(None),
             entry_ids_by_message: Mutex::new(IndexMap::new()),
             rewind_replay_strip_key: Mutex::new(None),
             boundary_dispatched_messages: Mutex::new(HashSet::new()),
@@ -662,8 +661,8 @@ impl Core {
         f(&guard)
     }
 
-    pub(super) fn projection(&self) -> SessionProjection {
-        self.with_session(SessionManager::build_session_projection)
+    pub(super) fn projection(&self) -> Arc<SessionProjection> {
+        self.with_session(SessionManager::build_session_projection_shared)
     }
 
     /// 当前分支的完整投影 + 按 active Work 过滤后的请求视图。
@@ -672,7 +671,10 @@ impl Core {
     /// `self.projection().messages`（V1.1 审计 F-02）。
     pub(super) fn scoped_request_projection(
         &self,
-    ) -> (SessionProjection, crate::work_context::ScopedProjection) {
+    ) -> (
+        Arc<SessionProjection>,
+        crate::work_context::ScopedProjection,
+    ) {
         let projection = self.projection();
         // 优先使用与门禁同一套 resolve_scope（含 work_uid/status/Degraded 元数据）；
         // 只有快照尚未刷新等异常情况下才退回纯历史过滤。
@@ -944,7 +946,7 @@ impl Core {
         context: &AgentContext,
     ) {
         let llm = (self.agent.convert_to_llm())(context.messages.clone());
-        let digest = crate::work_context::wire_digest(&llm);
+        let digest = self.wire_digest_cached(&llm);
         let token_estimate = estimate_messages_tokens(&context.messages);
         let revision = crate::work_context::build_context_revision(
             &self.session_id(),
@@ -986,7 +988,7 @@ impl Core {
     /// Extensions may change the payload but cannot mint a missing prepare
     /// grant or silently move it into a different Work or permission scope.
     pub(super) fn mint_main_attestation(&self, messages: &[kiana_ai::types::Message]) {
-        let digest = crate::work_context::wire_digest(messages);
+        let digest = self.wire_digest_cached(messages);
         if let Some(pending) = lock(&self.pending_attestations)
             .iter_mut()
             .rev()
@@ -1008,7 +1010,7 @@ impl Core {
         let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
         Arc::new(move |model, context, options| {
             if let Some(core) = lookup_core(core_id) {
-                let digest = crate::work_context::wire_digest(&context.as_context().messages);
+                let digest = core.wire_digest_cached(&context.as_context().messages);
                 core.push_attestation_from_digest(purpose, digest);
             }
             Box::pin(fast_mode::INTERNAL_REQUEST.scope((), inner(model, context, options)))

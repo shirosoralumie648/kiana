@@ -302,6 +302,17 @@ pub fn format_status(session: &AgentSession, format: OutputFormat) -> String {
     if let Some(path) = session_file.as_deref() {
         lines.push(format!("Session file: {}", display(Some(path))));
     }
+    let metrics = session.runtime_metrics();
+    match (metrics.first_ms, metrics.latest_ms, metrics.max_ms) {
+        (Some(first), Some(latest), Some(max)) => lines.push(format!(
+            "Kiana time: first {first:.1} ms, latest {latest:.1} ms, max {max:.1} ms"
+        )),
+        _ => lines.push("Kiana time: n/a".to_owned()),
+    }
+    lines.push(metrics.idle_cpu_percent.map_or_else(
+        || "Idle CPU: n/a".to_owned(),
+        |percent| format!("Idle CPU: {percent:.1}%"),
+    ));
     lines.join("\n")
 }
 

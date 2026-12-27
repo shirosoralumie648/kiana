@@ -64,7 +64,7 @@ impl Core {
         let Some(local_set) = session_local_set() else {
             return;
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let cancel = self.config_watch_cancel.clone();
         let watcher = SettingsWatcher::start(&source.cwd, &source.agent_dir, &source.paths);
         local_set.spawn_local(watcher.run(tx, cancel.clone()));

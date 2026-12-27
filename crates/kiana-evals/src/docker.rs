@@ -233,6 +233,10 @@ struct ExecOutput {
 
 /// 按 `spawnSync` 的 stdio 约定启动子进程：capture 时 stdin 为 null、stdout 管道、
 /// stderr 继承；否则三者全部继承。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "docker CLI 子进程需保留参数、流式输出与超时语义"
+)]
 fn spawn_process(
     command: &str,
     args: &[String],

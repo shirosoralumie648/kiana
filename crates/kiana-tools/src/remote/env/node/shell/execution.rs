@@ -72,6 +72,10 @@ impl NodeExecutionEnv {
             .await
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "node shell 执行子进程需保留 program、参数与取消语义"
+    )]
     async fn spawn_child(
         &self,
         command: ShellCommand,

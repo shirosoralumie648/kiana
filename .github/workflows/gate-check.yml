@@ -119,6 +119,8 @@ jobs:
           node --test crates/kiana-evals/docker/*.test.mjs
       - name: Check that every test file is run somewhere
         run: python3 -B scripts/check_tests_wired.py
+      - name: Check that ignored tests say who runs them
+        run: python3 -B scripts/check_ignore_reasons.py
       - name: Check architecture boundaries and size limits (5/5 full suite)
         run: python3 scripts/check_architecture.py
       - name: Check that development rules stay short, sourced and enforced
@@ -304,7 +306,7 @@ jobs:
       - name: Build the programs that tests start
         run: |
           set -o pipefail
-          { cargo build --locked -p kiana-env && cargo build --locked -p kiana-codemode --example worker_process_exit; } 2>&1 \
+          { cargo build --locked -p kiana-env && cargo build --locked -p kiana-codemode --example worker_process_exit && cargo build --locked -p kiana-coding-agent --bin kiana; } 2>&1 \
             | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
       - name: Workspace unit tests (all 29 crates)
@@ -376,6 +378,7 @@ jobs:
             cargo test --locked --doc --workspace &&
             cargo build --locked -p kiana-env &&
             cargo build --locked -p kiana-codemode --example worker_process_exit &&
+            cargo build --locked -p kiana-coding-agent --bin kiana &&
             export KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env" &&
             unset NO_COLOR &&
             cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 &&
@@ -565,6 +568,10 @@ jobs:
           kiana_bin="$GITHUB_WORKSPACE/target/debug/kiana"
           test -x "$kiana_bin"
           printf 'KIANA_BIN=%s\n' "$kiana_bin" >> "$GITHUB_ENV"
+      - name: Run the server tests that need the compiled Kiana CLI
+        run: |
+          KIANA_TEST_BIN="$KIANA_BIN" cargo nextest run --locked -p kiana-server --test suite_server \
+            --run-ignored ignored-only --profile ci --test-threads 1 --status-level all --retries 0 --no-tests=fail
       - name: Exercise every script, including both native terminals and the model gateway
         run: |
           python3 -c 'import tomllib'

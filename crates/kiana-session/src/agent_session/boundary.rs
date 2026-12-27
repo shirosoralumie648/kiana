@@ -232,13 +232,17 @@ impl Core {
             _ => AgentActivityOutcome::Completed,
         };
         let assistant_message = AgentMessage::Standard(Message::Assistant(message.clone()));
-        let message_entry_id = self.find_persisted_message_entry_id(&assistant_message);
         let Some(runner) = self.runner() else {
             return false;
         };
         if !runner.has_handlers("turn_end") {
             return false;
         }
+        // 扩展的 turn_end 边界需要真实的条目 id；有处理器时先把延迟的失败尝试落盘。
+        if !self.flush_pending_failed_assistant() {
+            return false;
+        }
+        let message_entry_id = self.find_persisted_message_entry_id(&assistant_message);
         let Some(message_entry_id) = message_entry_id else {
             runner.emit_error(ExtensionError {
                 extension_path: "<boundary>".to_string(),

@@ -371,6 +371,10 @@ fn build_command(options: &StdioTransportOptions) -> Command {
 }
 
 /// 组装 `program` + `args`，其余选项（cwd/env/stdio/进程组）取自 `options`。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-mcp 不依赖 kiana-core；stdio 传输需保留环境过滤与参数语义"
+)]
 fn configure_command(program: &str, args: &[String], options: &StdioTransportOptions) -> Command {
     let mut command = Command::new(program);
     command.args(args);

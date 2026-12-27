@@ -320,6 +320,60 @@ async fn sdk_reads_typed_events_and_preserves_future_events() {
 }
 
 #[tokio::test]
+async fn sdk_query_bounded_event_channel_backpressures_flooding_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("flood-done");
+    let session = KianaClient::connect(KianaOptions {
+        env: vec![(
+            "KIANA_SDK_FLOOD_MARKER".into(),
+            marker.to_string_lossy().into_owned(),
+        )],
+        ..options("flood")
+    })
+    .await
+    .unwrap();
+    let mut query = session.query("flood").await.unwrap();
+    let child_pid = pid(&mut query).await;
+
+    // 暂停消费 Query 事件：有界事件通道（容量 64）填满后 read_stdout 停止读取，
+    // OS 管道再填满，子进程应阻塞在写 stdout，还没写完 marker。
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        !marker.exists(),
+        "child should be blocked writing stdout while events are unconsumed"
+    );
+    // SAFETY: 信号 0 只检查 fixture 的 PID 是否仍存在。
+    assert_eq!(
+        unsafe { libc::kill(child_pid, 0) },
+        0,
+        "child should still be alive"
+    );
+
+    // 恢复消费后所有事件按序到达，子进程完成并写出 marker 与 result。
+    let mut deltas = 0usize;
+    loop {
+        match event(&mut query).await {
+            ProtocolEvent::Event(value) if value["type"] == "text_delta" => {
+                assert_eq!(value["delta"].as_str().unwrap().len(), 100);
+                deltas += 1;
+            }
+            ProtocolEvent::Result(result) => {
+                assert_eq!(result.result, "flooded");
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(deltas, 4000);
+    assert!(
+        marker.exists(),
+        "child should finish after consumer resumes"
+    );
+    close(session).await.unwrap();
+    assert_reaped(child_pid).await;
+}
+
+#[tokio::test]
 async fn sdk_stream_extracts_text_deltas_from_both_wire_formats() {
     timeout(TEST_TIMEOUT, async {
         let session = connect("delta_stream").await;

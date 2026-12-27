@@ -279,6 +279,10 @@ fn project_workspace(manifest: &Manifest) -> Option<PathBuf> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-memory 不依赖 kiana-core；git 子进程需保留参数、工作目录与输出解析"
+)]
 fn git_head(workspace: &Path) -> Option<String> {
     let output = Command::new("git")
         .args(["rev-parse", "--verify", "HEAD"])

@@ -87,6 +87,10 @@ impl LspClient {
 }
 
 impl Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-lsp 不依赖 kiana-core，LSP 进程需保留环境清理与 stdio 管道语义；enqueue/send_exit 在同步回调与状态锁内调用无法 await，有界 try_send 满时丢帧会破坏 JSON-RPC 顺序与 waiter；write_frames 单任务按序写入子进程 stdin，队列由请求 deadline 约束，剩余风险是语言服务器停止读取 stdin 时帧会在内存排队，已列入遗留项"
+    )]
     fn spawn(
         config: &LspServerConfig,
         root: &Path,

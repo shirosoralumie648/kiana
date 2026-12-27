@@ -121,6 +121,10 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 上下文用量未知时，文本显示 `unknown`，对应的 JSON 字段可为 `null`。上下文窗口为 `0` 时
 `percent` 为 `null`。有 token 和窗口值时，`remaining` 至少为 `0`。
 
+文本模式 `/status` 还会显示 `Kiana time: first ... ms, latest ... ms, max ... ms` 和
+`Idle CPU: ...` 两行；没有自身耗时样本或平台不支持空闲 CPU 采样时显示 `n/a`。`/status --json`
+的键和顺序保持不变，仍为上表 7 个键，不包含这两项运行时指标。
+
 `/autocompact [on|off]` 无参时报告当前 `auto-compact: on` 或 `auto-compact: off`。
 `on`、`off` 将 `compaction.enabled` 持久化到用户设置文件，并报告保存后的有效值。
 旧配置缺省为 `on`。非法参数或写入失败退出 `1`，整个命令不调用模型。
@@ -527,7 +531,7 @@ kiana --mode json --no-session -p "列出顶层目录" > events.jsonl
 | 消息 | `message_start`、`message_update`、`message_end` |
 | 工具与 bash | `tool_execution_start`、`tool_execution_update`、`tool_execution_end`、`bash_execution_update` |
 | 队列与会话 | `queue_update`、`entry_appended`、`session_info_changed`、`thinking_level_changed` |
-| 压缩与重试 | `compaction_start`、`compaction_end`、`condensation`、`auto_retry_start`、`auto_retry_end`、`summarization_retry_scheduled`、`summarization_retry_attempt_start`、`summarization_retry_finished` |
+| 压缩与重试 | `compaction_start`、`compaction_end`、`condensation`、`auto_retry_start`、`auto_retry_end`、`fallback_model_switched`、`summarization_retry_scheduled`、`summarization_retry_attempt_start`、`summarization_retry_finished` |
 | 权限与钩子 | `permission_requested`、`permission_decided`、`permission_denied`、`hook_notification` |
 
 用 `jq` 读取结果：

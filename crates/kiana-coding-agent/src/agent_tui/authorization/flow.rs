@@ -20,7 +20,7 @@ pub(super) enum Update {
 }
 
 struct Interaction {
-    tx: mpsc::UnboundedSender<Update>,
+    tx: mpsc::Sender<Update>,
     signal: AbortScope,
 }
 
@@ -35,7 +35,10 @@ impl AuthInteraction for Interaction {
     }
 
     fn notify(&self, event: &AuthEvent) {
-        if self.tx.send(Update::Event(event.clone())).is_err() {
+        // 进度通知可丢，队列满不取消登录；只有接收端关闭才中止。
+        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+            self.tx.try_send(Update::Event(event.clone()))
+        {
             self.signal.abort();
         }
     }
@@ -45,6 +48,7 @@ impl AuthInteraction for Interaction {
         let local = request.signal.as_ref().unwrap_or(&self.signal);
         self.tx
             .send(Update::Prompt(request.prompt, send))
+            .await
             .map_err(|_| cancelled())?;
         tokio::select! {
             biased;
@@ -57,7 +61,7 @@ impl AuthInteraction for Interaction {
 
 pub(in crate::agent_tui) struct Flow {
     signal: AbortScope,
-    pub(super) rx: mpsc::UnboundedReceiver<Update>,
+    pub(super) rx: mpsc::Receiver<Update>,
     pub(super) task: JoinHandle<Result<String, &'static str>>,
     pub(super) answer: Option<oneshot::Sender<SecretString>>,
     pub(super) url: String,
@@ -83,7 +87,7 @@ impl Flow {
         mode: CredentialsStoreMode,
     ) -> Self {
         let signal = AbortScope::new();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(8);
         let interaction = Interaction {
             tx,
             signal: signal.clone(),
@@ -149,7 +153,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn finishing_the_browser_flow_cancels_only_its_own_pending_prompt() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8);
         let ui = Interaction {
             tx,
             signal: AbortScope::new(),

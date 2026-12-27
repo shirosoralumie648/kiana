@@ -169,6 +169,10 @@ impl StagedRunner {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "验收脚本子进程需保留 program、参数、环境与输出语义"
+    )]
     async fn run_stage(
         &self,
         stage: FailureStage,

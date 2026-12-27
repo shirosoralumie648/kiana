@@ -388,7 +388,7 @@ struct ProcessHandle {
     /// 与 supervisor 共享的每进程状态。
     state: Arc<ProcessState>,
     /// 向 supervisor 发送信号/强杀命令的通道。
-    control_tx: mpsc::UnboundedSender<SupervisorCommand>,
+    control_tx: mpsc::Sender<SupervisorCommand>,
     /// stdout 行泵任务；`stop()` 里 abort（对应 TS 的 `stopReadingStdout()`）。
     stdout_task: JoinHandle<()>,
 }
@@ -535,7 +535,7 @@ impl RpcClient {
                     request_timeout: *lock(&self.inner.request_timeout),
                     stderr: Arc::clone(&self.inner.stderr),
                 });
-                let (control_tx, control_rx) = mpsc::unbounded_channel();
+                let (control_tx, control_rx) = mpsc::channel(8);
                 drop(control_rx);
                 let stdout_task = tokio::task::spawn_local(async {});
                 *lock(&self.inner.process) = Some(Arc::new(ProcessHandle {
@@ -602,7 +602,7 @@ impl RpcClient {
         };
 
         // supervisor：独占 Child，同时处理 wait 与控制消息。
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::channel(8);
         {
             let supervisor_state = Arc::clone(&state);
             tokio::task::spawn_local(async move {
@@ -649,15 +649,15 @@ impl RpcClient {
         #[cfg(unix)]
         let _ = handle
             .control_tx
-            .send(SupervisorCommand::Signal(libc::SIGTERM));
+            .try_send(SupervisorCommand::Signal(libc::SIGTERM));
         #[cfg(not(unix))]
-        let _ = handle.control_tx.send(SupervisorCommand::Kill);
+        let _ = handle.control_tx.try_send(SupervisorCommand::Kill);
 
         // TS 在 `kill("SIGTERM")` **之后**才 `process.on("exit", ...)`。若子进程在 stop()
         // 之前已经退出，`exit` 事件不会再次触发，定时器会等满 1000ms 再 SIGKILL 并 resolve。
         if lock(&handle.state.exit_info).is_some() {
             tokio::time::sleep(STOP_KILL_TIMEOUT).await;
-            let _ = handle.control_tx.send(SupervisorCommand::Kill);
+            let _ = handle.control_tx.try_send(SupervisorCommand::Kill);
         } else {
             let waited = async {
                 loop {
@@ -671,7 +671,7 @@ impl RpcClient {
                 .await
                 .is_err()
             {
-                let _ = handle.control_tx.send(SupervisorCommand::Kill);
+                let _ = handle.control_tx.try_send(SupervisorCommand::Kill);
             }
         }
 
@@ -1661,7 +1661,7 @@ fn finish_process(state: &ProcessState, info: ExitInfo) {
 async fn supervise(
     mut child: tokio::process::Child,
     pid: Option<u32>,
-    mut control_rx: mpsc::UnboundedReceiver<SupervisorCommand>,
+    mut control_rx: mpsc::Receiver<SupervisorCommand>,
     state: Arc<ProcessState>,
 ) {
     let mut control_open = true;

@@ -94,6 +94,10 @@ fn kill_process_tree(pgid: i32, signal: i32) {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "非 Unix 平台用 taskkill 结束进程树，需保留参数与忽略失败语义"
+)]
 fn kill_process_tree(pid: u32, _signal: i32) {
     use std::process::{Command, Stdio};
     if pid <= 1 {

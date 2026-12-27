@@ -4,31 +4,103 @@
 use kiana_ai::fallback_models::{
     FallbackChain, FallbackSwitch, MAX_OVERLOADED_ATTEMPTS, count_overloads,
 };
+use kiana_ai::provider_failure::diagnose;
+use kiana_ai::types::ModelInputModality;
 use kiana_config::models::resolver::find_exact_model_reference_match;
 
+use super::helpers::message_contains_image;
 use super::*;
 
 #[derive(Default)]
 pub(super) struct FallbackTurn {
     pub(super) sequence: Option<u64>,
-    pub(super) cutoff: Option<String>,
     pub(super) model: Option<Model>,
     pub(super) overloads: u32,
     pub(super) report_strip: bool,
     pub(super) chain: Option<FallbackChain>,
 }
 
+/// 延迟落盘的失败 assistant 尝试，重试/切换时丢弃，最终失败或 run 结束时冲刷。
+pub(super) struct PendingFailedAssistant {
+    pub(super) original_key: String,
+    pub(super) message: AgentMessage,
+}
+
 impl Core {
-    async fn apply_fallback_model(
+    /// 把延迟的失败 assistant 写入会话文件并登记消息键；失败时记录持久化错误。
+    pub(super) fn flush_pending_failed_assistant(&self) -> bool {
+        let Some(pending) = lock(&self.pending_failed_assistant).take() else {
+            return true;
+        };
+        match self.with_session_mut(|manager| manager.append_message(pending.message.clone())) {
+            Ok(entry_id) => {
+                self.note_message_persisted(Some(&entry_id), &pending.message);
+                let mut ids = lock(&self.entry_ids_by_message);
+                ids.insert(pending.original_key, entry_id.clone());
+                ids.insert(message_key(&pending.message), entry_id);
+                true
+            }
+            Err(error) => {
+                self.record_persistence_error(&error);
+                self.agent.abort();
+                false
+            }
+        }
+    }
+
+    /// 丢弃当前失败的 assistant 尝试：延迟未落盘时直接移除并清掉半截流；
+    /// 已落盘（例如扩展 turn_end 边界先冲刷过）时退回上下文省略。
+    pub(super) fn discard_failed_attempt(
         &self,
         message: &AssistantMessage,
     ) -> Result<bool, AgentSessionError> {
-        let mut chain = {
+        if lock(&self.pending_failed_assistant).take().is_some() {
+            self.clear_stream_partial();
+            self.refresh_finalized_context();
+            return Ok(true);
+        }
+        self.omit_recovery_attempt(message)?;
+        Ok(false)
+    }
+
+    async fn apply_fallback_model(
+        &self,
+        message: &AssistantMessage,
+        after_retry: bool,
+    ) -> Result<bool, AgentSessionError> {
+        if message.stop_reason != StopReason::Error {
+            lock(&self.fallback_turn).overloads = 0;
+            return Ok(false);
+        }
+        let error = message.error_message.as_deref().unwrap_or_default();
+        let diagnosis = diagnose(error);
+        let Some(trigger) = diagnosis.fallback_trigger else {
+            return Ok(false);
+        };
+        let allowed_now = diagnosis.switches_immediately() || trigger == "overloaded";
+        if !after_retry && !allowed_now {
+            return Ok(false);
+        }
+        if after_retry && !matches!(trigger, "service_error" | "network_error") {
+            return Ok(false);
+        }
+        {
             let mut turn = lock(&self.fallback_turn);
             turn.overloads = count_overloads(turn.overloads, message);
-            if turn.overloads < MAX_OVERLOADED_ATTEMPTS {
+            if trigger == "overloaded" && turn.overloads < MAX_OVERLOADED_ATTEMPTS {
                 return Ok(false);
             }
+        }
+        if self
+            .settings_manager
+            .get_fallback_disabled()
+            .iter()
+            .any(|disabled| disabled == trigger)
+        {
+            return Ok(false);
+        }
+        let mut chain = {
+            let mut turn = lock(&self.fallback_turn);
             let Some(chain) = turn.chain.take() else {
                 return Ok(false);
             };
@@ -41,68 +113,34 @@ impl Core {
                 .get_model(&message.provider, &message.model)
         });
         let Some(from) = from else {
+            lock(&self.fallback_turn).chain = Some(chain);
             return Ok(false);
         };
-        let signal = kiana_ai::utils::abort::AbortScope::new();
-        *lock(&self.retry_abort) = Some(signal.token());
-        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
-            signal.token().cancel();
-        }
-        let candidate = chain
-            .next(
-                &self.model_runtime,
-                |reference| {
-                    find_exact_model_reference_match(reference, &models)
-                        .filter(|model| !is_virtual_model(model))
-                },
-                &signal,
-                |warning| self.emit_fallback_warning(warning),
-            )
-            .await;
-        *lock(&self.retry_abort) = None;
+        let messages = self.scoped_request_projection().1.messages;
+        let has_image = messages.iter().any(|message| match message {
+            AgentMessage::Standard(message) => message_contains_image(message),
+            AgentMessage::Custom(_) => false,
+        });
+        let estimated_tokens = estimate_messages_tokens(&messages);
+        let Some(candidate) = self
+            .pick_fallback_candidate(&mut chain, &models, has_image, estimated_tokens)
+            .await
+        else {
+            lock(&self.fallback_turn).chain = Some(chain);
+            return Ok(false);
+        };
         lock(&self.fallback_turn).chain = Some(chain);
-        if signal.is_aborted() {
-            self.agent_run_abort_requested.store(true, Ordering::SeqCst);
-            return Ok(false);
-        }
-        let Some(candidate) = candidate else {
-            return Ok(false);
-        };
-        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
 
-        // Retain original entries in the transcript, but omit the unfinished attempt from context.
-        let cutoff = lock(&self.fallback_turn).cutoff.clone();
-        let mut already_omitted = HashSet::new();
-        let targets = self
-            .branch()
-            .into_iter()
-            .rev()
-            .take_while(|entry| Some(entry.id()) != cutoff.as_deref())
-            .filter_map(|entry| match entry {
-                SessionEntry::ContextEdit(entry) if entry.replacement.is_none() => {
-                    already_omitted.insert(entry.target_id);
-                    None
-                }
-                SessionEntry::Message(entry)
-                    if matches!(entry.message.role(), "assistant" | "toolResult")
-                        && !already_omitted.contains(&entry.id) =>
-                {
-                    Some(entry.id)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        self.omit_context_entries(targets.into_iter().rev())?;
+        // 只丢弃失败的尝试；已完成的工具调用与结果保留在上下文里，避免切换后重复执行。
+        self.discard_failed_attempt(message)?;
         lock(&self.pending_tool_names).clear();
-        let switched = FallbackSwitch::new(&from, &candidate);
+        let attempts = self.retry_attempt.load(Ordering::SeqCst) as u32 + 1;
+        let switched = FallbackSwitch::for_reason(&from, &candidate, trigger, attempts);
         let fast_mode_warning = (lock(&self.fast_mode).is_effective_for(&from)
             && !fast_mode::model_supports_fast_mode(&candidate))
-        .then(|| format!("Fast mode disabled: {} does not support it", candidate.name));
+        .then(|| format!("快速模式已关闭：{} 不支持快速模式", candidate.name));
         {
             let mut turn = lock(&self.fallback_turn);
-            turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
             turn.model = Some(candidate);
             turn.overloads = 0;
             turn.report_strip = true;
@@ -128,6 +166,67 @@ impl Core {
             self.emit_fast_mode_warning(warning);
         }
         Ok(true)
+    }
+
+    /// 依次挑选满足图片与上下文窗口要求的备用模型；取消或没有候选时返回 `None`。
+    async fn pick_fallback_candidate(
+        &self,
+        chain: &mut FallbackChain,
+        models: &[Model],
+        has_image: bool,
+        estimated_tokens: u64,
+    ) -> Option<Model> {
+        let signal = kiana_ai::utils::abort::AbortScope::new();
+        *lock(&self.retry_abort) = Some(signal.token());
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            signal.token().cancel();
+        }
+        let candidate = loop {
+            let candidate = chain
+                .next(
+                    &self.model_runtime,
+                    |reference| {
+                        find_exact_model_reference_match(reference, models)
+                            .filter(|model| !is_virtual_model(model))
+                    },
+                    &signal,
+                    |warning| self.emit_fallback_warning(warning),
+                )
+                .await;
+            if signal.is_aborted() {
+                break None;
+            }
+            let Some(candidate) = candidate else {
+                break None;
+            };
+            if has_image && !candidate.input.contains(&ModelInputModality::Image) {
+                self.emit_fallback_warning(format!(
+                    "跳过备用模型 {}/{}：不支持图片输入",
+                    candidate.provider, candidate.id
+                ));
+                continue;
+            }
+            if candidate
+                .context_window
+                .is_some_and(|window| estimated_tokens > window)
+            {
+                self.emit_fallback_warning(format!(
+                    "跳过备用模型 {}/{}：上下文窗口不够",
+                    candidate.provider, candidate.id
+                ));
+                continue;
+            }
+            break Some(candidate);
+        };
+        *lock(&self.retry_abort) = None;
+        if signal.is_aborted() {
+            self.agent_run_abort_requested.store(true, Ordering::SeqCst);
+            return None;
+        }
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        candidate
     }
 
     fn emit_fallback_warning(&self, message: String) {
@@ -169,7 +268,8 @@ impl Core {
         if let Some(retry) = self.retry_fast_mode_error(&message).await? {
             return Ok(retry);
         }
-        if self.apply_fallback_model(&message).await? {
+        // 余额、额度、模型下线、连不上，以及连续三次过载：立即切换备用模型。
+        if self.apply_fallback_model(&message, false).await? {
             return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
         }
         if self.agent_run_abort_requested.load(Ordering::SeqCst) {
@@ -182,6 +282,14 @@ impl Core {
             }
             *lock(&self.failed_response) = Some(message);
             return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
+        }
+        // 服务持续出错或断线：先按重试设置重试，耗尽或被关闭后再切换备用模型。
+        if self.apply_fallback_model(&message, true).await? {
+            return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
+        }
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            self.finish_cancelled_retry();
+            return Ok(false);
         }
         if let Some(kind) = kiana_core::content_retry::classify_empty_reply(&message) {
             if self.prepare_content_retry(&message, kind).await? {
