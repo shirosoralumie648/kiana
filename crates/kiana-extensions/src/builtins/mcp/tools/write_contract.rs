@@ -17,8 +17,7 @@ mod outcomes;
 mod receipts;
 
 pub(in crate::builtins::mcp) use contract::{
-    ConflictRule, DIAGNOSTIC_PREFIX, RevisionSource, WriteContract, WriteMode,
-    parse_write_contracts,
+    DIAGNOSTIC_PREFIX, WriteContract, parse_write_contracts,
 };
 pub(in crate::builtins::mcp) use guard::{WriteCall, WriteGuard, WritePreparation};
 pub(in crate::builtins::mcp) use receipts::WriteReceipts;
