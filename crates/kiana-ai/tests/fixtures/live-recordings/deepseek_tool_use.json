@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "case": "deepseek_tool_use",
+  "provider": "deepseek",
+  "model": "deepseek-flash",
+  "api": "openai-completions",
+  "recorded_at": "2026-12-27",
+  "source": "offline-fixture",
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "body": "data: {\"id\":\"chat_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"id\":\"chat_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"/src/a.txt\\\",\"}}]}}]}\n\ndata: {\"id\":\"chat_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"write\",\"arguments\":\"\\\"content\\\":\\\"hi\\\"}\"}}]}}]}\n\ndata: {\"id\":\"chat_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "stop_reason": "toolUse",
+    "tool_calls": [
+      {
+        "id": "call_1",
+        "name": "write",
+        "arguments": {
+          "path": "/src/a.txt",
+          "content": "hi"
+        }
+      }
+    ]
+  }
+}

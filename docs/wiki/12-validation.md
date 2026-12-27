@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
 | 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
-| 最后核对 | 2026-12-23，核对终端回归入口和当前账号服务 |
+| 最后核对 | 2026-12-27，核对终端回归入口和当前账号服务 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
 查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
@@ -494,6 +494,103 @@ python3 -B evals/tools/wiretap_proxy.py serve \
 - **用量与坏尾行**：根 `final_metrics` 优先取 `diagnostics.json`（与 `diagnostics.json` 的 token 和花费一致），没有 diagnostics 时从步内 usage 推导并在 `extra.kiana.diagnostics` 标注 `provided=false` 或 `metrics_source="default_zero"`；子轨迹用量汇总放在 `final_metrics.extra.kiana_subagent_totals`。JSONL 最后一行截断或损坏时跳过坏行，前面的步骤照常导出，并在 `extra.incomplete=true`、`extra.bad_json_lines` 和 `notes` 里标出不完整。
 - **补转已有结果**：`python3 -B evals/tools/convert_trajectory.py --session logs/agent/kiana.jsonl --diagnostics logs/agent/diagnostics.json --output logs/agent/trajectory.json` 可转换单次 CLI JSONL；给 `--session-state logs/agent/session.json` 时按步骤找各次运行和宿主目录里的 `sessions/`、`continuity/` 子会话，自动发现同目录的 `diagnostics.json`，并写出根轨迹与 `subagents/*.trajectory.json`。没有 diagnostics 时用量从会话推导，缺省为 0 并标注。
 - **查看器**：Harbor 查看器 `/api/jobs/{job}/trials/{trial}/trajectory` 直接读 `<trial>/agent/trajectory.json`，输出字段（`steps`、`step_id`、`timestamp`、`source`、`message`、`tool_calls`、`observation.results`、`final_metrics.total_cost_usd`）保持兼容。假模型验收测试见 [`evals/tools/test_kiana_atif.py`](../../evals/tools/test_kiana_atif.py)。
+
+## 真模型测试与回放
+
+仓库里有一百多条 `#[ignore]` 的真模型测试（`crates/kiana-ai/tests/abort.rs` 42 处、`context_overflow.rs` 36 处，其余分散在各 provider 的 e2e 测试文件），需要真实密钥、真实网络和真模型返回。平时 CI 不跑它们，也不在每晚自动跑；只在维护者手动触发、确认预计花费后运行。
+
+### 手动工作流
+
+[`.github/workflows/live-models.yml`](../../.github/workflows/live-models.yml) 只支持 `workflow_dispatch`，绑定受保护的 GitHub environment `live-models`（维护者配置 required reviewers 和部署分支限制，PR 拿不到其中的 secrets）。触发参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `provider` | `anthropic` | 渠道 id，或 `all` 跑目录里所有渠道 |
+| `model` | 空 | 只对单渠道生效；留空用目录里最便宜的 chat 模型；`all` 时必须留空 |
+| `include_context_overflow` | `false` | 单独开关，额外跑上下文溢出真模型测试（约 35 条，较贵） |
+| `max_usd` | `5` | 预计花费上限，超过则不运行 |
+| `record` | `true` | 是否录制真实返回、脱敏并上传 artifact |
+
+工作流步骤：校验仓库回放样例 → 生成预算与型号计划（超预算直接失败，不跑真模型）→ 逐渠道运行 `live_provider_smoke` → 可选上下文溢出 → 脱敏并检查录制 → 只上传脱敏后的 `live-model-recordings` artifact → 汇总通过数与花费。secrets 只经环境变量映射，任何步骤不打印密钥值、请求头或响应体原文。
+
+### 预计花费与型号
+
+[`scripts/live_models.py`](../../scripts/live_models.py) 的 `plan` 从 `crates/kiana-ai/data/` 目录选每个渠道最便宜的 chat 模型（正价最小，全 0 回退目录顺序；`typesafe` 没有 chat 模型显示“没测（没有 chat 模型）”），按输入/输出单价估算两条冒烟请求的费用，默认总预算 5 美元。`--include-context-overflow` 额外把 `context_overflow.rs` 的用例计入估算，不勾选时不计。
+
+写死型号的测试（`abort.rs`、`context_overflow.rs` 的 `model()` 等）支持用 `KIANA_TEST_LIVE_MODEL` 覆盖，`KIANA_TEST_LIVE_PROVIDER` 门控 `live_provider_smoke`。本机未配置密钥时，`plan` 只显示“没测（缺密钥）”并退出 0，不算预算超限，也不是实际花费：
+
+```text
+$ python3 -B scripts/live_models.py plan --provider anthropic
+| 渠道 | 型号 | 预计 USD | 凭据/状态 |
+| --- | --- | --- | --- |
+| anthropic | claude-haiku-5-5 | 0.0003 | 没测（缺密钥）；缺少 ANTHROPIC_API_KEY |
+
+总预计 USD：0.0000（上限 5.00）
+```
+
+有密钥时按可运行渠道累加预计费用；超过 `--max-usd` 返回非零且 `runnable` 为空，工作流停在计划步骤。缺少密钥的渠道显示“没测”，不算通过；`summarize --fail-if-none-passed` 让没有任何通过渠道的工作流失败，`--fail-if-failed` 让有失败渠道时失败。输出用中文“没测/未配置”，不打印英文 `skip`。
+
+### 录制、脱敏与回放
+
+- **录制**：`live_provider_smoke` 在设置 `KIANA_TEST_LIVE_RECORD_DIR` 时通过 `StreamOptions.fetch` 注入 `RecordingClient`，只保存 status、`content-type` 和响应 body，不保存 URL、请求头或认证信息；不支持自定义 fetch 的渠道（Google、Vertex、Bedrock 等）本次不录制。
+- **脱敏**：`sanitize --input raw --output sanitized [--results results]` 递归删除敏感键（authorization、api key、cookie、邮箱、请求编号等），headers 只保留 `content-type`，字符串值里的密钥、`Bearer` token、私钥块、邮箱和 URL 敏感 query 参数替换成 `[已脱敏]`，保留解析必需的 `id`/`responseId`/`message.id`/`response.id`；raw 原目录不改，工作流检查后删除，只上传脱敏目录。
+- **样例检查**：`check-fixtures [--dir ...] [--min-cases N]` 校验 schema、`source`（`live` 或 `offline-fixture`）、`recorded_at`、headers 只含 `content-type`、env 非敏感、无敏感键/模式、env 值不出现在 body 中；CI 的 `gate-check.yml` 固定运行 `python3 -B scripts/live_models.py check-fixtures --min-cases 20`。
+- **离线播种**：`crates/kiana-ai/tests/fixtures/live-recordings/` 现有 26 条离线样例（全部 `source: "offline-fixture"`，覆盖 Anthropic/OpenAI Completions/OpenAI Responses/Azure/Mistral/Kiana Messages 的文本、工具调用和错误返回）。真实录制成功后标 `source: "live"` 再提交，不提交 raw。
+- **回放**：`live_replay` 测试用 `StreamOptions.fetch` 注入 `ReplayClient`，通过 `compat::complete` 走真实解析器并核对 stop_reason、文本、工具调用、response_id、raw_stop_reason、错误片段和 usage。`corrupted_field_fails_replay` 把 `anthropic_text_basic` 的 `text_delta` 字段改坏后断言回放返回错误，证明改坏字段会失败。
+- **覆盖限制**：Google/Vertex 拒绝自定义 fetch，Bedrock 回放需要凭据链，暂不覆盖，列为遗留项。
+
+### 90 天重录与发版前渠道通过表
+
+`check-fixtures` 对 `recorded_at` 超过 90 天的样例给出“需要重录”提醒（只警告不失败）；发版前运行 `python3 -B scripts/live_models.py release-checklist` 生成渠道通过表，核对每个渠道最后一次通过日期。`offline-fixture` 不算通过；没有 `live` 记录显示“没测”，超过 90 天显示“需要重录”。目前还没有真实密钥运行记录，下表全部“没测”（`typesafe` 没有 chat 模型）：
+
+| 渠道 | 最后通过日期 | 模型 | 花费 USD | 状态/备注 |
+| --- | --- | --- | --- | --- |
+| amazon-bedrock | — | amazon.nova-micro-v1:0 | 0.0000 | 没测 |
+| ant-ling | — | Ling-2.6-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| anthropic | — | claude-haiku-5-5 | 0.0000 | 没测；仅有离线样例 3 条 |
+| azure | — | gpt-5-nano | 0.0000 | 没测；仅有离线样例 1 条 |
+| baseten | — | openai/gpt-oss-120b | 0.0000 | 没测；仅有离线样例 1 条 |
+| cerebras | — | gpt-oss-120b | 0.0000 | 没测；仅有离线样例 1 条 |
+| cloudflare-ai-gateway | — | workers-ai/@cf/ibm-granite/granite-4.0-h-micro | 0.0000 | 没测 |
+| cloudflare-workers-ai | — | @cf/ibm-granite/granite-4.0-h-micro | 0.0000 | 没测 |
+| deepseek | — | deepseek-flash | 0.0000 | 没测；仅有离线样例 2 条 |
+| fireworks | — | accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b | 0.0000 | 没测；仅有离线样例 1 条 |
+| github-copilot | — | claude-haiku-5.5 | 0.0000 | 没测 |
+| google | — | gemini-2.5-flash-lite | 0.0000 | 没测 |
+| google-vertex | — | gemini-2.5-flash-lite | 0.0000 | 没测 |
+| groq | — | llama-3.1-8b-instant | 0.0000 | 没测；仅有离线样例 1 条 |
+| huggingface | — | google/gemma-3-4b-it | 0.0000 | 没测；仅有离线样例 1 条 |
+| kimi-coding | — | kimi-for-coding | 0.0000 | 没测；仅有离线样例 1 条 |
+| meta | — | muse-spark-1.2-contributor | 0.0000 | 没测 |
+| minimax | — | MiniMax-M3.1-Flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| minimax-cn | — | MiniMax-M3.1-Flash | 0.0000 | 没测 |
+| mistral | — | ministral-3b-2512 | 0.0000 | 没测；仅有离线样例 2 条 |
+| moonshotai | — | kimi-k2.6 | 0.0000 | 没测；仅有离线样例 1 条 |
+| moonshotai-cn | — | kimi-k2.6 | 0.0000 | 没测 |
+| nvidia | — | deepseek-ai/deepseek-v4.1-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| openai | — | gpt-5-nano | 0.0000 | 没测；仅有离线样例 1 条 |
+| openai-codex | — | gpt-6-luna | 0.0000 | 没测 |
+| openrouter | — | openai/gpt-oss-20b | 0.0000 | 没测；仅有离线样例 1 条 |
+| qwen-token-plan | — | MiniMax-M2.5 | 0.0000 | 没测；仅有离线样例 1 条 |
+| qwen-token-plan-cn | — | MiniMax-M2.5 | 0.0000 | 没测 |
+| qwen-token-plan-individual | — | deepseek-v4-flash-0731 | 0.0000 | 没测 |
+| radius | — | claude-haiku-5-5 | 0.0000 | 没测；仅有离线样例 1 条 |
+| together | — | nvidia/NVIDIA-Nemotron-3.5-Super-VL | 0.0000 | 没测；仅有离线样例 1 条 |
+| typesafe | — | — | 0.0000 | 没测（没有 chat 模型）；目录里没有 chat 模型 |
+| vercel-ai-gateway | — | inclusionai/ling-3.0-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| xai | — | grok-4.3 | 0.0000 | 没测 |
+| xiaomi | — | mimo-v2.6-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| xiaomi-token-plan-ams | — | mimo-v2.6-flash | 0.0000 | 没测 |
+| xiaomi-token-plan-cn | — | mimo-v2.6-flash | 0.0000 | 没测 |
+| xiaomi-token-plan-sgp | — | mimo-v2.6-flash | 0.0000 | 没测 |
+| zai | — | glm-5.3-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| zai-coding-cn | — | glm-5.3-flash | 0.0000 | 没测 |
+
+### 当前实现状态
+
+已交付：`scripts/live_models.py` 与 15 个单测、`.github/workflows/live-models.yml`、回放/录制 Rust 支持与测试（`live.rs`、`live_replay.rs`、`live_models.rs`）、26 条离线样例、`gate-check.yml` 的样例检查、本文档和发版前检查入口。
+
+未验证（留给维护者和 CI）：真实渠道调用与真实录制（本机没有密钥，未跑）、受保护 environment 与 secrets 配置、上下文溢出 35 条实跑、Rust 编译与回放测试（本机无 cargo，由 PR CI 编译、后续 dev CI 跑）、90 天提醒实跑、其余 `#[ignore]` 测试接入、Google/Vertex/Bedrock 录制限制。不要把这些写成已实测通过。
 
 ## 按改动选择验证层
 

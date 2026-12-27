@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "case": "radius_kiana_messages_text_basic",
+  "provider": "radius",
+  "model": "claude-haiku-5-5",
+  "api": "kiana-messages",
+  "recorded_at": "2026-12-27",
+  "source": "offline-fixture",
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "body": "data: {\"type\":\"start\"}\n\ndata: {\"type\":\"text_start\",\"contentIndex\":0}\n\ndata: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Hello\"}\n\ndata: {\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"Hello\"}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2},\"responseId\":\"resp_1\"}\n\n"
+  },
+  "expect": {
+    "stop_reason": "stop",
+    "text": "Hello",
+    "response_id": "resp_1"
+  }
+}

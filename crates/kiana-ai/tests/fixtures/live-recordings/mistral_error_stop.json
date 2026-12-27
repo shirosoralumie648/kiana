@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "case": "mistral_error_stop",
+  "provider": "mistral",
+  "model": "ministral-3b-2512",
+  "api": "mistral-conversations",
+  "recorded_at": "2026-12-27",
+  "source": "offline-fixture",
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "body": "data: {\"id\":\"mistral-response-id\",\"model\":\"ministral-3b-2512\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0,\"total_tokens\":1}}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "stop_reason": "error",
+    "raw_stop_reason": "error",
+    "error_contains": "Provider stopped with: error"
+  }
+}

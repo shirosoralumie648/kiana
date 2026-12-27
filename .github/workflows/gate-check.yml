@@ -143,6 +143,8 @@ jobs:
       # Release/tag certification requires check_gate_records.py --require-certified G0.
       - name: Validate gate records against HEAD
         run: python3 scripts/check_gate_records.py
+      - name: 真模型回放样例检查
+        run: python3 -B scripts/live_models.py check-fixtures --min-cases 20
       - name: Preserve checker output
         if: always()
         run: |

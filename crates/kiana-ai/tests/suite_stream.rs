@@ -2,6 +2,8 @@ mod common;
 #[allow(dead_code)]
 #[path = "common/credentials.rs"]
 mod credentials;
+#[path = "support/live.rs"]
+mod live;
 #[path = "fixtures/api-openai/mock_http.rs"]
 mod mock_http;
 mod model_data_support;
@@ -25,6 +27,8 @@ mod image_tool_result;
 mod json_parse;
 mod kiana_messages;
 mod lax_message_content;
+mod live_models;
+mod live_replay;
 mod message_types;
 mod node_http_proxy;
 mod overflow;
