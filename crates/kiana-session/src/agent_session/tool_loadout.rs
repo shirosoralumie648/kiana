@@ -334,18 +334,15 @@ impl Core {
     }
 
     /// 第 10 周：把当前模型接进记忆 side query，并在 `auto_extract=true` 时启动后台抽取。
-    ///
-    /// 必须在 `Arc<Core>` 建立后调用（模型 getter 通过 `Weak<Core>` 读取会话当前模型）。
     pub(super) fn initialize_memory_runtime(self: &Arc<Self>) {
         let Some(memory) = self.active_memory() else {
             return;
         };
-        let weak = Arc::downgrade(self);
-        let model: Arc<dyn Fn() -> Option<kiana_ai::types::Model> + Send + Sync> =
-            Arc::new(move || weak.upgrade().map(|core| core.agent.model()));
-        let bridge: Arc<dyn MemoryModelBridge> =
-            Arc::new(ProviderMemoryModel::new(self.model_runtime.clone(), model));
-        memory.set_model_bridge(bridge);
+        if let Some(background) = self.background_model_service() {
+            let bridge: Arc<dyn MemoryModelBridge> =
+                Arc::new(ProviderMemoryModel::new(background, memory.stop_token()));
+            memory.set_model_bridge(bridge);
+        }
         let current_session_id = lock(&self.session_manager).get_session_id().to_string();
         memory.spawn_background_extraction(Some(current_session_id));
     }

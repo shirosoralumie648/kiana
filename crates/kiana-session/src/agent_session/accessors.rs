@@ -206,6 +206,7 @@ impl AgentSession {
 
     pub(crate) async fn dispose_and_reap(&self) {
         self.dispose();
+        self.core.reap_background_model_tasks().await;
         if let Some(remote) = &self.core.remote_tools {
             remote.shutdown().await;
         }
@@ -218,6 +219,7 @@ impl AgentSession {
         self.core.abort_compaction();
         self.core.abort_branch_summary();
         self.core.config_watch_cancel.cancel();
+        self.core.cancel_background_model();
         for (_id, token) in lock(&self.core.bash_abort).iter() {
             token.cancel();
         }

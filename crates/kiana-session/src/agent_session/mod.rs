@@ -720,12 +720,9 @@ pub(crate) struct Core {
     known_work_uids: Mutex<HashMap<(String, crate::subagent::WorkId), String>>,
     /// 调用方显式允许 Degraded 回退（用户确认后设置）。
     allow_degraded_scope: std::sync::atomic::AtomicBool,
-    /// 运行期会话持久化失败（TS 的 `SessionManager.append*` 直接抛出的 fs 异常）。
-    ///
-    /// TS 的 agent 监听器是 await 的，监听器抛错会 reject `prompt()`；Rust 的
-    /// [`AgentListener`] 没有错误通道（冻结契约），因此在监听器里记录、由 `_startRun`
-    /// 在 run 结束时 reject（见交付报告 deviations）。
+    /// 运行期会话持久化失败；在监听器里记录，由 `_startRun` 在 run 结束时 reject。
     persistence_error: Mutex<Option<String>>,
+    background_model: OnceLock<Arc<background_model::BackgroundModelService>>,
 }
 
 /// 扩展注册失败时按 TS 的同步抛出语义中断动作。
@@ -760,6 +757,7 @@ use approval::{
     blocked_tool_result, build_permission_card_request, permission_card_choice_to_decision,
     with_apply_patch_permission_paths,
 };
+pub(crate) mod background_model;
 mod bash_api;
 mod boundary;
 mod builtin_tools;

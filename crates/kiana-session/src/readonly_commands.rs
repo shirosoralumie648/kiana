@@ -285,6 +285,7 @@ pub fn format_status(session: &AgentSession, format: OutputFormat) -> String {
             "cwd": cwd,
             "permissionMode": permission_mode,
             "configFiles": config_files,
+            "backgroundUsage": session.background_usage_json(),
         }));
     }
 
@@ -298,6 +299,7 @@ pub fn format_status(session: &AgentSession, format: OutputFormat) -> String {
         format!("Permission mode: {}", display(permission_mode)),
         format!("Global settings: {}", display(Some(&global))),
         format!("Project settings: {}", display(Some(&project))),
+        session.background_usage_line(),
     ];
     if let Some(path) = session_file.as_deref() {
         lines.push(format!("Session file: {}", display(Some(path))));

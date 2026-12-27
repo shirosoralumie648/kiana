@@ -93,7 +93,8 @@ async fn status_keys_exact() {
                 "sessionId",
                 "cwd",
                 "permissionMode",
-                "configFiles"
+                "configFiles",
+                "backgroundUsage"
             ]
         );
         assert_eq!(value["version"], kiana_core::config::VERSION);

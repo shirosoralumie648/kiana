@@ -212,7 +212,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("queueMode", "旧版引导消息设置，现用 steeringMode。"),
             SchemaFieldMeta::typed("websockets", "旧版 WebSocket 开关，现用 transport。"),
             SchemaFieldMeta::typed("shell", "Shell 路径、执行限制和快照设置。"),
-            SchemaFieldMeta::typed("background", "后台任务并发数和保留时长。"),
+            SchemaFieldMeta::typed("background", "后台任务并发数、保留时长和后台小模型。"),
             SchemaFieldMeta::typed("work", "Work 上下文编译模式。"),
             SchemaFieldMeta::typed(
                 "workEngagement",

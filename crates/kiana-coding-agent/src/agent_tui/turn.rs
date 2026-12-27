@@ -8,6 +8,14 @@ pub(super) struct Retry {
 }
 
 impl Ui {
+    fn background_notice_seen(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "hook_notification" || packet["hookEvent"] != "background_model" {
+            return true;
+        }
+        self.session.acknowledge_background_model_notice();
+        !std::mem::replace(&mut self.background_notice_shown, true)
+    }
+
     fn note_unfinished_plan(&mut self, status: &Value) {
         if status == "completed"
             && let Some(notice) = super::plan::remaining_notice(&self.session.plan_state())
@@ -202,7 +210,9 @@ impl Ui {
         if self.feed.extension_update(&packet) {
             return Ok(());
         }
-        let _ = self.feed.hook_notification(&packet);
+        if self.background_notice_seen(&packet) {
+            let _ = self.feed.hook_notification(&packet);
+        }
         let _ = self.feed.fallback_switched(&packet);
         if self.events.active() && packet["type"] != "response" {
             self.idle.touch(Instant::now());

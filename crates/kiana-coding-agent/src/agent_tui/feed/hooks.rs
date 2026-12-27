@@ -17,6 +17,18 @@ impl Feed {
             );
             return Some(self.rows.len() - 1);
         }
+        if packet["type"] == "hook_notification"
+            && matches!(
+                packet["hookEvent"].as_str(),
+                Some("background_model" | "background_recap")
+            )
+        {
+            self.note(
+                packet["level"] == "warning",
+                text(&packet["message"]).trim().to_owned(),
+            );
+            return Some(self.rows.len() - 1);
+        }
         if packet["type"] != "hook_notification"
             || packet["level"].as_str().unwrap_or_default() != "warning"
         {

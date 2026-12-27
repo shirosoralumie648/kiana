@@ -181,6 +181,7 @@ struct Ui {
     after_abort: Option<AfterAbort>,
     side: side::Side,
     can_return_to_desk: bool,
+    background_notice_shown: bool,
     pending_key: Option<PendingKey>,
     exit: Option<Exit>,
 }
@@ -285,6 +286,7 @@ impl Ui {
             after_abort: None,
             side: Default::default(),
             can_return_to_desk,
+            background_notice_shown: false,
             pending_key: None,
             exit: None,
         }
@@ -302,6 +304,13 @@ impl Ui {
             .call_observing(json!({"type":"get_commands"}), |event| updates.push(event))
             .await?;
         let mut ui = Ui::new(session, opts, can_return_to_desk);
+        ui.session.prewarm_background_transport();
+        ui.session.maybe_emit_recap();
+        if let Some(text) = ui.session.take_pending_background_notice() {
+            ui.background_notice_shown = true;
+            ui.feed.note(false, text);
+            ui.session.acknowledge_background_model_notice();
+        }
         ui.resources = commands::resources(&resources);
         ui.show_interruption();
         ui.restore_goal();

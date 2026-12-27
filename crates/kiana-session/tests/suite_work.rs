@@ -20,6 +20,7 @@ mod af_s3_work;
 mod af_s4_language_wire;
 mod background;
 mod background_durable;
+mod background_model;
 mod background_retention;
 mod checkpoint;
 mod checkpoint_defaults;

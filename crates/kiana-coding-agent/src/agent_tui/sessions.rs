@@ -335,6 +335,9 @@ impl Ui {
                 self.feed.note(false, note);
             }
             self.started = Instant::now();
+        } else {
+            self.session.prewarm_background_transport();
+            self.session.maybe_emit_recap();
         }
         self.events = Events::default();
         self.events.set_cwd(&self.cwd);

@@ -381,32 +381,51 @@ impl AgentSession {
     pub fn set_session_name(&self, name: &str) {
         // TS 的同步方法写文件失败会抛异常（事件不会发出）；这个公开签名返回 ()，
         // 因此记录错误，由下一次 run 的结束点暴露（见交付报告 deviations）。
-        if let Err(error) = self
-            .core
-            .with_session_mut(|manager| manager.append_session_info(name))
-        {
+        if let Err(error) = self.core.apply_session_name(name, false) {
             self.core.record_persistence_error(error);
-            return;
-        }
-        let event = AgentSessionEvent::SessionInfoChanged {
-            name: self.core.session_name(),
-        };
-        self.core.emit(event.clone());
-        if let Some(runner) = self.core.runner()
-            && let AgentSessionEvent::SessionInfoChanged { name } = &event
-        {
-            spawn_local_event(
-                runner,
-                ExtensionEvent::Session(SessionEvent::InfoChanged(SessionInfoChangedEvent {
-                    event_type: SessionInfoChangedEventType::SessionInfoChanged,
-                    name: name.clone(),
-                })),
-            );
         }
     }
 }
 
 impl Core {
+    /// 设置会话名；`only_if_unnamed` 为真时只在还没有名字时写入（自动起标题用）。
+    pub(super) fn apply_session_name(
+        &self,
+        name: &str,
+        only_if_unnamed: bool,
+    ) -> Result<bool, SessionManagerError> {
+        let applied = self.with_session_mut(|manager| {
+            if only_if_unnamed && manager.get_session_name().is_some() {
+                return Ok::<bool, SessionManagerError>(false);
+            }
+            manager.append_session_info(name)?;
+            Ok(true)
+        })?;
+        if applied {
+            self.emit_session_info_changed();
+        }
+        Ok(applied)
+    }
+
+    /// 发出 `SessionInfoChanged` 事件（本地事件 + 扩展 runner）。
+    pub(super) fn emit_session_info_changed(&self) {
+        let event = AgentSessionEvent::SessionInfoChanged {
+            name: self.session_name(),
+        };
+        self.emit(event.clone());
+        if let AgentSessionEvent::SessionInfoChanged { name } = event
+            && let Some(runner) = self.runner()
+        {
+            spawn_local_event(
+                runner,
+                ExtensionEvent::Session(SessionEvent::InfoChanged(SessionInfoChangedEvent {
+                    event_type: SessionInfoChangedEventType::SessionInfoChanged,
+                    name,
+                })),
+            );
+        }
+    }
+
     pub(super) fn on_pm_home(&self) -> bool {
         self.with_session(|manager| {
             crate::work_context::personal_home(crate::work_context::work_branch_rev(manager))
