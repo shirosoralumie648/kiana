@@ -27,6 +27,7 @@ pub use layered::{
     LayeredSystemPrompt, PromptMode, PromptSectionEstimate, build_delegated_system_prompt,
     build_layered_system_prompt, build_personal_desk_system_prompt,
 };
+pub use templates::SAFETY_AND_BOUNDARIES;
 
 /// 有序的系统提示段，可用 [`CacheTier::for_section`] 查询每段的缓存层级。
 pub type SystemPromptSections = IndexMap<String, String>;

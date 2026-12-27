@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use common::{Harness, HarnessOptions, create_harness, run, settings_from_json};
 use kiana_config::settings::integrations::{GitWorktreeSettings, ReviewEffort};
 use kiana_core::slash_commands::builtin_slash_commands;
+use kiana_resources::system_prompt::SAFETY_AND_BOUNDARIES;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::integrations::commands::{
     IntegrationCommandOptions, IntegrationCommandOutcome, execute_integration_command,
@@ -634,6 +635,7 @@ async fn commit_prompt_safety_attribution_and_diff_bound() {
         ] {
             assert!(output.contains(phrase), "{phrase}");
         }
+        assert!(output.contains(SAFETY_AND_BOUNDARIES));
         let clean = FixtureGit { status: "", ..FixtureGit::default() };
         assert_eq!(text(execute_integration_command(&h.session, "/commit", &clean, &cancel).await, 0), "Nothing to commit");
         fs::remove_dir_all(Path::new(&h.session.session_cwd()).join(".git")).unwrap();
@@ -702,6 +704,7 @@ async fn pr_checks_gh_login_branch_and_existing_number() {
         ] {
             assert!(output.contains(fragment), "{fragment}");
         }
+        assert!(output.contains(SAFETY_AND_BOUNDARIES));
         let git = FixtureGit::default();
         opts.gh = mock_gh(
             temp.path(),
@@ -714,6 +717,7 @@ async fn pr_checks_gh_login_branch_and_existing_number() {
         );
         assert!(edit.contains("gh pr edit 27"));
         assert!(!edit.contains("gh pr create"));
+        assert!(edit.contains(SAFETY_AND_BOUNDARIES));
         let detached = FixtureGit {
             branch: None,
             ..FixtureGit::default()
