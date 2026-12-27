@@ -192,19 +192,22 @@ fn handle_call(state: &SharedState, name: &str, args: &Value) -> Reply {
                     "isError": true
                 }));
             }
-            let doc = state.docs.get_mut(id).unwrap();
-            if let Some(title) = args.get("title").and_then(Value::as_str) {
-                doc.title = title.to_owned();
-            }
-            if let Some(body) = args.get("body").and_then(Value::as_str) {
-                doc.body = body.to_owned();
-            }
-            doc.version += 1;
+            let version = {
+                let doc = state.docs.get_mut(id).unwrap();
+                if let Some(title) = args.get("title").and_then(Value::as_str) {
+                    doc.title = title.to_owned();
+                }
+                if let Some(body) = args.get("body").and_then(Value::as_str) {
+                    doc.body = body.to_owned();
+                }
+                doc.version += 1;
+                doc.version
+            };
             *state.applied.entry(id.to_owned()).or_default() += 1;
             let structured = if state.saved_only {
                 json!({"saved": true})
             } else {
-                json!({"saved": true, "id": id, "version": doc.version})
+                json!({"saved": true, "id": id, "version": version})
             };
             Reply::Now(json!({
                 "content": [{"type": "text", "text": "saved"}],
@@ -218,6 +221,7 @@ fn handle_call(state: &SharedState, name: &str, args: &Value) -> Reply {
 
 fn spawn_server(server: InMemoryTransport, state: SharedState) {
     let handler_state = state.clone();
+    let remote = server.clone();
     server.on_message(move |request: &Value| {
         let Some(id) = request.get("id").cloned() else {
             return Ok(());
@@ -234,7 +238,7 @@ fn spawn_server(server: InMemoryTransport, state: SharedState) {
                 match handle_call(&handler_state, name, &args) {
                     Reply::Now(result) => result,
                     Reply::After(delay, result) => {
-                        let remote = server.clone();
+                        let remote = remote.clone();
                         tokio::spawn(async move {
                             if delay > 0 {
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -251,7 +255,7 @@ fn spawn_server(server: InMemoryTransport, state: SharedState) {
             }
             _ => return Ok(()),
         };
-        let remote = server.clone();
+        let remote = remote.clone();
         tokio::spawn(async move {
             remote
                 .send(json!({"jsonrpc": "2.0", "id": id, "result": result}))
