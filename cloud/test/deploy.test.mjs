@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { test } from 'node:test';
 import { latestVersion, setup } from '../scripts/deploy.mjs';
 import { diagnose, migrations, missingMigrations } from '../scripts/doctor.mjs';
-import { account, childEnv, command, publish, root, settings, SetupError } from '../scripts/wrangler.mjs';
+import { nodeVersionProblem } from '../scripts/node.mjs';
+import {
+  account,
+  childEnv,
+  command,
+  deployHint,
+  isStandalone,
+  publish,
+  root,
+  settings,
+  SetupError,
+  wranglerInvocation,
+  wranglerPin,
+} from '../scripts/wrangler.mjs';
 
 const uuid = '30000000-9999-8888-7777-111111111111';
 const id = '1'.repeat(32);
@@ -219,6 +233,122 @@ test('invalid PUBLIC_LATEST_VERSION fails before any remote write', async () => 
     );
     assert.deepEqual(actions, []);
   }
+});
+
+test('latestVersion reads the packaged VERSION file before the workspace Cargo.toml', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'kiana-version-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const dir = join(base, 'cloud');
+  mkdirSync(dir);
+  writeFileSync(join(base, 'Cargo.toml'), '[workspace.package]\nversion = "3.4.5"\n');
+  assert.equal(latestVersion({}, dir), '3.4.5');
+  writeFileSync(join(dir, 'VERSION'), '9.8.7\n');
+  assert.equal(latestVersion({}, dir), '9.8.7');
+  assert.equal(latestVersion({ PUBLIC_LATEST_VERSION: '1.2.3' }, dir), '1.2.3');
+  writeFileSync(join(dir, 'VERSION'), 'not a version');
+  assert.throws(() => latestVersion({}, dir), /VERSION/);
+  writeFileSync(join(dir, 'VERSION'), '');
+  assert.throws(() => latestVersion({}, dir), /VERSION/);
+  rmSync(join(dir, 'VERSION'));
+  writeFileSync(join(base, 'Cargo.toml'), '[workspace.package]\nversion = "not a version"\n');
+  assert.throws(() => latestVersion({}, dir), /Cargo\.toml \[workspace\.package\] version/);
+});
+
+test('--origin-file is written only after inspect succeeds and reruns stay idempotent', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'kiana-origin-file-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const file = join(base, 'cloud-origin');
+  const { opts, actions } = emptyAccount();
+  const original = opts.write;
+  opts.write = (path, text) => {
+    if (path === file) writeFileSync(path, text, { mode: 0o600 });
+    else original(path, text);
+  };
+  assert.equal(await setup({ yes: true, 'origin-file': file }, opts), origin);
+  assert.equal(readFileSync(file, 'utf8'), origin + '\n');
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  actions.length = 0;
+  await setup({ yes: true, 'origin-file': file }, opts);
+  assert.deepEqual(actions, []);
+
+  const failed = join(base, 'failed-origin');
+  const again = emptyAccount();
+  const keep = again.opts.write;
+  again.opts.write = (path, text) => {
+    if (path === failed) writeFileSync(path, text);
+    else keep(path, text);
+  };
+  again.opts.inspect = async () => false;
+  await assert.rejects(setup({ yes: true, 'origin-file': failed }, again.opts), /自检未通过/);
+  assert.equal(existsSync(failed), false);
+});
+
+test('wrangler falls back to npx with the pinned version outside the checkout', () => {
+  const linux = wranglerInvocation({ local: false, platform: 'linux', pin: '4.176.0' });
+  assert.equal(linux.file, 'npx');
+  assert.deepEqual(linux.args, ['--yes', 'wrangler@4.176.0']);
+  assert.equal(linux.shell, false);
+  const win = wranglerInvocation({ local: false, platform: 'win32', pin: '4.176.0' });
+  assert.equal(win.file, 'npx.cmd');
+  assert.equal(win.shell, true);
+  const local = wranglerInvocation({ local: true, pin: '4.176.0' });
+  assert.equal(local.file, process.execPath);
+  assert.match(local.args[0], /node_modules[\\/]wrangler[\\/]bin[\\/]wrangler\.js$/);
+  assert.equal(wranglerInvocation({ local: false, platform: 'linux' }).args[1], 'wrangler@4.176.0');
+});
+
+test('wranglerPin reads wranglerVersion first and rejects any other pin', () => {
+  assert.equal(wranglerPin({ wranglerVersion: '4.176.0' }), '4.176.0');
+  assert.equal(wranglerPin({ devDependencies: { wrangler: '4.176.0' } }), '4.176.0');
+  assert.equal(
+    wranglerPin({ wranglerVersion: '4.176.0', devDependencies: { wrangler: '9.9.9' } }),
+    '4.176.0',
+  );
+  assert.throws(() => wranglerPin({ wranglerVersion: '9.9.9' }), /4\.176\.0/);
+  assert.throws(() => wranglerPin({ devDependencies: { wrangler: '9.9.9' } }), /4\.176\.0/);
+});
+
+test('standalone package without build files reports a package error before wrangler runs', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'kiana-standalone-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  writeFileSync(join(base, 'VERSION'), '1.2.3\n');
+  assert.equal(isStandalone(base), true);
+  assert.equal(isStandalone(join(base, 'missing')), false);
+  const run = command({}, base);
+  assert.throws(() => run(['deploy', '--dry-run']), /发行包不完整.*build\/index\.js/);
+  assert.throws(() => run(['deploy']), /发行包不完整.*build\/index\.js/);
+  mkdirSync(join(base, 'build'));
+  writeFileSync(join(base, 'build', 'index.js'), 'export default {};');
+  assert.throws(() => run(['deploy', '--dry-run']), /index_bg\.wasm/);
+  assert.throws(() => run(['deploy']), /index_bg\.wasm/);
+});
+
+test('deploy hints distinguish the checkout from the standalone package', () => {
+  assert.match(deployHint(false, true), /npm run build/);
+  assert.match(deployHint(false, true), /Rust/);
+  assert.match(deployHint(true, true), /发行包/);
+  assert.match(deployHint(false, false), /发布权限/);
+});
+
+test('old Node is rejected with a Node 24.2 message before the CLI does any work', () => {
+  assert.equal(nodeVersionProblem('24.2.0', true), null);
+  assert.equal(nodeVersionProblem('26.12.1', true), null);
+  assert.match(nodeVersionProblem('20.18.0', true), /Node\.js 24\.2/);
+  assert.match(nodeVersionProblem('24.1.9', true), /Node\.js 24\.2/);
+  assert.match(nodeVersionProblem('24.2.0', false), /import\.meta\.main/);
+  const moduleUrl = new URL('../scripts/node.mjs', import.meta.url).href;
+  const script =
+    "Object.defineProperty(process.versions, 'node', { value: '20.18.0' });" +
+    'const { requireNode } = await import(' +
+    JSON.stringify(moduleUrl) +
+    ');' +
+    'requireNode(); console.log("ran");';
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Node\.js 24\.2/);
+  assert.equal(result.stdout, '');
 });
 
 test('interactive OAuth prompts are hidden and optional push can stay off', async () => {

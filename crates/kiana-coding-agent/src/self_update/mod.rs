@@ -62,13 +62,13 @@ struct Manifest {
     artifacts: std::collections::BTreeMap<String, String>,
 }
 
-enum Source {
+pub(crate) enum Source {
     File(PathBuf),
     Http(Url),
 }
 
 impl Source {
-    fn parse(value: &str) -> Result<Self, String> {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
         if value.starts_with("file:") {
             let path = Url::parse(value)
                 .map_err(|error| error.to_string())?
@@ -90,7 +90,7 @@ impl Source {
         }
     }
 
-    fn sibling(&self, name: &str) -> Result<Self, String> {
+    pub(crate) fn sibling(&self, name: &str) -> Result<Self, String> {
         match self {
             Self::File(path) => Ok(Self::File(path.with_file_name(name))),
             Self::Http(url) => {
@@ -104,7 +104,7 @@ impl Source {
         }
     }
 
-    async fn read(&self, max_bytes: usize) -> Result<Vec<u8>, String> {
+    pub(crate) async fn read(&self, max_bytes: usize) -> Result<Vec<u8>, String> {
         match self {
             Self::File(path) => {
                 use std::io::Read;
@@ -416,14 +416,14 @@ fn platform_archive<'a>(
     ))
 }
 
-fn validate_checksum(checksum: &str) -> Result<(), String> {
+pub(crate) fn validate_checksum(checksum: &str) -> Result<(), String> {
     if checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("invalid SHA256 digest".into());
     }
     Ok(())
 }
 
-fn checksum_for<'a>(sums: &'a [u8], archive: &str) -> Result<&'a str, String> {
+pub(crate) fn checksum_for<'a>(sums: &'a [u8], archive: &str) -> Result<&'a str, String> {
     let sums = std::str::from_utf8(sums).map_err(|error| format!("SHA256SUMS: {error}"))?;
     let mut found = None;
     for line in sums.lines() {

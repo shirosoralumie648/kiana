@@ -340,7 +340,7 @@ async fn cli_error_boundaries_show_distinct_next_steps_in_both_languages() {
 }
 
 #[tokio::test]
-async fn unconfigured_account_login_explains_both_setup_paths_without_writes() {
+async fn unconfigured_account_login_explains_three_setup_paths_without_writes() {
     if [
         option_env!("KIANA_DEFAULT_CLOUD_ORIGIN"),
         option_env!("KIANA_CLOUD_ORIGIN"),
@@ -358,11 +358,80 @@ async fn unconfigured_account_login_explains_both_setup_paths_without_writes() {
         let message = String::from_utf8_lossy(&output.stderr);
         for hint in [
             "KIANA_API_BASE_URL",
-            "npm run deploy:setup",
+            "kiana cloud deploy",
+            "npx wrangler login",
+            "只在本机",
             "kiana auth login",
         ] {
             assert!(message.contains(hint), "{args:?} {message}");
         }
+    }
+    workspace.assert_unchanged();
+}
+
+#[tokio::test]
+async fn cloud_deploy_refuses_ephemeral_and_no_config_before_any_network() {
+    let workspace = Workspace::new();
+    for (args, reason) in [
+        (&["--ephemeral", "cloud", "deploy"][..], "--ephemeral"),
+        (&["--no-config", "cloud", "deploy"][..], "--no-config"),
+    ] {
+        let output = workspace.run(args, "http://127.0.0.1:1").await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} {stderr}");
+        assert!(stderr.contains(reason), "{args:?} {stderr}");
+    }
+    let output = workspace
+        .run(
+            &["--ephemeral", "cloud", "deploy", "--help"],
+            "http://127.0.0.1:1",
+        )
+        .await;
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: kiana cloud deploy"));
+    workspace.assert_unchanged();
+}
+
+#[tokio::test]
+async fn cloud_dispatch_reaches_cloud_cli_without_double_slicing() {
+    let workspace = Workspace::new();
+
+    let help = workspace
+        .run(&["cloud", "--help"], "http://127.0.0.1:1")
+        .await;
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("Usage: kiana cloud deploy"),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+
+    let bare = workspace.run(&["cloud"], "http://127.0.0.1:1").await;
+    let stderr = String::from_utf8_lossy(&bare.stderr);
+    assert!(!bare.status.success());
+    assert!(stderr.contains("缺少子命令"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+
+    let unknown = workspace
+        .run(&["cloud", "deploy", "--bogus"], "http://127.0.0.1:1")
+        .await;
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(!unknown.status.success());
+    assert!(stderr.contains("未知参数：--bogus"), "{stderr}");
+
+    for args in [
+        &["--offline", "cloud", "deploy"][..],
+        &["--offline", "cloud", "deploy", "--name", "foo"][..],
+    ] {
+        let output = workspace.run(args, "http://127.0.0.1:1").await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} {stderr}");
+        assert!(!stderr.contains("缺少子命令"), "{args:?} {stderr}");
+        assert!(stderr.contains("无法下载"), "{args:?} {stderr}");
+        assert!(
+            stderr.contains("network self-update is unavailable offline"),
+            "{args:?} {stderr}"
+        );
     }
     workspace.assert_unchanged();
 }

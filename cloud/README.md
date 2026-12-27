@@ -4,7 +4,32 @@
 
 ## 从零部署
 
-以下命令从仓库的 `cloud` 目录执行。准备仓库指定的 Rust 工具链、Node.js 24.2 或更高版本、已开通 R2 的 Cloudflare 账号和一个 GitHub OAuth App。首次开通 R2 可能需要在控制台确认计费。脚本会在选中的账号里创建资源，并公开一个 `workers.dev` 地址。先核对账号 ID、费用和数据归属。
+### 用发行包部署（只需 Node.js）
+
+[![Deploy to Cloudflare](https://img.shields.io/badge/Deploy%20to%20Cloudflare-kiana--cloud-blue)](https://github.com/shirosoralumie648/kiana/releases)
+
+从 [Releases](https://github.com/shirosoralumie648/kiana/releases) 下载与本机 kiana 同版本的 `kiana-cloud-<版本>.tar.gz`，解压后运行：
+
+```sh
+npx wrangler login
+cd kiana-cloud-<版本>
+node scripts/deploy.mjs
+node scripts/doctor.mjs
+```
+
+只需要 Node.js 24.2 或更高版本、已开通 R2 的 Cloudflare 账号和一个 GitHub OAuth App；不需要安装 Rust、`worker-build` 或运行 `npm ci`。发行包根目录的 `VERSION` 是构建时的 kiana 版本。脚本会在选中的账号里创建资源，并公开一个 `workers.dev` 地址。先核对账号 ID、费用和数据归属。
+
+装有 kiana 时也可以一条命令完成下载、校验、部署和登录：
+
+```sh
+kiana cloud deploy
+```
+
+它从同一 Release 下载 `kiana-cloud-<版本>.tar.gz`，用同目录的 `SHA256SUMS` 校验后才解压。`--name <Worker>`、`--yes`、`--push`、`--force` 会原样传给 `scripts/deploy.mjs`。发行包的 `VERSION` 与本机 kiana 版本不一致时会先警告，没有 `--yes` 时询问 `[y/N]`。部署成功后服务地址保存在本机（`KIANA_API_BASE_URL` 仍优先），随后进入 `kiana login --device-code`。`kiana cloud deploy` 只支持正式版本 tag（`vX.Y.Z`），预发布 tag 的发行包不会被下载。
+
+### 从仓库部署
+
+以下命令从仓库的 `cloud` 目录执行。准备仓库指定的 Rust 工具链、Node.js 24.2 或更高版本、已开通 R2 的 Cloudflare 账号和一个 GitHub OAuth App。首次开通 R2 可能需要在控制台确认计费。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -17,10 +42,10 @@ npm run doctor
 
 1. 多账号环境先设置 `CLOUDFLARE_ACCOUNT_ID`。也可在运行环境中注入 `CLOUDFLARE_API_TOKEN`，权限需覆盖 Worker 和子域名的读写、D1 的读写以及 R2 的存储桶和对象读写。未注册 `workers.dev` 子域时，脚本会请你选择子域前缀。脚本仅在你确认后开始修改远端。
 2. 将脚本显示的完整回调地址填入 [GitHub OAuth App 设置](https://github.com/settings/developers)，格式为 `https://<Worker>.<子域>.workers.dev/api/auth/github/callback`。按提示输入客户端 ID 和密钥，输入时不回显。脚本在首次发布时将两者写入 Worker Secrets。需要推送时选择启用并提供 `mailto:` 或 HTTPS 联系方式。缺少密钥时才会生成 VAPID 私钥。
-3. 脚本先预演构建，再按名称查询或创建 D1、R2，使用 Wrangler 的迁移记录补齐 `migrations/` 中的 SQL 文件。默认 Worker 与 D1 名为 `kiana-account`，存储桶名为 `kiana-backups`。其他部署可使用 `npm run deploy:setup -- --name my-kiana`，对应数据库为 `my-kiana`，存储桶为 `my-kiana-backups`。为避免误接现有数据，已有同名 Worker 必须匹配服务地址和两个数据绑定。
+3. 脚本先预演构建，再按名称查询或创建 D1、R2，使用 Wrangler 的迁移记录补齐 `migrations/` 中的 SQL 文件。默认 Worker 与 D1 名为 `kiana-account`，存储桶名为 `kiana-backups`。其他部署可使用 `npm run deploy:setup -- --name my-kiana`，对应数据库为 `my-kiana`，存储桶为 `my-kiana-backups`。`--yes` 跳过确认，`--push` 启用推送，`--force` 强制重新发布；重复运行复用已创建的 D1 和 R2 资源。为避免误接现有数据，已有同名 Worker 必须匹配服务地址和两个数据绑定。
 4. 脚本保留仓库里的 `wrangler.toml`，另写入忽略提交的 `.wrangler-setup-<Worker>.toml`。该配置引用预演生成的构建产物。`[vars]` 中的 `PUBLIC_LATEST_VERSION` 默认取仓库根 `Cargo.toml` 的 `[workspace.package]` 版本，默认部署和 `--name` 自定义部署相同，客户端据此检查新版本。需要指定其他版本时，在运行部署命令前设置环境变量 `PUBLIC_LATEST_VERSION` 覆盖；取值须不超过 64 字节、至少三段点分、以 ASCII 数字开头且只含 ASCII 字母数字和 `.-+`，否则脚本会在修改远端资源前退出。密钥通过仓库外受限临时 JSON 文件交给 [Wrangler 的发布命令](https://developers.cloudflare.com/workers/configuration/secrets/)，调用结束即删除。不要将令牌写进参数、仓库文件或终端记录。重复运行会保留已配置的密钥，配置（包括 `PUBLIC_LATEST_VERSION`）、静态文件和构建产物均无变化时跳过发布；版本变化时会重新发布。如需重新发布可传 `--force`。轮换密钥请使用 `npx wrangler secret put GITHUB_CLIENT_SECRET --name kiana-account`。
 5. 部署末尾还会询问是否给管家配一个规划模型（可跳过）。选协议、填模型 ID 和地址，再隐藏输入密钥；脚本把模型写入 `MODEL_CATALOG`、把默认规划模型写入 `PM_DEFAULT_MODEL`，密钥只放进名为 `MODEL_KEY_…` 的 Worker Secret，不写进配置文件或日志。跳过时部署照常完成，管家按规则派工。无人值守时设置 `KIANA_MODEL_API`、`KIANA_MODEL_ENDPOINT`、`KIANA_MODEL_ID`、`KIANA_MODEL_KEY`（可选 `KIANA_MODEL_NAME`、`KIANA_MODEL_SECRET`、`KIANA_MODEL_CONTEXT_WINDOW`、`KIANA_MODEL_MAX_TOKENS`）再运行 `--yes`；没有提供就跳过。
-6. 使用输出的 `export KIANA_API_BASE_URL=…` 设置地址，执行 `kiana login --device-code` 并在浏览器核准，再运行 `kiana devices list`。新子域名刚注册时可能需要等待 DNS 生效。
+6. 使用输出的 `export KIANA_API_BASE_URL=…` 设置地址，执行 `kiana login --device-code` 并在浏览器核准，再运行 `kiana devices list`。`kiana cloud deploy` 成功后会把服务地址保存到本机 `cloud-origin` 文件，之后不用再设环境变量；运行时设置的 `KIANA_API_BASE_URL` 仍优先。新子域名刚注册时可能需要等待 DNS 生效。
 
 ### 自检与故障定位
 
@@ -59,7 +84,7 @@ openssl pkey -in /secure/path/catalog.pem -pubout -outform DER | tail -c 32 | od
 
 ## 本地开发
 
-安装仓库指定的 Rust 工具链、Node.js 24 或更高版本，以及构建工具所需的系统开发包。Linux 可使用 libssl-dev 和 pkg-config。以下命令在本目录运行。
+安装仓库指定的 Rust 工具链、Node.js 24.2 或更高版本，以及构建工具所需的系统开发包。Linux 可使用 libssl-dev 和 pkg-config。以下命令在本目录运行。
 
 ```sh
 rustup target add wasm32-unknown-unknown

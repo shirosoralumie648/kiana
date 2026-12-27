@@ -1,14 +1,17 @@
-// Run only the repository-pinned Wrangler. Neither its raw responses nor
-// subprocess errors are safe to print (they may contain keys or headers).
+// Run only the pinned Wrangler: the checkout uses its local install, a
+// Node-only release package has no node_modules and falls back to npx.
+// Neither its raw responses nor subprocess errors are safe to print (they may
+// contain keys or headers).
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('..', import.meta.url));
 export const template = readFileSync(join(root, 'wrangler.toml'), 'utf8');
-const bin = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+export const WRANGLER_VERSION = '4.176.0';
+const localWrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 
 export class SetupError extends Error {}
 export function safe(error) {
@@ -30,17 +33,68 @@ export function childEnv(env = process.env) {
   return child;
 }
 
-export function command(env = process.env) {
+export function wranglerPin(pkg = (() => {
+  try {
+    return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+})()) {
+  const pin = pkg.wranglerVersion ?? pkg.devDependencies?.wrangler ?? WRANGLER_VERSION;
+  if (pin !== WRANGLER_VERSION) {
+    throw new SetupError('wrangler 版本必须固定为 ' + WRANGLER_VERSION + '。');
+  }
+  return pin;
+}
+
+export function wranglerInvocation({
+  local = existsSync(localWrangler),
+  platform = process.platform,
+  pin = wranglerPin(),
+} = {}) {
+  if (local) return { file: process.execPath, args: [localWrangler], shell: false };
+  return {
+    file: platform === 'win32' ? 'npx.cmd' : 'npx',
+    args: ['--yes', 'wrangler@' + pin],
+    shell: platform === 'win32',
+  };
+}
+
+export function isStandalone(directory = root) {
+  return existsSync(join(directory, 'VERSION'));
+}
+
+export function deployHint(standalone, dryRun) {
+  if (!dryRun) return '请检查 Worker 发布权限及 workers.dev 子域。';
+  return standalone
+    ? '请确认 kiana-cloud 发行包完整（build/index.js 和 build/index_bg.wasm 存在），否则重新下载发行包。'
+    : '请运行 npm run build 检查 Rust 和 worker-build。';
+}
+
+export function command(env = process.env, directory = root) {
   const child = childEnv(env);
+  const standalone = isStandalone(directory);
   return (args, input) => {
-    const result = spawnSync(process.execPath, [bin, ...args], {
-      cwd: root,
+    if (
+      standalone &&
+      args[0] === 'deploy' &&
+      (!existsSync(join(directory, 'build', 'index.js')) ||
+        !existsSync(join(directory, 'build', 'index_bg.wasm')))
+    ) {
+      throw new SetupError(
+        '发行包不完整：缺少 build/index.js 或 build/index_bg.wasm，请重新下载 kiana-cloud 发行包。',
+      );
+    }
+    const invocation = wranglerInvocation();
+    const result = spawnSync(invocation.file, [...invocation.args, ...args], {
+      cwd: directory,
       env: child,
       input,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: 30 * 60 * 1000,
+      shell: invocation.shell,
     });
     const task = args[0] === 'deploy' ? 'deploy' : args.slice(0, 2).join(' ');
     if (result.status !== 0) {
@@ -52,9 +106,7 @@ export function command(env = process.env) {
             '请运行 npx wrangler login 或设置 CLOUDFLARE_ACCOUNT_ID 和 CLOUDFLARE_API_TOKEN。',
           'r2 bucket': '请确认账号已启用 R2，并有存储桶创建权限。',
           'd1 migrations': '请用同一配置运行 wrangler d1 migrations list DB --remote 排查未应用的迁移。',
-          deploy: args.includes('--dry-run')
-            ? '请运行 npm run build 检查 Rust 和 worker-build。'
-            : '请检查 Worker 发布权限及 workers.dev 子域。',
+          deploy: deployHint(standalone, args.includes('--dry-run')),
         }[task] ?? '请检查账号和资源权限。';
       throw new SetupError('wrangler ' + task + ' 失败' + (code ? '（' + code + '）' : '') + '。' + hint);
     }

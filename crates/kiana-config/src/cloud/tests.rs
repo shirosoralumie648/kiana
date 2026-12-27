@@ -1,21 +1,51 @@
 use super::*;
 
+fn no_saved() -> Result<Option<String>, CloudError> {
+    Ok(None)
+}
+
+fn saved(origin: &str) -> Result<Option<String>, CloudError> {
+    Ok(Some(origin.to_owned()))
+}
+
 #[test]
 fn origin_precedence_never_falls_back_on_invalid_configuration() {
     let packaged = Some("https://packaged.invalid/");
     let legacy = Some("https://legacy.invalid");
-    assert!(resolve_origin(None, None, None).unwrap().is_none());
+    assert!(
+        resolve_origin(None, no_saved(), None, None)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        resolve_origin(None, Some(""), legacy).unwrap().as_deref(),
+        resolve_origin(None, no_saved(), Some(""), legacy)
+            .unwrap()
+            .as_deref(),
         legacy
     );
     assert_eq!(
-        resolve_origin(None, packaged, legacy).unwrap().as_deref(),
+        resolve_origin(None, no_saved(), packaged, legacy)
+            .unwrap()
+            .as_deref(),
         Some("https://packaged.invalid")
     );
     let local = Some("http://127.0.0.1:8787");
     assert_eq!(
-        resolve_origin(local, packaged, legacy).unwrap().as_deref(),
+        resolve_origin(local, no_saved(), packaged, legacy)
+            .unwrap()
+            .as_deref(),
+        local
+    );
+    assert_eq!(
+        resolve_origin(None, saved("https://stored.invalid"), packaged, legacy)
+            .unwrap()
+            .as_deref(),
+        Some("https://stored.invalid")
+    );
+    assert_eq!(
+        resolve_origin(local, saved("https://stored.invalid"), packaged, legacy)
+            .unwrap()
+            .as_deref(),
         local
     );
     for bad in [
@@ -24,9 +54,114 @@ fn origin_precedence_never_falls_back_on_invalid_configuration() {
         "https://fake.invalid/evil",
         "https://wrong.invalid?token=bad",
     ] {
-        assert!(resolve_origin(Some(bad), packaged, legacy).is_err());
-        assert!(resolve_origin(None, Some(bad), legacy).is_err());
+        assert!(resolve_origin(Some(bad), no_saved(), packaged, legacy).is_err());
+        assert!(resolve_origin(None, no_saved(), Some(bad), legacy).is_err());
     }
+    // 持久化文件里的地址非法时必须报错，不能回落到编译期地址。
+    assert!(resolve_origin(None, saved("http://remote.invalid"), packaged, legacy).is_err());
+    assert!(resolve_origin(None, Err(CloudError::InvalidOrigin), packaged, legacy).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_origin_roundtrip_is_private_and_plain_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cloud-origin");
+    assert_eq!(load_saved_origin_from(&path).unwrap(), None);
+    save_origin_to(&path, "https://service.invalid/").unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "https://service.invalid\n"
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        load_saved_origin_from(&path).unwrap().as_deref(),
+        Some("https://service.invalid")
+    );
+}
+
+#[test]
+fn saved_origin_rejects_invalid_content_without_falling_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cloud-origin");
+    for content in [
+        "http://remote.invalid\n",
+        "https://service.invalid/path\n",
+        "https://user@service.invalid\n",
+        "https://service.invalid\nhttps://other.invalid\n",
+        "\n",
+    ] {
+        fs::write(&path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = load_saved_origin_from(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("已保存的账号服务地址无效"),
+            "{content:?}: {error}"
+        );
+    }
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(matches!(
+        load_saved_origin_from(&path),
+        Err(CloudError::InvalidSavedOrigin { reason: "encoding" })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_origin_rejects_broad_permissions_and_hard_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cloud-origin");
+    save_origin_to(&path, "https://service.invalid/").unwrap();
+    assert_eq!(
+        load_saved_origin_from(&path).unwrap().as_deref(),
+        Some("https://service.invalid")
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        load_saved_origin_from(&path),
+        Err(CloudError::InvalidSavedOrigin {
+            reason: "permissions"
+        })
+    ));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.path().join("cloud-origin-link");
+    fs::hard_link(&path, &link).unwrap();
+    assert!(matches!(
+        load_saved_origin_from(&path),
+        Err(CloudError::InvalidSavedOrigin {
+            reason: "permissions"
+        })
+    ));
+}
+
+#[test]
+fn save_origin_rejects_invalid_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cloud-origin");
+    for origin in [
+        "http://remote.invalid",
+        "https://user@service.invalid",
+        "https://service.invalid/a",
+        "https://service.invalid\nhttps://other.invalid",
+    ] {
+        let error = save_origin_to(&path, origin).unwrap_err();
+        assert!(!error.to_string().contains("已保存"), "{origin}: {error}");
+    }
+    assert!(!path.exists());
 }
 
 fn session() -> DeviceSession {

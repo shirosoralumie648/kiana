@@ -24,6 +24,7 @@ pub mod app;
 mod backup;
 pub mod bun;
 pub mod cli;
+pub mod cloud_cli;
 mod cloud_error;
 mod codex_ui;
 mod config_listing;
