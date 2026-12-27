@@ -8,6 +8,7 @@ use kiana_ai::provider_failure::diagnose;
 use kiana_ai::types::ModelInputModality;
 use kiana_config::models::resolver::find_exact_model_reference_match;
 
+use super::helpers::message_contains_image;
 use super::*;
 
 #[derive(Default)]

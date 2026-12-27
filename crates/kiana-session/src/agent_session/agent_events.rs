@@ -487,7 +487,7 @@ impl Core {
                     // 扩展替换后的 user 消息不能只存在于 agent state：追加一条
                     // `context_edit` 让会话投影、刷新与恢复都使用替换值（分支里仍然只有
                     // 一条 user entry，不会产生重复 prompt）。
-                    if seed_message != final_message
+                    if seed_message != *final_message
                         && let Some(content) = Self::editable_message_content(final_message)
                     {
                         let result = self.with_session_mut(|manager| {
