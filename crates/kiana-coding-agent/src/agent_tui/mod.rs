@@ -13,6 +13,7 @@ mod composer;
 mod dialog;
 pub(crate) use dialog::project;
 mod diff;
+mod exit_prompt;
 mod feed;
 mod follower;
 pub(crate) use feed::desk;
@@ -185,6 +186,8 @@ struct Ui {
     background_notice_shown: bool,
     pending_key: Option<PendingKey>,
     exit: Option<Exit>,
+    exit_prompt: Option<exit_prompt::Prompt>,
+    status_sync: Option<String>,
 }
 
 impl Ui {
@@ -290,6 +293,8 @@ impl Ui {
             background_notice_shown: false,
             pending_key: None,
             exit: None,
+            exit_prompt: None,
+            status_sync: None,
         }
     }
 
@@ -351,6 +356,7 @@ impl Ui {
                 .agent_title(enabled, waiting, self.busy(), minutes)
                 .as_deref(),
         );
+        self.sync_terminal_status(waiting, minutes);
         let painted = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         stale |= dialog != *last_dialog
             || (painted && dialog.is_some())

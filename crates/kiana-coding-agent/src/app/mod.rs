@@ -49,6 +49,7 @@ mod startup_session;
 mod stdin;
 mod subcommands;
 mod support;
+pub(crate) mod terminal_auto;
 #[cfg(test)]
 mod tests;
 mod work_tui;

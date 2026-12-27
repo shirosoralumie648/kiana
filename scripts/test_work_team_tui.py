@@ -155,10 +155,12 @@ class Desk(unittest.TestCase):
         (agent / "settings.json").write_text(json.dumps(dict(defaultProvider="fixture", defaultModel="local-test")))
         binary = Path(os.environ.get("KIANA_TEST_BIN") or local_binary()).resolve()
         self.cli = [binary, "--offline", "work"]
+        # 普通 kiana 默认常驻；这些旧 PTY 用例显式关掉，走原来关窗就停的路径。
         self.env = dict(PATH=os.environ["PATH"], HOME=str(root), USERPROFILE=str(root), LANG="C.UTF-8",
                         KIANA_CODING_AGENT_DIR=str(agent), KIANA_CONTINUITY_DIR=str(root / "state"),
                         KIANA_CODEX_BIN=str(root / "absent"), TERM="xterm-256color",
-                        KIANA_OFFLINE="1", KIANA_TELEMETRY="0", OTEL_SDK_DISABLED="true")
+                        KIANA_OFFLINE="1", KIANA_TELEMETRY="0", OTEL_SDK_DISABLED="true",
+                        KIANA_KEEP_ALIVE="0")
         self.start()
 
     def start(self):

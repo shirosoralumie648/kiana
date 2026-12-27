@@ -828,7 +828,7 @@ print("exit", proc.wait())
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。
 - **文本模式只输出最后一条 assistant 消息**。中间的工具调用、思考块、前几轮消息都不会出现在 stdout。
 - **RPC 模式不接受 `@file`**，且 stdin 是命令通道，管道内容不会作为提示词。
-- 信号退出码覆盖 Unix 的 `SIGINT` / `SIGTERM` / `SIGHUP`。信号到来或交互界面关闭窗口时，前台命令及其子进程会先被停止；Linux 上 Kiana 被 `kill -9` 时命令也随父进程退出一起结束，macOS 通过 shell 轮询父进程后结束整个命令进程组（约 0.1 秒）。MCP 服务器和语言服务器在 Linux 上同样随 Kiana 退出一起结束；macOS/Windows 依赖正常关闭时清理，Windows 没有父进程退出信号。后台任务和 `kiana terminal` 常驻终端里的命令不受影响。当前验证平台是 Linux x86_64。
+- 信号退出码覆盖 Unix 的 `SIGINT` / `SIGTERM` / `SIGHUP`。信号到来或交互界面关闭窗口时，前台命令及其子进程会先被停止；Linux 上 Kiana 被 `kill -9` 时命令也随父进程退出一起结束，macOS 通过 shell 轮询父进程后结束整个命令进程组（约 0.1 秒）。MCP 服务器和语言服务器在 Linux 上同样随 Kiana 退出一起结束；macOS/Windows 依赖正常关闭时清理，Windows 没有父进程退出信号。后台任务和常驻终端里的命令不受影响：Linux 和 macOS 上普通 `kiana` 默认在常驻终端里运行，关掉窗口或 SSH 断线后任务继续，重开同一目录的 `kiana` 按 Enter 接上；设 `KIANA_KEEP_ALIVE=0` 时按上面的信号行为停止命令并记中断。Windows 没有常驻终端，关掉窗口会停止任务。当前验证平台是 Linux x86_64。
 - `--mode` 非法时输出 `Error: Invalid mode "<value>". Valid values: text, json, rpc, acp`。缺值时输出 `Error: --mode requires text, json, rpc, or acp`。两者都退出 `1`。
 
 ### 项目信任

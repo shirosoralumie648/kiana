@@ -231,6 +231,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     fallback("KIANA_INSTALLER_API_BASE", None),
     // The desk passes a digest of the reviewed ticket ID and limits to work take.
     EnvVarSpec::new("KIANA_INTERNAL_DISPATCH_LIMITS", EnvClass::Internal).with_secret(),
+    EnvVarSpec::new("KIANA_KEEP_ALIVE", EnvClass::B),
     fallback("KIANA_LANG", Some("ui.locale")).defer(),
     EnvVarSpec::new("KIANA_LOG", EnvClass::B),
     EnvVarSpec::new("KIANA_MANAGED_INSTALL_ROOT", EnvClass::Internal),
@@ -286,6 +287,8 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_TELEMETRY", EnvClass::B)
         .with_settings_key(Some("enableInstallTelemetry")),
     EnvVarSpec::new("KIANA_TERMINAL_CLIENT", EnvClass::B),
+    EnvVarSpec::new("KIANA_TERMINAL_SESSION", EnvClass::Internal),
+    EnvVarSpec::new("KIANA_TERMINAL_STATUS", EnvClass::Internal),
     EnvVarSpec::new("KIANA_TIMING", EnvClass::Internal),
     fallback("KIANA_TRUE_COLOR", None),
     EnvVarSpec::new("KIANA_TUI_DEBUG", EnvClass::B),

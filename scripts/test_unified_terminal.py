@@ -5,6 +5,7 @@ import os
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import test_agent_tui as agent
 import test_terminal_mouse as mouse
+import test_work_team_tui as work
 
 SWITCH = "\x1b[9;5u"
 ESC = "\x1b"
@@ -42,16 +44,28 @@ class Streams(agent.Model):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.server.requests.append(request)
         text = json.dumps([m for m in request["messages"] if m.get("role") == "user"], ensure_ascii=False)
+        tools = [m for m in request["messages"] if m.get("role") == "tool"]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         try:
-            if "LONG_AGENT" in text and "NEW_TURN" not in text:
+            if tools and getattr(self.server, "hold_after_command", False):
+                self.chunk({"content": "已收到第一次命令结果"})
+                self.server.release.wait(timeout=40)
+            elif tools:
+                self.chunk({"content": "已收到工具结果"}, "stop")
+            elif "LONG_AGENT" in text and "NEW_TURN" not in text:
                 self.chunk({"content": "AGENT_FIRST · "})
                 self.server.release.wait(timeout=40)
                 self.chunk({"content": "AGENT_LAST"}, "stop")
             elif "PM_ONLY" in text:
                 self.chunk({"content": "PM_REPLY_COMPLETE"}, "stop")
+            elif "CHECK_WRITE" in text:
+                self.tool("write", dict(path="approval.txt", content="APPROVAL_SENTINEL"))
+            elif "CHECK_COMMAND" in text:
+                self.tool("bash", dict(command="printf '%s%s' OUT PUT_SENTINEL"))
+            elif "SLEEP_COMMAND" in text:
+                self.tool("bash", dict(command="echo $$ > sleep.pid && touch sleep-started.marker && exec sleep 30"))
             else:
                 self.chunk({"content": "AGENT_NEW_COMPLETE"}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
@@ -337,6 +351,473 @@ class Reattach(Shell):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(msg, result.stderr.decode())
         self.closed()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux PTY server")
+class AutoSessionBase(Shell):
+    """普通 kiana（无参数）默认进入常驻终端：关窗后重开，按 Enter 接上。"""
+
+    args = []
+    env_changes = {"KIANA_KEEP_ALIVE": "1"}
+
+    def start(self):
+        self.terminals = self.root / "agent" / "terminals"
+        self.reopening = False
+        self.addCleanup(self.stop_broker)
+        super().start()
+
+    def auto_name(self):
+        socks = sorted(self.terminals.glob("*.sock"))
+        self.assertEqual(len(socks), 1, socks)
+        return socks[0].stem
+
+    def expect_startup(self):
+        if self.reopening:
+            self.expect("上次的任务还在进行")
+            self.press("\r")
+            self.expect("Kiana Agent")
+        else:
+            super().expect_startup()
+
+    def reconnect(self):
+        self.reopening = True
+        try:
+            self.launch_agent()
+        finally:
+            self.reopening = False
+
+    def close_window(self):
+        self.proc.kill()
+        self.proc.wait(timeout=5)
+
+    def terminal(self, *args):
+        return subprocess.run([*self.cli[:2], "terminal", *args], cwd=self.project,
+                              env=self.env, capture_output=True, text=True, timeout=10)
+
+    def stop_broker(self):
+        for sock in self.terminals.glob("*.sock"):
+            subprocess.run([*self.cli[:2], "terminal", "--stop", "--name", sock.stem],
+                           cwd=self.project, env=self.env, capture_output=True, timeout=10,
+                           check=False)
+
+    def session_meta(self, name):
+        try:
+            return json.loads((self.terminals / f"{name}.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def wait_meta(self, name, field, value, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.session_meta(name).get(field) == value:
+                return
+            time.sleep(0.05)
+        self.fail(f"状态文件 {field} 不是 {value!r}")
+
+    def session_processes(self, name):
+        brokers = children = 0
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as file:
+                    cmdline = file.read()
+                with open(f"/proc/{entry}/environ", "rb") as file:
+                    environ = file.read()
+            except OSError:
+                continue
+            if name.encode() not in cmdline and name.encode() not in environ:
+                continue
+            if b"KIANA_TERMINAL_CHILD=1" in environ:
+                children += 1
+            elif b"--local-server" in cmdline:
+                brokers += 1
+        return brokers, children
+
+    def approve_sleep_command(self, timeout=10):
+        self.expect("运行命令前确认")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.press("1")
+            self.press("\r")
+            work.drain_pty(self.master, lambda: (self.project / "sleep-started.marker").exists(),
+                           time.monotonic() + 0.5)
+            if (self.project / "sleep-started.marker").exists():
+                return
+        self.fail("批准 SLEEP_COMMAND 后 sleep 没有启动")
+
+    def wait_sleep_pid(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                pid = int((self.project / "sleep.pid").read_text().strip())
+                with open(f"/proc/{pid}/cmdline", "rb") as file:
+                    if b"sleep" in file.read():
+                        return pid
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        self.fail("sleep 进程没有启动")
+
+    def assert_gone(self, pid, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"停止后 {timeout} 秒内进程 {pid} 还在")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"停止后 {timeout} 秒内进程组 {pid} 还在")
+
+    def kill_child(self, name):
+        child = self.session_meta(name)["child_pid"]
+        os.kill(child, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.session_processes(name) != (0, 0):
+            time.sleep(0.05)
+        self.assertEqual(self.session_processes(name), (0, 0), "被杀的子进程和 broker 应一起退出")
+
+    def wait_view(self, *needles, timeout=12):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            view = "".join(self.rows().values())
+            if all(needle in view for needle in needles):
+                return view
+            if select.select([self.master], [], [], 0.1)[0]:
+                try:
+                    self.output += os.read(self.master, 65536)
+                except OSError:
+                    break
+        self.fail(f"屏幕上缺少 {needles!r}：{''.join(self.rows().values())[-600:]!r}")
+
+    def wait_session_record(self, marker, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(marker in path.read_bytes() for path in self.root.rglob("*.jsonl")):
+                return
+            time.sleep(0.05)
+        self.fail(f"会话记录里没有 {marker!r}")
+
+    def session_pids(self, name):
+        pids = set()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as file:
+                    cmdline = file.read()
+                with open(f"/proc/{entry}/environ", "rb") as file:
+                    environ = file.read()
+            except OSError:
+                continue
+            if name.encode() in cmdline or name.encode() in environ:
+                pids.add(int(entry))
+        return pids
+
+    def session_zombies(self, name):
+        parents = self.session_pids(name)
+        zombies = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as file:
+                    fields = file.read().rsplit(b")", 1)[-1].split()
+            except OSError:
+                continue
+            if len(fields) >= 2 and fields[0] == b"Z" and int(fields[1]) in parents:
+                zombies.append(int(entry))
+        return zombies
+
+
+class AutoSession(AutoSessionBase):
+    def test_close_window_keeps_draft(self):
+        self.key("关窗草稿", "关窗草稿")
+        self.close_window()
+        self.reconnect()
+        self.assertIn("关窗草稿", "".join(self.rows().values()))
+        self.assertFalse(self.requests)
+        self.key("\x15", "描述任务")
+        self.quit()
+
+    def test_close_window_keeps_message_and_reply(self):
+        self.send("NEW_TURN", "AGENT_NEW_COMPLETE")
+        self.close_window()
+        self.reconnect()
+        view = "".join(self.rows().values())
+        self.assertIn("NEW_TURN", view)
+        self.assertIn("AGENT_NEW_COMPLETE", view)
+        self.assertEqual(len(self.requests), 1)
+        self.wait_meta(self.auto_name(), "status", "done")
+        self.quit()
+
+    def test_close_window_keeps_command_output(self):
+        self.send("CHECK_COMMAND", "请求运行命令")
+        self.approve("1", "已收到工具结果")
+        self.assertIn("OUTPUT_SENTINEL", "".join(self.rows().values()))
+        self.assertEqual(len(self.requests), 2)
+        self.close_window()
+        self.reconnect()
+        self.assertIn("OUTPUT_SENTINEL", "".join(self.rows().values()))
+        self.assertEqual(len(self.requests), 2)
+        self.wait_meta(self.auto_name(), "status", "done")
+        self.quit()
+
+    def test_completed_command_stays_successful_after_window_close(self):
+        self.send("CHECK_COMMAND", "请求运行命令")
+        self.approve("1", "已收到工具结果")
+        self.close_window()
+        self.reconnect()
+        view = "".join(self.rows().values())
+        self.assertIn("OUTPUT_SENTINEL", view)
+        self.assertIn("已收到工具结果", view)
+        self.assertNotIn("结果未知", view)
+        self.assertNotIn("工具报错", view)
+        self.assertNotIn("未执行", view)
+        self.assertNotIn("上次在这里中断", view)
+        self.assertEqual(len(self.requests), 2)
+        self.wait_meta(self.auto_name(), "status", "done")
+        self.quit()
+
+    def test_interrupted_auto_session_shows_completed_receipt(self):
+        name = self.auto_name()
+        self.server.hold_after_command = True
+        self.send("CHECK_COMMAND", "请求运行命令")
+        self.approve("1", "已收到第一次命令结果")
+        self.kill_child(name)
+        self.args = ["--continue"]
+        self.launch_agent()
+        view = self.wait_view("上次在这里中断", "已有成功回执")
+        self.assertNotIn("结果未知", view)
+        self.assertNotIn("工具报错", view)
+        self.assertNotIn("未执行", view)
+        self.send("/recover discard", "已停止之前的任务")
+        self.quit()
+
+    def test_interrupted_auto_session_after_command_shows_unknown(self):
+        name = self.auto_name()
+        self.send("SLEEP_COMMAND", "请求运行命令")
+        self.approve_sleep_command()
+        sleep_pid = self.wait_sleep_pid()
+        self.wait_session_record("kiana.tool-dispatch")
+        self.kill_child(name)
+        self.args = ["--continue"]
+        self.launch_agent()
+        view = self.wait_view("上次在这里中断", "结果未知，请核对")
+        self.assertNotIn("已有成功回执", view)
+        self.assert_gone(sleep_pid)
+        self.send("/recover discard", "已停止之前的任务")
+        self.quit()
+
+    def test_interrupted_auto_session_after_approval_wait_shows_not_executed(self):
+        name = self.auto_name()
+        self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
+        self.wait_meta(name, "status", "waiting")
+        self.kill_child(name)
+        self.args = ["--continue"]
+        self.launch_agent()
+        view = self.wait_view("上次在这里中断", "未执行")
+        self.assertNotIn("已有成功回执", view)
+        self.assertFalse((self.project / "approval.txt").exists())
+        self.send("/recover discard", "已停止之前的任务")
+        self.quit()
+
+    def test_detached_approval_waits_for_the_user(self):
+        name = self.auto_name()
+        self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
+        self.wait_meta(name, "status", "waiting")
+        self.close_window()
+        self.assertFalse((self.project / "approval.txt").exists())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and self.session_meta(name).get("attached"):
+            time.sleep(0.05)
+        self.assertFalse(self.session_meta(name).get("attached"))
+        listed = self.terminal("--list")
+        self.assertIn("等你确认", listed.stdout)
+        self.assertIn("未连接", listed.stdout)
+        self.reconnect()
+        self.assertIn("APPROVAL_SENTINEL", "".join(self.rows().values()))
+        self.assertFalse((self.project / "approval.txt").exists())
+        self.approve("1", "已收到工具结果")
+        self.assertEqual((self.project / "approval.txt").read_text(), "APPROVAL_SENTINEL")
+        self.assertEqual(len(self.requests), 2)
+        self.wait_meta(name, "status", "done")
+        self.quit()
+
+    def test_list_and_stop_end_the_auto_session(self):
+        name = self.auto_name()
+        listed = self.terminal("--list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(name, listed.stdout)
+        self.assertIn("kiana-project", listed.stdout)
+        self.assertIn("已连接", listed.stdout)
+        stopped = self.terminal("--stop", "--name", name)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.assertEqual(code, 0)
+        deadline = time.monotonic() + 3
+        while list(self.terminals.glob("*.sock")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(list(self.terminals.glob("*.sock")), [])
+        self.assertIn("没有后台终端", self.terminal("--list").stdout)
+
+    def test_stop_after_sleep_command_leaves_no_process(self):
+        name = self.auto_name()
+        self.send("SLEEP_COMMAND", "请求运行命令")
+        self.approve_sleep_command()
+        sleep_pid = self.wait_sleep_pid()
+        child = self.session_meta(name)["child_pid"]
+        stopped = self.terminal("--stop", "--name", name)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assert_gone(sleep_pid)
+        self.assert_gone(child)
+        code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.assertEqual(code, 0)
+
+    def test_ten_window_closes_keep_one_broker_and_one_tui(self):
+        name = self.auto_name()
+        for turn in range(10):
+            self.key(f"轮次{turn}", f"轮次{turn}")
+            self.close_window()
+            self.reconnect()
+            self.assertIn(f"轮次{turn}", "".join(self.rows().values()))
+            self.assertEqual(self.session_processes(name), (1, 1), f"第 {turn} 轮")
+            self.assertEqual(self.session_zombies(name), [], f"第 {turn} 轮僵尸")
+        self.key("\x15", "描述任务")
+        self.quit()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.session_processes(name) != (0, 0):
+            time.sleep(0.05)
+        self.assertEqual(self.session_processes(name), (0, 0))
+        self.assertEqual(self.session_zombies(name), [])
+        self.assertEqual(self.session_pids(name), set())
+        self.assertFalse((self.terminals / f"{name}.sock").exists())
+        self.assertFalse((self.terminals / f"{name}.json").exists())
+        self.assertFalse((self.terminals / f"{name}.lock").exists())
+        self.assertFalse((self.terminals / f"{name}.json.lock").exists())
+
+    def test_ctrl_d_busy_continue_in_background(self):
+        self.send("LONG_AGENT", "AGENT_FIRST")
+        self.press("\x04")
+        self.expect("还有任务在运行")
+        self.expect("在后台继续")
+        self.press("\r")
+        code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.assertEqual(code, 0)
+        self.reconnect()
+        self.server.release.set()
+        self.expect("AGENT_LAST")
+        self.assertEqual(len(self.requests), 1)
+        self.wait_meta(self.auto_name(), "status", "done")
+        self.quit()
+
+    def test_ctrl_d_busy_stop_choice_ends_the_session(self):
+        self.send("SLEEP_COMMAND", "请求运行命令")
+        self.approve_sleep_command()
+        sleep_pid = self.wait_sleep_pid()
+        self.press("\x04")
+        self.expect("还有任务在运行")
+        self.press("2")
+        self.press("\r")
+        code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.assertEqual(code, 0)
+        self.assert_gone(sleep_pid)
+        deadline = time.monotonic() + 5
+        while list(self.terminals.glob("*.sock")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(list(self.terminals.glob("*.sock")), [])
+
+    def test_ctrl_d_busy_cancel_keeps_the_task(self):
+        self.send("LONG_AGENT", "AGENT_FIRST")
+        self.press("\x04")
+        self.expect("还有任务在运行")
+        self.press("\x1b")
+        self.expect("AGENT_FIRST")
+        self.server.release.set()
+        self.expect("AGENT_LAST")
+        self.assertEqual(len(self.requests), 1)
+        self.wait_meta(self.auto_name(), "status", "done")
+        self.quit()
+
+    def test_ctrl_d_on_approval_card_offers_three_choices(self):
+        name = self.auto_name()
+        self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
+        self.wait_meta(name, "status", "waiting")
+        self.press("\x04")
+        view = self.expect("还有任务在运行")
+        self.assertIn("在后台继续", view)
+        self.assertIn("取消", view)
+        self.press("\x1b")
+        self.expect("APPROVAL_SENTINEL")
+        self.assertFalse((self.project / "approval.txt").exists())
+        self.press("\x04")
+        self.expect("还有任务在运行")
+        self.press("2")
+        self.press("\r")
+        code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.assertEqual(code, 0)
+        self.assertFalse((self.project / "approval.txt").exists())
+        deadline = time.monotonic() + 5
+        while list(self.terminals.glob("*.sock")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(list(self.terminals.glob("*.sock")), [])
+
+    def test_work_tab_busy_ctrl_d_offers_three_choices(self):
+        self.key(SWITCH, "Kiana Work")
+        self.press("?")
+        self.expect("帮助 · 输入搜索")
+        self.press("\x04")
+        view = self.expect("还有任务在运行")
+        self.assertIn("在后台继续", view)
+        self.assertIn("取消", view)
+        self.press("\x1b")
+        self.expect("帮助 · 输入搜索")
+        self.press("\x04")
+        self.expect("还有任务在运行")
+        self.press("1")
+        self.press("\r")
+        code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
+        self.assertEqual(code, 0)
+        self.assertTrue(list(self.terminals.glob("*.sock")))
+
+
+class AutoSessionArgs(AutoSessionBase):
+    args = ["--model", "local-second"]
+
+    def test_model_argument_reaches_the_child_and_survives_reopen(self):
+        name = self.auto_name()
+        cmdline = Path(f"/proc/{self.session_meta(name)['child_pid']}/cmdline").read_bytes()
+        self.assertIn(b"--model", cmdline)
+        self.assertIn(b"local-second", cmdline)
+        self.send("NEW_TURN", "AGENT_NEW_COMPLETE")
+        self.assertEqual(self.requests[-1]["model"], "local-second")
+        self.wait_meta(name, "status", "done")
+        self.close_window()
+        self.reconnect()
+        self.send("NEW_TURN", "AGENT_NEW_COMPLETE")
+        self.assertEqual(self.requests[-1]["model"], "local-second")
+        self.wait_meta(name, "status", "done")
+        self.quit()
+
+
+class AutoSessionDashDash(AutoSessionBase):
+    args = ["--", "DASH_MESSAGE"]
+
+    def test_double_dash_message_is_passed_to_the_child(self):
+        self.wait_view("AGENT_NEW_COMPLETE")
+        self.assertIn("DASH_MESSAGE", json.dumps(self.requests[-1]["messages"]))
+        self.wait_meta(self.auto_name(), "status", "done")
+        self.quit()
 
 
 if __name__ == "__main__":

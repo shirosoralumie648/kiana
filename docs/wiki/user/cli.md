@@ -602,7 +602,7 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 ### `kiana terminal`
 
-`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出。
+`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出（还有未完成的任务、工具审批卡或项目审批卡时会先问「在后台继续」「停止」「取消」）。`--list` 列出后台终端，`--stop --name <名称>` 停止它。普通 `kiana` 在 Linux 和 macOS 上默认自动进入常驻终端（按项目目录生成会话名，重开时提示按 Enter 接上）；设 `KIANA_KEEP_ALIVE=0` 可关掉常驻，恢复关窗就停。Windows 不支持常驻。
 
 ### `kiana worktree`
 

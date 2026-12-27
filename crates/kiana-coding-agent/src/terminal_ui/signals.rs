@@ -111,6 +111,12 @@ pub(crate) async fn settle(session: &AgentSession) {
     if !requested() {
         return;
     }
+    settle_after_abort(session).await;
+}
+
+/// Abort the running turn and bash commands, then wait up to 750ms for them
+/// to settle. Returns whether the work stopped in time.
+pub(crate) async fn settle_after_abort(session: &AgentSession) -> bool {
     session.request_abort();
     session.abort_bash();
     let idle = async {
@@ -119,5 +125,7 @@ pub(crate) async fn settle(session: &AgentSession) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
-    let _ = tokio::time::timeout(Duration::from_millis(750), idle).await;
+    tokio::time::timeout(Duration::from_millis(750), idle)
+        .await
+        .is_ok()
 }

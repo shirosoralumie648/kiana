@@ -423,6 +423,9 @@ impl Ui {
                 .contains(&kiana_ai::types::ModelInputModality::Image)
         });
         let t = self.theme;
+        if self.exit_prompt.is_some() {
+            return self.exit_prompt_frame(cols, rows);
+        }
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;
         }

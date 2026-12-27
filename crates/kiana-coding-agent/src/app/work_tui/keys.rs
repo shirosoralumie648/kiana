@@ -25,7 +25,7 @@ impl Ui {
             return Ok(());
         }
         if is("ctrl+d") {
-            self.quit = true;
+            self.request_exit();
             return Ok(());
         }
         if self.search.is_some() {
