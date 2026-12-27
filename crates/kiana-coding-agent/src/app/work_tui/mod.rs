@@ -24,6 +24,7 @@ mod handoff;
 mod progress;
 mod projects;
 mod render;
+mod source;
 use crate::terminal_ui::wait::Wakes;
 use crate::terminal_ui::{Editor, Screen, style::Theme};
 use crate::terminal_ui::{matches_key, model_catalog};

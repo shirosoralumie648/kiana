@@ -99,6 +99,7 @@ enum Mode {
     Teach(Team, String),
     Setup(Option<Team>),
     Draft(bool, Option<evidence::HandoffEvidence>),
+    SourceExtract,
 }
 
 pub(super) struct Request {
@@ -257,7 +258,8 @@ impl Run {
         ensure(step.project.is_empty(), "项目步骤必须由项目接单。")?;
         let stage = &self.stages[i];
         let reviser = !step.return_to.is_empty();
-        let (inputs, sent) = if self.evidence_enabled(i) {
+        let source = source_writing::enabled(step);
+        let (inputs, sent) = if !source && self.evidence_enabled(i) {
             let (inputs, sent) = self.evidence_inputs(i)?;
             (inputs, Some(sent))
         } else {
@@ -271,12 +273,19 @@ impl Run {
             "previousDraft":stage.deliveries.last().filter(|d|!stage.feedback.is_empty() && d.superseded).map(|d|short(d.content(),8192)),
             "returnTo":step.return_to,
         });
+        if source {
+            data["member"] = source_writing::draft_member(self, i)?;
+            data["inputs"] = json!([]);
+            data["unsourcedUserPoints"] = json!(source_writing::user_points(self));
+            data["sourcePointsGuidance"] = json!(source_writing::DRAFT_GUIDANCE);
+        }
         if let Some(handoff) = &sent {
             data["incomingEvidence"] = handoff.overview();
         }
         // The root and its same-input peers share the explicitly selected
         // source. Later work sees only direct dependencies.
         if sent.is_none()
+            && !source
             && self.flow.gets_reference(step)
             && let Some(source) = &self.source
         {
@@ -302,6 +311,17 @@ impl Run {
             system,
             data,
             mode: Mode::Draft(reviser, sent),
+        })
+    }
+
+    pub(super) fn source_request(&self, i: usize) -> Result<Request> {
+        let step = &self.flow.steps[i];
+        ensure(source_writing::enabled(step), "该步骤未启用资料写作。")?;
+        Ok(Request {
+            role: "work-source",
+            system: source_writing::EXTRACT_SYSTEM,
+            data: source_writing::extract_data(self, i)?,
+            mode: Mode::SourceExtract,
         })
     }
 }
@@ -353,6 +373,11 @@ fn plain(s: &str) -> &str {
 }
 
 impl Request {
+    #[cfg(test)]
+    pub(super) fn data(&self) -> &Value {
+        &self.data
+    }
+
     pub(super) fn instructions(&self) -> String {
         let skills = match &self.mode {
             Mode::Staffing(planner) => planner.instructions(),
@@ -366,7 +391,7 @@ impl Request {
             ]),
             Mode::Teach(..) => pmp::instructions(&[TeamCharter]),
             Mode::Draft(true, _) => pmp::instructions(&[ChangeControl, StakeholderComms, Retro]),
-            Mode::Message | Mode::Draft(false, _) => String::new(),
+            Mode::Message | Mode::Draft(false, _) | Mode::SourceExtract => String::new(),
         };
         let mut system = if skills.is_empty() {
             format!("{SCOPE}\n\n{}", self.system)
@@ -374,6 +399,9 @@ impl Request {
             format!("{SCOPE}\n\n{skills}\n\n{}", self.system)
         };
         if let Some(guidance) = self.data["structuredArtifactGuidance"].as_str() {
+            system.push_str(guidance);
+        }
+        if let Some(guidance) = self.data["sourcePointsGuidance"].as_str() {
             system.push_str(guidance);
         }
         if matches!(self.mode, Mode::Draft(_, Some(_))) {

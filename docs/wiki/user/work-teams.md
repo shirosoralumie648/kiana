@@ -217,6 +217,21 @@ kiana work team delivery gallery "核实仓库根目录存在 README.md" --accep
 
 邀请限本机网页服务，最长两小时。修改团队、撤销邀请或停止网页服务都会让链接失效。撤销不会删除已发起任务，也无法收回对方已复制的文字。小屏浏览器可以使用同一工作台。远端访问需要[可信的本机端口转发](personal-desk-web.md#让另一台电脑访问同一位管家)。没有公开的云端邀请服务。
 
+## 资料写作（可选）
+
+在文字步骤的说明里单独写一行 `[team-source]`，该步骤会先从可读的文字资料中提取要点。你在要点列表里勾选、改写、删除或补充自己的无出处观点，确认后才开始起草；起草只带勾选片段，不把整份资料塞进去。成稿的每段可以跳回所引来源的对应版本，已勾选但正文没写到的要点会单独列出。资料改版后旧链接标待重核，不按相似句改绑。不写这一行时流程和以前一样。详见[团队文字步骤的资料写作](team-evidence.md#资料写作)。
+
+```sh
+kiana work team source-preview <任务> <步骤>
+kiana work team source-choose <任务> <步骤> <要点> on|off
+kiana work team source-rewrite <任务> <步骤> <要点> <文字>
+kiana work team source-delete <任务> <步骤> <要点>
+kiana work team source-add <任务> <步骤> <文字>
+kiana work team source-confirm <任务> <步骤>
+kiana work team source-links <任务> <步骤>
+kiana work team source-recheck <任务> <步骤>
+```
+
 ## 复用配置与排查
 
 网页可导出团队模板，另一份本机档案可以先预览再导入。模板保留团队说明、成员职责、标准和纯文字流程。项目步骤所在的整条流程、工具、资料、带教人、任务和聊天都会移除，触发方式改成手动。请在分享前复查保留下来的自由文本。
@@ -234,4 +249,4 @@ kiana work team --json
 
 [个人工作台与项目命令](agent-and-work.md) · [本机网页与访问权限](personal-desk-web.md) · [团队状态、数据流和验证](../16-work-teams.md)
 
-核对日期为 2026-12-16。
+核对日期为 2026-12-28。
