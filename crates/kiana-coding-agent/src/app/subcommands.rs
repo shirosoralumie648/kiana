@@ -37,6 +37,7 @@ fn blocked_in_ephemeral(command: &str) -> bool {
             | "memory"
             | "doctor"
             | "import"
+            | "ide"
     )
 }
 
@@ -258,6 +259,7 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
             &output,
         )),
         Some("import") => Some(dispatch_import(args, flags, &output)),
+        Some("ide") => Some(crate::ide_cli::run(&args[1..], &output)),
         Some("update") if crate::package_manager_cli::is_native_update(args) => Some(
             handle_package_command_with_policy(
                 args,

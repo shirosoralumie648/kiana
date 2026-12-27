@@ -40,6 +40,7 @@ mod headless_result;
 mod headless_stdin;
 mod headless_stream_input;
 mod headless_structured_output;
+mod ide_cli;
 mod import_cli;
 mod initial_message;
 mod install_telemetry;

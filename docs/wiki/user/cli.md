@@ -465,7 +465,7 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### acp
 
-`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。
+`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。JetBrains IDE 可用 `kiana ide install jetbrains` 写入 `~/.jetbrains/acp.json` 的 `agent_servers.Kiana`，见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
 
 ### export
 
@@ -867,6 +867,10 @@ kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemeral]
 - `status`：显示本地配置元数据与同步边界；
 - `plan`：显示出站同步资格及当前调用被阻断的原因；
 - `check-isolation`：验证配置隔离状态并报告全部四层记忆策略。
+
+### `kiana ide`
+
+`kiana ide install jetbrains [--config <path>] [--command <path>] [--dry-run] [--yes]` 把 `Kiana` 条目写进 `~/.jetbrains/acp.json` 的 `agent_servers`，`kiana ide uninstall jetbrains [--config <path>] [--dry-run] [--yes]` 只删这个条目。见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
 
 ### `kiana auth`
 

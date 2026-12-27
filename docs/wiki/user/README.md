@@ -65,6 +65,7 @@ kiana doctor
 | [终端快捷键表](keybindings.md) | 对照 Agent 和 Work 的输入、会话、权限与导航按键。 |
 | [Kiana IDE](kiana-ide.md) | 安装 Linux 编辑器，核对审批、Git 差异和会话恢复。 |
 | [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
+| [JetBrains IDE 接入（ACP）](jetbrains.md) | 在 PyCharm、IntelliJ IDEA、WebStorm 里通过 ACP 使用 Kiana。 |
 | [网页控制台](cloud-console.md) | 登录账号服务，在浏览器完成设备配对引导或查看托管模型用量。 |
 | [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/compact` 和本地导出。 |
 
