@@ -133,9 +133,7 @@ impl Core {
         if targets.is_empty() {
             return None;
         }
-        let Some(loader) = self.resource_loader_id.and_then(lookup_loader) else {
-            return None;
-        };
+        let loader = self.resource_loader_id.and_then(lookup_loader)?;
         let result = loader.load_path_rules(&targets);
         if result.files.is_empty() {
             return None;

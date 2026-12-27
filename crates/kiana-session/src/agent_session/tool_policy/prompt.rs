@@ -570,9 +570,7 @@ fn path_allow_prefix(request: &PermissionRequest) -> Option<PathBuf> {
             }
         }
     }
-    if prefix.parent().is_none() {
-        return None;
-    }
+    prefix.parent()?;
     Some(prefix)
 }
 

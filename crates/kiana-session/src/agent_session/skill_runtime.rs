@@ -252,13 +252,10 @@ impl Core {
             None
         } else if let Some(level) = resolved_level {
             Some(level)
-        } else if applied_effort.is_some_and(|applied| current_thinking == applied)
-            && current_thinking != base_thinking
-        {
-            Some(base_thinking)
-        } else if resolved_model.is_none()
-            && applied_model_thinking.is_some_and(|applied| current_thinking == applied)
-            && current_thinking != base_thinking
+        } else if current_thinking != base_thinking
+            && (applied_effort.is_some_and(|applied| current_thinking == applied)
+                || (resolved_model.is_none()
+                    && applied_model_thinking.is_some_and(|applied| current_thinking == applied)))
         {
             Some(base_thinking)
         } else {
@@ -365,19 +362,18 @@ impl Core {
                     }),
                 );
             }
-            if current_thinking != base.thinking_level || thinking_changed {
-                if let Err(error) = self
+            if (current_thinking != base.thinking_level || thinking_changed)
+                && let Err(error) = self
                     .set_thinking_level_impl(base.thinking_level, ModelMutationOptions::default())
-                {
-                    self.emit_skill_runtime_error(&format!("恢复技能前的思考强度失败：{error}"));
-                }
-            }
-        } else if thinking_changed && current_thinking != base.thinking_level {
-            if let Err(error) =
-                self.set_thinking_level_impl(base.thinking_level, ModelMutationOptions::default())
             {
                 self.emit_skill_runtime_error(&format!("恢复技能前的思考强度失败：{error}"));
             }
+        } else if thinking_changed
+            && current_thinking != base.thinking_level
+            && let Err(error) =
+                self.set_thinking_level_impl(base.thinking_level, ModelMutationOptions::default())
+        {
+            self.emit_skill_runtime_error(&format!("恢复技能前的思考强度失败：{error}"));
         }
     }
 

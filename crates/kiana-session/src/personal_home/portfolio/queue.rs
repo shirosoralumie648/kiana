@@ -68,12 +68,14 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
     }
     if let Some(id) = merge_active_ticket(
         state,
-        &target,
-        objective,
-        &checks,
-        delivery.as_ref(),
-        &after,
-        incoming,
+        &MergeTicket {
+            target: &target,
+            objective,
+            checks: &checks,
+            delivery: delivery.as_ref(),
+            after: &after,
+            incoming,
+        },
         &mut origin,
     )? {
         return Ok(id);
@@ -124,16 +126,26 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
     Ok(id)
 }
 
+struct MergeTicket<'a> {
+    target: &'a str,
+    objective: &'a str,
+    checks: &'a [String],
+    delivery: Option<&'a plan::Delivery>,
+    after: &'a [String],
+    incoming: Option<&'a str>,
+}
+
 fn merge_active_ticket(
     state: &mut Portfolio,
-    target: &str,
-    objective: &str,
-    checks: &[String],
-    delivery: Option<&plan::Delivery>,
-    after: &[String],
-    incoming: Option<&str>,
+    candidate: &MergeTicket<'_>,
     origin: &mut Vec<Quote>,
 ) -> Result<Option<String>> {
+    let target = candidate.target;
+    let objective = candidate.objective;
+    let checks = candidate.checks;
+    let delivery = candidate.delivery;
+    let after = candidate.after;
+    let incoming = candidate.incoming;
     let Some(index) = state.tickets.iter().position(|ticket| {
         ticket.binding == target
             && ticket.state.active()

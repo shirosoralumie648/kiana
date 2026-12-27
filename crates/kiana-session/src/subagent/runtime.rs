@@ -1428,9 +1428,11 @@ impl SubagentRuntime {
                     builtin,
                     call,
                     args,
-                    tool_result_text(&result.content),
-                    status,
-                    None,
+                    receipts::ExecutionOutcome {
+                        output: tool_result_text(&result.content),
+                        status,
+                        failure_stage: None,
+                    },
                     signing,
                 );
                 let output = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
@@ -1445,9 +1447,11 @@ impl SubagentRuntime {
                     builtin,
                     call,
                     args,
-                    error.message.clone(),
-                    ReceiptStatus::Failed,
-                    None,
+                    receipts::ExecutionOutcome {
+                        output: error.message.clone(),
+                        status: ReceiptStatus::Failed,
+                        failure_stage: None,
+                    },
                     signing,
                 );
                 let output = JsonValue::String(error.message.clone());

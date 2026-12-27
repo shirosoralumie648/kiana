@@ -34,7 +34,6 @@ pub(super) struct ToolBatchKey {
 #[derive(Clone)]
 pub(super) struct RejectedToolBatch {
     pub(super) key: ToolBatchKey,
-    pub(super) tool_call_id: String,
     pub(super) tool_name: String,
     /// 1-based 步骤序号；找不到时为 1。
     pub(super) step: usize,

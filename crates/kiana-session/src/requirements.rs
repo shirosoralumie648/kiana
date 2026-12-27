@@ -275,7 +275,7 @@ pub fn apply_overlays(
         if branch_index < start {
             continue;
         }
-        let at = correction_anchor_index(&base, branch, projection, &entry.id);
+        let at = correction_anchor_index(&base, projection, &entry.id);
         corrections.insert(at, branch_index);
     }
     for (at, branch_index) in corrections {
@@ -319,7 +319,6 @@ fn requirement_branch_indexes(branch: &[SessionEntry]) -> std::collections::Hash
 /// 在投影中找更正条目之前最后一条已投影消息，并定位它在请求消息中的位置。
 fn correction_anchor_index(
     base: &[AgentMessage],
-    branch: &[SessionEntry],
     projection: &SessionProjection,
     correction_id: &str,
 ) -> usize {
