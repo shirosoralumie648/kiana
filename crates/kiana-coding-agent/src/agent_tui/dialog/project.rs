@@ -18,6 +18,8 @@ pub(crate) struct Card {
     dialog: Dialog,
     hits: Hits<Target>,
     rows: usize,
+    last_typed: Option<Instant>,
+    draft: Editor,
 }
 
 impl Card {
@@ -69,6 +71,9 @@ impl Card {
             dialog,
             hits: Hits::new(0, 0),
             rows: 0,
+            // 卡刚打开的一小段时间当作“还在打字”，先记草稿不选卡上的项。
+            last_typed: Some(Instant::now()),
+            draft: Editor::default(),
         }
     }
 
@@ -103,6 +108,10 @@ impl Card {
     }
 
     pub(crate) fn input(&mut self, event: Input, stale: bool) -> Option<Outcome> {
+        self.input_at(event, stale, Instant::now())
+    }
+
+    fn input_at(&mut self, event: Input, stale: bool, now: Instant) -> Option<Outcome> {
         let key = match event {
             Input::Key(key) => key,
             Input::Pointer(p) if !stale || p.gesture != Gesture::Click => {
@@ -135,6 +144,24 @@ impl Card {
             return None;
         }
         self.error.clear();
+        match self.dialog.deferred_route(&key, self.last_typed, now) {
+            DraftRoute::Card => {}
+            DraftRoute::Engage => {
+                self.dialog.engage(now);
+                self.dialog.note_draft(&self.draft.text);
+                return None;
+            }
+            DraftRoute::Draft => {
+                type_draft_key(&mut self.draft, &key);
+                self.last_typed = Some(now);
+                self.dialog.note_draft(&self.draft.text);
+                return None;
+            }
+            DraftRoute::Swallow => {
+                self.dialog.note_draft(&self.draft.text);
+                return None;
+            }
+        }
         let mut key = key.as_str();
         if !self.dialog.feedback {
             if matches_key(key, "left") || matches_key(key, "right") {
@@ -152,7 +179,7 @@ impl Card {
                 _ => key,
             };
         }
-        let answer = self.dialog.key(key, self.rows)?;
+        let answer = self.dialog.key_at(key, self.rows, now)?;
         let result = &answer["result"];
         let (choice, reason) = match result["decision"].as_str()? {
             "accept" if self.request.allow_once => (WorkDecision::Once, None),
@@ -170,5 +197,135 @@ impl Card {
             _ => return None,
         };
         Some(Outcome::Decide(choice, reason))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approval(allow_once: bool, allow_ticket: bool) -> WorkApproval {
+        WorkApproval {
+            request_id: "req-work".into(),
+            ticket_id: "ticket-1".into(),
+            project: "项目".into(),
+            work_id: 7,
+            run_id: "run-1".into(),
+            tool: "bash".into(),
+            summary: "运行命令".into(),
+            reason: "需要确认".into(),
+            expires_at: 0,
+            allow_once,
+            allow_ticket,
+        }
+    }
+
+    fn opened(allow_once: bool, allow_ticket: bool, t0: Instant) -> Card {
+        let mut card = Card::new(&approval(allow_once, allow_ticket));
+        card.frame(Theme::Plain, 90, 29, 1);
+        card.last_typed = Some(t0);
+        card
+    }
+
+    fn press(card: &mut Card, key: &str, now: Instant) -> Option<Outcome> {
+        card.input_at(Input::Key(key.to_owned()), false, now)
+    }
+
+    #[test]
+    fn work_card_typing_burst_goes_to_draft_and_never_selects() {
+        let t0 = Instant::now();
+        let mut card = opened(true, true, t0);
+        let before = card.dialog.selected;
+        assert_eq!(before, 2);
+
+        for (i, chunk) in ["测", "1", "2", "3"].iter().enumerate() {
+            let now = t0 + Duration::from_millis(20 * (i as u64 + 1));
+            assert!(press(&mut card, chunk, now).is_none(), "chunk {chunk:?}");
+            assert_eq!(card.dialog.selected, before, "chunk {chunk:?}");
+            assert!(!card.dialog.feedback, "chunk {chunk:?}");
+        }
+        assert_eq!(card.draft.text, "测试123");
+        assert!(card.dialog.guard.banner);
+
+        let frame = card.frame(Theme::Plain, 90, 29, 1);
+        assert!(frame.contains("草稿：测试123"), "{frame}");
+        assert!(frame.contains("有一条等你批准"), "{frame}");
+    }
+
+    #[test]
+    fn work_card_enter_during_a_typing_burst_is_swallowed() {
+        let t0 = Instant::now();
+        let mut card = opened(true, true, t0);
+        let now = t0 + Duration::from_millis(30);
+        assert_eq!(
+            card.dialog.deferred_route("\r", card.last_typed, now),
+            DraftRoute::Swallow
+        );
+        assert!(press(&mut card, "\r", now).is_none());
+        assert_eq!(card.dialog.selected, 2);
+        assert!(!card.dialog.feedback);
+        assert!(card.draft.text.is_empty());
+    }
+
+    #[test]
+    fn work_card_after_idle_takes_1_y_and_enter_again() {
+        let t0 = Instant::now();
+        let mut card = opened(true, true, t0);
+        card.draft = Editor::new("想说的话");
+        card.dialog.note_draft(&card.draft.text);
+
+        let after = t0 + IDLE_HOLD + Duration::from_millis(10);
+        assert_eq!(
+            card.dialog.deferred_route("1", card.last_typed, after),
+            DraftRoute::Card
+        );
+        assert!(press(&mut card, "1", after).is_none());
+        assert_eq!(card.dialog.selected, 0);
+        assert!(!card.dialog.feedback);
+
+        let later = after + Duration::from_millis(5);
+        assert!(press(&mut card, "y", later).is_none());
+        assert_eq!(card.dialog.selected, 0);
+
+        let answer = press(&mut card, "\r", later + Duration::from_millis(5));
+        assert!(matches!(
+            answer,
+            Some(Outcome::Decide(WorkDecision::Once, None))
+        ));
+    }
+
+    #[test]
+    fn work_card_tab_engages_and_then_the_shortcut_keys_work() {
+        let t0 = Instant::now();
+        let mut card = opened(true, true, t0);
+        let now = t0 + Duration::from_millis(30);
+        assert!(press(&mut card, "\t", now).is_none());
+        assert!(card.dialog.guard.engaged);
+        assert!(!card.dialog.feedback);
+        assert!(card.dialog.guard.banner);
+
+        assert!(press(&mut card, "1", now + Duration::from_millis(10)).is_none());
+        assert_eq!(card.dialog.selected, 0);
+        assert_eq!(card.draft.text, "");
+
+        let answer = press(&mut card, "\r", now + Duration::from_millis(20));
+        assert!(matches!(
+            answer,
+            Some(Outcome::Decide(WorkDecision::Once, None))
+        ));
+    }
+
+    #[test]
+    fn work_card_shortcut_letters_typed_as_draft_do_not_approve() {
+        let t0 = Instant::now();
+        let mut card = opened(true, true, t0);
+        let before = card.dialog.selected;
+        for (i, chunk) in ["a", "t", "d", "y", "Y"].iter().enumerate() {
+            let now = t0 + Duration::from_millis(20 * (i as u64 + 1));
+            assert!(press(&mut card, chunk, now).is_none(), "chunk {chunk:?}");
+            assert_eq!(card.dialog.selected, before, "chunk {chunk:?}");
+            assert!(!card.dialog.feedback, "chunk {chunk:?}");
+        }
+        assert_eq!(card.draft.text, "atdyY");
     }
 }
