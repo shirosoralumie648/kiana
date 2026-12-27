@@ -211,9 +211,7 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
             &get_agent_dir(),
             &output,
         )),
-        Some("work") => {
-            Some(crate::work_cli::run(&args[1..], flags.settings_policy(), &output).await)
-        }
+        Some("work") => Some(work_command(&args[1..], flags.settings_policy(), &output).await),
         Some("worktree") => {
             Some(crate::worktree_cli::run(&args[1..], flags.no_config, &output).await)
         }
@@ -365,4 +363,11 @@ pub(super) async fn dispatch_resource_commands(
         return Some(outcome.exit_code);
     }
     None
+}
+
+async fn work_command(args: &[String], policy: SettingsLoadPolicy, output: &Output) -> i32 {
+    if args.first().is_some_and(|command| command == "auto") {
+        return crate::work_cli::auto::run(&args[1..], policy, output).await;
+    }
+    crate::work_cli::run(args, policy, output).await
 }

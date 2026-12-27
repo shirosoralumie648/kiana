@@ -4,10 +4,13 @@
 //! directly required source directories selected by the host for this launch.
 
 use super::*;
+use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_core::config::{ENV_AGENT_DIR, ENV_SESSION_DIR, offline_override_enabled};
 use kiana_session::personal_home::portfolio::{BatchStep, inspect, review_batch};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 mod browser;
 pub(crate) mod card;
@@ -112,12 +115,14 @@ async fn execute(mut args: &[String], policy: SettingsLoadPolicy) -> Result<(Str
         policy.skip_user_project_local,
         preview,
         false,
+        &root,
     )
     .await?;
     let snapshot = inspect(&root)?;
     Ok(report(&jobs, results, &snapshot, preview, json))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_reviewed(
     jobs: &[Job<'_>],
     agent: &Path,
@@ -125,6 +130,7 @@ async fn run_reviewed(
     no_config: bool,
     preview: bool,
     desk: bool,
+    root: &Path,
 ) -> Result<Vec<Outcome>, String> {
     let mut results = vec![Outcome::Preview; jobs.len()];
     if !preview {
@@ -151,7 +157,7 @@ async fn run_reviewed(
             // binding, acceptance and claim state after acquiring its own lease.
             let futures = running
                 .iter()
-                .map(|(_, job)| take(job, &exe, agent, custom, no_config, desk));
+                .map(|(_, job)| take(job, &exe, agent, custom, no_config, desk, root));
             let outcomes = futures::future::join_all(futures).await;
             for ((i, _), outcome) in running.into_iter().zip(outcomes) {
                 results[i] = outcome;
@@ -165,7 +171,7 @@ async fn run_reviewed(
     clippy::disallowed_methods,
     reason = "批量项目子进程需保留工作目录、环境透传与信号/退出码语义"
 )]
-fn project_process(
+pub(crate) fn project_process(
     path: &Path,
     exe: &Path,
     agent: &Path,
@@ -178,8 +184,8 @@ fn project_process(
         .current_dir(path)
         .env(ENV_AGENT_DIR, agent)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(dir) = custom {
         child.env(ENV_SESSION_DIR, dir);
@@ -246,6 +252,187 @@ fn take_process(
     child
 }
 
+/// What a logged child wrote and how it ended. Kept apart from the receipt:
+/// process output is diagnostic and never a verdict.
+pub(crate) struct RunResult {
+    pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
+    pub(crate) elapsed_ms: u64,
+}
+
+async fn pump<R: AsyncRead + Unpin>(
+    mut reader: R,
+    mut log: tokio::fs::File,
+    forward: Option<Output>,
+    mut sink: Option<&mut Vec<u8>>,
+) -> io::Result<()> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        log.write_all(&chunk[..read]).await?;
+        log.flush().await?;
+        if let Some(sink) = sink.as_mut() {
+            sink.extend_from_slice(&chunk[..read]);
+        }
+        if let Some(output) = &forward {
+            output.write_stderr(&String::from_utf8_lossy(&chunk[..read]));
+        }
+    }
+    Ok(())
+}
+
+/// Run a project child while capturing both streams into one log file. The
+/// caller may forward the output live and bound the run with a timeout.
+pub(crate) async fn run_logged(
+    mut command: tokio::process::Command,
+    log_path: &Path,
+    forward: Option<&Output>,
+    timeout: Option<Duration>,
+    pid_file: Option<&Path>,
+) -> io::Result<RunResult> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    let log_err = log.try_clone()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let started = Instant::now();
+    let mut child = command.spawn()?;
+    if let Some(path) = pid_file {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_atomic(
+            path,
+            child.id().unwrap_or_default().to_string().as_bytes(),
+            AtomicWriteMode::Private,
+        )?;
+    }
+    let mut err = Vec::new();
+    let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
+    let wait = async {
+        match timeout {
+            Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+                Ok(status) => Ok::<_, io::Error>((status?, false)),
+                Err(_) => {
+                    kill_group(&mut child)?;
+                    Ok((child.wait().await?, true))
+                }
+            },
+            None => Ok((child.wait().await?, false)),
+        }
+    };
+    let out_log = tokio::fs::File::from_std(log);
+    let err_log = tokio::fs::File::from_std(log_err);
+    let out_pump = async {
+        match stdout_pipe {
+            Some(pipe) => pump(pipe, out_log, forward.cloned(), None).await,
+            None => Ok(()),
+        }
+    };
+    let err_pump = async {
+        match stderr_pipe {
+            Some(pipe) => pump(pipe, err_log, forward.cloned(), Some(&mut err)).await,
+            None => Ok(()),
+        }
+    };
+    let joined = async move { tokio::join!(out_pump, err_pump, wait) };
+    let (_, _, waited) = match timeout {
+        Some(limit) => {
+            match tokio::time::timeout(limit.saturating_add(Duration::from_secs(2)), joined).await {
+                Ok(done) => done,
+                Err(_) => {
+                    if let Some(path) = pid_file {
+                        remove_pid_file(path)?;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "child output pipes stayed open after the timeout",
+                    ));
+                }
+            }
+        }
+        None => joined.await,
+    };
+    if let Some(path) = pid_file {
+        remove_pid_file(path)?;
+    }
+    let (status, timed_out) = waited?;
+    Ok(RunResult {
+        success: status.success(),
+        code: status.code(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+        timed_out,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn remove_pid_file(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn kill_group(child: &mut tokio::process::Child) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(group) = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|id| *id > 1)
+    {
+        // SAFETY: The unreaped child leads the process group created at spawn.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    child.start_kill()
+}
+
+/// Send a detached child's streams to a project-local log. Falls back to
+/// discarding output if the log cannot be opened.
+pub(crate) fn redirect_log(
+    command: &mut tokio::process::Command,
+    root: &Path,
+    id: &str,
+) -> Option<PathBuf> {
+    let path = root.join("logs").join(format!("take-{id}.log"));
+    let opened = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+        });
+    match opened {
+        Ok(file) => match file.try_clone() {
+            Ok(copy) => {
+                command.stdout(Stdio::from(file)).stderr(Stdio::from(copy));
+                Some(path)
+            }
+            Err(_) => {
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+                None
+            }
+        },
+        Err(_) => {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            None
+        }
+    }
+}
+
 /// Only an already confirmed desk action may outlive the viewing client.
 /// A preview or read still dies with its owner, as does a cancelled CLI run.
 fn detach(child: &mut tokio::process::Command) {
@@ -261,11 +448,13 @@ async fn take(
     custom: Option<&Path>,
     no_config: bool,
     desk: bool,
+    root: &Path,
 ) -> Outcome {
     let mut child = take_process(job, exe, agent, custom, no_config);
     if desk {
         detach(&mut child);
     }
+    let _ = redirect_log(&mut child, root, job.id);
     match child.status().await {
         Ok(status) if status.success() => Outcome::Finished,
         Ok(status) if status.code() == Some(UPSTREAM_STATUS) => Outcome::CheckUpstream,
@@ -308,12 +497,17 @@ fn report(
             }
         };
         let step = &job.step;
+        let log = (!preview).then(|| format!("logs/take-{}.log", job.id));
         rows.push(json!({"id":job.id,"project":step.project,"wave":step.wave,"state":state,"result":result,
-            "outdated":outdated, "sourceProjects": step.source_projects, "after":row.map(|t| &t["after"]), "receipt":row.map(|t| &t["receipt"])}));
+            "outdated":outdated, "sourceProjects": step.source_projects, "after":row.map(|t| &t["after"]), "receipt":row.map(|t| &t["receipt"]),
+            "log":log}));
         lines.push(format!(
             "Wave {} · {} · {} · {state} · {result}",
             step.wave, step.project, job.id
         ));
+        if let Some(log) = &log {
+            lines.push(format!("  过程日志 · {log}"));
+        }
         if !step.source_projects.is_empty() {
             lines.push(format!(
                 "  核对直接上游版本 · {}",

@@ -76,3 +76,4 @@ mod sync_cli;
 mod update_action;
 mod web_fetch_denied_timeout;
 mod web_fetch_prompt;
+mod work_auto;
