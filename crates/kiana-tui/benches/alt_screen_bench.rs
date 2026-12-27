@@ -1,4 +1,5 @@
-//! 备用屏渲染基准（Criterion-free；`cargo bench --bench alt_screen_bench`）。
+//! 备用屏渲染基准（Criterion-free；仓库根 `cargo bench -p kiana-tui --bench alt_screen_bench`，
+//! `crates/kiana-tui` 目录 `cargo bench --bench alt_screen_bench`；快速冒烟加 `-- --smoke`）。
 //!
 //! 对应 `test/alt-screen-large-transcript-bench.ts` 的稳态场景精简版：在丢弃输出的终端上
 //! 反复渲染一个 2000 行的转录视口，打印每帧耗时。完整场景（滚动/流式/宽度变化）见
@@ -47,8 +48,8 @@ impl Terminal for NullTerminal {
     fn set_program_status(&mut self, _status: &ProgramStatus) {}
 }
 
-#[test]
-fn alt_screen_steady_frames() {
+fn main() {
+    let smoke = std::env::args().any(|arg| arg == "--smoke");
     let transcript = Rc::new(RefCell::new(
         ScrollView::new(
             Box::new(Text::with_padding(
@@ -75,11 +76,11 @@ fn alt_screen_steady_frames() {
     );
     tui.set_layout_root_component(Some(Box::new(TestRoot(transcript.clone()))));
     tui.start();
-    for _ in 0..20 {
+    for _ in 0..if smoke { 2 } else { 20 } {
         tui.render_now(false);
     }
     let start = Instant::now();
-    let frames = 200;
+    let frames = if smoke { 10 } else { 200 };
     for _ in 0..frames {
         tui.render_now(false);
     }
