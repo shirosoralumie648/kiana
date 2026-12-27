@@ -10,6 +10,7 @@ use kiana_ai::types::Model;
 use kiana_ext_api::events::ExtensionEventKind;
 use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
 use kiana_extensions::ToolDefinition;
+use kiana_extensions::builtins::{CodemodeExtensionOptions, create_codemode_extension};
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
@@ -74,6 +75,7 @@ struct ToolOptions {
     exclude_tools: Option<Vec<String>>,
     no_tools: Option<NoTools>,
     custom_tools: Vec<ToolDefinition>,
+    model: Option<Model>,
 }
 
 async fn create_session_with_settings(
@@ -88,7 +90,7 @@ async fn create_session_with_settings(
     let result = create_agent_session(CreateAgentSessionOptions {
         cwd: Some(cwd.clone()),
         agent_dir: Some(agent_dir.clone()),
-        model: Some(anthropic_model()),
+        model: Some(options.model.unwrap_or_else(anthropic_model)),
         settings_manager: Some(settings_manager),
         session_manager: Some(
             session_manager
@@ -847,7 +849,7 @@ impl FileFixture {
         let created = create_agent_session(CreateAgentSessionOptions {
             cwd: Some(self.cwd.clone()),
             agent_dir: Some(self.agent_dir.clone()),
-            model: Some(anthropic_model()),
+            model: Some(options.model.unwrap_or_else(anthropic_model)),
             settings_manager: Some(settings_manager),
             session_manager: Some(
                 SessionManager::in_memory(&self.cwd, None, None).expect("session"),
@@ -1139,6 +1141,144 @@ async fn resume_keeps_registered_tools_outside_the_allowlist_inactive_on_tree_na
             .await
             .expect("navigate");
         assert_eq!(session.get_active_tool_names(), vec!["read"]);
+        session.dispose();
+    })
+    .await;
+}
+
+fn unlisted_model() -> Model {
+    let mut model = anthropic_model();
+    model.provider = "unlisted-provider".to_string();
+    model.id = "unlisted-model".to_string();
+    model
+}
+
+fn codemode_factory() -> ExtensionFactory {
+    tool_factory(vec![test_tool("codemode", "codemode", Some(false))])
+}
+
+async fn create_codemode_session(
+    settings_value: serde_json::Value,
+    options: ToolOptions,
+) -> AgentSession {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let base = Box::leak(Box::new(temp_dir));
+    let cwd = base.path().to_string_lossy().into_owned();
+    let agent_dir = base.path().join("agent").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let settings_manager =
+        kiana_config::settings::SettingsManager::in_memory(settings(settings_value));
+    create_session_with_settings(
+        settings_manager,
+        cwd,
+        agent_dir,
+        vec![codemode_factory()],
+        ToolOptions {
+            model: Some(unlisted_model()),
+            ..options
+        },
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn codemode_stays_off_for_a_model_not_on_the_default_on_list() {
+    run(async {
+        let _engine = install_engine();
+        let session = create_codemode_session(json!({}), ToolOptions::default()).await;
+        assert!(!active_names(&session).contains(&"codemode".to_string()));
+        assert!(
+            session
+                .get_all_tools()
+                .iter()
+                .any(|tool| tool.name == "codemode")
+        );
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_tool_options_can_activate_or_keep_codemode_off() {
+    run(async {
+        let _engine = install_engine();
+        let plus = create_codemode_session(
+            json!({}),
+            ToolOptions {
+                tools: Some(vec!["+codemode".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(active_names(&plus).contains(&"codemode".to_string()));
+        plus.dispose();
+        let cases = [
+            ToolOptions {
+                tools: Some(vec!["-codemode".into()]),
+                ..Default::default()
+            },
+            ToolOptions {
+                exclude_tools: Some(vec!["codemode".into()]),
+                ..Default::default()
+            },
+            ToolOptions {
+                no_tools: Some(NoTools::All),
+                ..Default::default()
+            },
+            ToolOptions {
+                no_tools: Some(NoTools::Builtin),
+                ..Default::default()
+            },
+        ];
+        for options in cases {
+            let session = create_codemode_session(json!({}), options).await;
+            assert!(!active_names(&session).contains(&"codemode".to_string()));
+            session.dispose();
+        }
+        let configured = create_codemode_session(
+            json!({"defaultTools": ["read", "bash"]}),
+            ToolOptions::default(),
+        )
+        .await;
+        assert!(!active_names(&configured).contains(&"codemode".to_string()));
+        configured.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn real_codemode_extension_stays_off_for_an_unlisted_model() {
+    run(async {
+        let _engine = install_engine();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let base = Box::leak(Box::new(temp_dir));
+        let cwd = base.path().to_string_lossy().into_owned();
+        let agent_dir = base.path().join("agent").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let settings_manager =
+            kiana_config::settings::SettingsManager::in_memory(settings(json!({})));
+        let session = create_session_with_settings(
+            settings_manager,
+            cwd,
+            agent_dir,
+            vec![create_codemode_extension(
+                CodemodeExtensionOptions::default(),
+            )],
+            ToolOptions {
+                model: Some(unlisted_model()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        assert!(!active_names(&session).contains(&"codemode".to_string()));
+        assert!(
+            session
+                .get_all_tools()
+                .iter()
+                .any(|tool| tool.name == "codemode")
+        );
         session.dispose();
     })
     .await;

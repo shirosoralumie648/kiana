@@ -4,6 +4,8 @@
 use super::*;
 use kiana_config::settings::effective_default_thinking_level;
 
+mod codemode_policy;
+
 impl SessionStatsTokens {
     /// Input in Kiana excludes cached reads and cache writes. Include all
     /// three in the denominator and never count output tokens as a prompt.

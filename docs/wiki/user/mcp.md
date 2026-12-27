@@ -343,7 +343,7 @@ kiana mcp logout <server>
 
 注意触达工具（codemode / tool_search）的激活规则：
 
-- 只要有启用的服务器使用 `codemode`（默认值），MCP 扩展就会自动把 `codemode` 工具加入激活集合。`mcp.json` 顶层 `autoEnableCodemode: false` 可以关闭这一自动激活，此时需要自己通过 `--tools +codemode` 或 `defaultTools` 启用。
+- 只要有启用的服务器使用 `codemode`（默认值），MCP 扩展就会自动把 `codemode` 工具加入激活集合。`mcp.json` 顶层 `autoEnableCodemode: false` 可以关闭这一自动激活，此时需要自己通过 `--tools +codemode` 或 `defaultTools` 启用。按模型默认开启与 MCP 自动激活相互独立：`autoEnableCodemode: false` 只关闭 MCP 触发的自动激活，显式 `--tools +codemode`/`defaultTools` 仍可开启；`--exclude-tools` 和普通 `--tools` 名单仍可关闭。
 - 只要有启用的服务器使用 `deferred`，MCP 扩展就会自动激活 `tool_search`；这个自动激活没有对应的关闭开关。
 - 因此默认的 `codemode` 服务器无需额外参数即可从 codemode 脚本调用；想让 MCP 工具直接出现在模型工具表中，才需要 `--exposure direct`（或 `toolExposure` 单独设置）。
 - 旧别名 `codemode-deferred` 在配置校验时按 `codemode` 处理。

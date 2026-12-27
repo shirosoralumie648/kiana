@@ -1,4 +1,19 @@
 use super::*;
+use kiana_agent_core::AgentMessage;
+use kiana_ai::providers::faux::faux_provider;
+use kiana_ai::types::{
+    AssistantContentBlock, AssistantMessage, AssistantRole, JsonObject, Message, NestedToolCalls,
+    StopReason, TextContent, TextKind, ToolCall, ToolCallKind, ToolResultMessage, ToolResultRole,
+    UserContentBlock,
+};
+use kiana_config::auth::storage::AuthStorage;
+use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
+use kiana_config::settings::SettingsManager;
+use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
+use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+use kiana_session_core::session_manager::SessionManager;
+use std::sync::Arc;
+use tokio::task::LocalSet;
 
 fn view(feed: &mut Feed) -> String {
     let lines = feed.viewport(Theme::Plain, 80, 50, &mut 0).lines;
@@ -253,4 +268,127 @@ fn preview_failure_is_explained_instead_of_showing_a_fragment() {
         expanded.contains("无法预览：匹配失败：找不到要替换的文字"),
         "{expanded}"
     );
+}
+
+#[test]
+fn tool_title_prefixes_nested_script_steps() {
+    let step = json!({"type":"dynamicToolCall","tool":"read",
+        "arguments":{"path":"a.txt"},"scriptStep":3});
+    assert_eq!(tool_title(&step), "脚本第 3 步 · read  a.txt");
+    let plain = json!({"type":"dynamicToolCall","tool":"read",
+        "arguments":{"path":"a.txt"}});
+    assert_eq!(tool_title(&plain), "read  a.txt");
+}
+
+async fn history_session(root: &std::path::Path) -> AgentSession {
+    let cwd = root.join("ws");
+    let agent_dir = root.join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let agent_dir_str = agent_dir.to_string_lossy().into_owned();
+    let settings = SettingsManager::in_memory(Default::default());
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "thread-local resource loader"
+    )]
+    let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+        cwd: cwd_str.clone(),
+        agent_dir: agent_dir_str.clone(),
+        settings_manager: Some(settings.clone()),
+        ..Default::default()
+    }));
+    loader.reload(None).await.unwrap();
+    let faux = faux_provider();
+    let mut runtime_options = CreateModelRuntimeOptions::with_credentials(Arc::new(
+        AuthStorage::in_memory(Default::default()),
+    ));
+    runtime_options.refresh_on_create = Some(false);
+    let model_runtime = ModelRuntime::create(runtime_options).await.unwrap();
+    model_runtime
+        .register_native_provider(faux.provider.clone())
+        .unwrap();
+    let session = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd_str.clone()),
+        agent_dir: Some(agent_dir_str),
+        model: faux.get_model(None).cloned(),
+        model_runtime: Some(model_runtime),
+        resource_loader: Some(loader),
+        session_manager: Some(SessionManager::in_memory(&cwd_str, None, None).unwrap()),
+        settings_manager: Some(settings),
+        no_tools: Some(NoTools::All),
+        memory_enabled_override: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .session;
+    session.bind_extensions(Default::default()).await;
+    session
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn load_replays_nested_script_calls_as_numbered_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let session = history_session(dir.path()).await;
+            let mut arguments = JsonObject::new();
+            arguments.insert("code".into(), json!("await read({path:'a.txt'})"));
+            let assistant = AssistantMessage {
+                role: AssistantRole::Assistant,
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    kind_tool_call: ToolCallKind::ToolCall,
+                    id: "cm".into(),
+                    name: "codemode".into(),
+                    arguments,
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                })],
+                api: "faux".into(),
+                provider: "faux".into(),
+                model: "faux".into(),
+                stop_reason: StopReason::ToolUse,
+                timestamp: 1,
+                ..Default::default()
+            };
+            let result = ToolResultMessage {
+                role: ToolResultRole::ToolResult,
+                tool_call_id: "cm".into(),
+                tool_name: "codemode".into(),
+                content: vec![UserContentBlock::Text(TextContent {
+                    kind_text: TextKind::Text,
+                    text: "done".into(),
+                    text_signature: None,
+                })],
+                details: Some(json!({})),
+                usage: None,
+                nested_calls: Some(NestedToolCalls {
+                    calls: vec![
+                        json!({"id":"cm/1","name":"read","status":"ok",
+                            "arguments":{"path":"a.txt"},"durationMs":5}),
+                        json!({"id":"cm/2","name":"bash","status":"error",
+                            "arguments":{"command":"false"},"durationMs":7,"error":"boom"}),
+                    ],
+                    complete: true,
+                }),
+                is_error: false,
+                timestamp: 2,
+                duration_ms: None,
+            };
+            session.with_session_manager_mut(|m| {
+                m.append_message(AgentMessage::Standard(Message::Assistant(assistant)))
+                    .unwrap();
+                m.append_message(AgentMessage::Standard(Message::ToolResult(result)))
+                    .unwrap();
+            });
+            let mut feed = Feed::load(&session, false);
+            feed.set_tools(ToolDisplay::Detailed);
+            let rendered = view(&mut feed);
+            assert!(rendered.contains("脚本第 1 步"), "{rendered}");
+            assert!(rendered.contains("脚本第 2 步"), "{rendered}");
+            assert!(rendered.contains("boom"), "{rendered}");
+        })
+        .await;
 }

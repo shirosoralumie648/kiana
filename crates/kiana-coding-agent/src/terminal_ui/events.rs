@@ -364,6 +364,16 @@ impl Events {
         let Some(name) = event["toolName"].as_str() else {
             return;
         };
+        let script_step = event["parentToolCallId"].as_str().and_then(|parent| {
+            let tool = self.tools.get(parent)?;
+            if tool.name != "codemode" {
+                return None;
+            }
+            id.strip_prefix(parent)?
+                .strip_prefix('/')?
+                .parse::<u64>()
+                .ok()
+        });
         if name == "memory" {
             self.memory_context = true;
         }
@@ -377,7 +387,7 @@ impl Events {
             _ => None,
         };
         let args = prepared.unwrap_or(args);
-        let item = if let Some(command) = shell_command(name, &args) {
+        let mut item = if let Some(command) = shell_command(name, &args) {
             json!({
                 "type":"commandExecution","id":id,"command":command,"cwd":self.cwd,
                 "source":"agent","status":"inProgress","pluginId":null,"scriptPath":null,
@@ -392,6 +402,9 @@ impl Events {
                 "status":"inProgress","arguments":args,"contentItems":null,"success":null,"durationMs":null
             })
         };
+        if let Some(step) = script_step {
+            item["scriptStep"] = json!(step);
+        }
         output.push(self.item(&item, false));
         self.tools.insert(
             id.to_owned(),

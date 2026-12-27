@@ -499,3 +499,42 @@ fn changed_words_are_underlined_without_color_and_reversed_with_color() {
     assert!(screen.contains("  1 + alpha six two"), "{screen}");
     assert_frame_fits(&raw, 16, 60);
 }
+
+#[test]
+fn approval_title_marks_the_script_step_and_danger_prefix() {
+    let mut client = Events::default();
+    client.set_cwd("/repo");
+    client.start("session", "turn");
+    client.event(
+        &json!({"type":"tool_execution_start","toolCallId":"cm","toolName":"codemode","args":{}}),
+    );
+    let args = json!({"command":"rm -rf build"});
+    client.event(&json!({"type":"tool_execution_start","toolCallId":"cm/2",
+        "toolName":"bash","args":args,"parentToolCallId":"cm"}));
+    let event = json!({"type":"extension_ui_request","method":"permission_card","id":"step",
+        "toolName":"bash","args":args,"cwd":"/repo","dangerous":true,"decisionReason":"Ask"});
+    let request = client.event(&event);
+    let mut dialog = Dialog::new(
+        &request[0],
+        &event,
+        &Feed::default(),
+        "/repo",
+        Locale::default(),
+    )
+    .unwrap();
+    let screen = dialog.render(Theme::Plain, 80, 30, 1);
+    assert!(screen.contains("高风险 · 脚本第 2 步"), "{screen}");
+    assert_eq!(
+        approval_title(
+            Locale::default(),
+            &json!({"scriptStep": 3}),
+            "运行命令",
+            &json!({})
+        ),
+        "脚本第 3 步 · 运行命令"
+    );
+    assert_eq!(
+        approval_title(Locale::default(), &json!({}), "运行命令", &json!({})),
+        "运行命令"
+    );
+}

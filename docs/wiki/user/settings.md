@@ -294,7 +294,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `tools` | object | 见下表 | 内建工具的单项配置 |
 | `web` | object | 见下表 | 网页抓取与搜索设置 |
 | `sandbox` | object | 见下表 | 操作系统沙箱模式、后端、文件系统与网络 |
-| `codemode` | object | 见下表 | codemode 工具描述与内联预算 |
+| `codemode` | object | 见下表 | codemode 工具描述与内联预算。按模型默认开启 `codemode` 不是设置项，由内置模型名单控制，当前名单为空；显式配置优先 |
 | `instructions` | object | 见下表 | 项目指令的加载与提示视图 |
 
 ### 沙箱
@@ -731,6 +731,8 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | --- | --- | --- | --- |
 | `mode` | `on` / `only` | `on` | codemode 工具描述的呈现方式 |
 | `inlineBudget` | number | `3000` | 内联工具声明的 token 预算 |
+
+按模型默认开启 `codemode` 不是设置项：由内置模型名单控制，当前名单为空（未列出模型默认不激活）。显式配置优先：`defaultTools`、`--tools +codemode`、`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 都会覆盖默认名单。`codemode.mode` 仍只有 `on` / `only`，不新增设置项。
 
 ### `sessionRetention`
 

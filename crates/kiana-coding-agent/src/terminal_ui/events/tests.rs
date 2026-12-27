@@ -841,3 +841,48 @@ fn auto_retry_end_without_final_error_keeps_the_model_error() {
         .expect("turn/completed");
     assert_eq!(completed["params"]["turn"]["status"], "failed");
 }
+
+#[test]
+fn nested_codemode_calls_carry_their_step_into_items_and_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gone"), "gone\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"cm","toolName":"codemode","args":{}}),
+    );
+    let command_args = json!({"command":"echo step"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/1",
+        "toolName":"bash","args":command_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 1);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r1","method":"permission_card",
+        "toolName":"bash","args":command_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/commandExecution/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 1);
+    let patch_args = json!({"patch":"*** Begin Patch\n*** Delete File: gone\n*** End Patch"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/2",
+        "toolName":"apply_patch","args":patch_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["type"], "fileChange");
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 2);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r2","method":"permission_card",
+        "toolName":"apply_patch","args":patch_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/fileChange/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 2);
+    let network_args = json!({"url":"https://example.com"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/3",
+        "toolName":"web_fetch","args":network_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["type"], "dynamicToolCall");
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 3);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r3","method":"permission_card",
+        "toolName":"web_fetch","args":network_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/network/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 3);
+}
