@@ -6,7 +6,7 @@ use super::{
     quota,
 };
 use crate::{
-    catalog::{Meter, Model, Reject},
+    catalog::{Meter, Model, Reject, estimate_tokens},
     domain::{digest, loopback, nonce},
 };
 mod logging;
@@ -280,7 +280,7 @@ fn prepare(
     route: Route<'_>,
     payload: Value,
     search_limit: Option<u32>,
-) -> Api<(Request, bool, Option<u32>)> {
+) -> Api<(Request, bool, Option<u32>, u32)> {
     let prepared = model
         .prepare(route, payload, search_limit)
         .map_err(|reject| match reject {
@@ -291,10 +291,12 @@ fn prepare(
         })?;
     let stream = prepared.stream;
     let search = prepared.search.map(|plan| plan.max_uses);
+    let body = stringify(&prepared.payload);
+    let input_estimate = estimate_tokens(body.len());
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_redirect(RequestRedirect::Manual)
-        .with_body(Some(stringify(&prepared.payload).into()));
+        .with_body(Some(body.into()));
     let mut upstream = Request::new_with_init(&prepared.endpoint, &init)?;
     let secret = env
         .secret(&model.secret)
@@ -327,7 +329,7 @@ fn prepare(
     } else {
         headers.set("Authorization", &format!("Bearer {secret}"))?;
     }
-    Ok((upstream, stream, search))
+    Ok((upstream, stream, search, input_estimate))
 }
 
 pub(super) async fn infer(
@@ -354,7 +356,8 @@ pub(super) async fn infer(
     } else {
         None
     };
-    let (upstream, stream, search) = prepare(env, origin, &model, route, payload, search_limit)?;
+    let (upstream, stream, search, input_estimate) =
+        prepare(env, origin, &model, route, payload, search_limit)?;
     if search.is_some() {
         if super::console_preferences::web_search_disabled(&db, caller.account).await? {
             return Err(Fault(403, "web_search_user_disabled"));
@@ -467,7 +470,16 @@ pub(super) async fn infer(
                             .eq_ignore_ascii_case(mime)
                     }) =>
         {
-            logging::outgoing(log, model, response.stream()?, stream, mime, timeout)
+            logging::outgoing(
+                log,
+                model,
+                response.stream()?,
+                stream,
+                mime,
+                timeout,
+                input_estimate,
+            )
+            .await
         }
         Some(Ok(response)) => {
             let upstream = response.status_code();

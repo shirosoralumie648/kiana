@@ -13,7 +13,7 @@ const fields = body.trim().split('\n').map(line => {
 const requests = await readFile(new URL('../src/service/console_data.rs',import.meta.url),'utf8');
 const devices = await readFile(new URL('../src/service/devices.rs',import.meta.url),'utf8');
 const sql = requests.match(/const LOG_FIELDS: &str = "([^"]+)";/u)?.[1];
-const requestFields = [...(sql ?? '').matchAll(/(?:^|,)\s*(?:CASE[^,]+?END AS |[a-z_]+ AS )?([a-zA-Z][a-zA-Z0-9]*)(?=\s*(?:,|$))/gu)].map(row => row[1]);
+const requestFields = [...(sql ?? '').matchAll(/(?:^|,)\s*(?:CASE[^,]+?END AS |[a-z0-9_]+ AS )?([a-zA-Z][a-zA-Z0-9]*)(?=\s*(?:,|$))/gu)].map(row => row[1]);
 const deviceProjection = devices.match(/fn presentation[\s\S]*?Ok\(json!\(\{([\s\S]*?)\}\)\)/u)?.[1];
 const deviceFields = [...(deviceProjection ?? '').matchAll(/"([a-zA-Z]+)":/gu)].map(row => row[1]);
 function projection(name, actual, fields) {
@@ -29,7 +29,8 @@ const requestType = projection('RequestRow',requestFields,{
   startedAt:'number',status:nullable,finish:'string',errorClass:'string|null',
   elapsedMs:nullable,firstOutputMs:nullable,streamed:nullable,admitted:'number',
   inputTokens:nullable,outputTokens:nullable,cacheReadTokens:nullable,cacheWriteTokens:nullable,
-  reasoningTokens:nullable,costMicros:nullable,searchRequested:'number',
+  cacheWrite5mTokens:nullable,cacheWrite1hTokens:nullable,
+  reasoningTokens:nullable,costMicros:nullable,costEstimated:'number',searchRequested:'number',
   searchUses:nullable,searchCostMicros:nullable,priceVersion:'string|null'
 });
 const deviceType = projection('DeviceHistoryRow',deviceFields,{

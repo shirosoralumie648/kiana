@@ -77,10 +77,23 @@ test('request diagnostics, timing, pricing and totals are scoped and omit upstre
     assert.equal(detail.searchRequested,0);
     assert.equal(detail.searchUses,0);
     assert.equal(detail.searchCostMicros,0);
+    assert.equal(detail.costEstimated,text==='MISSING_USAGE_FIXTURE'||text==='INTERRUPTED_STREAM_FIXTURE'?1:0,text);
     assert.equal((await f.send('/api/requests/'+id,other)).status,404);
     assert.equal((await f.send('/api/requests/'+id,{...owner,headers:{origin:'https://other.invalid'}})).status,403);
     assert.doesNotMatch(JSON.stringify(detail),/operator-key|fixture reply|SLOW_FIRST_FIXTURE|UPSTREAM_ERROR_FIXTURE|https?:\/\//i);
-    if (text === 'MISSING_USAGE_FIXTURE') assert.equal(detail.costMicros,null);
+    if (text === 'MISSING_USAGE_FIXTURE') {
+      assert.equal(detail.inputTokens,29);
+      assert.equal(detail.outputTokens,8);
+      assert.equal(detail.costMicros,63);
+    }
+    if (text === 'INTERRUPTED_STREAM_FIXTURE') {
+      assert.equal(detail.inputTokens,40);
+      assert.equal(detail.outputTokens,8);
+      assert.equal(detail.costMicros,76);
+    }
+    if (['FAIL_KEY','RATE_LIMIT_FIXTURE','UPSTREAM_ERROR_FIXTURE','ONE_TOO_MANY'].includes(text)) {
+      assert.equal(detail.costMicros,0);
+    }
     if (text === 'SLOW_FIRST_FIXTURE') {
       assert.ok(detail.firstOutputMs >= 90);
       assert.ok(detail.elapsedMs >= detail.firstOutputMs);
@@ -89,6 +102,8 @@ test('request diagnostics, timing, pricing and totals are scoped and omit upstre
       assert.equal(detail.outputTokens,5);
       assert.equal(detail.reasoningTokens,2);
       assert.equal(detail.costMicros,26);
+      assert.equal(detail.cacheWrite5mTokens,null);
+      assert.equal(detail.cacheWrite1hTokens,null);
       assert.ok(detail.priceVersion);
     }
   }
@@ -102,7 +117,8 @@ test('request diagnostics, timing, pricing and totals are scoped and omit upstre
   }
   assert.equal(usage.totals.requests,6);
   assert.equal(usage.totals.succeeded,2);
-  assert.equal(usage.totals.unknownCost,5);
+  assert.equal(usage.totals.unknownCost,0);
+  assert.equal(usage.totals.costMicros,165);
   assert.equal(usage.totals.searchUses,0);
   assert.equal(usage.totals.searchCostMicros,0);
   assert.equal(usage.totals.unknownSearch,0);

@@ -1,6 +1,7 @@
 import {request} from './console-api.js';
 import {dataTable, dateRange, showState} from './console-components.js';
 import {count, day, dollars, failure, recentRequestDays, summary, time, utcDay, utcRange} from './console-data-page.js';
+import {costBreakdown} from './cost-breakdown.js';
 
 const state = document.getElementById('state');
 const results = document.getElementById('results');
@@ -47,6 +48,33 @@ const reasons = {
 };
 
 function duration(value) { return value == null ? '—' : `${count(value)} ms`; }
+function unitPrice(value, unit) { return value == null ? '—' : `$${value} / ${unit}`; }
+function costFee(value) { return value == null ? '—' : dollars(value); }
+function costTotal(row, cost) {
+  if (cost.total == null) return row.searchRequested ? '未知' : '—';
+  return cost.estimated ? `${dollars(cost.total)}（估算）` : dollars(cost.total);
+}
+function costBlock(row) {
+  const cost = costBreakdown(row);
+  const block = document.createElement('div');
+  summary(block,'价格与计算过程',[
+    {label:'价格版本',value:cost.priceVersion ?? '—'},
+    {label:'输入单价',value:unitPrice(cost.prices.input,'百万 token')},
+    {label:'缓存读取单价',value:unitPrice(cost.prices.cacheRead,'百万 token')},
+    {label:'缓存写入单价',value:unitPrice(cost.prices.cacheWrite,'百万 token')},
+    {label:'缓存写入 5 分钟单价',value:unitPrice(cost.prices.cacheWrite5m,'百万 token')},
+    {label:'缓存写入 1 小时单价',value:unitPrice(cost.prices.cacheWrite1h,'百万 token')},
+    {label:'搜索单价',value:unitPrice(cost.prices.searchCostPer1000,'千次')},
+    {label:'未缓存输入费',value:`${count(cost.tokens.input)} × ${unitPrice(cost.prices.input,'百万 token')} = ${costFee(cost.fees.input)}`},
+    {label:'缓存读取费',value:`${count(cost.tokens.cacheRead)} × ${unitPrice(cost.prices.cacheRead,'百万 token')} = ${costFee(cost.fees.cacheRead)}`},
+    {label:'缓存写入费',value:costFee(cost.fees.cacheWrite)},
+    {label:'输出费（含思考）',value:`${count(cost.tokens.output)} × ${unitPrice(cost.prices.output,'百万 token')} = ${costFee(cost.fees.output)}`},
+    {label:'搜索费',value:cost.fees.search == null ? (row.searchRequested ? '未知' : '—') : dollars(cost.fees.search)},
+    {label:'合计（含搜索费）',value:costTotal(row, cost)},
+    {label:'费用估算',value:cost.estimated ? '是（按已收到内容估算）' : '否'}
+  ]);
+  return block;
+}
 function rowView(row) {
   const link = document.createElement('a');
   link.textContent = row.id.slice(0,10) + '…';
@@ -132,14 +160,14 @@ async function openDetail(id) {
       {label:'流式',value:row.streamed == null ? '—' : row.streamed ? '是' : '否'},
       {label:'输入 / 输出 token',value:`${count(row.inputTokens)} / ${count(row.outputTokens)}`},
       {label:'缓存读 / 写 token',value:`${count(row.cacheReadTokens)} / ${count(row.cacheWriteTokens)}`},
+      {label:'缓存写 5 分钟 / 1 小时 token',value:`${count(row.cacheWrite5mTokens)} / ${count(row.cacheWrite1hTokens)}`},
       {label:'思考 token',value:count(row.reasoningTokens)},
       {label:'联网搜索',value:row.searchRequested ? '已请求' : '未请求'},
       {label:'搜索次数',value:!row.searchRequested ? '0' : row.searchUses == null ? '未知' : count(row.searchUses)},
-      {label:'搜索费',value:dollars(row.searchCostMicros)},
-      {label:'参考价估算（含搜索费）',value:dollars(row.costMicros)}
+      {label:'搜索费',value:dollars(row.searchCostMicros)}
     ]);
     detail.setAttribute('aria-busy','false');
-    detail.replaceChildren(heading,explanation,block,timeline);
+    detail.replaceChildren(heading,explanation,block,costBlock(row),timeline);
   } catch (error) {
     if (version === detailVersion) failure(detail,error,()=>void openDetail(id));
   }

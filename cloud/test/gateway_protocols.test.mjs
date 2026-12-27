@@ -11,10 +11,10 @@ const gem='/v1beta/models/sky-gemini:';
 const google={contents:[{role:'user',parts:[{text:'Hi'}]}]};
 const responses={model:'sky-responses',input:'fixture',reasoning:{summary:'auto'}};
 const cases=[
-  ['openai-completions','/v1/chat/completions',{model:'sky-chat',messages},17,4],
-  ['anthropic-messages','/v1/messages',{model:'sky-msg',messages},7,3],
-  ['openai-responses','/v1/responses',responses,11,5],
-  ['google-generative-ai',gem+'generateContent',google,9,5]
+  ['openai-completions','/v1/chat/completions',{model:'sky-chat',messages},17,4,34],
+  ['anthropic-messages','/v1/messages',{model:'sky-msg',messages},7,3,19],
+  ['openai-responses','/v1/responses',responses,11,5,31],
+  ['google-generative-ai',gem+'generateContent',google,9,5,28]
 ];
 
 test('one account allowance covers four streamed and four JSON calls and the usage page',
@@ -40,7 +40,8 @@ test('one account allowance covers four streamed and four JSON calls and the usa
     assert.equal((await f.send(gem+'generateContent',{token,headers,data:google})).status,401);
     assert.equal((await f.send(gem+'generateContent?key=rejected',{token,data:google})).status,404);
     assert.equal(f.calls.length,0);
-    for(const [api,base,data] of cases){
+    const details=[];
+    for(const [api,base,data,input,output,cost] of cases){
       for(const stream of [false,true]){
         const isGoogle=data===google;
         const path=isGoogle&&stream?gem+'streamGenerateContent?alt=sse':base;
@@ -50,6 +51,16 @@ test('one account allowance covers four streamed and four JSON calls and the usa
         assert.equal(response.status,200,path);
         assert.equal(response.headers.get('content-type'),stream?'text/event-stream':'application/json');
         assert.equal(response.headers.get('set-cookie'),null);
+        const requestId=response.headers.get('x-kiana-request-id');
+        assert.match(requestId,/^[A-Za-z0-9_-]{43}$/,path);
+        if(stream){
+          assert.equal(response.headers.get('x-kiana-cost-micros'),null,path);
+        }else{
+          assert.equal(response.headers.get('x-kiana-cost-micros'),String(cost),path);
+          assert.match(response.headers.get('x-kiana-price-version'),/^[A-Za-z0-9_-]{43}$/,path);
+          assert.equal(response.headers.get('x-kiana-cost-estimated'),null,path);
+        }
+        details.push({id:requestId,api,stream,cost,input,output});
         if(stream)assert.match(await response.text(),/data: /);
         else assert.ok(await response.json());
         const call=f.calls.at(-1);
@@ -84,6 +95,16 @@ test('one account allowance covers four streamed and four JSON calls and the usa
       assert.deepEqual(usage.byProtocol.find(row=>row.api===api),{
         api,requests:2,succeeded:2,inputTokens:input*2,outputTokens:output*2,unmetered:0});
     }
+    for(const {id,api,stream,cost,input,output} of details){
+      const detail=await waitFor(async()=>{
+        const row=await (await f.send('/api/requests/'+id,{cookie})).json();
+        return row.finish&&row.finish!=='pending'&&row;
+      });
+      assert.equal(detail.costMicros,cost,api+(stream?' stream':''));
+      assert.equal(detail.costEstimated,0,api);
+      assert.equal(detail.inputTokens,input,api);
+      assert.equal(detail.outputTokens,output,api);
+    }
     if(process.env.KIANA_PLAYWRIGHT){
       const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
       const chrome=await chromium.launch({executablePath:process.env.KIANA_CHROME,headless:true});
@@ -98,6 +119,34 @@ test('one account allowance covers four streamed and four JSON calls and the usa
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
     }
   });
+
+test('anthropic messages 的 cache_creation 5 分钟 / 1 小时分桶落库到请求明细', {timeout:120000}, async t => {
+  const f = await setup(t, 2, {MODEL_FIXTURE_COST: {input: 1.2, output: 3.5, cacheRead: 0.3, cacheWrite: 3.75,
+    cacheWrite5m: 2, cacheWrite1h: 4}});
+  const {cookie} = await f.browser();
+  const {token} = await f.enroll(cookie, 'Cache buckets');
+  const response = await f.send('/v1/messages', {token, data: {
+    model: 'sky-msg', messages: [{role: 'user', content: 'CACHE_CREATION_FIXTURE'}]}});
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-kiana-cost-micros'), '35');
+  const id = response.headers.get('x-kiana-request-id');
+  await response.text();
+  const detail = await waitFor(async () => {
+    const row = await (await f.send('/api/requests/' + id, {cookie})).json();
+    return row.finish && row.finish !== 'pending' && row;
+  });
+  assert.equal(detail.inputTokens, 7);
+  assert.equal(detail.outputTokens, 3);
+  assert.equal(detail.cacheWriteTokens, 5);
+  assert.equal(detail.cacheWrite5mTokens, 2);
+  assert.equal(detail.cacheWrite1hTokens, 3);
+  assert.equal(detail.costMicros, 35);
+  assert.equal(detail.costEstimated, 0);
+  const listed = (await (await f.send('/api/models/providers/kiana')).json()).models.find(item => item.id === 'sky-msg');
+  const expected = {...listed.cost};
+  if (listed.searchCostPer1000 !== undefined) expected.searchCostPer1000 = listed.searchCostPer1000;
+  assert.deepEqual(JSON.parse(detail.priceSnapshot), expected);
+});
 
 test('an enrolled CLI uses the advertised native protocols with no operator credentials',
   {skip:!process.env.KIANA_TEST_BIN,timeout:120000},async t=>{

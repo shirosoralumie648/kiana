@@ -798,6 +798,7 @@ test('search disconnect, timeout and upstream interruption are recorded as unkno
       assert.equal(detail.searchUses,null);
       assert.equal(detail.searchCostMicros,null);
       assert.equal(detail.costMicros,null);
+      assert.equal(detail.costEstimated,0);
       assert.notEqual(detail.searchUses,0);
       assert.notEqual(detail.searchCostMicros,0);
     }
@@ -845,7 +846,10 @@ test('search disconnect, timeout and upstream interruption are recorded as unkno
       assert.equal(detail.searchRequested,1);
       assert.equal(detail.searchUses,1);
       assert.equal(detail.searchCostMicros,10000);
-      assert.equal(detail.costMicros,null);
+      assert.equal(detail.costMicros,11225);
+      assert.equal(detail.costEstimated,1);
+      assert.equal(detail.inputTokens,1000);
+      assert.equal(detail.outputTokens,7);
     }
     assert.equal(completedInterrupt.status,502);
     assert.equal(completedInterrupt.finish,'upstream_error');
@@ -856,8 +860,8 @@ test('search disconnect, timeout and upstream interruption are recorded as unkno
     const after=await (await f.send('/api/usage/history',owner.session)).json();
     assert.equal(after.totals.requests,62);
     assert.equal(after.totals.succeeded,0);
-    assert.equal(after.totals.costMicros,0);
-    assert.equal(after.totals.unknownCost,62);
+    assert.equal(after.totals.costMicros,22450);
+    assert.equal(after.totals.unknownCost,60);
     assert.equal(after.totals.searchUses,2);
     assert.equal(after.totals.searchCostMicros,20000);
     assert.equal(after.totals.unknownSearch,60);
