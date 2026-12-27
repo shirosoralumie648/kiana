@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "attached_reads.rs"]
+mod attached_reads;
+
 /// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
 pub(super) fn message_key(message: &AgentMessage) -> String {
     serde_json::to_value(message)

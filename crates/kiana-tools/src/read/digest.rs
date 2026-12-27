@@ -52,6 +52,12 @@ pub(super) fn fingerprint_file(path: &Path) -> std::io::Result<FileDigest> {
     Ok(FileDigest { hash, line_count })
 }
 
+/// 流式计算文件的指纹与行数，供“附上内容即算读过”的调用方使用。
+pub fn fingerprint_file_digest(path: &Path) -> std::io::Result<(u64, u64)> {
+    let digest = fingerprint_file(path)?;
+    Ok((digest.hash, digest.line_count))
+}
+
 /// [`fingerprint_file`] 的结果。
 pub(super) struct FileDigest {
     /// FNV-1a 64 位哈希。

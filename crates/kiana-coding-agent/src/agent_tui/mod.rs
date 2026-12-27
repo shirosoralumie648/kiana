@@ -31,6 +31,7 @@ mod memory_review;
 mod model_list;
 mod notify;
 mod panels;
+mod path_scan;
 mod paths;
 mod picker;
 mod plan;

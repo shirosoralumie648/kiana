@@ -33,6 +33,7 @@ pub mod config_selector;
 pub mod credential_print;
 pub mod file_processor;
 pub mod initial_message;
+pub mod inline_references;
 pub mod json_schema;
 pub mod list_models;
 pub mod project_trust;

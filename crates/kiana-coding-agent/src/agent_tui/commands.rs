@@ -251,12 +251,8 @@ impl Ui {
                 .feed
                 .note(false, "请在终端运行 kiana work 打开私人管家和团队。"),
             Action::Ultra => {
-                if self.ultra.resume() {
-                    return Ok(());
-                }
-                self.idle()?;
-                let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
-                return self.ultra.open(project, args).await;
+                self.ultra_task(args).await?;
+                return Ok(());
             }
             Action::LocalReport
                 if name == "/worktree"
@@ -402,3 +398,6 @@ impl Ui {
 }
 
 use super::routes::Action;
+
+#[cfg(test)]
+mod tests;

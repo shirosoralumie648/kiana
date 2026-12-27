@@ -81,6 +81,8 @@ use crate::read::{
     sandbox_denied_error,
 };
 
+#[path = "apply_patch/coverage.rs"]
+mod coverage;
 #[path = "apply_patch/operations.rs"]
 mod operations;
 pub use operations::{ApplyPatchMetadata, ApplyPatchOperations, LocalApplyPatchOperations};
@@ -429,7 +431,8 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
                 Box::pin(async move {
                     if let Some(read_paths) = read_paths {
                         for path in read_paths {
-                            self.require_prior_read(&read_state, &path).await?;
+                            self.require_prior_read(&read_state, &path, &hunks, &policy)
+                                .await?;
                         }
                     }
                     throw_if_aborted()?;
@@ -447,30 +450,6 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
 }
 
 impl ApplyPatchExecute {
-    async fn require_prior_read(
-        &self,
-        read_state: &ReadScope,
-        path: &Path,
-    ) -> Result<(), AgentToolError> {
-        let metadata = self
-            .operations
-            .metadata(path)
-            .await
-            .map_err(|error| apply_error(error.message))?;
-        if !metadata.exists || !metadata.is_file {
-            return Ok(());
-        }
-        match read_state.check_prior_read(path) {
-            PriorReadStatus::Fresh(_) => Ok(()),
-            PriorReadStatus::Missing => Err(read_before_write_error(path)),
-            PriorReadStatus::Changed(reason) => Err(file_changed_since_read_error(path, &reason)),
-            PriorReadStatus::Unverifiable(reason) => {
-                Err(prior_read_verification_error(path, &reason))
-            }
-            PriorReadStatus::NotText => Err(read_not_text_error(path)),
-        }
-    }
-
     async fn apply(
         &self,
         policy: &ExecutionPolicy,

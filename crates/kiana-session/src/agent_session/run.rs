@@ -158,8 +158,7 @@ impl Core {
                 &self.prompt_templates_snapshot(),
             );
         }
-        // 新回合从 deny 计数归零开始（保留 `KIANA_HOOK_DEPTH`）；流式期间排队的
-        // steering/follow-up 属于当前回合，不重置上限。
+        // 新回合从 deny 计数归零开始（保留 `KIANA_HOOK_DEPTH`）；流式期间排队的 steering/follow-up 属于当前回合，不重置上限。
         if !streaming {
             lock(&self.hook_turn).reset_turn();
             self.begin_async_hooks();
@@ -182,6 +181,7 @@ impl Core {
                 expanded.push_str("</hook-context>");
             }
         }
+        expanded = self.note_attached_reads(expanded).await;
         ensure_replay_session()?;
         let deliver_while_streaming = if replay_session_id.is_some() {
             self.is_streaming_active()
