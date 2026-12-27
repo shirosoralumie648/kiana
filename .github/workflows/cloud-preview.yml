@@ -44,6 +44,7 @@ jobs:
             reason='KIANA_PREVIEW_ACCOUNT_ID 必须是 32 位小写十六进制'
           fi
           deployable=false
+          # 同仓库 PR 才允许部署；fork PR 和 Dependabot 的 head_repo 不同或不可信。
           if [[ "$enabled" == true && "$head_repo" == "${GITHUB_REPOSITORY:-}" && "$actor" != 'dependabot[bot]' ]]; then
             deployable=true
           fi
@@ -63,6 +64,7 @@ jobs:
   deploy:
     needs: guard
     # 同仓库非 Dependabot PR 才运行；fork PR 永远拿不到密钥，也不会部署。
+    # if 里再次核对 head repo 和 guard 的两个输出，不单独信任其中任何一个。
     if: needs.guard.outputs.enabled == 'true' && needs.guard.outputs.deployable == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -73,14 +75,16 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       EVENT_ACTION: ${{ github.event.action }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # 检查可信基线（PR base），不是 PR head；依赖和 staging 都不执行 PR 代码。
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Install control-plane dependencies from the trusted base
+        # --ignore-scripts 不执行 PR 里 package.json 的生命周期脚本。
         run: npm --prefix cloud ci --ignore-scripts --no-fund --no-audit
       - name: Stage static assets without running PR code
         if: github.event.action != 'closed'

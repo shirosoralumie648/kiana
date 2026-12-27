@@ -357,6 +357,7 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 - Python 工程脚本、离线评测工具、评测题目自带的测试和 gate record 自检，并核对每个测试文件都有人跑。
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
+- 工作流文件由 `gate-contract` 里的 actionlint、zizmor 和推送前的 `scripts/check_workflows.py` 检查，工具固定版本；规则见[规则表](maintainer/rules.md) R30。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
