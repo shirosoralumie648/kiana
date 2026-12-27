@@ -14,9 +14,13 @@ const WATCHED_FILES: &str = "workspace/didChangeWatchedFiles";
 /// An on-disk change mapped to the LSP watched-file event kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeKind {
+    /// 文件内容发生变化。
     Changed,
+    /// 文件被保存。
     Saved,
+    /// 新建了文件。
     Created,
+    /// 文件被删除。
     Deleted,
 }
 

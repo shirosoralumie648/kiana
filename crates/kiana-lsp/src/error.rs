@@ -12,66 +12,119 @@ use crate::{discovery, normalize::operation_name};
 /// Observed exit status and bounded stderr for a language-server process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessDiagnostics {
+    /// 进程退出时的状态；没有拿到状态时为 `None`。
     pub exit_status: Option<ExitStatus>,
+    /// 进程 stderr 的尾部片段（有长度上限）。
     pub stderr_tail: String,
 }
 
 /// A language-server process, transport, or request failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LspError {
+    /// 请求被取消。
     #[error("LSP request cancelled")]
     Cancelled,
+    /// LSP 请求在时限内没有返回。
     #[error("{}", timeout_message(.method, *.timeout))]
-    Timeout { method: String, timeout: Duration },
+    Timeout {
+        /// 超时的 LSP 请求方法名，如 `textDocument/hover`。
+        method: String,
+        /// 本次请求允许等待的时长。
+        timeout: Duration,
+    },
+    /// 找不到配置的语言服务器可执行文件。
     #[error("Language server executable {command:?} was not found. {}", check_installation(.command))]
-    ServerNotFound { command: String },
+    ServerNotFound {
+        /// 找不到的语言服务器命令名。
+        command: String,
+    },
+    /// 没有已启用的语言服务器支持这个文件。
     #[error("{}", no_server_message(.path))]
-    NoServerForFile { path: PathBuf },
+    NoServerForFile {
+        /// 没有任何已启用服务器支持的文件路径。
+        path: PathBuf,
+    },
+    /// 这个语言服务器在配置里被禁用了。
     #[error("Language server {command:?} is disabled. Enable it in tools.lsp.servers to use it.")]
-    ServerDisabled { command: String },
+    ServerDisabled {
+        /// 被配置禁用的语言服务器命令名。
+        command: String,
+    },
+    /// 语言服务器进程意外退出。
     #[error("Language server {command:?} exited unexpectedly ({}). {}{}", exit_description(*.status), check_installation(.command), Stderr(.stderr_tail))]
     ProcessExited {
+        /// 意外退出的语言服务器命令名。
         command: String,
+        /// 进程退出状态；被信号终止等拿不到状态时为 `None`。
         status: Option<ExitStatus>,
+        /// 进程 stderr 的尾部片段，用于定位退出原因。
         stderr_tail: String,
     },
+    /// 语言服务器启动失败。
     #[error("Language server {command:?} could not start. {source}{}{diagnostics}", startup_help(.command, .source))]
     StartupFailed {
+        /// 启动失败的语言服务器命令名。
         command: String,
+        /// 导致启动失败的底层错误。
         source: Box<LspError>,
+        /// 启动过程中采集到的退出状态和 stderr 尾部。
         diagnostics: ProcessDiagnostics,
     },
+    /// 语言服务器对请求没有在时限内响应。
     #[error("Language server {command:?} did not respond. {}{diagnostics}", timeout_message(.method, *.timeout))]
     RequestTimedOut {
+        /// 无响应的语言服务器命令名。
         command: String,
+        /// 没有在时限内返回的 LSP 请求方法名。
         method: String,
+        /// 等待的时限。
         timeout: Duration,
+        /// 超时前后采集到的进程诊断信息。
         diagnostics: ProcessDiagnostics,
     },
+    /// 多次重启后语言服务器仍不可用。
     #[error("Language server {command:?} is unavailable. {} Last failure: {last_error}", restart_outcome(*.attempts))]
     ServerFailed {
+        /// 多次重启后仍不可用的语言服务器命令名。
         command: String,
+        /// 已经尝试过的重启次数。
         attempts: u8,
+        /// 最后一次失败的原因。
         last_error: Box<LspError>,
     },
+    /// 读写配置或文件时的 I/O 失败。
     #[error("Could not {operation}: {message}")]
     Io {
+        /// 失败的操作名（如读取配置），用于拼错误消息。
         operation: &'static str,
+        /// 底层 I/O 错误的文字描述。
         message: String,
     },
+    /// 这个路径无法表示为 file URI。
     #[error("cannot represent {} as a file URI", .path.display())]
-    InvalidFilePath { path: PathBuf },
+    InvalidFilePath {
+        /// 无法转成 file URI 的文件路径（例如不是绝对路径或含非法字符）。
+        path: PathBuf,
+    },
+    /// 语言服务器发来的消息不符合协议。
     #[error("The language server sent an invalid message: {0}")]
     Protocol(String),
+    /// 语言服务器拒绝了这次请求。
     #[error("The language server rejected the request: {message} (code {code}).")]
     Rpc {
+        /// JSON-RPC 错误码，由服务器返回。
         code: i64,
+        /// 服务器给的错误消息。
         message: String,
+        /// 可选的附加错误数据；服务器没带时为 `None`。
         data: Option<Value>,
     },
+    /// 语言服务器对某个请求返回了无效响应。
     #[error("The language server sent an invalid response while trying to {}: {message}.", operation_name(.method))]
     InvalidResponse {
+        /// 发出去并收到无效响应的 LSP 方法名。
         method: &'static str,
+        /// 响应为什么不合法的说明。
         message: String,
     },
 }

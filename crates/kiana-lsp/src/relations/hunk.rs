@@ -38,10 +38,15 @@ impl LineSpan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct HunkSymbolMapping {
+    /// 被映射文件的工作区相对路径。
     pub path: String,
+    /// 这次改动对应的行区间（1 起算，含端点）。
     pub hunk: LineSpan,
+    /// 映射时该文件的内容修订。
     pub file_revision: FileRevision,
+    /// 这次映射可用的分析深度。
     pub analysis_level: AnalysisLevel,
+    /// 这条映射结果的来源分类。
     pub source: RelationSource,
     /// Overlapping symbols ordered with innermost/most-specific symbols first, then outer containers.
     pub symbols: Vec<FileSymbol>,
@@ -50,6 +55,7 @@ pub struct HunkSymbolMapping {
     /// File+line fallback node populated whenever `fallback_to_file_line` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_node: Option<RelationNodeRef>,
+    /// 可选的补充说明；没有时为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }

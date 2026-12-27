@@ -23,10 +23,14 @@ const WAIT_METHOD: &str = "wait for stable document diagnostics";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 pub enum DiagnosticSeverity {
+    /// 诊断严重度最高：编译或语法错误。
     #[default]
     Error = 1,
+    /// 警告级诊断，不阻断运行。
     Warning = 2,
+    /// 信息级诊断，仅作提示。
     Information = 3,
+    /// 最轻的提示级诊断，通常是可选的改进建议。
     Hint = 4,
 }
 
@@ -54,20 +58,25 @@ impl From<DiagnosticSeverity> for u8 {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DiagnosticCode {
+    /// 服务器以数字表示的诊断代码。
     Number(i32),
+    /// 服务器以字符串表示的诊断代码。
     Text(String),
 }
 
 /// Link to additional information about a diagnostic code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticCodeDescription {
+    /// 诊断代码的说明页面地址。
     pub href: String,
 }
 
 /// An additional source location and message associated with a diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticRelatedInformation {
+    /// 这条关联信息指向的源位置。
     pub location: Location,
+    /// 关联信息的说明文字。
     pub message: String,
 }
 
@@ -77,19 +86,27 @@ pub struct DiagnosticRelatedInformation {
 pub struct Diagnostic {
     /// Zero-based LSP positions in UTF-16 code units.
     pub range: Range,
+    /// 诊断严重度；服务器未给出时默认为 `Error`。
     #[serde(default)]
     pub severity: DiagnosticSeverity,
+    /// 服务器给的诊断代码；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<DiagnosticCode>,
+    /// 诊断代码的文档链接；没给时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_description: Option<DiagnosticCodeDescription>,
+    /// 产生这条诊断的工具或服务器名。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// 诊断的正文说明。
     pub message: String,
+    /// LSP 诊断标签（如 Unnecessary、Deprecated）的数值编码。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<u32>,
+    /// 与该诊断相关的其他位置和消息。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_information: Vec<DiagnosticRelatedInformation>,
+    /// 服务器附带的任意附加数据，原样透传。
     #[serde(
         default,
         deserialize_with = "present_data",
@@ -108,10 +125,15 @@ fn present_data<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticReport {
+    /// 报告所属文档的 URI。
     pub uri: String,
+    /// 服务器给出的文档版本号；未给出时为 `None`。
     pub version: Option<i32>,
+    /// 这条报告是否来自服务器推送的 `textDocument/publishDiagnostics`。
     pub from_push: bool,
+    /// 这条报告是否来自客户端拉取的 `textDocument/diagnostic`。
     pub from_pull: bool,
+    /// 该文档当前的诊断列表。
     pub diagnostics: Vec<Diagnostic>,
 }
 

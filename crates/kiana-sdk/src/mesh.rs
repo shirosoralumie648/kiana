@@ -28,6 +28,7 @@ pub struct LocalPolicyCeiling {
 /// Invalid local workspace root in a mesh access policy.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MeshPolicyError {
+    /// `LocalPolicyCeiling::new` 遇到不是规范本地绝对路径的工作区根目录。
     #[error("invalid resolved local workspace root: {0:?}")]
     InvalidWorkspaceRoot(PathBuf),
 }

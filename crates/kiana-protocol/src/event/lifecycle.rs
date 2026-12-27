@@ -96,6 +96,7 @@ pub struct WorkEvent {
     /// Identifier of the plan associated with the event, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    /// 事件的种类及其载荷；以 `kind` 字段扁平展开到 Work 事件 JSON 中。
     #[serde(flatten)]
     pub kind: WorkEventKind,
 }

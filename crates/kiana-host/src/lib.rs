@@ -1,4 +1,5 @@
 #![deny(clippy::print_stdout)]
+#![deny(missing_docs)]
 
 //! 为桌面、IDE 与命令行客户端提供本地会话主机。
 //!

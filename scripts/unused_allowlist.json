@@ -419,9 +419,9 @@
       "reason": "根导出的 RelationsProjection 可按 RelationSource 查询关系来源。relations/mod.rs 明确静态/LSP 来源区分。"
     },
     {
-      "path": "crates/kiana-lsp/src/relations/model.rs",
+      "path": "crates/kiana-lsp/src/relations/model/impls.rs",
       "name": "with_evidence_ref",
-      "reason": "根导出的 RelationEdge 为关系附加 ArtifactStore 证据 URI（relations/model.rs:407-410），用于带证据的关系投影。"
+      "reason": "根导出的 RelationEdge 为关系附加 ArtifactStore 证据 URI（relations/model/impls.rs:64-67），用于带证据的关系投影。"
     },
     {
       "path": "crates/kiana-mcp/src/client/operations.rs",

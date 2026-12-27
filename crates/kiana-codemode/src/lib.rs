@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! 对应 packages/codemode。
 //!
 //! codemode 是「模型写一小段 JavaScript 调用工具」的执行层：本 crate 负责解析首行的

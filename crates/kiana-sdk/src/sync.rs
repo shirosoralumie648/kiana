@@ -17,7 +17,9 @@ pub enum SyncDestination<'a> {
     Account,
     /// 项目共享空间，项目标识与信任范围都必须精确匹配本地白名单。
     Project {
+        /// 项目共享空间的标识，必须与本地白名单中登记的项目精确匹配。
         project_id: &'a str,
+        /// 该项目的信任范围，和 project_id 一起决定这条数据能否发出去。
         trust_scope: &'a str,
     },
 }
@@ -85,15 +87,20 @@ impl SharingPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct SyncEnvelope<T> {
+    /// 本条记录的修订号，必须在 `1..=MAX_SYNC_REVISION` 范围内。
     pub revision: u64,
+    /// 写入该记录的设备标识；空白时校验失败。
     pub device_id: String,
+    /// 内容摘要（宿主用规范 JSON 计算）；空白时校验失败。
     pub content_hash: String,
+    /// 是否为删除墓碑；墓碑必须不带 `content`。
     pub tombstone: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_content"
     )]
+    /// 记录内容；墓碑必须省略，活记录必须存在（可为 JSON `null`）。
     pub content: Option<T>,
 }
 
@@ -109,10 +116,13 @@ pub const MAX_SYNC_REVISION: u64 = crate::MAX_SAFE_JSON_INTEGER;
 /// 同步信封的结构错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncEnvelopeError {
+    /// 修订号不在 `1..=MAX_SYNC_REVISION` 范围内。
     #[error("sync revision must be within 1..={MAX_SYNC_REVISION}")]
     InvalidRevision,
+    /// `device_id` 或 `content_hash` 为空。
     #[error("sync device ID and content hash must be non-empty")]
     MissingMetadata,
+    /// 活记录缺 `content`，或墓碑仍带 `content`。
     #[error("sync content must be present for live records and omitted for tombstones")]
     InvalidContent,
 }
@@ -136,8 +146,10 @@ impl<T> SyncEnvelope<T> {
 /// 读写同步信封时的结构或 JSON 错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SyncWireError {
+    /// 信封结构校验失败。
     #[error(transparent)]
     InvalidEnvelope(#[from] SyncEnvelopeError),
+    /// JSON 编解码失败。
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
@@ -162,10 +174,23 @@ impl<T: DeserializeOwned> SyncEnvelope<T> {
 /// 比较并交换（CAS）或修订顺序检查失败。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncMergeError {
+    /// 调用方给的 `expected` 修订号与已保存的 `current` 不一致。
     #[error("sync revision conflict: expected {expected}, found {current}")]
-    Conflict { expected: u64, current: u64 },
+    Conflict {
+        /// 调用方认为的当前修订号。
+        expected: u64,
+        /// 存储中实际保存的修订号；与 expected 不等时 CAS 失败。
+        current: u64,
+    },
+    /// 传入的 `incoming` 修订号没有大于已保存的 `current`。
     #[error("incoming sync revision {incoming} does not advance current revision {current}")]
-    NonMonotonic { current: u64, incoming: u64 },
+    NonMonotonic {
+        /// 已保存的修订号。
+        current: u64,
+        /// 传入的修订号，必须严格大于 current。
+        incoming: u64,
+    },
+    /// 传入信封未通过结构校验。
     #[error(transparent)]
     InvalidEnvelope(#[from] SyncEnvelopeError),
 }

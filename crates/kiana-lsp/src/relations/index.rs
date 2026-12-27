@@ -34,21 +34,33 @@ pub enum IndexUpdateOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct IndexStats {
+    /// 索引当前对应的 workspace 修订号。
     pub workspace_revision: u64,
+    /// 已索引的文件数。
     pub indexed_files: usize,
+    /// 索引到的符号总数。
     pub total_symbols: usize,
+    /// 实际解析过的次数，用于证明增量缓存生效。
     pub parse_count: u64,
+    /// 命中缓存的次数。
     pub cache_hit_count: u64,
 }
 
 /// Errors returned when reading workspace files for indexing.
 #[derive(Debug, Error)]
 pub enum IndexPathError {
+    /// 路径越出工作区根目录或碰到受限元数据。
     #[error("path '{path}' leaves workspace root or touches restricted metadata")]
-    OutsideWorkspace { path: String },
+    OutsideWorkspace {
+        /// 越出工作区根或碰到受限元数据的路径。
+        path: String,
+    },
+    /// 读取工作区文件时发生 I/O 错误。
     #[error("cannot inspect '{path}': {source}")]
     Io {
+        /// 读取失败的路径。
         path: String,
+        /// 读取该路径时的 I/O 错误。
         #[source]
         source: std::io::Error,
     },

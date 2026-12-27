@@ -2965,7 +2965,7 @@ impl std::str::FromStr for ExtensionEventKind {
 ///
 /// TS 没有对应的运行期解析（事件名是编译期字面量联合），因此错误文案是 Rust 侧新增的。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseExtensionEventKindError(pub String);
+pub struct ParseExtensionEventKindError(/** 未识别的事件名原值。 */ pub String);
 
 impl std::fmt::Display for ParseExtensionEventKindError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
