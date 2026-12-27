@@ -180,6 +180,11 @@
         "command": "kiana.saveRule",
         "title": "把这条要求存成规则",
         "category": "Kiana"
+      },
+      {
+        "command": "kiana.addSelection",
+        "title": "添加选中代码到对话",
+        "category": "Kiana"
       }
     ],
     "keybindings": [
@@ -188,6 +193,12 @@
         "key": "ctrl+alt+n",
         "mac": "cmd+alt+n",
         "when": "view == kiana.chat"
+      },
+      {
+        "command": "kiana.addSelection",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus"
       }
     ],
     "menus": {
@@ -206,6 +217,13 @@
           "command": "kiana.approvals",
           "when": "view == kiana.chat",
           "group": "navigation@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "kiana.addSelection",
+          "when": "editorTextFocus",
+          "group": "kiana@0"
         }
       ]
     },

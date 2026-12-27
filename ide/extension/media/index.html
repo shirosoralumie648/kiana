@@ -161,6 +161,8 @@
     <aside id="error" role="alert" hidden></aside>
     <footer>
       <div id="composer">
+        <div id="queue" aria-label="排队" hidden></div>
+        <div id="tags" aria-label="引用和附件"></div>
         <textarea
           id="prompt"
           maxlength="32000"
@@ -168,10 +170,17 @@
           placeholder="给 Agent 发消息"
           aria-label="消息"
         ></textarea>
+        <div id="candidates" role="listbox" aria-label="引用候选" hidden></div>
+        <div id="composerNotice" role="status" hidden></div>
         <div class="row">
-          <button id="mode" class="ghost" title="设置和权限"></button>
+          <span class="composer-tools">
+            <button id="mode" class="ghost" title="设置和权限"></button>
+            <select id="inlineModel" class="ghost" aria-label="本会话模型" title="本会话模型"></select>
+            <button id="stop" class="ghost" type="button" hidden>停止</button>
+          </span>
           <button id="send" class="positive" title="Enter 发送，Shift + Enter 换行" disabled>发送 ↑</button>
         </div>
+        <div id="estimate" hidden></div>
       </div>
       <div class="row bottom">
         <span id="connection">正在启动</span><button class="ghost" id="terminal">终端审批</button>
