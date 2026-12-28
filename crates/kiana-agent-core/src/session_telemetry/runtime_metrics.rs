@@ -203,6 +203,9 @@ impl WireDigestCache {
             let text = kiana_json::stringify(&kiana_json::normalize_numbers(value));
             self.messages.push(message.clone());
             self.fragments.push(text);
+            // A longer message prefix has a different wire payload. Clear the
+            // previous digest before the cached value can be returned below.
+            self.digest = None;
         }
         let tools = current_tool_names(messages);
         if tools != self.tools || self.tools_json.is_empty() {
