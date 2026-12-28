@@ -133,6 +133,46 @@ impl Ui {
         Ok(())
     }
 
+    async fn dialog_key(&mut self, rpc: &mut Rpc, key: &str, rows: usize) -> Result<(), String> {
+        let Some(dialog) = self.dialogs.front_mut() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let answer = match dialog.deferred_route(key, self.last_typed, now) {
+            DraftRoute::Card => dialog.key_at(key, rows, now),
+            DraftRoute::Engage => {
+                dialog.engage(now);
+                dialog.note_draft(&self.draft.text);
+                None
+            }
+            DraftRoute::Draft => {
+                type_draft_key(&mut self.draft, key);
+                self.last_typed = Some(now);
+                dialog.note_draft(&self.draft.text);
+                None
+            }
+            DraftRoute::Swallow => {
+                dialog.note_draft(&self.draft.text);
+                None
+            }
+        };
+        if let Some(answer) = answer {
+            let declined_without_reason = dialog.is_approval()
+                && answer["result"]["decision"] == "decline"
+                && answer["result"]["reason"]
+                    .as_str()
+                    .is_none_or(|reason| reason.trim().is_empty());
+            self.dialogs.pop_front();
+            if declined_without_reason && !self.session.continue_after_reject() {
+                self.stopped_by_reject = true;
+            }
+            if let Some(reply) = self.events.answer(&answer) {
+                rpc.send(&reply).await.map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn key(
         &mut self,
         rpc: &mut Rpc,
@@ -148,41 +188,8 @@ impl Ui {
             self.request_exit();
             return Ok(());
         }
-        if let Some(dialog) = self.dialogs.front_mut() {
-            let now = Instant::now();
-            let answer = match dialog.deferred_route(key, self.last_typed, now) {
-                DraftRoute::Card => dialog.key_at(key, rows, now),
-                DraftRoute::Engage => {
-                    dialog.engage(now);
-                    dialog.note_draft(&self.draft.text);
-                    None
-                }
-                DraftRoute::Draft => {
-                    type_draft_key(&mut self.draft, key);
-                    self.last_typed = Some(now);
-                    dialog.note_draft(&self.draft.text);
-                    None
-                }
-                DraftRoute::Swallow => {
-                    dialog.note_draft(&self.draft.text);
-                    None
-                }
-            };
-            if let Some(answer) = answer {
-                let declined_without_reason = dialog.is_approval()
-                    && answer["result"]["decision"] == "decline"
-                    && answer["result"]["reason"]
-                        .as_str()
-                        .is_none_or(|reason| reason.trim().is_empty());
-                self.dialogs.pop_front();
-                if declined_without_reason && !self.session.continue_after_reject() {
-                    self.stopped_by_reject = true;
-                }
-                if let Some(reply) = self.events.answer(&answer) {
-                    rpc.send(&reply).await.map_err(|e| e.to_string())?;
-                }
-            }
-            return Ok(());
+        if self.dialogs.front().is_some() {
+            return self.dialog_key(rpc, key, rows).await;
         }
         if let Some(help) = &mut self.help {
             if help.key(key) {
