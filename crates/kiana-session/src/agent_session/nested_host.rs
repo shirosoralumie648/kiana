@@ -61,6 +61,23 @@ pub(super) type BashChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub(super) struct ToolDefinitionEntry {
     pub(super) definition: ToolDefinition,
     pub(super) source_info: SourceInfo,
+    /// Stable identity for the built-in plan-tool family. It survives definition
+    /// rebuilds, while custom/extension entries leave it unset.
+    pub(super) builtin_plan_tool_identity: Option<Arc<()>>,
+}
+
+impl ToolDefinitionEntry {
+    pub(super) fn new(
+        definition: ToolDefinition,
+        source_info: SourceInfo,
+        builtin_plan_tool_identity: Option<Arc<()>>,
+    ) -> Self {
+        Self {
+            definition,
+            source_info,
+            builtin_plan_tool_identity,
+        }
+    }
 }
 
 /// 命令清单快照（扩展 `getCommands` 与 `slashCommands` 用）。

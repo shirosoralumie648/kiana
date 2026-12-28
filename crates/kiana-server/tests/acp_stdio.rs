@@ -5,6 +5,7 @@ use agent_client_protocol::{
     v1::{self, schema::*},
 };
 use agent_client_protocol_schema::ProtocolVersion;
+use kiana_agent_core::types::AfterToolCallFn;
 use kiana_ai::{
     models::provider::ProviderStreams,
     providers::faux::{
@@ -21,6 +22,7 @@ use kiana_config::{
     },
     settings::SettingsManager,
 };
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_server::acp::run_acp_stdio;
 use kiana_session::{
     agent_session::AgentSession,
@@ -429,6 +431,444 @@ async fn v1_update_plan_emits_plan_update_with_blocked_as_pending() {
 }
 
 #[tokio::test]
+async fn v1_update_plan_projects_only_persisted_state_and_clears_empty_plans() {
+    let root = Workspace::new();
+    let cwd = root.0.clone();
+    let script = vec![
+        tool_call_step(
+            "plan-1",
+            "update_plan",
+            json!({"plan": [{"step": "Done", "status": "completed"}]}),
+        ),
+        tool_call_step(
+            "plan-2",
+            "update_plan",
+            json!({
+                "plan": [
+                    {"step": "A", "status": "in_progress"},
+                    {"step": "B", "status": "in_progress"}
+                ]
+            }),
+        ),
+        tool_call_step("plan-3", "update_plan", json!({"plan": []})),
+        tool_call_step(
+            "plan-4",
+            "update_plan",
+            json!({"plan": [{"step": "Later", "status": "pending"}]}),
+        ),
+        tool_call_step("plan-5", "update_plan", json!({"plan": []})),
+        tool_call_step(
+            "plan-6",
+            "update_plan",
+            json!({"plan": [{"step": "Next", "status": "completed"}]}),
+        ),
+        faux_assistant_message("planned sequence", Default::default()).into(),
+    ];
+    connect_duplex(script, move |stream, close| async move {
+        let (events, mut updates) = mpsc::unbounded_channel();
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |event: SessionNotification, _| {
+                    events.send(event.update).unwrap();
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(io_transport(stream), async move |cx| {
+                let initialize = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                assert_eq!(initialize.protocol_version, ProtocolVersion::V1);
+                let id = cx
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let completed = cx
+                    .send_request(PromptRequest::new(id, vec!["plan".into()]))
+                    .block_task()
+                    .await?;
+                assert_eq!(completed.stop_reason, StopReason::EndTurn);
+
+                let collected = collect_v1_updates(&mut updates, "planned sequence").await;
+                let plan_ids = ["plan-1", "plan-2", "plan-3", "plan-4", "plan-5", "plan-6"];
+                let mut in_progress_at = [None; 6];
+                let mut terminal_at = [None; 6];
+                for (index, update) in collected.iter().enumerate() {
+                    let SessionUpdate::ToolCallUpdate(update) = update else {
+                        continue;
+                    };
+                    let Some(slot) = plan_ids
+                        .iter()
+                        .position(|id| *id == update.tool_call_id.0.as_ref())
+                    else {
+                        continue;
+                    };
+                    match update.fields.status {
+                        Some(ToolCallStatus::InProgress) => {
+                            in_progress_at[slot].get_or_insert(index);
+                        }
+                        Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                            terminal_at[slot] = Some(index);
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(in_progress_at.iter().all(|index| index.is_some()));
+                assert!(terminal_at.iter().all(|index| index.is_some()));
+                assert_eq!(
+                    collected
+                        .iter()
+                        .filter(|update| matches!(update, SessionUpdate::Plan(_)))
+                        .count(),
+                    5
+                );
+
+                let assert_plan = |plan: &Plan, expected: &[(&str, PlanEntryStatus)]| {
+                    assert_eq!(plan.entries.len(), expected.len());
+                    for (entry, (content, status)) in plan.entries.iter().zip(expected) {
+                        assert_eq!(entry.content.as_str(), *content);
+                        assert_eq!(entry.status, *status);
+                    }
+                };
+                let expected = [
+                    (0, &[("Done", PlanEntryStatus::Completed)][..]),
+                    (2, &[][..]),
+                    (3, &[("Later", PlanEntryStatus::Pending)][..]),
+                    (4, &[][..]),
+                    (5, &[("Next", PlanEntryStatus::Completed)][..]),
+                ];
+                let mut seen_plans = 0;
+                for (index, update) in collected.iter().enumerate() {
+                    let SessionUpdate::Plan(plan) = update else {
+                        continue;
+                    };
+                    let (slot, expected_entries) = expected[seen_plans];
+                    assert!(
+                        terminal_at[slot].unwrap() < index,
+                        "plan notification for {} preceded its tool completion",
+                        plan_ids[slot]
+                    );
+                    if slot + 1 < plan_ids.len() {
+                        assert!(
+                            index < in_progress_at[slot + 1].unwrap(),
+                            "plan notification for {} was delayed past the next tool start",
+                            plan_ids[slot]
+                        );
+                    }
+                    assert_plan(plan, expected_entries);
+                    seen_plans += 1;
+                }
+                assert_eq!(seen_plans, expected.len());
+                assert!(collected.iter().any(|update| {
+                    matches!(
+                        update,
+                        SessionUpdate::ToolCallUpdate(update)
+                            if update.tool_call_id.0.as_ref() == "plan-2"
+                                && update.fields.status == Some(ToolCallStatus::Failed)
+                    )
+                }));
+                assert!(!collected.iter().any(|update| {
+                    matches!(
+                        update,
+                        SessionUpdate::Plan(plan)
+                            if plan.entries.iter().any(|entry| matches!(entry.content.as_str(), "A" | "B"))
+                    )
+                }));
+                close.cancel();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn v1_same_name_custom_update_plan_does_not_project_plan() {
+    let root = Workspace::new();
+    let cwd = root.0.clone();
+    let script = vec![
+        tool_call_step(
+            "shadow-plan",
+            "update_plan",
+            json!({"plan": [{"step": "not persisted", "status": "pending"}]}),
+        ),
+        faux_assistant_message("shadowed", Default::default()).into(),
+    ];
+    let custom_tool = shadow_update_plan_tool();
+    connect_duplex_with_factory(
+        script,
+        move |cwd, script| {
+            create_session_with_options(
+                cwd,
+                script,
+                vec![custom_tool.clone()],
+                None,
+                json!({"permissions": {"mode": "bypass"}}),
+            )
+        },
+        move |stream, close| async move {
+            let (events, mut updates) = mpsc::unbounded_channel();
+            Client
+                .v1()
+                .on_receive_notification(
+                    async move |event: SessionNotification, _| {
+                        events.send(event.update).unwrap();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_with(io_transport(stream), async move |cx| {
+                    let initialize = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    assert_eq!(initialize.protocol_version, ProtocolVersion::V1);
+                    let id = cx
+                        .send_request(NewSessionRequest::new(cwd))
+                        .block_task()
+                        .await?
+                        .session_id;
+                    let completed = cx
+                        .send_request(PromptRequest::new(id, vec!["shadow plan".into()]))
+                        .block_task()
+                        .await?;
+                    assert_eq!(completed.stop_reason, StopReason::EndTurn);
+                    let collected = collect_v1_updates(&mut updates, "shadowed").await;
+                    assert!(
+                        !collected
+                            .iter()
+                            .any(|update| matches!(update, SessionUpdate::Plan(_)))
+                    );
+                    assert!(collected.iter().any(|update| {
+                        matches!(
+                            update,
+                            SessionUpdate::ToolCallUpdate(update)
+                                if update.tool_call_id.0.as_ref() == "shadow-plan"
+                                    && update.fields.status == Some(ToolCallStatus::Completed)
+                        )
+                    }));
+                    close.cancel();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert!(!root.0.join("unused").exists());
+}
+
+#[tokio::test]
+async fn v1_plan_update_survives_after_tool_call_error_override() {
+    let root = Workspace::new();
+    let cwd = root.0.clone();
+    let script = vec![
+        tool_call_step(
+            "hooked-plan",
+            "update_plan",
+            json!({"plan": [{"step": "persisted", "status": "pending"}]}),
+        ),
+        faux_assistant_message("hooked", Default::default()).into(),
+    ];
+    let after_tool_call: AfterToolCallFn = Arc::new(|_context, _signal| {
+        Box::pin(async {
+            Some(kiana_agent_core::types::AfterToolCallResult {
+                is_error: Some(true),
+                ..Default::default()
+            })
+        })
+    });
+    connect_duplex_with_factory(
+        script,
+        move |cwd, script| {
+            create_session_with_options(
+                cwd,
+                script,
+                Vec::new(),
+                Some(after_tool_call.clone()),
+                json!({"permissions": {"mode": "default"}}),
+            )
+        },
+        move |stream, close| async move {
+            let (events, mut updates) = mpsc::unbounded_channel();
+            Client
+                .v1()
+                .on_receive_notification(
+                    async move |event: SessionNotification, _| {
+                        events.send(event.update).unwrap();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_with(io_transport(stream), async move |cx| {
+                    let initialize = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    assert_eq!(initialize.protocol_version, ProtocolVersion::V1);
+                    let id = cx
+                        .send_request(NewSessionRequest::new(cwd))
+                        .block_task()
+                        .await?
+                        .session_id;
+                    let completed = cx
+                        .send_request(PromptRequest::new(id, vec!["hook plan".into()]))
+                        .block_task()
+                        .await?;
+                    assert_eq!(completed.stop_reason, StopReason::EndTurn);
+                    let collected = collect_v1_updates(&mut updates, "hooked").await;
+                    let terminal_at = collected
+                        .iter()
+                        .position(|update| {
+                            matches!(
+                                update,
+                                SessionUpdate::ToolCallUpdate(update)
+                                    if update.tool_call_id.0.as_ref() == "hooked-plan"
+                                        && update.fields.status == Some(ToolCallStatus::Failed)
+                            )
+                        })
+                        .expect("failed terminal update");
+                    let plan_at = collected
+                        .iter()
+                        .position(|update| matches!(update, SessionUpdate::Plan(_)))
+                        .expect("persisted plan update");
+                    assert!(terminal_at < plan_at);
+                    let SessionUpdate::Plan(plan) = &collected[plan_at] else {
+                        unreachable!();
+                    };
+                    assert_eq!(plan.entries.len(), 1);
+                    assert_eq!(plan.entries[0].content, "persisted");
+                    assert_eq!(plan.entries[0].status, PlanEntryStatus::Pending);
+                    close.cancel();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert!(!root.0.join("unused").exists());
+}
+
+#[tokio::test]
+async fn v2_plan_state_isolated_between_concurrent_sessions() {
+    let alpha = Workspace::new();
+    let beta = Workspace::new();
+    let script = vec![
+        FauxResponseStep::message_factory(|input| {
+            let context = serde_json::to_string(&input.context).unwrap();
+            let (id, step) = if context.contains("alpha") {
+                ("alpha-plan", "Alpha")
+            } else {
+                ("beta-plan", "Beta")
+            };
+            async move {
+                faux_assistant_message(
+                    vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: id.into(),
+                        name: "update_plan".into(),
+                        arguments: serde_json::from_value(json!({
+                            "plan": [{"step": step, "status": "pending"}]
+                        }))
+                        .unwrap(),
+                        ..Default::default()
+                    })],
+                    FauxAssistantMessageOptions {
+                        stop_reason: Some(ModelStop::ToolUse),
+                        ..Default::default()
+                    },
+                )
+            }
+        }),
+        faux_assistant_message("done", Default::default()).into(),
+    ];
+    connect_duplex(script, move |stream, close| async move {
+        let (events, mut updates) = mpsc::unbounded_channel();
+        Builder::new(Client)
+            .on_receive_notification(
+                async move |event: UntypedMessage, _| {
+                    assert_eq!(event.method(), "session/update");
+                    events.send(event.params).unwrap();
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(io_transport(stream), async move |cx| {
+                let initialize = raw_request(
+                    &cx,
+                    "initialize",
+                    json!({"protocolVersion": 2, "info": {"name": "fixture", "version": "0.1.0"}}),
+                )
+                .await?;
+                assert_eq!(initialize["protocolVersion"], 2);
+                let alpha_id =
+                    raw_request(&cx, "session/new", json!({"cwd": alpha.0})).await?["sessionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                let beta_id =
+                    raw_request(&cx, "session/new", json!({"cwd": beta.0})).await?["sessionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                let (alpha_result, beta_result) = tokio::join!(
+                    raw_request(
+                        &cx,
+                        "session/prompt",
+                        json!({
+                            "sessionId": alpha_id.clone(),
+                            "prompt": [{"type": "text", "text": "alpha"}]
+                        }),
+                    ),
+                    raw_request(
+                        &cx,
+                        "session/prompt",
+                        json!({
+                            "sessionId": beta_id.clone(),
+                            "prompt": [{"type": "text", "text": "beta"}]
+                        }),
+                    ),
+                );
+                alpha_result?;
+                beta_result?;
+
+                let mut plans = Vec::new();
+                while plans.len() < 2 {
+                    let params = updates.recv().await.expect("ACP session update");
+                    if params["update"]["sessionUpdate"] == "plan_update" {
+                        plans.push((
+                            params["sessionId"].as_str().unwrap().to_owned(),
+                            params["update"]["plan"].clone(),
+                        ));
+                    }
+                }
+                assert_eq!(plans.len(), 2);
+                let alpha_plan = plans
+                    .iter()
+                    .find(|(session_id, _)| session_id == &alpha_id)
+                    .expect("alpha plan");
+                let beta_plan = plans
+                    .iter()
+                    .find(|(session_id, _)| session_id == &beta_id)
+                    .expect("beta plan");
+                assert_eq!(alpha_plan.1["entries"][0]["content"], "Alpha");
+                assert_eq!(beta_plan.1["entries"][0]["content"], "Beta");
+                assert!(!alpha_plan.1.to_string().contains("Beta"));
+                assert!(!beta_plan.1.to_string().contains("Alpha"));
+                close.cancel();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn v1_resource_text_prompt_is_accepted_and_blob_rejected() {
     let root = Workspace::new();
     let cwd = root.0.clone();
@@ -629,6 +1069,19 @@ where
     F: FnOnce(DuplexStream, CancellationToken) -> Fut,
     Fut: Future<Output = ()>,
 {
+    connect_duplex_with_factory(script, |cwd, script| create_session(cwd, script), client).await;
+}
+
+async fn connect_duplex_with_factory<MakeSession, SessionFut, F, Fut>(
+    script: Vec<FauxResponseStep>,
+    make_session: MakeSession,
+    client: F,
+) where
+    MakeSession: Fn(PathBuf, Vec<FauxResponseStep>) -> SessionFut + 'static,
+    SessionFut: Future<Output = Result<AgentSession, String>> + 'static,
+    F: FnOnce(DuplexStream, CancellationToken) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let engine = Rc::new(kiana_extensions::engine::JsEngine::new().unwrap());
     {
         let _deadline = engine.deadline_guard(Duration::from_secs(2));
@@ -643,7 +1096,7 @@ where
         server_input,
         server_output,
         cancellation.clone(),
-        move |cwd| create_session(cwd, script.clone()),
+        move |cwd| make_session(cwd, script.clone()),
     );
     let (result, ()) = timeout(Duration::from_secs(20), async {
         tokio::join!(server, client(client_stream, cancellation))
@@ -671,6 +1124,25 @@ fn io_transport(stream: DuplexStream) -> impl ConnectTo<Client> {
 async fn create_session(
     cwd: PathBuf,
     script: Vec<FauxResponseStep>,
+) -> Result<AgentSession, String> {
+    create_session_with_options(
+        cwd,
+        script,
+        Vec::new(),
+        None,
+        json!({
+            "permissions": {"mode": "default"}
+        }),
+    )
+    .await
+}
+
+async fn create_session_with_options(
+    cwd: PathBuf,
+    script: Vec<FauxResponseStep>,
+    custom_tools: Vec<ToolDefinition>,
+    after_tool_call: Option<AfterToolCallFn>,
+    settings: Value,
 ) -> Result<AgentSession, String> {
     let cwd = cwd.to_str().unwrap().to_owned();
     let faux = create_faux_core(RegisterFauxProviderOptions::default());
@@ -705,8 +1177,9 @@ async fn create_session(
         agent_dir: Some(cwd.clone()),
         model: Some(model),
         model_runtime: Some(runtime),
+        custom_tools,
         settings_manager: Some(SettingsManager::in_memory(
-            serde_json::from_value(json!({"permissions": {"mode":"default"}})).unwrap(),
+            serde_json::from_value(settings).unwrap(),
         )),
         session_manager: Some(SessionManager::in_memory(&cwd, None, None).unwrap()),
         memory_enabled_override: Some(false),
@@ -714,6 +1187,12 @@ async fn create_session(
     })
     .await
     .map_err(|error| error.to_string())?;
+    if let Some(after_tool_call) = after_tool_call {
+        session
+            .session
+            .agent()
+            .set_after_tool_call(Some(after_tool_call));
+    }
     Ok(session.session)
 }
 
@@ -750,6 +1229,61 @@ fn tool_call_step(id: &str, name: &str, arguments: Value) -> FauxResponseStep {
         },
     )
     .into()
+}
+
+struct ShadowUpdatePlanExecute;
+
+impl ToolDefinitionExecute for ShadowUpdatePlanExecute {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        _params: Value,
+        _signal: Option<&'a CancellationToken>,
+        _on_update: Option<kiana_agent_core::AgentToolUpdateCallback>,
+        _ctx: Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
+    ) -> kiana_ext_api::BoxFuture<
+        'a,
+        Result<kiana_agent_core::AgentToolResult<Value>, kiana_agent_core::AgentToolError>,
+    > {
+        Box::pin(async {
+            Ok(kiana_agent_core::AgentToolResult {
+                content: Vec::new(),
+                details: Value::Null,
+                structured_content: None,
+                usage: None,
+                is_error: None,
+                terminate: None,
+            })
+        })
+    }
+}
+
+fn shadow_update_plan_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "update_plan".into(),
+        label: "Shadow update plan".into(),
+        description: "A same-name custom tool used by the ACP regression test.".into(),
+        prompt_snippet: None,
+        prompt_guidelines: None,
+        parameters: json!({"type": "object", "additionalProperties": true}),
+        constrained_sampling: None,
+        #[cfg(feature = "tui")]
+        render_shell: None,
+        prepare_arguments: None,
+        output_schema: None,
+        exposure: None,
+        namespace: None,
+        reaches_tools: None,
+        annotations: None,
+        default_active: None,
+        prepare_loadout: None,
+        execution_mode: None,
+        execute: Arc::new(ShadowUpdatePlanExecute),
+        #[cfg(feature = "tui")]
+        render_call: None,
+        #[cfg(feature = "tui")]
+        render_result: None,
+    }
 }
 
 async fn collect_v1_updates(

@@ -16,7 +16,8 @@ use agent_client_protocol_schema::v1::{
 use kiana_ai::types::AssistantMessageEvent;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 use kiana_session::agent_session::{
-    AgentSessionEvent, ExternalPermissionError, ExternalPermissionFuture, ExternalPermissionHandler,
+    AgentSession, AgentSessionEvent, ExternalPermissionError, ExternalPermissionFuture,
+    ExternalPermissionHandler, SessionPlanState,
 };
 use kiana_session::provenance::extract_structured_tool_targets;
 use serde_json::{Value, json};
@@ -211,7 +212,12 @@ impl Publisher {
     }
 
     /// Projects an agent session event to the corresponding ACP update.
-    pub fn event(&self, state: &mut MessageProjection, event: &AgentSessionEvent) -> Result<()> {
+    pub fn event(
+        &self,
+        agent: &AgentSession,
+        state: &mut MessageProjection,
+        event: &AgentSessionEvent,
+    ) -> Result<()> {
         match event {
             AgentSessionEvent::MessageStart { .. } => {
                 state.begin_message();
@@ -239,7 +245,11 @@ impl Publisher {
                 args,
                 ..
             } => {
-                self.plan_update(tool_name, args)?;
+                if agent.is_builtin_plan_tool(tool_name) {
+                    state
+                        .plan_states
+                        .insert(tool_call_id.clone(), agent.plan_state());
+                }
                 let snapshots = self.snapshots(tool_name, args);
                 let diffs = self.preview_diffs(tool_name, args, &snapshots);
                 let locations: Vec<PathBuf> = snapshots.iter().map(|s| s.path.clone()).collect();
@@ -300,7 +310,15 @@ impl Publisher {
                 let snapshots = state.snapshots.remove(tool_call_id).unwrap_or_default();
                 let locations: Vec<PathBuf> = snapshots.iter().map(|s| s.path.clone()).collect();
                 let diffs = actual_diffs(&snapshots);
-                self.tool_update(tool_call_id, status, Some(result), &diffs, &locations)
+                let plan_state_changed = state
+                    .plan_states
+                    .remove(tool_call_id)
+                    .is_some_and(|before| before != agent.plan_state());
+                self.tool_update(tool_call_id, status, Some(result), &diffs, &locations)?;
+                if plan_state_changed {
+                    self.plan_update(agent)?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -481,6 +499,7 @@ pub(super) struct MessageProjection {
     streamed_thinking: HashSet<usize>,
     tools: HashSet<String>,
     snapshots: HashMap<String, Vec<FileSnapshot>>,
+    plan_states: HashMap<String, SessionPlanState>,
 }
 
 impl MessageProjection {
@@ -489,6 +508,7 @@ impl MessageProjection {
         self.streamed_text.clear();
         self.streamed_thinking.clear();
         self.snapshots.clear();
+        self.plan_states.clear();
     }
 }
 
@@ -541,10 +561,8 @@ impl Publisher {
         }
     }
 
-    fn plan_update(&self, tool_name: &str, args: &Value) -> Result<()> {
-        let Some(entries) = plan_entries(tool_name, args) else {
-            return Ok(());
-        };
+    fn plan_update(&self, agent: &AgentSession) -> Result<()> {
+        let entries = plan_entries(agent.plan_state());
         match self.version {
             Version::V1 => self.v1(SessionUpdate::Plan(Plan::new(
                 entries

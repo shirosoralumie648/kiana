@@ -230,26 +230,24 @@ impl Core {
                 let visible_name = definition.name.clone();
                 definition_registry.insert(
                     visible_name.clone(),
-                    ToolDefinitionEntry {
-                        definition: definition.clone(),
-                        source_info: create_synthetic_source_info(
+                    ToolDefinitionEntry::new(
+                        definition.clone(),
+                        create_synthetic_source_info(
                             &format!("{BUILTIN_PATH_PREFIX}{visible_name}"),
                             kiana_core::source_info::SyntheticSourceInfoOptions {
                                 source: "builtin".to_string(),
                                 ..Default::default()
                             },
                         ),
-                    },
+                        self.builtin_plan_tool_identity_for(&visible_name),
+                    ),
                 );
             }
         }
         for tool in &all_custom_tools {
             definition_registry.insert(
                 tool.definition.name.clone(),
-                ToolDefinitionEntry {
-                    definition: tool.definition.clone(),
-                    source_info: tool.source_info.clone(),
-                },
+                ToolDefinitionEntry::new(tool.definition.clone(), tool.source_info.clone(), None),
             );
         }
         let structured_output = self.structured_output_schema.as_ref().map(|schema| {
@@ -259,16 +257,17 @@ impl Core {
             );
             definition_registry.insert(
                 definition.name.clone(),
-                ToolDefinitionEntry {
-                    definition: definition.clone(),
-                    source_info: create_synthetic_source_info(
+                ToolDefinitionEntry::new(
+                    definition.clone(),
+                    create_synthetic_source_info(
                         &format!("{BUILTIN_PATH_PREFIX}{STRUCTURED_OUTPUT_TOOL_NAME}"),
                         kiana_core::source_info::SyntheticSourceInfoOptions {
                             source: "builtin".to_string(),
                             ..Default::default()
                         },
                     ),
-                },
+                    None,
+                ),
             );
             definition
         });

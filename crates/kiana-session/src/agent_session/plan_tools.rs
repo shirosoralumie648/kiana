@@ -335,9 +335,42 @@ impl super::AgentSession {
         self.core
             .save_plan_content_edit(None, content, None, Some(revision))
     }
+
+    /// Whether the current definition for a plan tool is the actual built-in executor.
+    /// Same-name SDK or extension tools are excluded from ACP plan projection.
+    pub fn is_builtin_plan_tool(&self, name: &str) -> bool {
+        self.core.is_builtin_plan_tool(name)
+    }
 }
 
 impl Core {
+    /// Returns the stable identity for a built-in plan-tool slot when the current base
+    /// definitions are session-owned. Rebuilding the definitions keeps this token, while
+    /// a same-name SDK or extension entry is deliberately assigned no token.
+    pub(super) fn builtin_plan_tool_identity_for(&self, name: &str) -> Option<Arc<()>> {
+        if matches!(name, UPDATE_PLAN_NAME | TODO_WRITE_NAME) && self.base_tools_override.is_none()
+        {
+            Some(Arc::clone(&self.builtin_plan_tool_identity))
+        } else {
+            None
+        }
+    }
+
+    /// Returns true when the active definition belongs to the stable built-in plan-tool slot.
+    /// Same-name SDK/extension tools are intentionally excluded from ACP plan projection, even
+    /// when their call succeeds. The active entry may be from before a pending rebuild, so this
+    /// must compare the slot identity rather than the freshly rebuilt executor address.
+    pub(super) fn is_builtin_plan_tool(&self, name: &str) -> bool {
+        if !matches!(name, UPDATE_PLAN_NAME | TODO_WRITE_NAME) || self.base_tools_override.is_some()
+        {
+            return false;
+        }
+        lock(&self.tool_definitions)
+            .get(name)
+            .and_then(|entry| entry.builtin_plan_tool_identity.as_ref())
+            .is_some_and(|identity| Arc::ptr_eq(identity, &self.builtin_plan_tool_identity))
+    }
+
     pub(super) fn plan_session_tool_definitions(
         &self,
         settings: &PlanningSettings,
@@ -562,5 +595,85 @@ fn tool_error(message: impl Into<String>) -> AgentToolError {
         message: message.into(),
         name: None,
         stack: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
+    use indexmap::IndexMap;
+    use kiana_config::settings::schema::Settings;
+
+    #[tokio::test]
+    async fn builtin_plan_tool_identity_survives_pending_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let settings = kiana_config::settings::SettingsManager::in_memory(Settings {
+            extra: IndexMap::from([(
+                "planning".to_owned(),
+                serde_json::json!({"tracking": "update_plan"}),
+            )]),
+            ..Default::default()
+        });
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.clone()),
+                    agent_dir: Some(cwd.clone()),
+                    session_manager: Some(
+                        kiana_session_core::session_manager::SessionManager::in_memory(
+                            &cwd, None, None,
+                        )
+                        .unwrap(),
+                    ),
+                    settings_manager: Some(settings),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+
+                assert!(session.is_builtin_plan_tool(UPDATE_PLAN_NAME));
+                let active_before_rebuild = lock(&session.core.tool_definitions)
+                    .get(UPDATE_PLAN_NAME)
+                    .unwrap()
+                    .definition
+                    .execute
+                    .clone();
+                session
+                    .core
+                    .is_agent_run_active
+                    .store(true, Ordering::SeqCst);
+                session.core.rebuild_builtin_tool_definitions();
+                session
+                    .core
+                    .is_agent_run_active
+                    .store(false, Ordering::SeqCst);
+
+                let base_after_rebuild = lock(&session.core.base_tool_definitions)
+                    .get(UPDATE_PLAN_NAME)
+                    .unwrap()
+                    .execute
+                    .clone();
+                assert!(
+                    !Arc::ptr_eq(&active_before_rebuild, &base_after_rebuild),
+                    "rebuild must replace the base executor"
+                );
+                assert!(
+                    session.core.pending_tool_refresh.load(Ordering::SeqCst),
+                    "an active run must leave the registry stale until its safe refresh point"
+                );
+                assert!(session.is_builtin_plan_tool(UPDATE_PLAN_NAME));
+                session
+                    .core
+                    .pending_tool_refresh
+                    .store(false, Ordering::SeqCst);
+                session.dispose();
+            })
+            .await;
     }
 }

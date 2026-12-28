@@ -52,6 +52,10 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 
 ACP 启动命令中省略位置提示词和 `@文件`，并省略 `--input-format`、`--output-format`、`--output-last-message`、`--json-schema`、`--permission-prompt-tool` 和 `--serve`。宿主二进制也可通过 `kiana host --protocol acp` 启动。参见 [CLI 参考](cli.md)和[会话适配器](../../../crates/kiana-server/src/acp/mod.rs)。
 
+### ACP 计划更新
+
+ACP `session/update` 的 `plan` 通知表示会话中已经校验并保存的完整计划列表。计划工具执行中只报告工具为处理中；真正的内置计划工具结束后，只有会话中持久化的计划状态实际变化时才发送替换后的计划。同名 SDK 或扩展工具不会触发计划投影；校验失败时保留客户端看到的上一份计划。`afterToolCall` 把最终工具状态改成失败时，只要计划 mutation 已经持久化，仍会先发送工具终态再发送计划更新。成功执行 `update_plan {"plan":[]}` 时发送空列表以清除旧步骤；v1 不支持的 `blocked` 状态按协议现有映射显示为待处理。
+
 ## Continuity 与交互命令
 
 除 `--serve` 的本地主机默认值外，无头模式和三语言 SDK 默认关闭 continuity。可在配置中显式启用所需分项。

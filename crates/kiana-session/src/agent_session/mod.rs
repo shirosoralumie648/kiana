@@ -587,6 +587,8 @@ pub(crate) struct Core {
     /// 内含基础工具和适用的会话级工具。`edit` 槽的 `definition.name` 可能按模型路由为
     /// `apply_patch`（见 week 7）。需要模型可见名字时读 `definition.name`。
     base_tool_definitions: Mutex<IndexMap<String, ToolDefinition>>,
+    /// 计划工具的逻辑内建身份。重建只替换定义，不替换这个 token；同名自定义工具在 `ToolDefinitionEntry` 中不携带它。
+    builtin_plan_tool_identity: Arc<()>,
     /// 模型可见 `task` 工具的委派桥；`Core::new` 时为 `None`，由
     /// `AgentSession::new` 在构造出会话门面后安装。
     task_delegator: Mutex<Option<Arc<dyn crate::subagent::task_tool::TaskDelegator>>>,
