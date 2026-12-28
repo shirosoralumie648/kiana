@@ -96,11 +96,14 @@ pub(super) fn rewrite_zip_entry(
             .expect("read zip");
     let mut names: Vec<String> = entries.keys().cloned().collect();
     names.sort();
+    let mut transformed = entries
+        .get(part)
+        .map(|data| transform(std::str::from_utf8(data).expect("utf8")).into_bytes());
     let list: Vec<ZipEntry> = names
         .iter()
         .map(|name| {
             let data = if name == part {
-                transform(std::str::from_utf8(&entries[name]).expect("utf8")).into_bytes()
+                transformed.take().expect("part exists")
             } else {
                 entries[name].clone()
             };

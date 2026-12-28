@@ -304,7 +304,8 @@ fn resolve_item(scan: &WorkbookScan, preserve: &[PreserveRange], raw: &RawItem) 
                 return item;
             }
         }
-        return resolve_occurrence(scan, preserve, &mut item, occurrence);
+        resolve_occurrence(scan, preserve, &mut item, occurrence);
+        return item;
     }
     match filtered.len() {
         0 => {
@@ -313,7 +314,8 @@ fn resolve_item(scan: &WorkbookScan, preserve: &[PreserveRange], raw: &RawItem) 
         1 => {
             let (index, occurrence) = filtered[0];
             item.occurrence = Some(index as u32 + 1);
-            return resolve_occurrence(scan, preserve, &mut item, occurrence);
+            resolve_occurrence(scan, preserve, &mut item, occurrence);
+            return item;
         }
         count => {
             item.status = STATUS_AMBIGUOUS.to_string();
@@ -424,7 +426,7 @@ fn resolve_explicit(
         }
     }
     item.status = STATUS_READY.to_string();
-    item
+    item.clone()
 }
 
 fn is_preserved(preserve: &[PreserveRange], sheet: &str, row: u32, col: u32) -> bool {
