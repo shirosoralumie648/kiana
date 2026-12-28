@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use agent_client_protocol_schema::v1::{Diff, PlanEntryStatus, ToolCallContent, ToolCallLocation};
+use kiana_session::agent_session::{PlanStepStatus, SessionPlanState};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
@@ -138,39 +139,19 @@ pub(super) fn v2_locations(locations: &[PathBuf]) -> Value {
     )
 }
 
-pub(super) fn plan_entries(
-    tool_name: &str,
-    args: &Value,
-) -> Option<Vec<(String, PlanEntryStatus)>> {
-    let items = match tool_name {
-        "update_plan" => args.get("plan")?.as_array()?,
-        "TodoWrite" => args.get("todos")?.as_array()?,
-        _ => return None,
-    };
-    let mut entries = Vec::new();
-    for item in items {
-        let content = item
-            .get("step")
-            .or_else(|| item.get("content"))
-            .and_then(Value::as_str)?;
-        if content.is_empty() {
-            return None;
-        }
-        let status = match item
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("pending")
-        {
-            "in_progress" => PlanEntryStatus::InProgress,
-            "completed" => PlanEntryStatus::Completed,
-            _ => PlanEntryStatus::Pending,
-        };
-        entries.push((content.to_owned(), status));
-    }
-    if entries.is_empty() {
-        return None;
-    }
-    Some(entries)
+pub(super) fn plan_entries(state: SessionPlanState) -> Vec<(String, PlanEntryStatus)> {
+    state
+        .steps
+        .into_iter()
+        .map(|step| {
+            let status = match step.status {
+                PlanStepStatus::InProgress => PlanEntryStatus::InProgress,
+                PlanStepStatus::Completed => PlanEntryStatus::Completed,
+                PlanStepStatus::Pending | PlanStepStatus::Blocked => PlanEntryStatus::Pending,
+            };
+            (step.step, status)
+        })
+        .collect()
 }
 
 pub(super) fn plan_status_str(status: &PlanEntryStatus) -> &'static str {

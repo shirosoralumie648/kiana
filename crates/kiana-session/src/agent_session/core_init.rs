@@ -530,6 +530,7 @@ impl Core {
             last_activity_outcome: Mutex::new(AgentActivityOutcome::Completed),
             deferred_settled_actions: Mutex::new(Vec::new()),
             base_tool_definitions: Mutex::new(IndexMap::new()),
+            builtin_plan_tool_identity: Arc::new(()),
             task_delegator: Mutex::new(None),
             edit_tool_name: Mutex::new("edit".to_string()),
             tool_registry: Mutex::new(IndexMap::new()),

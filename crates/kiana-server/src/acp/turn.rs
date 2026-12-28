@@ -34,7 +34,7 @@ pub(super) async fn run_turn(
             if matches!(event, AgentSessionEvent::AgentStart) && cancel.is_cancelled() {
                 agent.request_abort();
             }
-            let _ = publisher.event(&mut crate::lock_unpoisoned(&state), event);
+            let _ = publisher.event(&agent, &mut crate::lock_unpoisoned(&state), event);
         }
     }));
     let result = drive_turn(&agent, turn, &cancel).await.and_then(|()| {
