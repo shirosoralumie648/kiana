@@ -406,7 +406,6 @@ impl Core {
         &self,
         tool_names: &[String],
     ) -> Option<NormalizedBuildSystemPromptOptions> {
-        self.invalidate_prompt_snapshot();
         self.flush_pending_tool_refresh();
         // TS `_rebuildSystemPrompt` 每次从 live `ResourceLoader` 读取技能/上下文/系统提示。
         self.refresh_command_sources_from_loader();

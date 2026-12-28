@@ -379,9 +379,12 @@ impl Core {
         state.loaded && state.frozen && state.snapshot.is_some()
     }
 
-    pub(crate) fn invalidate_prompt_snapshot(&self) {
+    /// Start a new prompt prefix after compaction has replaced the visible
+    /// history. Runtime permission and tool changes intentionally leave the
+    /// existing prefix frozen and are handled by append-only notes.
+    pub(crate) fn reset_prompt_snapshot(&self) {
         let mut state = lock(&self.prompt_snapshot);
-        if state.loaded && state.frozen {
+        if state.loaded && state.snapshot.is_some() {
             state.frozen = false;
         }
     }

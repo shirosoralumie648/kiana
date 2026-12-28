@@ -267,6 +267,7 @@ impl Core {
     /// are identical on cold start and after each successful compaction.
     pub(super) fn refresh_after_compaction(&self) {
         *lock(&self.request_notes) = Default::default();
+        self.reset_prompt_snapshot();
         if let Some(loader) = self.resource_loader_id.and_then(lookup_loader) {
             loader.refresh_project_instructions();
             if !self.refresh_memory_after_compaction()

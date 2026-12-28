@@ -139,7 +139,7 @@ Linux 自动选择优先使用 bubblewrap，其次是 Landlock。Linux 后端使
 
 主会话系统提示词的 `<environment>` 段向模型说明当前实际生效的环境：本地日期/时区、操作系统/架构/平台、shell、工作目录/工作区根、权限模式与工作区根、按网站批准的网络域名、沙箱模式/后端/可用性与降级、读写/只读子路径/不可读路径、临时目录、沙箱网络状态、审批与提问通道、当前模型名和项目信任状态。段尾要求模型在工具或命令被拦截或拒绝时不换路径、工具或参数重试，不关闭沙箱或绕过审批，不反复重试被禁的网络操作，并如实报告。字段细节见 [Agent、模型与工具执行](05-agent-model-and-tools.md#当前环境与生效边界)。
 
-这段内容只读取生效状态，不输出密钥、token、cookie、认证头、环境变量值、`Model.base_url`/`Model.headers`、代理端点或账号密码、`SandboxSummary` 的调试输出或 `ShellSettings.command_prefix`；域名只列 host 模式，临时目录只使用 `std::env::temp_dir()`。状态变化时作为系统提示 patch 追加，不改写首条系统提示词。回归测试在 `crates/kiana-session/tests/environment_prompt.rs`。
+这段内容只读取生效状态，不输出密钥、token、cookie、认证头、环境变量值、`Model.base_url`/`Model.headers`、代理端点或账号密码、`SandboxSummary` 的调试输出或 `ShellSettings.command_prefix`；域名只列 host 模式，临时目录只使用 `std::env::temp_dir()`。权限、沙箱、工具、技能和计划状态变化时作为系统提示 patch 追加，不改写首条系统提示词；压缩替换可见历史后重新建立提示词前缀（#888，最后核对 2026-12-28）。回归测试在 `crates/kiana-session/tests/environment_prompt.rs` 与 `crates/kiana-session/tests/plan_prompt.rs`。
 
 ## 原生终端与可选客户端
 
