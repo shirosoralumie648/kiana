@@ -439,7 +439,7 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 ### text
 
 - `kiana --print "/context"` 在 stdout 输出上下文摘要，`kiana --print "/context all"` 还显示请求分段和指令诊断。会话需有可用模型用于估算，报告本身无需请求模型。
-- `kiana --print "/init"` 展开提示模板，让模型分析仓库并创建 `AGENTS.md`，工具执行受当前权限限制。
+- `kiana --print "/init"` 在无界面模式展开提示模板，让模型分析仓库并创建 `AGENTS.md`，工具执行受当前权限限制；`/compact`、`/model`、`/plan` 等仍按无头命令规则拒绝。
 - 普通提示的 stdout 只写最后一条 assistant 消息的 text 块，每块后追加换行。
 - 诊断、警告、错误写 stderr。
 - 最后一条 assistant 的 `stopReason` 为 `error` / `aborted` 时退出 `1`；`length` 或本地预算 cap

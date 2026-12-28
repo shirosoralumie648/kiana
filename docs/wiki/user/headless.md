@@ -85,7 +85,7 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 | `Text` | 本地命令成功时写 stdout 并退出 `0`，参数或执行错误写 stderr 并退出 `1`。只读快照不会调用模型 | `/help`、`/status`、`/cost`、`/usage`、`/context`、`/autocompact`、`/agents` |
 | `Host` | 调用宿主 hook，透传报告和退出码。宿主未提供 hook 时写 stderr，退出 `2` | `/doctor` |
 | `Unsupported` | stderr 指出该命令在非交互模式不可用，退出 `2`。不调用模型 | `/rewind`（别名 `/checkpoint`）、`/undo`、`/skills`、`/hooks`、`/theme`、`/queue`，以及下述受限的 Work 子命令 |
-| `Prompt` | 集成命令（`/ide`、`/review`、`/commit`、`/pr`、`/worktree`、`/security-review`）继续走集成处理；其余 Prompt 命令在文本模式写 stderr `/<命令> is not available in non-interactive mode`，退出 `2`，不展开模板也不调用模型 | `/init [instructions]`、`/compact`、`/model`、`/plan` |
+| `Prompt` | 集成命令（`/ide`、`/review`、`/commit`、`/pr`、`/worktree`、`/security-review`）继续走集成处理；`/init [instructions]` 在文本模式展开提示模板并调用模型，工具仍受当前权限限制；其余 Prompt 命令写 stderr `/<命令> is not available in non-interactive mode`，退出 `2`，不展开模板也不调用模型 | `/init [instructions]`、`/compact`、`/model`、`/plan` |
 | 未注册命令 | 本地提示最多三个相近的命令，退出 `2`。不会提交到模型 | `/comapct`、未安装扩展的命令 |
 
 `/mcp` 由已注册的 MCP 扩展优先处理。扩展缺席时按未注册命令处理。
@@ -106,7 +106,7 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 `--mode json` / `--output-format json` 同样本地执行 `/goal`，输出写进一行 `result` 的
 `result` 字段。
 
-文本模式下所有内置命令都不会作为普通消息发给模型：能本地执行的命令直接执行，不能执行的写 stderr 并退出 `2`。
+文本模式下，`/init` 会展开提示模板并调用模型；其他 `Prompt` 命令（集成命令按上表继续走集成处理）在无头模式不可用时写 stderr 并退出 `2`，不展开模板也不调用模型。其余能本地执行的命令直接执行。
 `--mode json`（`stream-json`）与 `--output-format json`（内部 `json-result`）对
 `/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理（`/goal` 例外，见上一段）。
 `json-result` 保留旧会话面板的本地分发（例如 `/permissions` 与 `/context`），输出封装在
