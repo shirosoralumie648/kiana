@@ -489,8 +489,12 @@ fn spawn_pending_question_listener(
         if let Some(answer) = answer {
             match answer {
                 Ok(answers) => {
-                    if let Err(error) =
-                        super::pending_questions::answer_pending_question(&core, &id, answers).await
+                    if let Err(error) = super::pending_questions::answer_pending_question(
+                        &core,
+                        &listener_id,
+                        answers,
+                    )
+                    .await
                     {
                         kiana_core::tracing::warn!(
                             target: "kiana::ask_user",
