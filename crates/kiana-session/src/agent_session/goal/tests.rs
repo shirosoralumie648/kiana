@@ -71,6 +71,47 @@ fn parse_objective_extracts_check_command() {
 }
 
 #[test]
+fn parse_objective_preserves_check_delimiters_and_extracts_all_forms() {
+    let cases = [
+        (
+            "测试通过 [check: cargo test -q --name a,b;c]，随后汇报",
+            "测试通过 [check: cargo test -q --name a,b;c]",
+            "cargo test -q --name a,b;c",
+        ),
+        (
+            "测试通过 [检查: cargo test -q --name a,b;c]，随后汇报",
+            "测试通过 [检查: cargo test -q --name a,b;c]",
+            "cargo test -q --name a,b;c",
+        ),
+        (
+            "测试通过【check: cargo test -q --name a,b;c】,随后汇报",
+            "测试通过【check: cargo test -q --name a,b;c】",
+            "cargo test -q --name a,b;c",
+        ),
+        (
+            "测试通过 `cargo test -q --name a,b;c`，随后汇报",
+            "测试通过 `cargo test -q --name a,b;c`",
+            "cargo test -q --name a,b;c",
+        ),
+    ];
+
+    for (objective, expected_text, expected_command) in cases {
+        let (requirements, _, _) = parse_objective(objective);
+        assert_eq!(requirements.len(), 2, "{objective}");
+        assert_eq!(requirements[0].text, expected_text, "{objective}");
+        assert_eq!(
+            requirements[0]
+                .check
+                .as_ref()
+                .map(|check| check.command.as_str()),
+            Some(expected_command),
+            "{objective}"
+        );
+        assert_eq!(requirements[1].text, "随后汇报", "{objective}");
+    }
+}
+
+#[test]
 fn budget_stop_checks_rounds_time_and_cost() {
     let mut state = SessionGoalState::new("目标", 1000);
     state.max_rounds = 2;

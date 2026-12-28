@@ -42,9 +42,18 @@ fn split_clauses(text: &str) -> Vec<String> {
     let mut in_backtick = false;
     for ch in text.chars() {
         match ch {
-            '[' | '【' => depth += 1,
-            ']' | '】' => depth = (depth - 1).max(0),
-            '`' => in_backtick = !in_backtick,
+            '[' | '【' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ']' | '】' => {
+                depth = (depth - 1).max(0);
+                current.push(ch);
+            }
+            '`' => {
+                in_backtick = !in_backtick;
+                current.push(ch);
+            }
             '；' | ';' | '。' | '\n' if depth == 0 && !in_backtick => {
                 out.push(std::mem::take(&mut current));
             }
