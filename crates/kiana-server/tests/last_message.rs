@@ -107,12 +107,13 @@ fn last_message_path_safety_rejects_symlink_hardlink_dir_fifo_and_replaced_path(
     let fifo_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // 路径以空字节结尾，且调用期间保持有效。
     assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+    let directory = dir.path().to_path_buf();
 
     for (path, detail) in [
         (&PathBuf::new(), "output path is empty"),
         (&link, "symbolic link"),
         (&hardlink, "multiple hard links"),
-        (&dir.path(), "must be a regular file"),
+        (&directory, "must be a regular file"),
         (&fifo, "must be a regular file"),
     ] {
         let error = LastMessageWriter::open(path).unwrap_err();
