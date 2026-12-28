@@ -14,7 +14,7 @@
 //! 所有 `run_*_mode` / `run_with_input` future 都是 `!Send`，因此在
 //! `tokio::task::LocalSet` 里驱动。真实 OS 信号在子进程里验证，仅 `cfg(unix)`：
 //! 2 条 JSON 中途信号用例直接在进程内起子进程运行，不依赖 `KIANA_BIN`；需要编译好的
-//! `kiana` 二进制的 4 条信号用例保留 `#[ignore]`，由 `.github/workflows/gate-check.yml`
+//! `kiana` 二进制的 5 条信号用例保留 `#[ignore]`，由 `.github/workflows/gate-check.yml`
 //! 的 `sdk-real-binary` 任务设置 `KIANA_BIN` 运行。
 //!
 //! TS 对应：`shutdown()` 的 `process.exit(143/129)` 分支，见 `rpc-mode.ts`
@@ -534,7 +534,7 @@ fn print_signal_seams_match_the_ts_exit_code_matrix() {
 // 真实 OS 信号（子进程）
 // ============================================================================
 
-/// 需要编译好的 `kiana` 二进制的 4 条用例保留 `#[ignore]`，由 `.github/workflows/gate-check.yml`
+/// 需要编译好的 `kiana` 二进制的 5 条用例保留 `#[ignore]`，由 `.github/workflows/gate-check.yml`
 /// 的 `sdk-real-binary` 任务设置 `KIANA_BIN=/path/to/kiana` 运行。断言 TS 的
 /// `process.exit(143/129)` 语义（信号 -> 主动退出码，而不是被信号杀死）。
 /// 两条 JSON 中途信号用例不依赖 `KIANA_BIN`，默认运行。
@@ -865,6 +865,9 @@ mod real_os_signals {
     ) {
         let mut child = workspace.spawn(args);
         wait_for_rpc_ready(&mut child);
+        // `Child::wait()` closes `child.stdin` when it is still owned by the child. Keep the
+        // pipe alive through wait so EOF cannot win the race against the OS signal and report 0.
+        let _stdin = child.stdin.take();
         send(&child, signal);
         let status = child.wait().expect("wait for the kiana process");
         assert_eq!(
@@ -953,6 +956,17 @@ mod real_os_signals {
         let workspace = SignalWorkspace::new(&provider);
         wait_for_print_signal_exit(&workspace, &provider, &["--print", "hi"], libc::SIGHUP, 129);
         wait_for_print_signal_exit(&workspace, &provider, &["--print", "hi"], libc::SIGINT, 130);
+    }
+
+    #[test]
+    #[ignore = "runs in gate-check.yml sdk-real-binary with KIANA_BIN set to the compiled kiana CLI"]
+    fn print_json_signal_exit_codes() {
+        let provider = MockProvider::start();
+        let workspace = SignalWorkspace::new(&provider);
+        let args = ["--print", "hi", "--output-format", "json"];
+        wait_for_print_signal_exit(&workspace, &provider, &args, libc::SIGTERM, 143);
+        wait_for_print_signal_exit(&workspace, &provider, &args, libc::SIGHUP, 129);
+        wait_for_print_signal_exit(&workspace, &provider, &args, libc::SIGINT, 130);
     }
     const SIGNAL_CHILD: &str = "KIANA_WP13_SIGNAL_CHILD";
 
