@@ -483,6 +483,7 @@ fn cache_miss_cause_label(miss: &RecentCacheMiss) -> String {
             duration_label(miss.idle_ms),
             duration_label(miss.ttl_ms),
         ),
+        CacheMissReason::NormalSuffixGrowth => "新增内容未缓存".to_string(),
         CacheMissReason::ModelOrPrefixChanged => "模型或前缀变了".to_string(),
         CacheMissReason::CompactionRepay => "刚压缩过上下文".to_string(),
         CacheMissReason::ProviderMiss => "服务商没有命中".to_string(),

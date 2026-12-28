@@ -448,4 +448,10 @@ fn recent_cache_miss_summary_names_the_cause_and_the_cost() {
     };
     let text = format_recent_cache_miss(&estimated);
     assert!(text.contains("阈值 5 分钟，按当前设置估算"), "{text}");
+    let suffix = RecentCacheMiss {
+        cause: CacheMissReason::NormalSuffixGrowth,
+        ..miss
+    };
+    let text = format_recent_cache_miss(&suffix);
+    assert!(text.contains("新增内容未缓存"), "{text}");
 }
