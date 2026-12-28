@@ -70,7 +70,10 @@ impl<T> CommandGate<T> {
                 ready.push((seq, client_id, kind, payload));
             }
             self.last = seq;
-            next = self.pending.remove(&(seq + 1));
+            next = self
+                .pending
+                .remove(&(seq + 1))
+                .map(|(client_id, kind, payload)| (seq + 1, client_id, kind, payload));
         }
         Accepted {
             ready,

@@ -156,7 +156,7 @@ fn draw_format_bits(
     let bit = |i: u32| (bits >> i) & 1 != 0;
 
     for i in 0..6 {
-        set_function(modules, is_function, 8, i, bit(i));
+        set_function(modules, is_function, 8, i, bit(i as u32));
     }
     set_function(modules, is_function, 8, 7, bit(6));
     set_function(modules, is_function, 8, 8, bit(7));
@@ -166,10 +166,10 @@ fn draw_format_bits(
     }
 
     for i in 0..8 {
-        set_function(modules, is_function, size - 1 - i, 8, bit(i));
+        set_function(modules, is_function, size - 1 - i, 8, bit(i as u32));
     }
     for i in 8..15 {
-        set_function(modules, is_function, 8, size - 15 + i, bit(i));
+        set_function(modules, is_function, 8, size - 15 + i, bit(i as u32));
     }
     set_function(modules, is_function, 8, size - 8, true);
 }
