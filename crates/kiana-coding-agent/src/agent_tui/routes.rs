@@ -52,6 +52,7 @@ routes! {
     Attach => "/attach",
     Detach => "/detach",
     Copy => "/copy",
+    Phone => "/phone",
     Report => "/session" | "/runtime" | ":runtime" | "/status" | "/cost" | "/usage" | "/context"
         | "/permissions" | "/tasks" | "/todos" | "/agents" | "/requirements",
 }

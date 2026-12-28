@@ -572,6 +572,13 @@ impl Feed {
             .iter()
             .rposition(|entry| matches!(entry, Entry::Tool(_)))
     }
+
+    pub(super) fn tool_items(&self) -> impl Iterator<Item = &Value> {
+        self.rows.iter().filter_map(|entry| match entry {
+            Entry::Tool(item) => Some(item),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]

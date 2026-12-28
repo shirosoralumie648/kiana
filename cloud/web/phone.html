@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#fbfaf6">
+  <meta name="referrer" content="no-referrer">
+  <title>在手机上继续 · Kiana</title>
+  <link rel="icon" href="/kiana.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/phone.css">
+  <script type="module" src="/phone.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="/kiana.svg" width="28" height="28" alt=""><strong>Kiana</strong><span>在手机上继续</span></div>
+    <span id="connection" role="status">连接中…</span>
+  </header>
+  <p id="banner" role="alert" hidden></p>
+  <main id="gate">
+    <h1>在手机上继续</h1>
+    <p id="gate-text" role="status">正在检查登录状态…</p>
+    <a id="signin" class="button" href="/api/auth/github" hidden>用 GitHub 登录</a>
+  </main>
+  <main id="app" hidden>
+    <section id="session" aria-label="当前对话">
+      <h1 id="title"></h1>
+      <p id="meta"></p>
+    </section>
+    <section id="todos" aria-label="待办" hidden>
+      <h2>待办</h2>
+      <ul id="todo-list"></ul>
+    </section>
+    <section id="tools" aria-label="工具执行" hidden>
+      <h2>工具执行</h2>
+      <ul id="tool-list"></ul>
+    </section>
+    <section id="messages" role="log" aria-live="polite" aria-label="对话内容"></section>
+    <section id="approvals" aria-label="需要你确认" hidden>
+      <h2>需要你确认</h2>
+      <div id="approval-list"></div>
+    </section>
+    <form id="compose">
+      <label class="sr" for="input">给电脑上的 Agent 发消息</label>
+      <textarea id="input" rows="2" placeholder="给电脑上的 Agent 发消息…" autocomplete="off"></textarea>
+      <div class="actions">
+        <button id="send" type="submit" class="primary">发送</button>
+        <button id="stop" type="button">停止</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>

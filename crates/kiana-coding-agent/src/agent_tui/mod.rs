@@ -36,6 +36,7 @@ mod notify;
 mod panels;
 mod path_scan;
 mod paths;
+mod phone;
 mod picker;
 mod plan;
 mod pointer;
@@ -183,6 +184,7 @@ struct Ui {
     idle: progress::Idle,
     after_abort: Option<AfterAbort>,
     side: side::Side,
+    phone: phone::Phone,
     can_return_to_desk: bool,
     background_notice_shown: bool,
     pending_key: Option<PendingKey>,
@@ -290,6 +292,7 @@ impl Ui {
             idle: Default::default(),
             after_abort: None,
             side: Default::default(),
+            phone: Default::default(),
             can_return_to_desk,
             background_notice_shown: false,
             pending_key: None,
@@ -313,6 +316,7 @@ impl Ui {
             || self.diff.is_some()
             || self.model_quote_pending()
             || self.side.is_open()
+            || self.phone.panel_open()
     }
 
     fn busy(&self) -> bool {
@@ -415,6 +419,7 @@ impl Ui {
         dirty |= self.ultra.poll(&mut self.notice).await;
         dirty |= self.poll_paths().await;
         dirty |= self.poll_preview().await;
+        dirty |= self.poll_phone(rpc).await;
         if let Some(wizard) = &mut self.upstream {
             dirty |= wizard.poll().await;
         }
@@ -507,9 +512,13 @@ pub(crate) async fn open(
         stall_monitor.beat("agent_poll");
         ui.notifier.focus(screen.focused());
         let was_open = ui.approvals.active();
-        dirty |= ui.poll_updates(rpc).await?;
+        if let Err(error) = ui.poll_updates(rpc).await.map(|changed| dirty |= changed) {
+            ui.finish_open(rpc, &mut screen, benchmark, &mut idle).await;
+            return Err(error);
+        }
         dirty |= ui.shared_updates(rpc).await;
-        let (resized, keys) = screen.poll();
+        let (resized, mut keys) = screen.poll();
+        dirty |= ui.phone_keys(&mut keys).await;
         dirty |= screen.repaint_requested();
         if idle.is_some() && (dirty || !keys.is_empty() || ui.busy()) {
             wake::record_idle_window(&mut idle, &ui.session);
@@ -559,10 +568,7 @@ pub(crate) async fn open(
             wakes.wait_until(deadline).await;
         }
     }
-    wake::record_idle_window(&mut idle, &ui.session);
-    ui.finish_requests(rpc).await;
-    ui.finish_screen(&mut screen, benchmark).await;
-    Ok(ui.exit.take().unwrap_or(Exit::Quit))
+    Ok(ui.finish_open(rpc, &mut screen, benchmark, &mut idle).await)
 }
 
 // Register new picker routes here and add primary ones to the PTY matrix in

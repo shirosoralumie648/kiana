@@ -303,6 +303,7 @@ impl Ui {
                     .map_err(|e| e.to_string())?;
                 self.notice = "已复制最近一次回复".into()
             }
+            Action::Phone => return self.phone_command(args).await,
             Action::Config => return Box::pin(self.configure(rpc, name, args)).await,
             Action::Quit
             | Action::Init

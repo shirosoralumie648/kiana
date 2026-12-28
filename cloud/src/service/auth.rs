@@ -322,12 +322,28 @@ fn console_return(raw: &str) -> Option<&str> {
                 | "/keys"
                 | "/account"
                 | "/pair"
+                | "/phone"
                 | "/ticket"
         )
     {
         return None;
     }
+    if let Some((_, fragment)) = raw.split_once('#') {
+        // 登录回跳不能把 token 之类的东西带进 fragment；/phone 一律不接受 fragment。
+        if path == "/phone" || !plain_fragment(fragment) {
+            return None;
+        }
+    }
     Some(raw)
+}
+
+fn plain_fragment(fragment: &str) -> bool {
+    let mut chars = fragment.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
 pub async fn start(req: &Request, env: &Env, db: &D1Database, origin: &str) -> Api {
@@ -478,10 +494,14 @@ mod console_redirect_tests {
     fn console_oauth_returns_only_to_known_local_paths() {
         for valid in [
             "/",
-            "/usage?period=7d#details",
-            "/pm#needs",
+            "/usage?period=7d",
             "/pair",
+            "/phone",
             "/ticket?id=task-1",
+            "/pm#needs",
+            "/usage?period=7d#details",
+            "/overview?period=7d#retain",
+            "/usage?from=2026-01-01#history",
         ] {
             assert_eq!(console_return(valid), Some(valid));
         }
@@ -494,8 +514,20 @@ mod console_redirect_tests {
             "/api/auth/github",
             "/pm\r\nX-Test:1",
             "/pm\\evil",
+            "/phone#t=abc",
+            "/pm#t=secret",
+            "/usage?period=7d#t=secret",
+            "/pm#a=b",
+            "/pm#a&b",
+            "/pm#a%20b",
         ] {
             assert_eq!(console_return(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn console_return_never_carries_a_token_fragment() {
+        assert_eq!(console_return("/phone#t=secret"), None);
+        assert_eq!(console_return("/phone?x=1#t=secret"), None);
     }
 }

@@ -178,6 +178,9 @@ impl Ui {
         if let Some(item) = self.goal_status_item() {
             status.push(item);
         }
+        if self.phone_connected() {
+            status.push(StatusItem::new("手机已连接".into(), Peach, "/phone"));
+        }
         let pending = self.approvals.cards.len() + self.dialogs.len();
         if pending > 0 {
             status.push(StatusItem::new(
@@ -468,6 +471,9 @@ impl Ui {
             return frame;
         }
         if let Some(frame) = self.plan_or_side_frame(t, cols, rows) {
+            return frame;
+        }
+        if let Some(frame) = self.phone_frame(t, cols, rows) {
             return frame;
         }
         // Preview is local to this frame. Esc needs no saved-theme rollback.

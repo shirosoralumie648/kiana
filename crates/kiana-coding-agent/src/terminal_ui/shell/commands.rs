@@ -42,6 +42,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("attach", "添加图片  ·  /attach 路径"),
     ("detach", "移除待发送的图片"),
     ("copy", "复制最近一次回复"),
+    ("phone", "在手机上继续"),
     (
         "recover",
         "核对中断状态 · continue 继续 / restart 取回草稿 / discard 不用了",

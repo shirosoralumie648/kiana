@@ -243,6 +243,9 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
         }
         return relay::pm::public(req, env, &user, ctx, &origin).await;
     }
+    if path == "/api/phone" || path.starts_with("/api/phone/") {
+        return relay::phone::public(req, env, &user, &origin).await;
+    }
     if path == "/api/backups" || path.starts_with("/api/backups/") {
         return backups::route(req, env, &db, &user).await;
     }

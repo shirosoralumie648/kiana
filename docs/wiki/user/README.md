@@ -120,6 +120,7 @@ kiana doctor
 | [GitHub Action](github-action.md) | 在 GitHub Actions 里用官方 Action 审查 PR、分析 CI 失败和按点名修问题，以及 `/setup-github` 生成工作流。 |
 | [Daemon 事件服务（`--serve`）](daemon.md) | 用 `kiana --serve` 或 `kiana-host --protocol http` 把会话事件暴露成本机回环服务：启动参数、Bearer Token、SSE/WebSocket/REST 端点与控制面安全边界。 |
 | [在多台设备上使用同一个管家](account-pm.md) | 登记接单设备，从另一台设备安排项目任务、审批和查看回执。 |
+| [用手机接着聊电脑上的 Agent 对话](phone-continue.md) | 在终端用 `/phone` 出一次性二维码，手机浏览器扫码后加密接续当前对话。 |
 
 ### 运维
 

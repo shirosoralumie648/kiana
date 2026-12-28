@@ -122,11 +122,17 @@ pub(super) fn authorized_path(path: &str) -> bool {
             | "/api/pm/plan/stop"
             | "/api/pm/grant"
             | "/api/pm/redeem"
+            | "/api/phone/pair/start"
+            | "/api/phone/pair/claim"
+            | "/api/phone/pair/revoke"
+            | "/api/phone/send"
             | "/api/backups"
             | "/api/backups/manage"
             | "/api/requests"
     ) || [
         "/api/pm/tickets/",
+        "/api/phone/relay/",
+        "/api/phone/watch/",
         "/api/backups/",
         "/api/devices/",
         "/api/requests/",
