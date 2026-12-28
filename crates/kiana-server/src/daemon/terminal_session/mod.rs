@@ -3,6 +3,9 @@ mod broker;
 mod client;
 mod frames;
 mod meta;
+mod paths;
+
+use paths::{meta_path, session_path, terminal_dir, validate_name};
 
 use super::unix::bind_private_listener;
 use crate::signal::SignalKind;
@@ -18,9 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "用法  kiana terminal [--name 名称] [--work] [--offline] [--attach]\n在本机后台启动或续接一个终端。默认名称 main。Ctrl+] 分离，Ctrl+D 退出会话（任务还在跑时可选在后台继续、停止或取消）。\n再次使用同一名称可接回，--attach 只连接已有会话。--work 仅控制首次启动。\n--list 列出后台终端，--stop --name 名称 停止后台终端。";
-const MAX_INPUT: usize = 65536;
-
 fn canonical_cwd() -> PathBuf {
     std::env::current_dir()
         .ok()
@@ -35,38 +35,8 @@ fn project_name(root: &Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
-fn validate_name(name: &str) -> io::Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 32
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
-    if !ok {
-        return Err(io::Error::other(
-            "终端名称请用 1–32 个字母、数字、下划线或连字符。",
-        ));
-    }
-    Ok(())
-}
-
-fn terminal_dir() -> io::Result<PathBuf> {
-    let dir = kiana_core::config::get_agent_dir().join("terminals");
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("终端目录必须为当前用户独占的真实目录。"));
-    }
-    Ok(dir.canonicalize()?)
-}
-
-fn session_path(name: &str) -> io::Result<PathBuf> {
-    validate_name(name)?;
-    Ok(terminal_dir()?.join(format!("{name}.sock")))
-}
-
-fn meta_path(name: &str) -> io::Result<PathBuf> {
-    Ok(terminal_dir()?.join(format!("{name}.json")))
-}
+const HELP: &str = "用法  kiana terminal [--name 名称] [--work] [--offline] [--attach]\n在本机后台启动或续接一个终端。默认名称 main。Ctrl+] 分离，Ctrl+D 退出会话（任务还在跑时可选在后台继续、停止或取消）。\n再次使用同一名称可接回，--attach 只连接已有会话。--work 仅控制首次启动。\n--list 列出后台终端，--stop --name 名称 停止后台终端。";
+const MAX_INPUT: usize = 65536;
 
 struct Options {
     name: String,
@@ -118,7 +88,7 @@ impl Options {
         Ok(parsed)
     }
     fn path(&self) -> io::Result<PathBuf> {
-        Ok(terminal_dir()?.join(format!("{}.sock", self.name)))
+        session_path(&self.name)
     }
 }
 /// 把 SIGTERM/SIGHUP/SIGINT 变成可轮询的读端：信号处理器只写一个字节，复用 `crate::signal` 的 self-pipe。Drop 时恢复原信号处置。

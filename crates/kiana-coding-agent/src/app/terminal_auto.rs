@@ -23,8 +23,14 @@ pub(crate) async fn enter(
         Ok(result) => result,
         Err(error) => {
             crate::cli::setup::Output::process()
-                .write_line_stderr(&format!("Kiana · 常驻终端 · 后台线程失败：{error}"));
-            Err(CliExit::new(1))
+                .write_line_stderr(&format!(
+                    "Kiana · 常驻终端 · 启动失败，已改用普通模式：{error}（可设置 KIANA_KEEP_ALIVE=0 关闭常驻）"
+                ));
+            // A local socket or its private directory may be unavailable even
+            // though the ordinary foreground session is usable. Continue
+            // through the normal startup path so a path-length or permission
+            // problem does not make `kiana` unusable altogether.
+            Ok(())
         }
     }
 }
