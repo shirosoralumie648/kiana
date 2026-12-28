@@ -40,7 +40,7 @@ fn wait_for(condition: impl Fn() -> bool) {
 
 #[test]
 fn reconnect_replays_unread_exec_output_and_reattaches_the_pty() {
-    let dir = TempDir::new("resume");
+    let dir = TempDir::with_prefix("kiana-env-rs-resume-");
     let trigger = dir.path().join("trigger");
     let mut first = Daemon::start(&["--detach", "--keepalive-grace-ms", "35000"]);
     first.handshake();
@@ -53,13 +53,13 @@ fn reconnect_replays_unread_exec_output_and_reattaches_the_pty() {
             "printf 'seen\n'; while [ ! -f \"$1\" ]; do sleep 0.02; done; printf 'unread\n'; read value; printf 'pipe:%s\n' \"$value\"",
             "sh", trigger,
         ],
-        "cwd": dir.str(), "inheritEnv": true, "pipeStdin": true,
+        "cwd": dir.path_str(), "inheritEnv": true, "pipeStdin": true,
     }));
     let before = next_output(&mut first, 2);
     assert_eq!(before.payload, b"seen\n");
     first.request(3, "pty", json!({
         "argv": ["/bin/sh", "-c", "stty -echo; printf 'tty-ready\n'; read value; printf 'tty:%s\n' \"$value\""],
-        "cwd": dir.str(), "inheritEnv": true, "cols": 80, "rows": 24,
+        "cwd": dir.path_str(), "inheritEnv": true, "cols": 80, "rows": 24,
     }));
     let terminal_output = next_output(&mut first, 3);
     assert!(String::from_utf8_lossy(&terminal_output.payload).contains("tty-ready"));
@@ -128,7 +128,7 @@ fn reconnect_replays_unread_exec_output_and_reattaches_the_pty() {
 
 #[test]
 fn silent_relay_detaches_and_expiry_reclaims_with_term() {
-    let dir = TempDir::new("detach-expiry");
+    let dir = TempDir::with_prefix("kiana-env-rs-detach-expiry-");
     let cleaned = dir.path().join("term");
     let mut first = Daemon::start(&[
         "--detach",
@@ -146,7 +146,7 @@ fn silent_relay_detaches_and_expiry_reclaims_with_term() {
             "trap 'printf clean > \"$1\"; exit 0' TERM; printf 'alive\n'; while :; do sleep 0.1; done",
             "sh", cleaned,
         ],
-        "cwd": dir.str(), "inheritEnv": true,
+        "cwd": dir.path_str(), "inheritEnv": true,
     }));
     let active = next_output(&mut first, 2);
     assert_eq!(active.payload, b"alive\n");

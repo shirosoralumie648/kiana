@@ -2,7 +2,6 @@
 //! 的 Rust 移植：`package.json#kiana` 里的非法字段被忽略，但同文件里的合法字段仍然生效。
 
 #![cfg(unix)]
-#![allow(clippy::await_holding_lock)] // TestEnv 在 await 期间持有环境锁以串行化进程环境。
 
 use crate::common;
 
@@ -14,7 +13,7 @@ use kiana_resources::package::{PackageManager, ResolveExtensionSourcesOptions};
 
 #[tokio::test]
 async fn ignores_invalid_resource_fields_without_dropping_valid_fields() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.agent_dir).join("npm/node_modules/bad-package");
     let skill_path = package_dir.join("skills/bad/SKILL.md");
     let prompt_path = package_dir.join("prompts/valid.md");
@@ -52,7 +51,7 @@ async fn ignores_invalid_resource_fields_without_dropping_valid_fields() {
 async fn rejects_manifest_paths_and_directory_links_outside_the_package() {
     use std::os::unix::fs::symlink;
 
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let base = env.root();
     let root = Path::new(&base);
     let package = root.join("local/package");
@@ -111,7 +110,7 @@ async fn rejects_manifest_paths_and_directory_links_outside_the_package() {
 
 #[tokio::test]
 async fn confines_absolute_manifest_globs_and_limits_recursive_depth() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let base = env.root();
     let root = Path::new(&base);
     let package = root.join("package");

@@ -18,6 +18,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use kiana_test_support::env::EnvGuard;
 use kiana_tui::components::image::{Image, ImageOptions, ImageTheme};
 use kiana_tui::components::input::{Input, InputOptions};
 use kiana_tui::main_screen::TuiMainScreen;
@@ -846,10 +847,8 @@ fn writes_redraw_logs_to_the_provided_directory() {
     ));
     std::fs::create_dir_all(&log_dir).unwrap();
     // 环境变量在进程内是全局的：用互斥锁隔离（Rust 测试并行跑）。
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _guard = EnvGuard::set(&[("KIANA_TUI_DEBUG_REDRAW", Some("1"))]);
+    let _lock = kiana_test_support::env::lock();
+    let _guard = EnvGuard::set_many(&[("KIANA_TUI_DEBUG_REDRAW", "1")]);
 
     let terminal = VtTerminal::new(40, 10);
     let screen = Screen(terminal.handle());
@@ -941,39 +940,6 @@ fn splits_large_differential_updates_without_a_full_redraw() {
 // ============================================================================
 // 辅助：环境变量、图片与 overlay
 // ============================================================================
-
-/// 环境变量在进程内是全局的：会改环境（或被环境影响）的测试都在此锁下串行。
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// 设置若干环境变量，`Drop` 时还原（TS `withEnv` / `overrideEnv`）。
-struct EnvGuard {
-    restore: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn set(updates: &[(&str, Option<&str>)]) -> Self {
-        let mut restore = Vec::new();
-        for (name, value) in updates {
-            restore.push(((*name).to_string(), std::env::var(name).ok()));
-            match value {
-                Some(value) => unsafe { std::env::set_var(name, value) },
-                None => unsafe { std::env::remove_var(name) },
-            }
-        }
-        EnvGuard { restore }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (name, value) in self.restore.drain(..) {
-            match value {
-                Some(value) => unsafe { std::env::set_var(&name, value) },
-                None => unsafe { std::env::remove_var(&name) },
-            }
-        }
-    }
-}
 
 /// 建一个带屏幕观察入口的 `TuiMainScreen`。
 fn make_tui(columns: usize, rows: usize) -> (TuiMainScreen, Screen) {
@@ -1400,10 +1366,8 @@ fn deletes_previously_rendered_image_ids_during_full_redraws() {
 
 #[test]
 fn triggers_full_re_render_when_terminal_height_changes() {
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _guard = EnvGuard::set(&[("TERMUX_VERSION", None)]);
+    let _lock = kiana_test_support::env::lock();
+    let _guard = EnvGuard::unset("TERMUX_VERSION");
 
     let (mut tui, screen) = make_tui(40, 10);
     tui.add_child(Box::new(TestComponent::new(&[
@@ -1430,10 +1394,8 @@ fn triggers_full_re_render_when_terminal_height_changes() {
 
 #[test]
 fn skips_full_re_render_on_height_changes_in_termux() {
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _guard = EnvGuard::set(&[("TERMUX_VERSION", Some("1"))]);
+    let _lock = kiana_test_support::env::lock();
+    let _guard = EnvGuard::set("TERMUX_VERSION", "1");
 
     let (mut tui, screen) = make_tui(40, 10);
     let long_lines: Vec<String> = (0..20).map(|i| format!("Line {i}")).collect();
@@ -2360,13 +2322,8 @@ fn main_screen_mouse_distinguishes_zero_sized_children_by_type() {
 
 #[test]
 fn debug_filesystem_errors_do_not_abort_rendering() {
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _guard = EnvGuard::set(&[
-        ("KIANA_TUI_DEBUG_REDRAW", Some("1")),
-        ("KIANA_TUI_DEBUG", Some("1")),
-    ]);
+    let _lock = kiana_test_support::env::lock();
+    let _guard = EnvGuard::set_many(&[("KIANA_TUI_DEBUG_REDRAW", "1"), ("KIANA_TUI_DEBUG", "1")]);
 
     let base = std::env::temp_dir().join(format!(
         "kiana-tui-log-error-{}-{}",

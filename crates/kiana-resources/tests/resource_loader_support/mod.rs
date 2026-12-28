@@ -14,6 +14,7 @@ use kiana_extensions::engine::{self, JsEngine};
 use kiana_extensions::loader;
 use kiana_extensions::loader::js_host;
 use kiana_extensions::virtual_modules;
+use kiana_test_support::temp::TempProject;
 
 /// 装配好的 JS 引擎（loader + api.js + 虚拟模块 + Node 全局）。
 pub struct LoaderHarness {
@@ -54,21 +55,16 @@ impl Default for LoaderHarness {
 
 /// 一个临时根目录，带 `agent/` 与 `project/` 两个子目录（对应 TS 测试的 `agentDir` / `cwd`）。
 pub struct TestDirs {
-    pub temp: tempfile::TempDir,
+    pub temp: TempProject,
     pub agent_dir: PathBuf,
     pub cwd: PathBuf,
 }
 
 impl TestDirs {
     pub fn new() -> Self {
-        let temp = tempfile::Builder::new()
-            .prefix("resource-loader-test-")
-            .tempdir()
-            .expect("create temp dir");
-        let agent_dir = temp.path().join("agent");
-        let cwd = temp.path().join("project");
-        std::fs::create_dir_all(&agent_dir).expect("create agent dir");
-        std::fs::create_dir_all(&cwd).expect("create project dir");
+        let temp = TempProject::with_prefix("resource-loader-test-");
+        let agent_dir = temp.agent_dir().to_path_buf();
+        let cwd = temp.project_dir().to_path_buf();
         Self {
             temp,
             agent_dir,

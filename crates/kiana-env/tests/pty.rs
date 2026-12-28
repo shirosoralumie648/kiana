@@ -10,7 +10,7 @@ use serde_json::json;
 
 #[test]
 fn requires_a_working_directory_and_terminal_size() {
-    let dir = TempDir::new("pty-args");
+    let dir = TempDir::with_prefix("kiana-env-rs-pty-args-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     assert_error(
@@ -19,7 +19,11 @@ fn requires_a_working_directory_and_terminal_size() {
         "pty needs cwd",
     );
     assert_error(
-        &daemon.call_error(2, "pty", json!({ "cwd": dir.str(), "cols": 0, "rows": 24 })),
+        &daemon.call_error(
+            2,
+            "pty",
+            json!({ "cwd": dir.path_str(), "cols": 0, "rows": 24 }),
+        ),
         "EINVAL",
         "cols must be between 1 and 4096",
     );
@@ -27,7 +31,7 @@ fn requires_a_working_directory_and_terminal_size() {
         &daemon.call_error(
             3,
             "pty",
-            json!({ "cwd": dir.str(), "cols": 80, "rows": 5000 }),
+            json!({ "cwd": dir.path_str(), "cols": 80, "rows": 5000 }),
         ),
         "EINVAL",
         "rows must be between 1 and 4096",
@@ -36,7 +40,7 @@ fn requires_a_working_directory_and_terminal_size() {
         &daemon.call_error(
             4,
             "pty",
-            json!({ "cwd": dir.str(), "cols": 80, "rows": 24, "argv": [] }),
+            json!({ "cwd": dir.path_str(), "cols": 80, "rows": 24, "argv": [] }),
         ),
         "EINVAL",
         "argv must be a non-empty array of strings",
@@ -66,7 +70,7 @@ fn rejects_writes_to_a_terminal_that_does_not_exist() {
 fn conpty_jobs_are_independent_and_report_full_exit_codes() {
     use std::time::Duration;
 
-    let dir = TempDir::new("pty-windows");
+    let dir = TempDir::with_prefix("kiana-env-rs-pty-windows-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     let cmd = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
@@ -76,7 +80,7 @@ fn conpty_jobs_are_independent_and_report_full_exit_codes() {
             id,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "cols": 80,
                 "rows": 24,
                 "argv": [cmd, "/d", "/v:on", "/c", "set /p WORD= & echo Kiana-!WORD! & exit /b 259"]
@@ -147,14 +151,14 @@ mod unix {
 
     #[test]
     fn runs_a_program_with_input_resizing_and_its_exit_code() {
-        let dir = TempDir::new("pty-shell");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-shell-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "argv": ["/bin/sh"],
                 "env": { "PS1": "$ ", "TERM": "xterm-256color" },
                 "cols": 80,
@@ -234,13 +238,13 @@ mod unix {
 
     #[test]
     fn delivers_raw_bytes_not_decoded_text() {
-        let dir = TempDir::new("pty-raw");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-raw-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
-            json!({ "cwd": dir.str(), "argv": ["sh", "-c", "printf 'a\\377b'"], "cols": 80, "rows": 24 }),
+            json!({ "cwd": dir.path_str(), "argv": ["sh", "-c", "printf 'a\\377b'"], "cols": 80, "rows": 24 }),
         );
         let terminal = run(&mut daemon, 1);
         assert_eq!(terminal.reply.json["exitCode"], json!(0));
@@ -264,14 +268,14 @@ mod unix {
         // ordering, not the kernel buffer. `delivers_input_in_arrival_order_at_full_speed` covers
         // the same ordering unpaced in raw mode, where the line discipline has no canonical buffer
         // to overflow.
-        let dir = TempDir::new("pty-input");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-input-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "argv": ["sh", "-c", "head -c 40000 > input.txt"],
                 "cols": 80,
                 "rows": 24,
@@ -294,7 +298,7 @@ mod unix {
         }
         let terminal = run(&mut daemon, 1);
         assert_eq!(terminal.reply.json["exitCode"], json!(0));
-        let written = std::fs::read_to_string(dir.join("input.txt")).expect("input.txt");
+        let written = std::fs::read_to_string(dir.join_str("input.txt")).expect("input.txt");
         assert_eq!(written, expected);
     }
 
@@ -304,14 +308,14 @@ mod unix {
         // canonical-mode buffer race: in raw mode the line discipline hands every byte on (and makes
         // the writer wait) instead of dropping input, so one unpaced run is deterministic. 40,000
         // bytes of 9-byte writes must reach the program in exactly the order they were sent.
-        let dir = TempDir::new("pty-raw-input");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-raw-input-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 // The marker file says raw mode is on before the first write arrives, so no input
                 // can still be subject to the canonical buffer.
                 "argv": ["sh", "-c", "stty raw -echo; : > ready; head -c 40000 > input.txt"],
@@ -321,7 +325,7 @@ mod unix {
         );
         daemon.wait_event(1, Duration::from_secs(30));
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !std::path::Path::new(&dir.join("ready")).exists() {
+        while !std::path::Path::new(&dir.join_str("ready")).exists() {
             assert!(
                 Instant::now() < deadline,
                 "the program never switched the terminal to raw mode"
@@ -341,20 +345,20 @@ mod unix {
         }
         let terminal = run(&mut daemon, 1);
         assert_eq!(terminal.reply.json["exitCode"], json!(0));
-        let written = std::fs::read_to_string(dir.join("input.txt")).expect("input.txt");
+        let written = std::fs::read_to_string(dir.join_str("input.txt")).expect("input.txt");
         assert_eq!(written, expected);
     }
 
     #[test]
     fn delivers_one_large_raw_paste_after_the_terminal_starts_reading() {
-        let dir = TempDir::new("pty-large-paste");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-large-paste-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "argv": ["sh", "-c", "stty raw -echo; printf ready; sleep 1; head -c 524288 > pasted"],
                 "cols": 80,
                 "rows": 24,
@@ -377,19 +381,19 @@ mod unix {
         );
         let terminal = run(&mut daemon, 1);
         assert_eq!(terminal.reply.json["exitCode"], 0);
-        assert_eq!(std::fs::read(dir.join("pasted")).unwrap(), pasted);
+        assert_eq!(std::fs::read(dir.join_str("pasted")).unwrap(), pasted);
     }
 
     #[test]
     fn reports_the_job_in_the_foreground_not_the_shell_at_its_prompt() {
-        let dir = TempDir::new("pty-foreground");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-foreground-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "argv": ["/bin/sh", "-i"],
                 "env": { "PS1": "$ ", "TERM": "xterm-256color" },
                 "cols": 80,
@@ -459,13 +463,13 @@ mod unix {
 
     #[test]
     fn kills_the_program_on_close() {
-        let dir = TempDir::new("pty-kill");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-kill-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
-            json!({ "cwd": dir.str(), "argv": ["sleep", "100"], "cols": 80, "rows": 24 }),
+            json!({ "cwd": dir.path_str(), "argv": ["sleep", "100"], "cols": 80, "rows": 24 }),
         );
         daemon.wait_event(1, Duration::from_secs(30));
         daemon.cancel(1, false);
@@ -475,14 +479,14 @@ mod unix {
 
     #[test]
     fn cancellation_allows_the_terminal_process_to_finish_its_term_trap() {
-        let dir = TempDir::new("pty-graceful");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-graceful-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "argv": ["sh", "-c", "trap 'printf cleaned > cleanup; exit 0' TERM; printf ready; while :; do sleep 0.05; done"],
                 "cols": 80,
                 "rows": 24,
@@ -499,13 +503,13 @@ mod unix {
         );
         daemon.cancel(1, false);
         assert_eq!(daemon.reply(1).json["code"], "aborted");
-        assert_eq!(std::fs::read(dir.join("cleanup")).unwrap(), b"cleaned");
+        assert_eq!(std::fs::read(dir.join_str("cleanup")).unwrap(), b"cleaned");
     }
 
     #[test]
     fn fails_to_open_in_a_missing_directory() {
-        let dir = TempDir::new("pty-missing");
-        let missing = dir.join("missing");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-missing-");
+        let missing = dir.join_str("missing");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         assert_error(
@@ -523,32 +527,35 @@ mod unix {
 
     #[test]
     fn names_the_program_and_directory_when_terminal_spawn_fails() {
-        let dir = TempDir::new("pty-spawn-failure");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-spawn-failure-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
-        let program = dir.join("missing-pty-program");
+        let program = dir.join_str("missing-pty-program");
         let failure = daemon.call_error(
             1,
             "pty",
-            json!({ "cwd": dir.str(), "argv": [program], "cols": 80, "rows": 24 }),
+            json!({ "cwd": dir.path_str(), "argv": [program], "cols": 80, "rows": 24 }),
         );
         assert_eq!(failure["code"], "spawn_error");
         let message = failure["message"].as_str().expect("PTY spawn diagnostic");
         assert!(message.contains(&format!("{program:?}")), "{message}");
-        assert!(message.contains(&format!("{:?}", dir.str())), "{message}");
+        assert!(
+            message.contains(&format!("{:?}", dir.path_str())),
+            "{message}"
+        );
         assert!(message.contains("executable path or PATH"), "{message}");
     }
 
     #[test]
     fn runs_the_shell_as_a_login_shell_without_argv() {
-        let dir = TempDir::new("pty-login");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-login-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
             json!({
-                "cwd": dir.str(),
+                "cwd": dir.path_str(),
                 "env": { "SHELL": "/bin/sh", "TERM": "xterm" },
                 "cols": 80,
                 "rows": 24,
@@ -570,13 +577,13 @@ mod unix {
 
     #[test]
     fn a_terminal_request_that_is_cancelled_before_it_starts_is_aborted() {
-        let dir = TempDir::new("pty-early-cancel");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-early-cancel-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             1,
             "pty",
-            json!({ "cwd": dir.str(), "argv": ["sleep", "100"], "cols": 80, "rows": 24 }),
+            json!({ "cwd": dir.path_str(), "argv": ["sleep", "100"], "cols": 80, "rows": 24 }),
         );
         daemon.cancel(1, false);
         let reply = daemon.reply(1);
@@ -586,13 +593,13 @@ mod unix {
 
     #[test]
     fn output_events_carry_the_request_id() {
-        let dir = TempDir::new("pty-ids");
+        let dir = TempDir::with_prefix("kiana-env-rs-pty-ids-");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
         daemon.request(
             7,
             "pty",
-            json!({ "cwd": dir.str(), "argv": ["sh", "-c", "printf x"], "cols": 80, "rows": 24 }),
+            json!({ "cwd": dir.path_str(), "argv": ["sh", "-c", "printf x"], "cols": 80, "rows": 24 }),
         );
         let event = daemon.wait_event(7, Duration::from_secs(30));
         assert_eq!(event.id, 7);

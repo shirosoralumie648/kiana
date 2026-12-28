@@ -2,7 +2,7 @@
 
 | 页面字段 | 内容 |
 | --- | --- |
-| 页面范围 | 根 Cargo workspace 分层、29 个 crate 的职责和跨层依赖规则 |
+| 页面范围 | 根 Cargo workspace 分层、30 个 crate 的职责和跨层依赖规则 |
 | 负责维护者 | 根 workspace 维护者与各 crate 源码维护者 |
 | 最后核对 | 2026-12-20，核对账号管家、执行者和网页入口 |
 | 权威性 | crate 成员与依赖以根 `Cargo.toml` 为准；业务所有权以 crate 源码入口为准 |
@@ -68,7 +68,7 @@ flowchart BT
 | `kiana-coding-agent` | CLI、启动编排、模式分发、Agent 和 Work 原生终端、可选兼容客户端、升级和 SDK 导出 | `crates/kiana-coding-agent/src/` |
 | `kiana-evals` | 私有 Docker/native 任务评测运行器与报告生成 | `crates/kiana-evals/src/` |
 
-根 workspace 有 29 个成员。`ide/native/` 单独锁定 Node-API 依赖，由 `ide/` 随 Linux 编辑器打包。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
+根 workspace 有 30 个成员。`ide/native/` 单独锁定 Node-API 依赖，由 `ide/` 随 Linux 编辑器打包。`desktop/` VS Code 扩展目录独立维护且从 Cargo workspace 排除。Codex 上游源码在 `third_party/codex/`，不属于 Kiana crate。
 
 ## 代码在用、迁移与退出主路径的状态
 

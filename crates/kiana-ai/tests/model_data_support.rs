@@ -54,33 +54,8 @@ pub fn golden_inputs(package_root: &Path) -> kiana_ai::model_catalog::generator:
     }
 }
 
-/// 临时目录（drop 时递归删除）。
-pub struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    /// 新建 `kiana-model-data-<random>`。
-    pub fn new(prefix: &str) -> TempDir {
-        let mut random = [0u8; 8];
-        getrandom::fill(&mut random).expect("random");
-        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("{prefix}{suffix}"));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        TempDir { path }
-    }
-
-    /// 目录路径。
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+/// 临时目录：直接用 `kiana-test-support` 的 [`TempProject`]，旧名 `TempDir`。
+pub use kiana_test_support::temp::TempProject as TempDir;
 
 /// 写文件（自动建父目录）。
 pub fn write_file(path: &Path, contents: &str) {

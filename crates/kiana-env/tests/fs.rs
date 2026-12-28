@@ -8,7 +8,7 @@ use std::fs;
 
 #[test]
 fn a_file_written_in_new_parents_can_be_renamed_and_read_by_handle() {
-    let dir = TempDir::new("fs-round-trip");
+    let dir = TempDir::with_prefix("kiana-env-rs-fs-round-trip-");
     let nested = dir.path().join("nested");
     let original = nested.join("original.bin").to_string_lossy().into_owned();
     let renamed = nested.join("renamed.bin").to_string_lossy().into_owned();
@@ -47,10 +47,10 @@ fn a_file_written_in_new_parents_can_be_renamed_and_read_by_handle() {
 
 #[test]
 fn a_metadata_batch_preserves_order_and_reports_each_error_locally() {
-    let dir = TempDir::new("fs-batch");
-    dir.write("present", b"data");
-    let present = dir.join("present");
-    let missing = dir.join("missing");
+    let dir = TempDir::with_prefix("kiana-env-rs-fs-batch-");
+    dir.write_file("present", b"data");
+    let present = dir.join_str("present");
+    let missing = dir.join_str("missing");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
 
@@ -73,13 +73,13 @@ fn a_metadata_batch_preserves_order_and_reports_each_error_locally() {
 
 #[test]
 fn copy_publishes_a_complete_tree_and_replaces_files_only_on_request() {
-    let dir = TempDir::new("fs-copy");
-    dir.write("source/.hidden", b"hidden");
-    dir.write("source/nested/data", b"\0\xffdata");
+    let dir = TempDir::with_prefix("kiana-env-rs-fs-copy-");
+    dir.write_file("source/.hidden", b"hidden");
+    dir.write_file("source/nested/data", b"\0\xffdata");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
 
-    let tree = json!({ "path": dir.join("source"), "to": dir.join("copy") });
+    let tree = json!({ "path": dir.join_str("source"), "to": dir.join_str("copy") });
     assert_eq!(daemon.call_error(1, "copy", tree.clone())["code"], "EISDIR");
     assert!(!dir.path().join("copy").exists());
     let mut recursive = tree;
@@ -95,8 +95,8 @@ fn copy_publishes_a_complete_tree_and_replaces_files_only_on_request() {
     );
     assert_eq!(daemon.call_error(3, "copy", recursive)["code"], "EEXIST");
 
-    let source = dir.join("source/.hidden");
-    let target = dir.join("copy/nested/data");
+    let source = dir.join_str("source/.hidden");
+    let target = dir.join_str("copy/nested/data");
     let file = json!({ "path": source, "to": target });
     assert_eq!(daemon.call_error(4, "copy", file.clone())["code"], "EEXIST");
     let mut overwrite = file;
@@ -105,7 +105,7 @@ fn copy_publishes_a_complete_tree_and_replaces_files_only_on_request() {
     assert_eq!(fs::read(target).unwrap(), b"hidden");
 
     let descendant = json!({
-        "path": dir.join("source"), "to": dir.join("source/copy"), "recursive": true,
+        "path": dir.join_str("source"), "to": dir.join_str("source/copy"), "recursive": true,
     });
     assert_eq!(daemon.call_error(6, "copy", descendant)["code"], "EINVAL");
 }
@@ -113,7 +113,7 @@ fn copy_publishes_a_complete_tree_and_replaces_files_only_on_request() {
 #[cfg(unix)]
 #[test]
 fn copy_reproduces_symlinks_without_following_them() {
-    let dir = TempDir::new("fs-copy-links");
+    let dir = TempDir::with_prefix("kiana-env-rs-fs-copy-links-");
     fs::create_dir(dir.path().join("source")).unwrap();
     std::os::unix::fs::symlink("../unknown", dir.path().join("source/link")).unwrap();
     let mut daemon = Daemon::start(&[]);
@@ -122,7 +122,7 @@ fn copy_reproduces_symlinks_without_following_them() {
     daemon.call(
         1,
         "copy",
-        json!({ "path": dir.join("source"), "to": dir.join("copy"), "recursive": true }),
+        json!({ "path": dir.join_str("source"), "to": dir.join_str("copy"), "recursive": true }),
     );
     assert_eq!(
         fs::read_link(dir.path().join("copy/link")).unwrap(),
@@ -136,9 +136,10 @@ fn a_failed_recursive_copy_leaves_no_partial_destination() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = TempDir::new("fs-copy-failed");
-    dir.write("source/file", b"copied only to staging");
-    let fifo = dir.path().join("source/fifo");
+    let dir = TempDir::with_prefix("kiana-env-rs-fs-copy-failed-");
+    let root = dir.scratch_dir().to_path_buf();
+    dir.write_file("scratch/source/file", b"copied only to staging");
+    let fifo = root.join("source/fifo");
     let fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: fifo is a live NUL-terminated path inside the test directory.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
@@ -148,10 +149,10 @@ fn a_failed_recursive_copy_leaves_no_partial_destination() {
     let failure = daemon.call_error(
         1,
         "copy",
-        json!({ "path": dir.join("source"), "to": dir.join("copy"), "recursive": true }),
+        json!({ "path": root.join("source").to_string_lossy(), "to": root.join("copy").to_string_lossy(), "recursive": true }),
     );
     assert_eq!(failure["code"], "ENOTSUP");
-    let children: Vec<_> = fs::read_dir(dir.path())
+    let children: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
@@ -160,8 +161,8 @@ fn a_failed_recursive_copy_leaves_no_partial_destination() {
 
 #[test]
 fn list_files_distinguishes_its_three_truncation_budgets() {
-    let dir = TempDir::new("fs-list-budgets");
-    dir.write("file", b"");
+    let dir = TempDir::with_prefix("kiana-env-rs-fs-list-budgets-");
+    dir.write_file("file", b"");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
 
@@ -173,7 +174,7 @@ fn list_files_distinguishes_its_three_truncation_budgets() {
     .into_iter()
     .enumerate()
     {
-        let mut request = json!({ "path": dir.str() });
+        let mut request = json!({ "path": dir.path_str() });
         request[field] = json!(0);
         let result = daemon.call(id as u32 + 1, "listFiles", request);
         assert_eq!(result["truncated"], true);

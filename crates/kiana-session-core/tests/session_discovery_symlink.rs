@@ -4,39 +4,28 @@
 
 use crate::common;
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
 use common::*;
 use kiana_session_core::session_manager::{FileEntry, SessionManager, entry_json_string};
-
-/// 这些用例通过 `KIANA_CODING_AGENT_DIR` 全局环境变量切换 sessions 目录；同一测试二进制的用例
-/// 并行执行，必须串行化。
-fn env_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
+use kiana_test_support::env::{EnvGuard, lock};
 
 struct DiscoveryFixture {
-    _temp: tempfile::TempDir,
+    _temp: TempProject,
+    _env: EnvGuard,
     temp_dir: String,
     sessions_dir: String,
 }
 
 impl DiscoveryFixture {
     fn new() -> Self {
-        let temp = temp_dir("kiana-session-discovery-");
+        let temp = TempProject::with_prefix("kiana-session-discovery-");
         let temp_dir = temp.path().to_string_lossy().into_owned();
         let agent_dir = format!("{temp_dir}/agent");
         let sessions_dir = format!("{agent_dir}/sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
-        // SAFETY: 本测试二进制的这些用例由 `env_lock` 串行化，且运行期没有其它线程读取该变量。
-        unsafe {
-            std::env::set_var(kiana_core::config::ENV_AGENT_DIR, &agent_dir);
-        }
+        let env = EnvGuard::set(kiana_core::config::ENV_AGENT_DIR, &agent_dir);
         Self {
             _temp: temp,
+            _env: env,
             temp_dir,
             sessions_dir,
         }
@@ -53,19 +42,10 @@ impl DiscoveryFixture {
     }
 }
 
-impl Drop for DiscoveryFixture {
-    fn drop(&mut self) {
-        // SAFETY: 与 `new` 相同，`env_lock` 保证没有并发访问。
-        unsafe {
-            std::env::remove_var(kiana_core::config::ENV_AGENT_DIR);
-        }
-    }
-}
-
 /// TS: "discovers a session through a directory link and preserves the alias path"
 #[test]
 fn discovers_a_session_through_a_directory_link_and_preserves_the_alias_path() {
-    let _guard = env_lock();
+    let _lock = lock();
     let fixture = DiscoveryFixture::new();
     let target_dir = format!("{}/linked-sessions", fixture.temp_dir);
     fixture.write_session(&target_dir, "linked");
@@ -88,7 +68,7 @@ fn discovers_a_session_through_a_directory_link_and_preserves_the_alias_path() {
 /// TS: "ignores a broken directory link without hiding valid sessions"
 #[test]
 fn ignores_a_broken_directory_link_without_hiding_valid_sessions() {
-    let _guard = env_lock();
+    let _lock = lock();
     let fixture = DiscoveryFixture::new();
     fixture.write_session(&format!("{}/--regular--", fixture.sessions_dir), "regular");
     let target_dir = format!("{}/removed-sessions", fixture.temp_dir);
@@ -112,7 +92,7 @@ fn ignores_a_broken_directory_link_without_hiding_valid_sessions() {
 /// TS: "ignores links to files"
 #[test]
 fn ignores_links_to_files() {
-    let _guard = env_lock();
+    let _lock = lock();
     let fixture = DiscoveryFixture::new();
     fixture.write_session(&format!("{}/--regular--", fixture.sessions_dir), "regular");
     let target_file = format!("{}/not-a-directory", fixture.temp_dir);

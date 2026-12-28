@@ -1,16 +1,16 @@
 //! `packages/coding-agent/test/settings-manager.test.ts` 的移植（51 个用例）。
 //!
-//! 每个测试上方的 `TS:` 注释保留原测试标题逐字。目录用 `tempfile::tempdir()`（不用
-//! `~/.kiana`），`SettingsManager::create(projectDir, agentDir)` 的路径都是临时目录。
+//! 每个测试上方的 `TS:` 注释保留原测试标题逐字。目录用 `kiana_test_support::temp::TempProject`
+//! （不用 `~/.kiana`），`SettingsManager::create(projectDir, agentDir)` 的路径都是临时目录。
 //!
 //! 需要 `flush()` / `reload()` 的用例是 `#[tokio::test]`；写队列在没有 tokio 运行时
 //! 的同步上下文里会就地执行（与 TS 的微任务效果相同）。
 //!
-//! 环境变量相关的用例（`$VISUAL` / `$EDITOR`）用文件内互斥锁串行化。
+//! 环境变量相关的用例（`$VISUAL` / `$EDITOR`）用 `kiana_test_support::env::EnvGuard` 串行化。
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiana_ai::ModelThinkingLevel;
@@ -30,33 +30,25 @@ use kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS;
 use kiana_core::{ImageProtocol, ScrollViewScrollbar, WheelScrollLines};
 use kiana_json::js_object::{sort_js_keys, stringify};
 use kiana_json::js_parse::parse;
+use kiana_test_support::env::EnvGuard;
+use kiana_test_support::temp::TempProject;
 use serde_json::{Value, json};
 
 const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
     project_trusted: Some(true),
 };
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn serial_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 struct TestDirs {
-    _temp: tempfile::TempDir,
+    _temp: TempProject,
     agent_dir: PathBuf,
     project_dir: PathBuf,
 }
 
 impl TestDirs {
     fn new() -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().to_path_buf();
-        let agent_dir = root.join("agent");
-        let project_dir = root.join("project");
-        fs::create_dir_all(&agent_dir).expect("agent dir");
+        let temp = TempProject::new();
+        let agent_dir = temp.agent_dir().to_path_buf();
+        let project_dir = temp.project_dir().to_path_buf();
         fs::create_dir_all(project_dir.join(".kiana")).expect("project dir");
         Self {
             _temp: temp,
@@ -914,28 +906,12 @@ async fn persists_the_mode_globally() {
 // TS: describe("externalEditor")
 // ---------------------------------------------------------------------------
 
-fn set_editor_env(visual: Option<&str>, editor: Option<&str>) {
-    // SAFETY: 本文件的 editor 用例都持有 `serial_env()` 的互斥锁。
-    unsafe {
-        match visual {
-            Some(value) => std::env::set_var("VISUAL", value),
-            None => std::env::remove_var("VISUAL"),
-        }
-        match editor {
-            Some(value) => std::env::set_var("EDITOR", value),
-            None => std::env::remove_var("EDITOR"),
-        }
-    }
-}
-
 // TS: "should resolve editor commands by precedence"
 #[test]
 fn should_resolve_editor_commands_by_precedence() {
-    let _guard = serial_env();
-    let original_visual = std::env::var("VISUAL").ok();
-    let original_editor = std::env::var("EDITOR").ok();
-
-    set_editor_env(Some("vim"), Some("nano"));
+    let mut env = EnvGuard::new();
+    env.set_value("VISUAL", "vim");
+    env.set_value("EDITOR", "nano");
     assert_eq!(
         SettingsManager::in_memory(Settings {
             external_editor: Some("code --wait".to_string()),
@@ -949,14 +925,16 @@ fn should_resolve_editor_commands_by_precedence() {
         "vim"
     );
 
-    set_editor_env(None, Some("emacs"));
+    env.remove("VISUAL");
+    env.set_value("EDITOR", "emacs");
     assert_eq!(
         SettingsManager::in_memory(Settings::default()).get_external_editor_command(),
         "emacs"
     );
 
     // 纯空白的配置值与未配置等价（`trim() !== ""`）。
-    set_editor_env(Some("vim"), None);
+    env.set_value("VISUAL", "vim");
+    env.remove("EDITOR");
     assert_eq!(
         SettingsManager::in_memory(Settings {
             external_editor: Some("   ".to_string()),
@@ -965,8 +943,6 @@ fn should_resolve_editor_commands_by_precedence() {
         .get_external_editor_command(),
         "vim"
     );
-
-    set_editor_env(original_visual.as_deref(), original_editor.as_deref());
 }
 
 // TS: "should fall back to platform defaults"
@@ -976,18 +952,15 @@ fn should_resolve_editor_commands_by_precedence() {
 // 运行期无法切换。
 #[test]
 fn should_fall_back_to_platform_defaults() {
-    let _guard = serial_env();
-    let original_visual = std::env::var("VISUAL").ok();
-    let original_editor = std::env::var("EDITOR").ok();
+    let mut env = EnvGuard::new();
+    env.remove("VISUAL");
+    env.remove("EDITOR");
 
-    set_editor_env(None, None);
     let expected = if cfg!(windows) { "notepad" } else { "nano" };
     assert_eq!(
         SettingsManager::in_memory(Settings::default()).get_external_editor_command(),
         expected
     );
-
-    set_editor_env(original_visual.as_deref(), original_editor.as_deref());
 }
 
 // ---------------------------------------------------------------------------

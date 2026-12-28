@@ -8,18 +8,14 @@
 //! TS 里 `setKittyProtocolActive(false)` 是每个用例末尾的手工复位；Rust 用 RAII guard
 //! （[`KittyGuard`]）在 drop 时复位，断言内容不变。
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
+use kiana_test_support::env::EnvGuard;
 use kiana_tui::keys::{
     Key, decode_kitty_printable, decode_printable_key, is_key_release, is_key_repeat, matches_key,
     parse_key, set_kitty_protocol_active,
 };
 
-fn global_guard() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+fn global_guard() -> kiana_test_support::env::EnvLock {
+    kiana_test_support::env::lock()
 }
 
 #[test]
@@ -64,7 +60,7 @@ fn zero_and_overflowing_modifiers_do_not_match_or_decode() {
 /// 设置 kitty 状态并在 drop 时复位为 `false`：进程级全局状态必须逐用例清理，
 /// RAII guard 在 panic 展开时同样会复位。
 struct KittyGuard {
-    _lock: MutexGuard<'static, ()>,
+    _lock: kiana_test_support::env::EnvLock,
 }
 
 fn kitty(active: bool) -> KittyGuard {
@@ -76,38 +72,6 @@ fn kitty(active: bool) -> KittyGuard {
 impl Drop for KittyGuard {
     fn drop(&mut self) {
         set_kitty_protocol_active(false);
-    }
-}
-
-/// `withEnv(name, value, fn)` 的 Rust 等价物：设置/删除环境变量并在结束后恢复。
-struct EnvGuard {
-    name: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn set(name: &'static str, value: Option<&str>) -> Self {
-        let previous = std::env::var_os(name);
-        // SAFETY: 本文件的用例都持有 `GLOBAL_GUARD`，没有其它线程读写环境变量。
-        unsafe {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-        EnvGuard { name, previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: 同上（guard 仍持有）。
-        unsafe {
-            match self.previous.take() {
-                Some(value) => std::env::set_var(self.name, value),
-                None => std::env::remove_var(self.name),
-            }
-        }
     }
 }
 
@@ -489,7 +453,7 @@ fn matches_legacy_ctrl_alt_symbol() {
 #[test]
 fn treats_raw_0x08_as_plain_backspace_outside_windows_terminal() {
     let _kitty = kitty(false);
-    let _env = EnvGuard::set("WT_SESSION", None);
+    let _env = EnvGuard::unset("WT_SESSION");
     assert!(matches_key("\x7f", "backspace"));
     assert!(!matches_key("\x7f", "ctrl+backspace"));
     assert_eq!(parse_key("\x7f").as_deref(), Some("backspace"));
@@ -503,10 +467,10 @@ fn treats_raw_0x08_as_plain_backspace_outside_windows_terminal() {
 #[test]
 fn treats_raw_0x08_as_ctrl_backspace_in_local_windows_terminal() {
     let _kitty = kitty(false);
-    let _wt = EnvGuard::set("WT_SESSION", Some("test-session"));
-    let _connection = EnvGuard::set("SSH_CONNECTION", None);
-    let _client = EnvGuard::set("SSH_CLIENT", None);
-    let _tty = EnvGuard::set("SSH_TTY", None);
+    let _wt = EnvGuard::set("WT_SESSION", "test-session");
+    let _connection = EnvGuard::unset("SSH_CONNECTION");
+    let _client = EnvGuard::unset("SSH_CLIENT");
+    let _tty = EnvGuard::unset("SSH_TTY");
     assert!(matches_key("\x08", "ctrl+backspace"));
     assert!(!matches_key("\x08", "backspace"));
     assert_eq!(parse_key("\x08").as_deref(), Some("ctrl+backspace"));
@@ -517,10 +481,10 @@ fn treats_raw_0x08_as_ctrl_backspace_in_local_windows_terminal() {
 #[test]
 fn treats_raw_0x08_as_plain_backspace_in_windows_terminal_over_ssh() {
     let _kitty = kitty(false);
-    let _wt = EnvGuard::set("WT_SESSION", Some("test-session"));
-    let _connection = EnvGuard::set("SSH_CONNECTION", Some("1 2 3 4"));
-    let _client = EnvGuard::set("SSH_CLIENT", Some("1 2 3"));
-    let _tty = EnvGuard::set("SSH_TTY", Some("/dev/pts/1"));
+    let _wt = EnvGuard::set("WT_SESSION", "test-session");
+    let _connection = EnvGuard::set("SSH_CONNECTION", "1 2 3 4");
+    let _client = EnvGuard::set("SSH_CLIENT", "1 2 3");
+    let _tty = EnvGuard::set("SSH_TTY", "/dev/pts/1");
     assert!(!matches_key("\x08", "ctrl+backspace"));
     assert!(matches_key("\x08", "backspace"));
     assert_eq!(parse_key("\x08").as_deref(), Some("backspace"));

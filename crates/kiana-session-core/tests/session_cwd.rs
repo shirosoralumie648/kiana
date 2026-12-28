@@ -24,10 +24,10 @@ fn write_session_file(path: &str, cwd: &str) {
 /// TS: "detects missing session cwd from persisted sessions"
 #[test]
 fn detects_missing_session_cwd_from_persisted_sessions() {
-    let fallback = temp_dir("kiana-session-cwd-fallback-");
+    let fallback = TempProject::with_prefix("kiana-session-cwd-fallback-");
     let fallback_cwd = fallback.path().to_string_lossy().into_owned();
     let missing_cwd = format!("{fallback_cwd}/does-not-exist");
-    let session_dir = temp_dir("kiana-session-cwd-session-dir-");
+    let session_dir = TempProject::with_prefix("kiana-session-cwd-session-dir-");
     let session_dir_path = session_dir.path().to_string_lossy().into_owned();
     let session_file = format!("{session_dir_path}/session.jsonl");
     write_session_file(&session_file, &missing_cwd);
@@ -42,10 +42,10 @@ fn detects_missing_session_cwd_from_persisted_sessions() {
 /// TS: "supports overriding the effective cwd when opening a session"
 #[test]
 fn supports_overriding_the_effective_cwd_when_opening_a_session() {
-    let fallback = temp_dir("kiana-session-cwd-override-");
+    let fallback = TempProject::with_prefix("kiana-session-cwd-override-");
     let fallback_cwd = fallback.path().to_string_lossy().into_owned();
     let missing_cwd = format!("{fallback_cwd}/does-not-exist");
-    let session_dir = temp_dir("kiana-session-cwd-override-session-dir-");
+    let session_dir = TempProject::with_prefix("kiana-session-cwd-override-session-dir-");
     let session_dir_path = session_dir.path().to_string_lossy().into_owned();
     let session_file = format!("{session_dir_path}/session.jsonl");
     write_session_file(&session_file, &missing_cwd);
@@ -58,10 +58,10 @@ fn supports_overriding_the_effective_cwd_when_opening_a_session() {
 /// TS: "throws a controlled error before runtime creation when the stored cwd is missing"
 #[test]
 fn throws_a_controlled_error_before_runtime_creation_when_the_stored_cwd_is_missing() {
-    let fallback = temp_dir("kiana-session-cwd-runtime-");
+    let fallback = TempProject::with_prefix("kiana-session-cwd-runtime-");
     let fallback_cwd = fallback.path().to_string_lossy().into_owned();
     let missing_cwd = format!("{fallback_cwd}/does-not-exist");
-    let session_dir = temp_dir("kiana-session-cwd-runtime-session-dir-");
+    let session_dir = TempProject::with_prefix("kiana-session-cwd-runtime-session-dir-");
     let session_dir_path = session_dir.path().to_string_lossy().into_owned();
     let session_file = format!("{session_dir_path}/session.jsonl");
     write_session_file(&session_file, &missing_cwd);

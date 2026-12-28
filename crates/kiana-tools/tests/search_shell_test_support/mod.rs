@@ -26,6 +26,8 @@ use kiana_ext_api::types::{
 };
 use kiana_ext_api::ui::ExtensionUiContext;
 use kiana_session_core::session_manager::{ReadonlySessionManager, SessionManager};
+#[cfg(unix)]
+use kiana_test_support::env::EnvGuard;
 use tokio_util::sync::CancellationToken;
 
 fn fallback() -> &'static Arc<dyn ExtensionToolContextApi> {
@@ -298,72 +300,6 @@ pub fn golden() -> JsonValue {
     .expect("valid golden fixture")
 }
 
-/// 环境变量守卫（进程级；调用方必须持有 [`ENV_LOCK`]）。
-#[cfg(unix)]
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-#[cfg(unix)]
-impl EnvGuard {
-    fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
-        let previous = std::env::var_os(key);
-        // SAFETY: 调用方持有 `ENV_LOCK`，本测试二进制内对这些变量的读写已串行化。
-        unsafe {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        Self {
-            saved: vec![(key, previous)],
-        }
-    }
-
-    fn push(&mut self, key: &'static str, value: &str) {
-        let previous = std::env::var_os(key);
-        // SAFETY: 同上（调用方持有 `ENV_LOCK`）。
-        unsafe { std::env::set_var(key, value) };
-        self.saved.push((key, previous));
-    }
-
-    /// 把 `dir` 前置到 `PATH`。
-    ///
-    /// `kiana_core::tools_manager` 的 `TOOLS_DIR` 是首次使用时捕获的 `LazyLock`（与 TS 的模块加载
-    /// 期捕获一致），后续测试换 `KIANA_CODING_AGENT_DIR` 不会换 bin 目录；因此假工具必须同时
-    /// 出现在 `PATH` 上，让 `commandExists()` 回退能找到它。
-    fn prepend_path(&mut self, dir: &Path) {
-        let previous = std::env::var_os("PATH");
-        let mut value = dir.as_os_str().to_os_string();
-        value.push(":");
-        if let Some(previous) = &previous {
-            value.push(previous);
-        }
-        // SAFETY: 同上（调用方持有 `ENV_LOCK`）。
-        unsafe { std::env::set_var("PATH", value) };
-        self.saved.push(("PATH", previous));
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, previous) in self.saved.drain(..) {
-            // SAFETY: 同上。
-            unsafe {
-                match &previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
-/// 环境变量互斥量：所有伪造 `rg`/`fd` 的测试都通过 [`with_fake_tool`] 串行执行。
-#[cfg(unix)]
-pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// 把名为 `tool` 的假可执行脚本放进新的 `KIANA_CODING_AGENT_DIR/bin`，设置 `KIANA_OFFLINE=1`
 /// 与额外环境变量后运行 `run`，结束后恢复原环境。
 #[cfg(unix)]
@@ -377,19 +313,19 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let _guard = ENV_LOCK.lock().await;
-    let dir = tempfile::TempDir::new().expect("temp agent dir");
-    let bin = dir.path().join("bin");
+    let dir = kiana_test_support::temp::TempProject::new();
+    let bin = dir.agent_dir().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
     let path = bin.join(tool);
     std::fs::write(&path, script).expect("write fake tool");
     set_executable(&path);
 
-    let mut env = EnvGuard::set("KIANA_CODING_AGENT_DIR", Some(dir.path().as_os_str()));
+    let mut env = EnvGuard::new_async().await;
+    env.set_value("KIANA_CODING_AGENT_DIR", dir.agent_dir());
     env.prepend_path(&bin);
-    env.push("KIANA_OFFLINE", "1");
+    env.set_value("KIANA_OFFLINE", "1");
     for (key, value) in extra_env {
-        env.push(key, value);
+        env.set_value(key, value);
     }
     run().await
 }

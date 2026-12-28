@@ -57,6 +57,7 @@ kiana-resources = { workspace = true, default-features = false }
 kiana-memory = { workspace = true }
 
 [dev-dependencies]
+kiana-test-support = { workspace = true, features = ["model"] }
 base64 = { workspace = true }
 futures = { workspace = true }
 insta = { workspace = true }

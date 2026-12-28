@@ -84,7 +84,7 @@
 
 跨设备派工请参阅[账号管家架构](17-account-pm.md)、[设计决定](decisions/ADR-020-ACCOUNT-PM.md)和[双机与手机操作](user/account-pm.md)。
 
-- 根 Cargo workspace 有 29 个 crate。开发入口是 `kiana-coding-agent`，它装配配置、模型运行时、会话、工具、资源和接口。
+- 根 Cargo workspace 有 30 个 crate。开发入口是 `kiana-coding-agent`，它装配配置、模型运行时、会话、工具、资源和接口。
 - 原生终端同时提供 Agent 和 Work 两个标签。两者共用模型和安全基础，各自维护对话与任务数据。
 - `kiana` 默认打开当前目录的 Agent 对话。`kiana work` 默认打开私人管家和团队工作台，`/web` 同时打开同一管家的本机网页。项目 Work 和 `kiana work --classic` 复用 Kiana 会话视图。
 - [Kiana IDE](user/kiana-ide.md) 提供独立的 Linux 编辑器，内置 Agent、Work、审批和 Git 差异审查。另有 [VS Code 集成终端扩展](user/ide.md)和[本机浏览器工作台](user/personal-desk-web.md)。

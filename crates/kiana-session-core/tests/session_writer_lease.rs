@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use common::{temp_dir, user_message};
+use common::{TempProject, user_message};
 use kiana_session_core::compaction_support::{
     CommitTransaction, CompactionCommitError, HistorySnapshot, append_compaction_transactional,
 };
@@ -25,10 +25,9 @@ const CHILD_ENV: &str = "KIANA_SESSION_LEASE_CHILD";
 const PATH_ENV: &str = "KIANA_SESSION_LEASE_PATH";
 const READY_ENV: &str = "KIANA_SESSION_LEASE_READY";
 
-fn temp_path(prefix: &str) -> (tempfile::TempDir, String) {
-    let temp = temp_dir(prefix);
-    let dir = temp.path().to_string_lossy().into_owned();
-    std::fs::create_dir_all(&dir).unwrap();
+fn temp_path(prefix: &str) -> (TempProject, String) {
+    let temp = TempProject::with_prefix(prefix);
+    let dir = temp.scratch_dir().to_string_lossy().into_owned();
     (temp, dir)
 }
 

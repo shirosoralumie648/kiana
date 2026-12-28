@@ -57,6 +57,7 @@ libc = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
+kiana-test-support = { workspace = true }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 # `regressions_5303_bash_output_truncation` 需要 `tokio::time::pause` 虚拟时间。

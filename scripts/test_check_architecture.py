@@ -502,6 +502,86 @@ class CheckArchitectureTests(unittest.TestCase):
         for name in ("kiana-sdk", "kiana-protocol", "kiana-tools"):
             self.assertIn(name, errors)
 
+    def test_dag_rejects_test_support_as_regular_dependency(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_rejects_transitive_test_support_dependency(self):
+        self.write_workspace("example", "bridge", "kiana-test-support")
+        self.write_member("example", '[dependencies]\nbridge = { path = "../bridge" }\n')
+        self.write_member(
+            "bridge",
+            '[dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example -> bridge -> kiana-test-support", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_allows_test_support_in_dev_dependencies(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[dev-dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n'
+            "[target.'cfg(windows)'.dev-dependencies]\n"
+            'kiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        self.check("dag")
+
+    def test_dag_rejects_test_support_in_build_dependencies(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[build-dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_rejects_target_specific_test_support_dependency(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            "[target.'cfg(windows)'.dependencies]\n"
+            'kiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_rejects_aliased_test_support_dependency(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[dependencies]\nts = { package = "kiana-test-support", '
+            'path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
     def test_dag_keeps_core_and_config_free_of_optional_tui_dependencies(self):
         self.write_workspace("kiana-core", "kiana-config", "kiana-tui")
         self.write_member(

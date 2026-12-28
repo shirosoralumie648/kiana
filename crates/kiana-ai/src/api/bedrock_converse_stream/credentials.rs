@@ -259,18 +259,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn caches_expiring_process_credentials_per_profile() {
-        struct TempDirectory(std::path::PathBuf);
-        impl Drop for TempDirectory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let path = std::env::temp_dir().join(format!("bedrock-cache-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path).expect("create fixture directory");
-        let directory = TempDirectory(path);
-        let config_path = directory.0.join("config");
-        let output_path = directory.0.join("output.json");
+        let directory = kiana_test_support::temp::TempProject::with_prefix("bedrock-cache-");
+        let config_path = directory.root().join("config");
+        let output_path = directory.root().join("output.json");
         let output_arg = output_path.to_string_lossy().replace('\'', "'\\''");
         std::fs::write(
             &config_path,
@@ -297,7 +288,7 @@ mod tests {
             (
                 "AWS_SHARED_CREDENTIALS_FILE".into(),
                 directory
-                    .0
+                    .root()
                     .join("credentials")
                     .to_string_lossy()
                     .into_owned(),

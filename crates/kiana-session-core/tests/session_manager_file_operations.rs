@@ -30,10 +30,9 @@ fn write_session_header(file: &str, cwd: &str, id: &str, prefix: &str) {
     .unwrap();
 }
 
-fn temp_path(prefix: &str) -> (tempfile::TempDir, String) {
-    let temp = temp_dir(prefix);
-    let dir = temp.path().to_string_lossy().into_owned();
-    std::fs::create_dir_all(&dir).unwrap();
+fn temp_path(prefix: &str) -> (TempProject, String) {
+    let temp = TempProject::with_prefix(prefix);
+    let dir = temp.scratch_dir().to_string_lossy().into_owned();
     (temp, dir)
 }
 
@@ -399,7 +398,7 @@ mod session_manager_custom_flat_session_directory {
     use super::*;
 
     struct FlatFixture {
-        _temp: tempfile::TempDir,
+        _temp: TempProject,
         dir: String,
         project_a: String,
         project_b: String,
@@ -699,55 +698,16 @@ mod session_manager_session_file_creation {
 
 mod session_manager_list_directory_errors {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    /// `KIANA_CODING_AGENT_DIR` 是进程级全局状态；本二进制的用例并行执行，切换时串行化。
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    struct AgentDirGuard(String);
-
-    impl AgentDirGuard {
-        fn set(path: &str) -> Self {
-            let previous = std::env::var(kiana_core::config::ENV_AGENT_DIR).unwrap_or_default();
-            // SAFETY: 由 `env_lock` 串行化，且运行期没有其它线程读取该变量。
-            unsafe {
-                std::env::set_var(kiana_core::config::ENV_AGENT_DIR, path);
-            }
-            AgentDirGuard(previous)
-        }
-    }
-
-    impl Drop for AgentDirGuard {
-        fn drop(&mut self) {
-            // SAFETY: 与 `set` 相同。
-            unsafe {
-                if self.0.is_empty() {
-                    std::env::remove_var(kiana_core::config::ENV_AGENT_DIR);
-                } else {
-                    std::env::set_var(kiana_core::config::ENV_AGENT_DIR, &self.0);
-                }
-            }
-        }
-    }
+    use kiana_test_support::env::EnvGuard;
 
     /// 回归（评审 #8）：TS 在 try/catch 之外解析/创建 `sessionDir`；默认会话目录的
     /// `mkdirSync` 失败会让 `list()` 的 promise 拒绝，而不是返回空列表。
-    // 理由：`KIANA_CODING_AGENT_DIR` 必须在整个 `list().await` 期间保持设置，而串行化用的
-    // `std::sync::Mutex` 守卫因此跨 await；`#[tokio::test]` 的 current-thread 运行时下没有
-    // 其它任务会尝试拿这把锁（不会死锁）。
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn list_propagates_default_session_directory_creation_errors() {
-        let _guard = env_lock();
-        let temp = temp_dir("kiana-session-list-error-");
+        let temp = TempProject::with_prefix("kiana-session-list-error-");
         let blocker = format!("{}/blocker", temp.path().to_string_lossy());
         std::fs::write(&blocker, "not a directory").unwrap();
-        let _agent_dir = AgentDirGuard::set(&blocker);
+        let _agent_dir = EnvGuard::set_async(kiana_core::config::ENV_AGENT_DIR, &blocker).await;
 
         let result = SessionManager::list("/tmp", None, None, None).await;
         let error = result.expect_err("list must reject when the session dir cannot be created");

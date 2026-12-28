@@ -109,12 +109,13 @@ fn trim_info(value: &Value) -> Value {
 #[test]
 fn replays_the_reference_daemon_session() {
     let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture JSON");
-    let dir = TempDir::new("golden");
-    // The same tree the fixture generator made before sending its requests.
-    dir.mkdir("dir");
-    dir.write("a.txt", b"alpha\nbeta\n");
-    dir.write("dir/b.txt", b"b\n");
-    let root = dir.str();
+    let dir = TempDir::with_prefix("kiana-env-rs-golden-");
+    // The same tree the fixture generator made before sending its requests. `<root>` is the
+    // empty scratch subdirectory: `root()` already has home/agent/project in it.
+    dir.mkdir("scratch/dir");
+    dir.write_file("scratch/a.txt", b"alpha\nbeta\n");
+    dir.write_file("scratch/dir/b.txt", b"b\n");
+    let root = dir.scratch_dir().to_string_lossy().into_owned();
     // The daemon's temp directories (spill files) are created in TMPDIR; keep the fixture independent of the
     // machine's by only checking the shape of `spillPath`.
     let mut daemon = Daemon::start(&[]);

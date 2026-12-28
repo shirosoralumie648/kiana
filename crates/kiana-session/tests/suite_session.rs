@@ -79,4 +79,5 @@ mod stream_fn_bypass;
 mod telemetry_export_loop;
 mod telemetry_settings;
 mod telemetry_wiring;
+mod test_support_e2e;
 mod tool_renderer;

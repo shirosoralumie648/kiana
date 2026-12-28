@@ -30,6 +30,7 @@ members = [
     "crates/kiana-sdk",
     "crates/kiana-host",
     "crates/kiana-desktop-core",
+    "crates/kiana-test-support",
 ]
 exclude = ["desktop"]
 
@@ -74,6 +75,7 @@ kiana-lsp = { path = "crates/kiana-lsp" }
 kiana-pm-core = { path = "crates/kiana-pm-core" }
 kiana-protocol = { path = "crates/kiana-protocol" }
 kiana-sdk = { path = "crates/kiana-sdk" }
+kiana-test-support = { path = "crates/kiana-test-support" }
 
 # serialization / JS semantics ----------------------------------------------
 serde = { version = "=1.0.230", features = ["derive", "rc"] }

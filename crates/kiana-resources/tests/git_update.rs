@@ -4,7 +4,6 @@
 //! 只是清除 `KIANA_OFFLINE`，这里 `TestEnv` 默认不设置 `KIANA_OFFLINE`。
 
 #![cfg(unix)]
-#![allow(clippy::await_holding_lock)] // TestEnv 在 await 期间持有环境锁以串行化进程环境。
 
 use crate::common;
 
@@ -68,8 +67,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let env = TestEnv::new_with_real_binaries();
+    async fn new() -> Self {
+        let env = TestEnv::new_with_real_binaries_async().await;
         let remote_dir = Path::new(&env.root()).join("remote");
         let installed_dir = Path::new(&env.agent_dir).join("git/github.com/test/extension");
         let settings_manager = env.settings_manager(Settings::default());
@@ -149,7 +148,7 @@ fi
 
 #[tokio::test]
 async fn should_skip_reset_clean_and_install_when_already_up_to_date() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().await;
     init_git_repo(&fixture.remote_dir);
     std::fs::write(
         fixture.remote_dir.join("package.json"),
@@ -216,7 +215,7 @@ async fn should_skip_reset_clean_and_install_when_already_up_to_date() {
 
 #[tokio::test]
 async fn should_update_to_latest_commit_when_remote_has_new_commits() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().await;
     fixture.setup_remote_and_install();
     assert_eq!(
         file_content(&fixture.installed_dir, "extension.ts"),
@@ -240,7 +239,7 @@ async fn should_update_to_latest_commit_when_remote_has_new_commits() {
 
 #[tokio::test]
 async fn should_handle_complete_history_rewrite() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().await;
     fixture.setup_remote_and_install();
     create_commit(&fixture.remote_dir, "extension.ts", "// v2", "v2");
     create_commit(&fixture.remote_dir, "extension.ts", "// v3", "v3");
@@ -277,7 +276,7 @@ async fn should_handle_complete_history_rewrite() {
 
 #[tokio::test]
 async fn should_checkout_the_configured_pinned_git_ref_during_full_and_targeted_updates() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().await;
     init_git_repo(&fixture.remote_dir);
     let v1_commit = create_commit(
         &fixture.remote_dir,
@@ -341,7 +340,7 @@ async fn should_checkout_the_configured_pinned_git_ref_during_full_and_targeted_
 
 #[tokio::test]
 async fn should_refresh_cached_temporary_git_sources_when_resolving() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().await;
     init_git_repo(&fixture.remote_dir);
     std::fs::write(
         fixture.remote_dir.join("package.json"),

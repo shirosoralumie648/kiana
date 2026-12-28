@@ -28,37 +28,6 @@ fn s(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// 串行化改动 `KIANA_OFFLINE` 的测试（同一测试二进制内的线程共享进程环境）。
-static OFFLINE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// 临时清除 `KIANA_OFFLINE`（TS 的 `vi.stubEnv("KIANA_OFFLINE", "")`），drop 时恢复原值。
-struct OfflineEnvGuard {
-    previous: Option<std::ffi::OsString>,
-}
-
-impl OfflineEnvGuard {
-    fn clear() -> Self {
-        let previous = std::env::var_os("KIANA_OFFLINE");
-        unsafe {
-            std::env::remove_var("KIANA_OFFLINE");
-        }
-        Self { previous }
-    }
-}
-
-impl Drop for OfflineEnvGuard {
-    fn drop(&mut self) {
-        match self.previous.take() {
-            Some(value) => unsafe {
-                std::env::set_var("KIANA_OFFLINE", value);
-            },
-            None => unsafe {
-                std::env::remove_var("KIANA_OFFLINE");
-            },
-        }
-    }
-}
-
 #[cfg(feature = "tui")]
 fn dark_theme_with_name(name: &str) -> String {
     let mut theme: serde_json::Value =
@@ -154,8 +123,7 @@ async fn should_warn_about_host_dependencies_in_an_extension_package_manifest() 
 
 #[tokio::test(flavor = "current_thread")]
 async fn should_warn_and_keep_loading_when_a_configured_package_cannot_be_installed() {
-    let _env_lock = OFFLINE_ENV_LOCK.lock().await;
-    let _offline = OfflineEnvGuard::clear();
+    let _offline = kiana_test_support::env::EnvGuard::clear_async(&["KIANA_OFFLINE"]).await;
     let dirs = TestDirs::new();
     let settings = SettingsManager::in_memory(Settings {
         packages: Some(vec![PackageSource::Text("npm:broken-package".to_string())]),
@@ -190,8 +158,7 @@ async fn should_warn_and_keep_loading_when_a_configured_package_cannot_be_instal
 
 #[tokio::test(flavor = "current_thread")]
 async fn should_point_temporary_extension_sources_at_the_source_instead_of_kiana_remove() {
-    let _env_lock = OFFLINE_ENV_LOCK.lock().await;
-    let _offline = OfflineEnvGuard::clear();
+    let _offline = kiana_test_support::env::EnvGuard::clear_async(&["KIANA_OFFLINE"]).await;
     let dirs = TestDirs::new();
     let settings = SettingsManager::in_memory(Settings {
         npm_command: Some(vec![
@@ -221,8 +188,7 @@ async fn should_point_temporary_extension_sources_at_the_source_instead_of_kiana
 
 #[tokio::test(flavor = "current_thread")]
 async fn should_point_project_extension_packages_at_kiana_remove_local() {
-    let _env_lock = OFFLINE_ENV_LOCK.lock().await;
-    let _offline = OfflineEnvGuard::clear();
+    let _offline = kiana_test_support::env::EnvGuard::clear_async(&["KIANA_OFFLINE"]).await;
     let dirs = TestDirs::new();
     write_file(
         &dirs.agent_dir,
@@ -260,8 +226,7 @@ async fn should_point_project_extension_packages_at_kiana_remove_local() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn should_warn_once_about_a_failing_install_when_project_trust_is_resolved() {
-    let _env_lock = OFFLINE_ENV_LOCK.lock().await;
-    let _offline = OfflineEnvGuard::clear();
+    let _offline = kiana_test_support::env::EnvGuard::clear_async(&["KIANA_OFFLINE"]).await;
     let dirs = TestDirs::new();
     let settings = SettingsManager::in_memory(Settings {
         packages: Some(vec![PackageSource::Text("npm:broken-package".to_string())]),

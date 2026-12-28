@@ -11,7 +11,7 @@ use kiana_session_core::session_manager::SessionManager;
 /// TS: "prints a friendly error and preserves non-session file content"
 #[test]
 fn prints_a_friendly_error_and_preserves_non_session_file_content() {
-    let temp = temp_dir("kiana-session-file-invalid-");
+    let temp = TempProject::with_prefix("kiana-session-file-invalid-");
     let root = temp.path().to_string_lossy().into_owned();
     let project_dir = format!("{root}/project");
     let session_file = format!("{root}/not-a-session.log");
@@ -41,7 +41,7 @@ fn prints_a_friendly_error_and_preserves_non_session_file_content() {
 /// `Session file is not a valid ... session`，且内容保持不变。
 #[test]
 fn rejects_a_file_whose_first_parsed_line_is_not_a_session_header() {
-    let temp = temp_dir("kiana-session-file-nonobject-");
+    let temp = TempProject::with_prefix("kiana-session-file-nonobject-");
     let root = temp.path().to_string_lossy().into_owned();
     let project_dir = format!("{root}/project");
     let session_file = format!("{root}/session.jsonl");

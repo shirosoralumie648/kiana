@@ -2800,6 +2800,7 @@ dependencies = [
  "js-sys",
  "kiana-json",
  "kiana-telemetry",
+ "kiana-test-support",
  "libc",
  "libm",
  "num-bigint 0.4.6",
@@ -2883,6 +2884,7 @@ dependencies = [
  "kiana-session",
  "kiana-session-core",
  "kiana-telemetry",
+ "kiana-test-support",
  "kiana-tools",
  "kiana-tui",
  "libc",
@@ -2923,6 +2925,7 @@ dependencies = [
  "kiana-protocol",
  "kiana-sandbox",
  "kiana-session-core",
+ "kiana-test-support",
  "libc",
  "regex",
  "reqwest",
@@ -2957,6 +2960,7 @@ dependencies = [
  "indexmap 2.14.2",
  "kiana-ai",
  "kiana-json",
+ "kiana-test-support",
  "libc",
  "notify",
  "objc2",
@@ -3018,6 +3022,7 @@ dependencies = [
  "encoding_rs",
  "ignore",
  "kiana-json",
+ "kiana-test-support",
  "libc",
  "notify",
  "serde_json",
@@ -3113,6 +3118,7 @@ dependencies = [
  "kiana-mcp",
  "kiana-sandbox",
  "kiana-session-core",
+ "kiana-test-support",
  "kiana-tools",
  "kiana-tui",
  "libc",
@@ -3320,6 +3326,7 @@ dependencies = [
  "kiana-json",
  "kiana-policy",
  "kiana-session-core",
+ "kiana-test-support",
  "kiana-tui",
  "notify",
  "pretty_assertions",
@@ -3410,6 +3417,7 @@ dependencies = [
  "kiana-protocol",
  "kiana-session",
  "kiana-session-core",
+ "kiana-test-support",
  "kiana-tools",
  "kiana-tui",
  "libc",
@@ -3454,6 +3462,7 @@ dependencies = [
  "kiana-sandbox",
  "kiana-session-core",
  "kiana-telemetry",
+ "kiana-test-support",
  "kiana-tools",
  "kiana-tui",
  "libc",
@@ -3481,6 +3490,7 @@ dependencies = [
  "kiana-ai",
  "kiana-core",
  "kiana-json",
+ "kiana-test-support",
  "pretty_assertions",
  "regex",
  "serde",
@@ -3515,6 +3525,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiana-test-support"
+version = "0.1.0"
+dependencies = [
+ "futures-core",
+ "kiana-ai",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "kiana-tools"
 version = "0.1.0"
 dependencies = [
@@ -3538,6 +3559,7 @@ dependencies = [
  "kiana-lsp",
  "kiana-sandbox",
  "kiana-session-core",
+ "kiana-test-support",
  "kiana-tui",
  "libc",
  "notify",
@@ -3569,6 +3591,7 @@ dependencies = [
  "indexmap 2.14.2",
  "kiana-core",
  "kiana-json",
+ "kiana-test-support",
  "libc",
  "libm",
  "regex",

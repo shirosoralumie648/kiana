@@ -631,7 +631,7 @@ python3 scripts/check_i18n_catalog.py
 
 `scripts/check_architecture.py --check-ratchet` 同时按 crate 数公开的 `Result<_, String>` 函数：上限存在 `.config/result-string-ratchet.json`，未登记的 crate 上限是 0，只许变少；超限时报出 crate、`path:line 函数名`、当前值和上限，`--json` 报告带按 crate 的 `result_string_counts` 和 `result_string_limits`。`--update-ratchet` 会在两个检查都无错时把 `.config/arch-ratchet.json` 和这份上限一起收紧。
 
-[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 29 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib`（30 个 crate）和 `--tests`（29 个 crate，`kiana-test-support` 没有 `tests/` 目标）。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
 
 ## 性能基准
 

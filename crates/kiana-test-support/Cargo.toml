@@ -1,0 +1,20 @@
+[package]
+name = "kiana-test-support"
+autotests = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "共用测试工具箱：临时用户目录和项目、环境变量守卫、假模型、假终端和可拨快的时钟。"
+
+[dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+futures-core = { workspace = true }
+tokio-util = { workspace = true }
+kiana-ai = { workspace = true, optional = true }
+
+[features]
+default = []
+model = ["dep:kiana-ai"]

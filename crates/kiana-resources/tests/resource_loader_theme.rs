@@ -20,9 +20,6 @@ use kiana_tui::{
 
 use support::{TestDirs, new_loader, write_file};
 
-/// 串行化改动 `KIANA_TRUE_COLOR` 的测试（同一测试二进制内的线程共享进程环境）。
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn s(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -68,11 +65,9 @@ fn terminal_settings(true_color: bool) -> Settings {
 
 #[tokio::test(flavor = "current_thread")]
 async fn uses_the_setting_setting_over_a_256_color_environment() {
-    let _env = ENV_LOCK.lock().await;
+    let mut env = kiana_test_support::env::EnvGuard::new_async().await;
     // 环境变量落后于显式设置：`KIANA_TRUE_COLOR=0` 不应影响主题颜色。
-    unsafe {
-        std::env::set_var("KIANA_TRUE_COLOR", "0");
-    }
+    env.set_value("KIANA_TRUE_COLOR", "0");
     set_capability_overrides(Default::default());
     reset_capabilities_cache();
 
@@ -99,18 +94,13 @@ async fn uses_the_setting_setting_over_a_256_color_environment() {
     );
     // 与 TS 的 `getTerminalColorMode({...detectCapabilities(() => false), ...overrides})` 同源。
     let _ = get_terminal_color_mode(detect_capabilities(&mut || false));
-    unsafe {
-        std::env::remove_var("KIANA_TRUE_COLOR");
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn uses_the_setting_setting_over_a_truecolor_environment() {
-    let _env = ENV_LOCK.lock().await;
+    let mut env = kiana_test_support::env::EnvGuard::new_async().await;
     // 环境变量领先于显式设置：`KIANA_TRUE_COLOR=1` 不应覆盖 `trueColor: false`。
-    unsafe {
-        std::env::set_var("KIANA_TRUE_COLOR", "1");
-    }
+    env.set_value("KIANA_TRUE_COLOR", "1");
     set_capability_overrides(Default::default());
     reset_capabilities_cache();
 
@@ -135,17 +125,12 @@ async fn uses_the_setting_setting_over_a_truecolor_environment() {
         theme.bg(ThemeBg::UserMessageBg, "x"),
         "\x1b[48;5;59mx\x1b[49m"
     );
-    unsafe {
-        std::env::remove_var("KIANA_TRUE_COLOR");
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn returns_to_automatic_detection_after_an_explicit_setting_is_removed() {
-    let _env = ENV_LOCK.lock().await;
-    unsafe {
-        std::env::set_var("KIANA_TRUE_COLOR", "1");
-    }
+    let mut env = kiana_test_support::env::EnvGuard::new_async().await;
+    env.set_value("KIANA_TRUE_COLOR", "1");
     set_capability_overrides(Default::default());
     reset_capabilities_cache();
 
@@ -182,9 +167,6 @@ async fn returns_to_automatic_detection_after_an_explicit_setting_is_removed() {
         theme.bg(ThemeBg::UserMessageBg, "x"),
         "\x1b[48;2;60;53;68mx\x1b[49m"
     );
-    unsafe {
-        std::env::remove_var("KIANA_TRUE_COLOR");
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -11,13 +11,12 @@ use crate::common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use common::temp_dir;
+use common::TempProject;
 use kiana_session_core::session_manager::SessionManager;
 
-fn temp_path(prefix: &str) -> (tempfile::TempDir, String) {
-    let temp = temp_dir(prefix);
-    let dir = temp.path().to_string_lossy().into_owned();
-    std::fs::create_dir_all(&dir).unwrap();
+fn temp_path(prefix: &str) -> (TempProject, String) {
+    let temp = TempProject::with_prefix(prefix);
+    let dir = temp.scratch_dir().to_string_lossy().into_owned();
     (temp, dir)
 }
 

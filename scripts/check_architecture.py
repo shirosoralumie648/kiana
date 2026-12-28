@@ -650,6 +650,7 @@ _RESTRICTED_DEPENDENCIES = frozenset(
     {"kiana-coding-agent", "kiana-session", "kiana-ai", "kiana-tools"}
 )
 _TUI_CRATES = frozenset({"kiana-selectors", "kiana-tui"})
+_TEST_SUPPORT_CRATE = "kiana-test-support"
 _HOST_FORBIDDEN = _TUI_CRATES | {"kiana-coding-agent"}
 _HOST_FEATURE_DEPS = frozenset(
     {
@@ -1132,6 +1133,27 @@ def _headless_boundaries(members: dict[str, WorkspaceMember]) -> Iterator[str]:
     yield from _forbidden_paths(_default_dependency_graph(members, host.name), host.name, _HOST_FORBIDDEN)
 
 
+def _test_support_dependency_errors(members: list[WorkspaceMember]) -> Iterator[str]:
+    for member in members:
+        for edge in member.dependencies:
+            if edge.internal == _TEST_SUPPORT_CRATE and edge.kind != "dev-dependencies":
+                yield (
+                    f"{member.manifest_path}: {member.name} 只能被 dev-dependencies 引用 "
+                    f"{_TEST_SUPPORT_CRATE}（现在写在 {edge.kind}）"
+                )
+    graph = {
+        member.name: frozenset(
+            edge.internal or edge.name
+            for edge in member.dependencies
+            if edge.kind != "dev-dependencies"
+        )
+        for member in members
+    }
+    for start in sorted(graph):
+        for path in _forbidden_paths(graph, start, frozenset({_TEST_SUPPORT_CRATE})):
+            yield f"{path}（{_TEST_SUPPORT_CRATE} 只能被 dev-dependencies 引用）"
+
+
 def check_dag(root: Path, files: list[RustFile]) -> dict:
     members = read_workspace(root)
     errors = []
@@ -1149,6 +1171,7 @@ def check_dag(root: Path, files: list[RustFile]) -> dict:
     for start in _RESTRICTED_ROOTS:
         errors.extend(_forbidden_paths(graph, start, _RESTRICTED_DEPENDENCIES))
     errors.extend(_headless_boundaries({member.name: member for member in members}))
+    errors.extend(_test_support_dependency_errors(members))
 
     for source in files:
         errors.extend(check_module_paths(source))

@@ -21,41 +21,8 @@ use kiana_agent_core::ThinkingLevel;
 use kiana_ai::types::{ImageContent, ImageKind};
 use kiana_ext_api::events::StreamingBehavior;
 use kiana_server::{ClearQueueResult, RpcClient, RpcClientOptions, SessionChangeResult};
+use kiana_test_support::temp::TempProject as TempDir;
 use serde_json::Value;
-
-/// 测试用临时目录（Drop 时递归删除）。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default()
-        );
-        let path = std::env::temp_dir().join(format!("kiana-rpc-client-{tag}-{unique}"));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 /// 写一个可执行 shell 脚本并返回路径。
 fn write_script(dir: &Path, name: &str, contents: &str) -> PathBuf {
@@ -107,7 +74,7 @@ async fn start_script(
     request_timeout: Option<Duration>,
 ) -> (TempDir, PathBuf, RpcClient) {
     let guard = SPAWN_LOCK.lock().await;
-    let dir = TempDir::new(tag);
+    let dir = TempDir::with_prefix(&format!("kiana-rpc-client-{tag}-"));
     let body_file = dir.path().join("bodies.txt");
     let script = write_script(dir.path(), "server.sh", contents);
     let mut client = script_client(script, &body_file);
@@ -395,7 +362,7 @@ fn stdin_write_failure_uses_node_error_text() {
 fn stderr_keeps_multibyte_characters_across_the_8k_boundary() {
     run_local(async {
         let guard = SPAWN_LOCK.lock().await;
-        let dir = TempDir::new("stderr-chunk");
+        let dir = TempDir::with_prefix("kiana-rpc-client-stderr-chunk-");
         let payload: Vec<u8> = std::iter::repeat_n(b'a', 8191)
             .chain("é".repeat(500).into_bytes())
             .collect();
@@ -761,7 +728,7 @@ fn lifecycle_matches_ts_start_stop_errors() {
 fn start_passes_provider_model_and_extra_args_in_order() {
     run_local(async {
         let guard = SPAWN_LOCK.lock().await;
-        let dir = TempDir::new("args");
+        let dir = TempDir::with_prefix("kiana-rpc-client-args-");
         let args_file = dir.path().join("args.txt");
         let script = write_script(
             dir.path(),
@@ -817,7 +784,7 @@ fn start_passes_provider_model_and_extra_args_in_order() {
 fn start_reports_a_child_that_exits_during_the_ready_delay() {
     run_local(async {
         let guard = SPAWN_LOCK.lock().await;
-        let dir = TempDir::new("early-exit");
+        let dir = TempDir::with_prefix("kiana-rpc-client-early-exit-");
         let script = write_script(dir.path(), "early.sh", "#!/bin/sh\nexit 7\n");
         let client = RpcClient::new(RpcClientOptions {
             cli_path: Some(script),
@@ -847,7 +814,7 @@ fn start_reports_a_child_that_exits_during_the_ready_delay() {
 fn stop_kills_after_the_one_second_grace_period() {
     run_local(async {
         let guard = SPAWN_LOCK.lock().await;
-        let dir = TempDir::new("stop-kill");
+        let dir = TempDir::with_prefix("kiana-rpc-client-stop-kill-");
         let pid_file = dir.path().join("pid.txt");
         let script = write_script(
             dir.path(),
@@ -1116,7 +1083,7 @@ mod live_rpc_mode {
     impl LiveSession {
         fn new(tag: &str) -> Self {
             let provider = MockProvider::start();
-            let dir = TempDir::new(tag);
+            let dir = TempDir::with_prefix(&format!("kiana-rpc-client-{tag}-"));
             let project = dir.path().join("project");
             std::fs::create_dir_all(&project).expect("create project dir");
             let models = serde_json::json!({

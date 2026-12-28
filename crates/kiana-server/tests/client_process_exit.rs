@@ -11,43 +11,10 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kiana_server::{RpcClient, RpcClientOptions};
-
-/// 测试用临时目录（Drop 时递归删除）。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default()
-        );
-        let path = std::env::temp_dir().join(format!("kiana-rpc-client-{tag}-{unique}"));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use kiana_test_support::temp::TempProject as TempDir;
 
 /// 写一个可执行 shell 脚本（TS 的 `writeChildScript`）。
 fn write_child_script(dir: &Path, contents: &str) -> PathBuf {
@@ -73,7 +40,7 @@ fn run_local<F: std::future::Future>(future: F) -> F::Output {
 #[test]
 fn rejects_in_flight_request_when_child_exits() {
     run_local(async {
-        let dir = TempDir::new("exit");
+        let dir = TempDir::with_prefix("kiana-rpc-client-exit-");
         let script = write_child_script(dir.path(), "#!/bin/sh\nread -r line\nexit 43\n");
         let client = RpcClient::new(RpcClientOptions {
             cli_path: Some(script),
@@ -101,7 +68,7 @@ fn rejects_in_flight_request_when_child_exits() {
 #[test]
 fn stop_waits_the_grace_period_when_the_child_already_exited() {
     run_local(async {
-        let dir = TempDir::new("stop-exited");
+        let dir = TempDir::with_prefix("kiana-rpc-client-stop-exited-");
         // 被信号杀死：子进程的 `exitCode` 为 null，`start()` 因此不抛错。
         let script = write_child_script(dir.path(), "#!/bin/sh\nkill -KILL $$\n");
         let client = RpcClient::new(RpcClientOptions {

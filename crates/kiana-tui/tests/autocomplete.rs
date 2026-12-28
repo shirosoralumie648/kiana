@@ -10,12 +10,11 @@
 //!
 //! ## 临时目录
 //!
-//! TS 用 `mkdtempSync(tmpdir(), "kiana-autocomplete-")`；`tempfile` crate 与工作区里 wasmtime 的
-//! 版本要求冲突（`tempfile =3.20.0` vs `^3.27.0`），因此这里手写 [`TempDir`]。
+//! 用 `kiana-test-support` 的 [`TempProject`]（TS 的 `mkdtempSync(tmpdir(), "kiana-autocomplete-")`）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use kiana_test_support::temp::TempProject;
 use kiana_tui::autocomplete::{
     AutocompleteItem, AutocompleteProvider, CombinedAutocompleteProvider, CommandEntry,
     GetSuggestionsOptions, SlashCommand, resolve_fd_path,
@@ -25,47 +24,6 @@ use tokio_util::sync::CancellationToken;
 // ---------------------------------------------------------------------------
 // 测试基础设施（对应 TS 的 setupFolder / resolveFdPath / getSuggestions）
 // ---------------------------------------------------------------------------
-
-/// 临时目录（`mkdtempSync` 的等价物）；`Drop` 时递归删除。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = format!(
-            "{prefix}{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn str(&self) -> String {
-        self.path.to_string_lossy().into_owned()
-    }
-
-    fn join(&self, relative: &str) -> PathBuf {
-        self.path.join(relative)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 /// `setupFolder(baseDir, {dirs, files})`。
 fn setup_folder(base_dir: &Path, dirs: &[&str], files: &[(&str, &str)]) {
@@ -176,7 +134,7 @@ async fn triggers_for_absolute_paths_after_slash_command_argument() {
 
 /// 每个 fd 用例共用的“根目录 / cwd / outside”三段结构（对应 TS 的 beforeEach/afterEach）。
 struct FdFixture {
-    root: TempDir,
+    root: TempProject,
     base_dir: PathBuf,
     outside_dir: PathBuf,
     fd: String,
@@ -185,9 +143,9 @@ struct FdFixture {
 impl FdFixture {
     fn new(test_name: &str) -> Option<Self> {
         let fd = ignored_without_fd(test_name)?;
-        let root = TempDir::new("kiana-autocomplete-root-");
-        let base_dir = root.join("cwd");
-        let outside_dir = root.join("outside");
+        let root = TempProject::with_prefix("kiana-autocomplete-root-");
+        let base_dir = root.path().join("cwd");
+        let outside_dir = root.path().join("outside");
         std::fs::create_dir_all(&base_dir).expect("mkdir cwd");
         std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
         Some(Self {
@@ -915,8 +873,8 @@ async fn returns_the_same_at_suggestions_when_the_cwd_path_contains_the_query() 
     else {
         return;
     };
-    let normal_base_dir = fixture.root.join("cwd-normal");
-    let query_in_path_base_dir = fixture.root.join("cwd-plan-repro");
+    let normal_base_dir = fixture.root.path().join("cwd-normal");
+    let query_in_path_base_dir = fixture.root.path().join("cwd-plan-repro");
     std::fs::create_dir_all(&normal_base_dir).expect("mkdir");
     std::fs::create_dir_all(&query_in_path_base_dir).expect("mkdir");
 
@@ -1049,13 +1007,13 @@ async fn applies_quoted_at_completion_without_duplicating_closing_quote() {
 /// `completes Chinese path prefixes after whitespace or CJK punctuation on Tab`
 #[tokio::test]
 async fn completes_chinese_path_prefixes_after_whitespace_or_cjk_punctuation_on_tab() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(
         base.path(),
         &[],
         &[("说明.md", "file"), ("文档/说明.md", "nested file")],
     );
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let mut completions: Vec<(String, String)> = vec![
         ("说".to_string(), "说明.md".to_string()),
@@ -1065,8 +1023,8 @@ async fn completes_chinese_path_prefixes_after_whitespace_or_cjk_punctuation_on_
     ];
     if !cfg!(windows) {
         completions.push((
-            format!("{}/文档/说", base.str()),
-            format!("{}/文档/说明.md", base.str()),
+            format!("{}/文档/说", base.path_str()),
+            format!("{}/文档/说明.md", base.path_str()),
         ));
     }
 
@@ -1103,9 +1061,9 @@ async fn completes_chinese_path_prefixes_after_whitespace_or_cjk_punctuation_on_
 /// `treats unquoted separators as boundaries even when a matching literal path exists`
 #[tokio::test]
 async fn treats_unquoted_separators_as_boundaries_even_when_a_matching_literal_path_exists() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(base.path(), &[], &[("归档/说明.md", "other")]);
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     for separator in [" ", "\u{3000}", "，", "。"] {
         let directory = format!("资料{separator}归档");
@@ -1177,9 +1135,10 @@ async fn treats_unquoted_separators_as_boundaries_even_when_a_matching_literal_p
 /// `handles an empty prefix after whitespace or CJK punctuation consistently`
 #[tokio::test]
 async fn handles_an_empty_prefix_after_whitespace_or_cjk_punctuation_consistently() {
-    let base = TempDir::new("kiana-autocomplete-");
-    setup_folder(base.path(), &[], &[("说明.md", "text")]);
-    let mut provider = provider(&base.str());
+    let base = TempProject::with_prefix("kiana-autocomplete-");
+    let scratch = base.scratch_dir().to_string_lossy().into_owned();
+    setup_folder(base.scratch_dir(), &[], &[("说明.md", "text")]);
+    let mut provider = provider(&scratch);
 
     for separator in [" ", "\t", "\u{3000}", "，", "。"] {
         for force in [false, true] {
@@ -1207,9 +1166,9 @@ async fn handles_an_empty_prefix_after_whitespace_or_cjk_punctuation_consistentl
 /// `completes paths after opening wrappers like ( [ { < and backticks`
 #[tokio::test]
 async fn completes_paths_after_opening_wrappers_like_brackets_and_backticks() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(base.path(), &[], &[("src/main.ts", "x")]);
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     for wrapper in ["(", "[", "{", "<", "`", "((", "(`"] {
         for prefix in ["src/ma", "./src/ma"] {
@@ -1243,9 +1202,9 @@ async fn completes_paths_after_opening_wrappers_like_brackets_and_backticks() {
 /// `completes quoted paths after opening wrappers`
 #[tokio::test]
 async fn completes_quoted_paths_after_opening_wrappers() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(base.path(), &[], &[("my dir/main.ts", "x")]);
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let line = "see (\"my dir/ma";
     let result = get_suggestions(&mut provider, &[line.to_string()], 0, utf16_len(line), true)
@@ -1261,13 +1220,13 @@ async fn completes_quoted_paths_after_opening_wrappers() {
 /// `keeps wrappers that are closed inside the path`
 #[tokio::test]
 async fn keeps_wrappers_that_are_closed_inside_the_path() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(
         base.path(),
         &[],
         &[("[slug]/page.tsx", "x"), ("(group)/layout.tsx", "x")],
     );
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     for (prefix, value) in [
         ("[slug]/pa", "[slug]/page.tsx"),
@@ -1292,9 +1251,9 @@ async fn keeps_wrappers_that_are_closed_inside_the_path() {
 /// `preserves CJK characters in unprefixed Tab completions`
 #[tokio::test]
 async fn preserves_cjk_characters_in_unprefixed_tab_completions() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(base.path(), &[], &[("文档/说明.md", "text")]);
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let line = "文档/说";
     let result = get_suggestions(&mut provider, &[line.to_string()], 0, utf16_len(line), true)
@@ -1307,13 +1266,13 @@ async fn preserves_cjk_characters_in_unprefixed_tab_completions() {
 /// `preserves ./ prefix when completing paths`
 #[tokio::test]
 async fn preserves_dot_slash_prefix_when_completing_paths() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(
         base.path(),
         &[],
         &[("update.sh", "#!/bin/bash"), ("utils.ts", "export {};")],
     );
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let line = "./up";
     let result = get_suggestions(&mut provider, &[line.to_string()], 0, utf16_len(line), true)
@@ -1329,9 +1288,9 @@ async fn preserves_dot_slash_prefix_when_completing_paths() {
 /// `preserves ./ prefix for directory completions`
 #[tokio::test]
 async fn preserves_dot_slash_prefix_for_directory_completions() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(base.path(), &["src"], &[("src/index.ts", "export {};")]);
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let line = "./sr";
     let result = get_suggestions(&mut provider, &[line.to_string()], 0, utf16_len(line), true)
@@ -1351,8 +1310,8 @@ async fn preserves_dot_slash_prefix_for_directory_completions() {
 /// `quotes paths containing whitespace or CJK punctuation for direct completion`
 #[tokio::test]
 async fn quotes_paths_containing_whitespace_or_cjk_punctuation_for_direct_completion() {
-    let base = TempDir::new("kiana-autocomplete-");
-    let mut provider = provider(&base.str());
+    let base = TempProject::with_prefix("kiana-autocomplete-");
+    let mut provider = provider(&base.path_str());
 
     for separator in [" ", "\u{3000}", "，", "。"] {
         let directory = format!("my{separator}folder");
@@ -1394,13 +1353,14 @@ async fn quotes_paths_containing_whitespace_or_cjk_punctuation_for_direct_comple
 /// `keeps quoted directories before files`
 #[tokio::test]
 async fn keeps_quoted_directories_before_files() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
+    let scratch = base.scratch_dir().to_string_lossy().into_owned();
     setup_folder(
-        base.path(),
+        base.scratch_dir(),
         &["z folder", "z，folder"],
         &[("a.txt", "text")],
     );
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&scratch);
 
     let result = get_suggestions(&mut provider, &[String::new()], 0, 0, true)
         .await
@@ -1418,7 +1378,7 @@ async fn keeps_quoted_directories_before_files() {
 /// `continues completion inside quoted paths`
 #[tokio::test]
 async fn continues_completion_inside_quoted_paths() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(
         base.path(),
         &[],
@@ -1427,7 +1387,7 @@ async fn continues_completion_inside_quoted_paths() {
             ("my folder/other.txt", "content"),
         ],
     );
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let line = "\"my folder/\"";
     let result = get_suggestions(
@@ -1447,9 +1407,9 @@ async fn continues_completion_inside_quoted_paths() {
 /// `applies quoted completion without duplicating closing quote`
 #[tokio::test]
 async fn applies_quoted_completion_without_duplicating_closing_quote() {
-    let base = TempDir::new("kiana-autocomplete-");
+    let base = TempProject::with_prefix("kiana-autocomplete-");
     setup_folder(base.path(), &[], &[("my folder/test.txt", "content")]);
-    let mut provider = provider(&base.str());
+    let mut provider = provider(&base.path_str());
 
     let line = "\"my folder/te\"";
     let cursor_col = utf16_len(line) - 1;
@@ -1681,14 +1641,14 @@ fn apply_completion_quote_handling_matches_ts() {
 /// 一致（目录带尾部 `/`）。它只在**本测试文件内部**决定是否可用：真的 fd 存在时优先用
 /// 真的（`resolve_fd_path`），否则写一个临时 Python 脚本。
 struct FakeFd {
-    _dir: TempDir,
+    _dir: TempProject,
     path: PathBuf,
 }
 
 impl FakeFd {
     fn new() -> Option<Self> {
-        let dir = TempDir::new("kiana-autocomplete-fakefd-");
-        let path = dir.join("fd.py");
+        let dir = TempProject::with_prefix("kiana-autocomplete-fakefd-");
+        let path = dir.path().join("fd.py");
         let script = r#"#!/usr/bin/env python3
 import os, re, sys
 
@@ -1771,8 +1731,8 @@ async fn scoped_fuzzy_query_uses_utf16_last_slash_index() {
         eprintln!("skipping scoped_fuzzy_query_uses_utf16_last_slash_index: python3 unavailable");
         return;
     };
-    let root = TempDir::new("kiana-autocomplete-cjk-scope-");
-    let base_dir = root.join("cwd");
+    let root = TempProject::with_prefix("kiana-autocomplete-cjk-scope-");
+    let base_dir = root.path().join("cwd");
     setup_folder(
         &base_dir,
         &[],
@@ -1839,8 +1799,8 @@ async fn scoped_fuzzy_query_survives_astral_directory_names() {
     let Some(fake) = FakeFd::new() else {
         return;
     };
-    let root = TempDir::new("kiana-autocomplete-astral-scope-");
-    let base_dir = root.join("cwd");
+    let root = TempProject::with_prefix("kiana-autocomplete-astral-scope-");
+    let base_dir = root.path().join("cwd");
     setup_folder(&base_dir, &[], &[("😀目录/说/x.txt", "x")]);
     let mut provider = provider_with_fd(&base_dir.to_string_lossy(), &fake.as_str());
 
@@ -1861,8 +1821,8 @@ async fn scoped_fuzzy_query_survives_astral_directory_names() {
 /// `alternate_handling: NonIgnorable`。`th-TH` 下 Node 把 `!` 与 `"` 视为相等。
 #[tokio::test]
 async fn file_completion_order_follows_locale_collation() {
-    let root = TempDir::new("kiana-autocomplete-collation-");
-    let base_dir = root.join("cwd");
+    let root = TempProject::with_prefix("kiana-autocomplete-collation-");
+    let base_dir = root.path().join("cwd");
     setup_folder(
         &base_dir,
         &[],
@@ -2005,9 +1965,9 @@ async fn invalid_process_locale_yields_no_file_suggestions() {
             !kiana_tui::autocomplete::process_locale_is_valid(),
             "LC_ALL=en_US_abcd_abcd must be rejected like Node's Intl"
         );
-        let dir = TempDir::new("kiana-autocomplete-invalid-locale-");
+        let dir = TempProject::with_prefix("kiana-autocomplete-invalid-locale-");
         setup_folder(dir.path(), &["src"], &[("src/main.rs", "")]);
-        let mut provider = provider(&dir.str());
+        let mut provider = provider(&dir.path_str());
         // 有匹配的 `src/`，正常情况下 getSuggestions 返回 Some；排序抛错后应为 None。
         let result = get_suggestions(&mut provider, &["sr".to_string()], 0, 2, false).await;
         assert!(

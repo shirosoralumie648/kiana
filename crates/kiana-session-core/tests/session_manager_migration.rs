@@ -133,7 +133,7 @@ fn should_be_idempotent_skip_already_migrated() {
 /// 未建模的条目类型、以及键位置都原样保留（TS 源：`_rewriteFile`）。
 #[test]
 fn rewrite_preserves_unknown_fields_and_key_order_like_typescript() {
-    let temp = common::temp_dir("kiana-session-raw-");
+    let temp = common::TempProject::with_prefix("kiana-session-raw-");
     let path = temp.path().join("v2.jsonl");
     std::fs::write(
         &path,
@@ -173,7 +173,7 @@ fn rewrite_preserves_unknown_fields_and_key_order_like_typescript() {
 /// 也追加在末尾；`firstKeptEntryIndex` 被删除并换成追加的 `firstKeptEntryId`。
 #[test]
 fn v1_migration_rewrites_raw_objects_in_place() {
-    let temp = common::temp_dir("kiana-session-v1-");
+    let temp = common::TempProject::with_prefix("kiana-session-v1-");
     let path = temp.path().join("v1.jsonl");
     std::fs::write(
         &path,
@@ -222,7 +222,7 @@ fn v1_migration_rewrites_raw_objects_in_place() {
 /// （如字符串 `"1"`）原样保留。
 #[test]
 fn v1_migration_keeps_a_non_numeric_first_kept_entry_index() {
-    let temp = common::temp_dir("kiana-session-v1-nonnumeric-");
+    let temp = common::TempProject::with_prefix("kiana-session-v1-nonnumeric-");
     let path = temp.path().join("v1.jsonl");
     std::fs::write(
         &path,
@@ -253,7 +253,7 @@ fn v1_migration_keeps_a_non_numeric_first_kept_entry_index() {
 /// 期望值由 TS 参考实现生成（vitest probe，`SessionManager.open`）。
 #[test]
 fn non_numeric_version_runs_no_field_migration_like_typescript() {
-    let temp = common::temp_dir("kiana-session-version-abc-");
+    let temp = common::TempProject::with_prefix("kiana-session-version-abc-");
     let path = temp.path().join("abc.jsonl");
     let original = concat!(
         r#"{"type":"session","id":"v","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/tmp","version":"abc"}"#,
@@ -276,7 +276,7 @@ fn non_numeric_version_runs_no_field_migration_like_typescript() {
 /// 这里锁定 TS 的行为。
 #[test]
 fn boolean_version_runs_both_migrations_like_typescript() {
-    let temp = common::temp_dir("kiana-session-version-true-");
+    let temp = common::TempProject::with_prefix("kiana-session-version-true-");
     let path = temp.path().join("true.jsonl");
     std::fs::write(
         &path,

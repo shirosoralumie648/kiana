@@ -30,7 +30,8 @@ use kiana_ext_api::types::ExtensionFactory;
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
-use kiana_session::agent_session::{AgentSession, AgentSessionEvent};
+use kiana_session::agent_session::{AgentSession, AgentSessionEvent, PromptOptions};
+use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
 
@@ -231,6 +232,42 @@ pub async fn empty_loader(
 /// `getBlockImages` 等设置来自 settings JSON。
 pub fn settings(json_value: serde_json::Value) -> Settings {
     serde_json::from_value(json_value).expect("settings")
+}
+
+/// 验收 1 的轻量构造助手：用调用方给的 [`kiana_test_support::temp::TempProject`] 目录 +
+/// faux 回一句 `回复：{text}`，走 `create_agent_session` 公开入口驱动会话落盘，返回会话文件原文。
+pub async fn test_support_prompt(
+    project: &kiana_test_support::temp::TempProject,
+    text: &str,
+) -> String {
+    let fixture = sdk_fixture(None).await;
+    let cwd = project.project_dir().to_string_lossy().into_owned();
+    let agent_dir = project.agent_dir().to_string_lossy().into_owned();
+    let loader = empty_loader(&cwd, &agent_dir, &fixture.settings_manager).await;
+    let created = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd),
+        agent_dir: Some(agent_dir),
+        model: fixture.model(Some("faux-1")),
+        model_runtime: Some(fixture.model_runtime.clone()),
+        settings_manager: Some(fixture.settings_manager.clone()),
+        resource_loader: Some(loader),
+        ..Default::default()
+    })
+    .await
+    .expect("create session");
+    let session = created.session;
+    fixture.set_responses(vec![kiana_test_support::model::reply(format!(
+        "回复：{text}"
+    ))]);
+    session
+        .prompt(text.to_string(), PromptOptions::default())
+        .await
+        .expect("prompt");
+    session.wait_for_idle().await;
+    let session_file = session.session_file().expect("session file");
+    let raw = std::fs::read_to_string(&session_file).expect("read session file");
+    session.dispose();
+    raw
 }
 
 /// 捕获到的请求选项摘要（`SimpleStreamOptions` 不是 `Clone`，只能挑字段）。

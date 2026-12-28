@@ -19,6 +19,7 @@ use kiana_core::ansi::strip_ansi;
 use kiana_ext_api::tool_types::{
     RenderState, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
+use kiana_test_support::env::{EnvGuard, lock};
 use kiana_tools::renderers::edit::{EditPreview, EditRenderState, edit_renderers};
 use kiana_tools::renderers::ls::ls_renderers;
 use kiana_tools::renderers::read::read_renderers;
@@ -56,35 +57,6 @@ fn expand_key() -> String {
 
 fn expand_hint() -> String {
     format!("{} to expand", expand_key())
-}
-
-/// 读取 renderer 会调用 `getReadmePath()`（读 `KIANA_PACKAGE_DIR`）；串行化这些测试。
-fn read_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-struct EnvGuard {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn set(key: &'static str, value: &Path) -> Self {
-        let previous = std::env::var_os(key);
-        // SAFETY: 调用方持有 `read_lock()`，本测试二进制内该变量的读写已串行化。
-        unsafe { std::env::set_var(key, value) };
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => unsafe { std::env::set_var(self.key, value) },
-            None => unsafe { std::env::remove_var(self.key) },
-        }
-    }
 }
 
 fn text_block(text: &str) -> UserContentBlock {
@@ -292,7 +264,7 @@ fn read_call_uses_file_path_first_then_path() {
 #[test]
 fn read_call_ignores_output_pad_and_expands_compacts() {
     let theme = setup();
-    let _guard = read_lock();
+    let _guard = lock();
     let temp = TempDir::new().expect("temp");
     let skill = temp.path().join("skills").join("review").join("SKILL.md");
     fs::create_dir_all(skill.parent().expect("parent")).expect("mkdir");
@@ -331,7 +303,7 @@ fn read_call_ignores_output_pad_and_expands_compacts() {
 #[test]
 fn read_call_compact_docs_and_resource_classes() {
     let theme = setup();
-    let _guard = read_lock();
+    let _guard = lock();
     let temp = TempDir::new().expect("temp");
     let package = temp.path().join("pkg");
     fs::create_dir_all(package.join("docs")).expect("mkdir docs");
