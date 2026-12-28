@@ -1,6 +1,6 @@
 //! Excel (.xlsx) 只读解析：工作表、共享字符串、公式与缓存值、合并单元格、隐藏行列。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::error::OfficeReadError;
 use super::rels;
@@ -164,6 +164,11 @@ fn parse_sheet(
     Ok(())
 }
 
+enum FormulaDisplay {
+    Formula(String),
+    UnresolvedShared,
+}
+
 fn cell_display(
     cell: &Element,
     shared_strings: &[String],
@@ -178,12 +183,14 @@ fn cell_display(
             let si = formula.attr("si").unwrap_or("").to_string();
             if raw.trim().is_empty() {
                 match shared_formulas.get(&si) {
-                    Some((master_row, master_col, master)) => translate_formula(
-                        master,
-                        row as i64 - *master_row as i64,
-                        col as i64 - *master_col as i64,
-                    ),
-                    None => raw.clone(),
+                    Some((master_row, master_col, master)) if !master.trim().is_empty() => {
+                        let drow = row as i64 - *master_row as i64;
+                        let dcol = col as i64 - *master_col as i64;
+                        FormulaDisplay::Formula(
+                            translate_formula(master, drow, dcol).unwrap_or_else(|| master.clone()),
+                        )
+                    }
+                    _ => FormulaDisplay::UnresolvedShared,
                 }
             } else {
                 let master = formula
@@ -191,10 +198,10 @@ fn cell_display(
                     .and_then(parse_cell_ref)
                     .unwrap_or((row, col));
                 shared_formulas.insert(si, (master.0, master.1, raw.clone()));
-                raw.clone()
+                FormulaDisplay::Formula(raw)
             }
         } else {
-            raw
+            FormulaDisplay::Formula(raw)
         }
     });
     let value = if let Some(value_el) = cell.first_named("v") {
@@ -223,8 +230,14 @@ fn cell_display(
         None
     };
     match (formula_text, value) {
-        (Some(formula), Some(value)) => Some(format!("={formula} => {value}")),
-        (Some(formula), None) => Some(format!("={formula}")),
+        (Some(FormulaDisplay::Formula(formula)), Some(value)) => {
+            Some(format!("={formula} => {value}"))
+        }
+        (Some(FormulaDisplay::Formula(formula)), None) => Some(format!("={formula}")),
+        (Some(FormulaDisplay::UnresolvedShared), Some(value)) => {
+            Some(format!("（共享公式无法还原） => {value}"))
+        }
+        (Some(FormulaDisplay::UnresolvedShared), None) => Some("（共享公式无法还原）".to_string()),
         (None, Some(value)) => Some(value),
         (None, None) => None,
     }
@@ -256,25 +269,123 @@ fn column_letter(mut column: u32) -> String {
     letters.iter().rev().collect()
 }
 
-fn translate_formula(formula: &str, drow: i64, dcol: i64) -> String {
+const MAX_XLSX_ROW: i64 = 1_048_576;
+const MAX_XLSX_COLUMN: i64 = 16_384;
+
+fn translate_formula(formula: &str, drow: i64, dcol: i64) -> Option<String> {
     if drow == 0 && dcol == 0 {
-        return formula.to_string();
+        return Some(formula.to_string());
     }
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '$' || chars[i].is_ascii_alphabetic() {
-            if let Some((text, next)) = translate_reference_at(&chars, i, drow, dcol) {
-                out.push_str(&text);
-                i = next;
-                continue;
+        if matches!(chars[i], '"' | '\'') {
+            i = copy_quoted_formula_segment(&chars, i, &mut out)?;
+            continue;
+        }
+        if chars[i] == '[' {
+            i = copy_bracketed_formula_segment(&chars, i, &mut out)?;
+            continue;
+        }
+        if chars[i] == '$' || chars[i].is_ascii_alphabetic() || chars[i].is_ascii_digit() {
+            match translate_reference_at(&chars, i, drow, dcol) {
+                Ok(Some((text, next))) => {
+                    out.push_str(&text);
+                    i = next;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => return None,
             }
         }
         out.push(chars[i]);
         i += 1;
     }
-    out
+    Some(out)
+}
+
+/// Copy string literals and quoted sheet names without treating their contents as references.
+fn copy_quoted_formula_segment(chars: &[char], start: usize, out: &mut String) -> Option<usize> {
+    let quote = chars[start];
+    out.push(quote);
+    let mut i = start + 1;
+    while i < chars.len() {
+        let character = chars[i];
+        out.push(character);
+        i += 1;
+        if character == quote {
+            if chars.get(i) == Some(&quote) && chars.get(i + 1).is_some() {
+                out.push(quote);
+                i += 1;
+            } else {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Copy structured references and external workbook names without treating their contents as cells.
+fn copy_bracketed_formula_segment(chars: &[char], start: usize, out: &mut String) -> Option<usize> {
+    let end = find_bracketed_formula_segment_end(chars, start)?;
+    out.extend(chars[start..end].iter());
+    Some(end)
+}
+
+fn find_bracketed_formula_segment_end(chars: &[char], start: usize) -> Option<usize> {
+    fn find_end(
+        chars: &[char],
+        index: usize,
+        depth: usize,
+        failed: &mut HashSet<(usize, usize)>,
+    ) -> Option<usize> {
+        if index >= chars.len() || !failed.insert((index, depth)) {
+            return None;
+        }
+        match chars[index] {
+            '[' => find_end(chars, index + 1, depth + 1, failed),
+            ']' if depth == 1 => {
+                if chars.get(index + 1) == Some(&']') {
+                    find_end(chars, index + 2, depth, failed)
+                } else {
+                    Some(index + 1)
+                }
+            }
+            ']' if depth > 1 && chars.get(index + 1) == Some(&']') => {
+                find_end(chars, index + 2, depth, failed)
+                    .or_else(|| find_end(chars, index + 1, depth - 1, failed))
+            }
+            ']' if depth > 1 => find_end(chars, index + 1, depth - 1, failed),
+            _ if depth > 0 => find_end(chars, index + 1, depth, failed),
+            _ => None,
+        }
+    }
+
+    find_end(chars, start, 0, &mut HashSet::new())
+}
+
+fn is_reference_boundary(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '.' | '\\')
+}
+
+fn has_reference_boundary_before(chars: &[char], start: usize) -> bool {
+    if start > 0 && is_reference_boundary(chars[start - 1]) {
+        return true;
+    }
+    start > 1 && chars[start - 1] == '$' && is_reference_boundary(chars[start - 2])
+}
+
+fn has_three_dimensional_sheet_range(chars: &[char], colon: usize) -> bool {
+    if chars.get(colon) != Some(&':') {
+        return false;
+    }
+    let mut i = colon + 1;
+    let token_start = i;
+    while i < chars.len() && is_reference_boundary(chars[i]) {
+        i += 1;
+    }
+    i > token_start && chars.get(i) == Some(&'!')
 }
 
 fn translate_reference_at(
@@ -282,10 +393,14 @@ fn translate_reference_at(
     start: usize,
     drow: i64,
     dcol: i64,
-) -> Option<(String, usize)> {
+) -> Result<Option<(String, usize)>, ()> {
+    if has_reference_boundary_before(chars, start) {
+        return Ok(None);
+    }
+
     let mut i = start;
-    let col_abs = chars.get(i) == Some(&'$');
-    if col_abs {
+    let leading_dollar = chars.get(i) == Some(&'$');
+    if leading_dollar {
         i += 1;
     }
     let letters_start = i;
@@ -293,33 +408,96 @@ fn translate_reference_at(
         i += 1;
     }
     let letters_len = i - letters_start;
-    if letters_len == 0 || letters_len > 3 {
-        return None;
+
+    if letters_len > 0 {
+        if letters_len > 3 {
+            return Ok(None);
+        }
+        let row_abs = chars.get(i) == Some(&'$');
+        if row_abs {
+            i += 1;
+        }
+        let digits_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > digits_start {
+            if chars.get(i) == Some(&'(')
+                || chars.get(i) == Some(&'!')
+                || (chars.get(i) == Some(&':') && has_three_dimensional_sheet_range(chars, i))
+                || (i < chars.len() && is_reference_boundary(chars[i]))
+            {
+                return Ok(None);
+            }
+            let column = parse_column_number(&chars[letters_start..letters_start + letters_len]);
+            let row: i64 = chars[digits_start..i]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .map_err(|_| ())?;
+            return translate_cell_reference(column, row, leading_dollar, row_abs, i, drow, dcol);
+        }
+
+        let is_range_endpoint =
+            chars.get(i) == Some(&':') || (start > 0 && chars[start - 1] == ':');
+        if !row_abs && is_range_endpoint {
+            if (chars.get(i) == Some(&':') && has_three_dimensional_sheet_range(chars, i))
+                || chars.get(i) == Some(&'!')
+            {
+                return Ok(None);
+            }
+            let column = parse_column_number(&chars[letters_start..letters_start + letters_len]);
+            return translate_column_reference(column, leading_dollar, i, dcol);
+        }
+        return Ok(None);
     }
-    let row_abs = chars.get(i) == Some(&'$');
-    if row_abs {
-        i += 1;
-    }
+
     let digits_start = i;
     while i < chars.len() && chars[i].is_ascii_digit() {
         i += 1;
     }
-    if i == digits_start || chars.get(i) == Some(&'(') {
-        return None;
+    if i == digits_start
+        || chars.get(i) == Some(&'!')
+        || (i < chars.len() && is_reference_boundary(chars[i]))
+    {
+        return Ok(None);
     }
-    let mut column = 0i64;
-    for c in &chars[letters_start..letters_start + letters_len] {
-        column = column * 26 + (*c as i64 - 'A' as i64 + 1);
+    if chars.get(i) != Some(&':') && !(start > 0 && chars[start - 1] == ':') {
+        return Ok(None);
+    }
+    if chars.get(i) == Some(&':') && has_three_dimensional_sheet_range(chars, i) {
+        return Ok(None);
     }
     let row: i64 = chars[digits_start..i]
         .iter()
         .collect::<String>()
         .parse()
-        .ok()?;
+        .map_err(|_| ())?;
+    translate_row_reference(row, leading_dollar, i, drow)
+}
+
+fn parse_column_number(letters: &[char]) -> i64 {
+    letters.iter().fold(0, |column, character| {
+        column * 26 + (character.to_ascii_uppercase() as i64 - 'A' as i64 + 1)
+    })
+}
+
+fn translate_cell_reference(
+    column: i64,
+    row: i64,
+    col_abs: bool,
+    row_abs: bool,
+    next: usize,
+    drow: i64,
+    dcol: i64,
+) -> Result<Option<(String, usize)>, ()> {
+    if !(1..=MAX_XLSX_COLUMN).contains(&column) || !(1..=MAX_XLSX_ROW).contains(&row) {
+        return Ok(None);
+    }
     let new_column = if col_abs { column } else { column + dcol };
     let new_row = if row_abs { row } else { row + drow };
-    if new_column < 1 || new_row < 1 {
-        return None;
+    if !(1..=MAX_XLSX_COLUMN).contains(&new_column) || !(1..=MAX_XLSX_ROW).contains(&new_row) {
+        return Err(());
     }
     let mut text = String::new();
     if col_abs {
@@ -330,5 +508,47 @@ fn translate_reference_at(
         text.push('$');
     }
     text.push_str(&new_row.to_string());
-    Some((text, i))
+    Ok(Some((text, next)))
+}
+
+fn translate_column_reference(
+    column: i64,
+    col_abs: bool,
+    next: usize,
+    dcol: i64,
+) -> Result<Option<(String, usize)>, ()> {
+    if !(1..=MAX_XLSX_COLUMN).contains(&column) {
+        return Ok(None);
+    }
+    let new_column = if col_abs { column } else { column + dcol };
+    if !(1..=MAX_XLSX_COLUMN).contains(&new_column) {
+        return Err(());
+    }
+    let mut text = String::new();
+    if col_abs {
+        text.push('$');
+    }
+    text.push_str(&column_letter(new_column as u32));
+    Ok(Some((text, next)))
+}
+
+fn translate_row_reference(
+    row: i64,
+    row_abs: bool,
+    next: usize,
+    drow: i64,
+) -> Result<Option<(String, usize)>, ()> {
+    if !(1..=MAX_XLSX_ROW).contains(&row) {
+        return Ok(None);
+    }
+    let new_row = if row_abs { row } else { row + drow };
+    if !(1..=MAX_XLSX_ROW).contains(&new_row) {
+        return Err(());
+    }
+    let mut text = String::new();
+    if row_abs {
+        text.push('$');
+    }
+    text.push_str(&new_row.to_string());
+    Ok(Some((text, next)))
 }

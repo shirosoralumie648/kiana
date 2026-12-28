@@ -151,6 +151,146 @@ fn xlsx_renders_sheets_cells_formulas_and_hidden_state() {
     assert!(text.contains("很隐藏!A1: 9"), "{text}");
 }
 
+const XLSX_SHARED_FORMULA_WORKBOOK: &str = r#"<workbook><sheets>
+  <sheet name="Qtr" sheetId="1" r:id="rId1"/>
+</sheets></workbook>"#;
+
+const XLSX_SHARED_FORMULA_RELS: &str = r#"<Relationships>
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+
+const XLSX_SHARED_FORMULA_SHEET: &str = r#"<worksheet><sheetData>
+  <row r="2">
+    <c r="A2" t="inlineStr"><is><t>Q1</t></is></c>
+    <c r="B2"><f t="shared" ref="B2:B3" si="0">IF(A2="Q1",10,0)</f><v>10</v></c>
+    <c r="C2"><f>IF(A2="Q1",10,0)</f><v>10</v></c>
+    <c r="D2"><f t="shared" ref="D2:D3" si="1">$E$2+E2</f><v>20</v></c>
+    <c r="E2"><v>10</v></c>
+    <c r="F2"><f t="shared" ref="F2:F3" si="2">E2*2</f><v>20</v></c>
+    <c r="G2"><f t="shared" ref="G2:G3" si="3">IF(A2="say ""R1""",10,0)</f><v>0</v></c>
+    <c r="H2"><f t="shared" ref="H2:H3" si="4">A1048576+A2</f><v>10</v></c>
+    <c r="I2"><f t="shared" ref="I2:I3" si="5">SUM(Table1[Q1],A2)</f><v>20</v></c>
+  </row>
+  <row r="3">
+    <c r="A3" t="inlineStr"><is><t>Q1</t></is></c>
+    <c r="B3"><f t="shared" si="0"/><v>10</v></c>
+    <c r="C3"><f>IF(A3="Q1",10,0)</f><v>10</v></c>
+    <c r="D3"><f t="shared" si="1"/><v>20</v></c>
+    <c r="E3"><v>10</v></c>
+    <c r="F3"><f t="shared" si="2"/><v>20</v></c>
+    <c r="G3"><f t="shared" si="3"/><v>0</v></c>
+    <c r="H3"><f t="shared" si="4"/><v>10</v></c>
+    <c r="I3"><f t="shared" si="5"/><v>20</v></c>
+    <c r="J3"><f t="shared" si="99"/><v>7</v></c>
+  </row>
+</sheetData></worksheet>"#;
+
+fn xlsx_formula(text: &str, cell: &str) -> String {
+    xlsx_formula_on_sheet(text, "Qtr", cell)
+}
+
+fn xlsx_formula_on_sheet(text: &str, sheet: &str, cell: &str) -> String {
+    let prefix = format!("{sheet}!{cell}: ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|line| line.split_once(" => ").map(|(formula, _)| formula))
+        .unwrap_or_else(|| panic!("missing formula for {sheet}!{cell}: {text}"))
+        .to_string()
+}
+
+#[test]
+fn xlsx_shared_formulas_shift_references_but_preserve_literals() {
+    let bytes = zip(&[
+        ("xl/workbook.xml", XLSX_SHARED_FORMULA_WORKBOOK),
+        ("xl/_rels/workbook.xml.rels", XLSX_SHARED_FORMULA_RELS),
+        ("xl/worksheets/sheet1.xml", XLSX_SHARED_FORMULA_SHEET),
+    ]);
+    let before = bytes.clone();
+    let text = parse_office(OfficeFormat::Xlsx, &bytes).expect("parse xlsx");
+
+    assert_eq!(bytes, before);
+    assert_eq!(xlsx_formula(&text, "B3"), xlsx_formula(&text, "C3"));
+    assert_eq!(xlsx_formula(&text, "B3"), r#"=IF(A3="Q1",10,0)"#);
+    assert_eq!(xlsx_formula(&text, "D3"), "=$E$2+E3");
+    assert_eq!(xlsx_formula(&text, "F3"), "=E3*2");
+    assert_eq!(xlsx_formula(&text, "G3"), r#"=IF(A3="say ""R1""",10,0)"#);
+    assert_eq!(xlsx_formula(&text, "H3"), "=A1048576+A2");
+    assert_eq!(xlsx_formula(&text, "I3"), "=SUM(Table1[Q1],A3)");
+    assert!(text.contains("Qtr!J3: （共享公式无法还原） => 7"), "{text}");
+}
+
+const XLSX_SHARED_FORMULA_EDGE_SHEET: &str = r#"<worksheet><sheetData>
+  <row r="2">
+    <c r="A2"><f t="shared" ref="A2:B2" si="10">SUM(A:A)</f><v>1</v></c>
+    <c r="B2"><f t="shared" si="10"/><v>1</v></c>
+    <c r="C2"><f t="shared" ref="C2:D2" si="11">SUM($A:$A,A:$B,$C:C,D:$D)</f><v>1</v></c>
+    <c r="D2"><f t="shared" si="11"/><v>1</v></c>
+    <c r="E2"><f t="shared" ref="E2:E3" si="12">SUM(1:1,$2:2,3:$3,$4:$4)</f><v>1</v></c>
+    <c r="G2"><f t="shared" ref="G2:G3" si="13">Qtr1!A2</f><v>1</v></c>
+    <c r="H2"><f t="shared" ref="H2:H3" si="14">销售A1+A2</f><v>1</v></c>
+    <c r="I2"><f t="shared" ref="I2:I3" si="15">SUM(Table1[Q1]]A1],A2)</f><v>1</v></c>
+    <c r="K2"><f t="shared" ref="K2:K3" si="18">SUM(Q1:Q2!A2)</f><v>1</v></c>
+    <c r="L2"><f t="shared" ref="L2:L3" si="19">SUM(Table1[[#Headers],[Q1]],A2)</f><v>1</v></c>
+    <c r="M2"><f t="shared" ref="M2:M3" si="20">SUM(Table1[[#Headers],[Q1]]A1]],A2)</f><v>1</v></c>
+    <c r="N2"><f t="shared" ref="N2:O3" si="21">SUM(Q:Q!A2)</f><v>1</v></c>
+    <c r="P2"><f t="shared" ref="P2:Q3" si="22">SUM(Q:AB!A2)</f><v>1</v></c>
+    <c r="R2"><f t="shared" ref="R2:S3" si="23">SUM(\A1+A2)</f><v>1</v></c>
+    <c r="XFC2"><f t="shared" ref="XFC2:XFD2" si="16">SUM(XFD:XFD)</f><v>1</v></c>
+    <c r="XFD2"><f t="shared" si="16"/><v>1</v></c>
+  </row>
+  <row r="3">
+    <c r="B3"><v>1</v></c>
+    <c r="D3"><v>1</v></c>
+    <c r="E3"><f t="shared" si="12"/><v>1</v></c>
+    <c r="G3"><f t="shared" si="13"/><v>1</v></c>
+    <c r="H3"><f t="shared" si="14"/><v>1</v></c>
+    <c r="I3"><f t="shared" si="15"/><v>1</v></c>
+    <c r="K3"><f t="shared" si="18"/><v>1</v></c>
+    <c r="L3"><f t="shared" si="19"/><v>1</v></c>
+    <c r="M3"><f t="shared" si="20"/><v>1</v></c>
+    <c r="O3"><f t="shared" si="21"/><v>1</v></c>
+    <c r="Q3"><f t="shared" si="22"/><v>1</v></c>
+    <c r="S3"><f t="shared" si="23"/><v>1</v></c>
+  </row>
+  <row r="1048575">
+    <c r="J1048575"><f t="shared" ref="J1048575:J1048576" si="17">SUM(1048576:1048576)</f><v>1</v></c>
+  </row>
+  <row r="1048576">
+    <c r="J1048576"><f t="shared" si="17"/><v>1</v></c>
+  </row>
+</sheetData></worksheet>"#;
+
+#[test]
+fn xlsx_shared_formulas_shift_whole_rows_and_columns_safely() {
+    let bytes = zip(&[
+        ("xl/workbook.xml", XLSX_SHARED_FORMULA_WORKBOOK),
+        ("xl/_rels/workbook.xml.rels", XLSX_SHARED_FORMULA_RELS),
+        ("xl/worksheets/sheet1.xml", XLSX_SHARED_FORMULA_EDGE_SHEET),
+    ]);
+    let text = parse_office(OfficeFormat::Xlsx, &bytes).expect("parse xlsx");
+
+    assert_eq!(xlsx_formula(&text, "B2"), "=SUM(B:B)");
+    assert_eq!(xlsx_formula(&text, "D2"), "=SUM($A:$A,B:$B,$C:D,E:$D)");
+    assert_eq!(xlsx_formula(&text, "E3"), "=SUM(2:2,$2:3,4:$3,$4:$4)");
+    assert_eq!(xlsx_formula(&text, "G3"), "=Qtr1!A3");
+    assert_eq!(xlsx_formula(&text, "H3"), "=销售A1+A3");
+    assert_eq!(xlsx_formula(&text, "I3"), "=SUM(Table1[Q1]]A1],A3)");
+    assert_eq!(xlsx_formula(&text, "K3"), "=SUM(Q1:Q2!A3)");
+    assert_eq!(
+        xlsx_formula(&text, "L3"),
+        "=SUM(Table1[[#Headers],[Q1]],A3)"
+    );
+    assert_eq!(
+        xlsx_formula(&text, "M3"),
+        "=SUM(Table1[[#Headers],[Q1]]A1]],A3)"
+    );
+    assert_eq!(xlsx_formula(&text, "O3"), "=SUM(Q:Q!B3)");
+    assert_eq!(xlsx_formula(&text, "Q3"), "=SUM(Q:AB!B3)");
+    assert_eq!(xlsx_formula(&text, "S3"), "=SUM(\\A1+B3)");
+    assert_eq!(xlsx_formula(&text, "XFD2"), "=SUM(XFD:XFD)");
+    assert_eq!(xlsx_formula(&text, "J1048576"), "=SUM(1048576:1048576)");
+}
+
 const PPTX_PRESENTATION: &str = r#"<presentation><sldIdLst>
   <sldId id="256" r:id="rId1"/>
   <sldId id="257" r:id="rId2"/>
