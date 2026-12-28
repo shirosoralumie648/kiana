@@ -121,10 +121,7 @@ pub(super) fn configured_default(
             |level| (level, None),
         );
         let sent = thinking_level_sent(&found, thinking_level);
-        let warning = if !runtime.has_account_catalog(provider) {
-            // 列表没取到：即使内置目录里有这个型号，也没有向账号核对过，必须提示。
-            Some(unverified_model_notice(model_id, sent, thinking_level))
-        } else if !sent {
+        let warning = if !sent {
             Some(join_notice(
                 default_warning,
                 format!(

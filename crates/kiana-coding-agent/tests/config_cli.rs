@@ -699,3 +699,150 @@ async fn legacy_session_still_resumes() {
         .expect("a user message in the resume request");
     assert_eq!(last_user["content"][0]["text"], "resume");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn configured_models_are_not_reported_as_unverified() {
+    let (root, provider) = mock_workspace(None).await;
+    let models_d = root.path().join("agent/models.d");
+    fs::create_dir(&models_d).expect("models.d");
+    write_json(
+        &models_d.join("10-local.json"),
+        &json!({
+            "providers": {
+                "e2e": {
+                    "models": {
+                        "e2e-model-drop-in": {
+                            "mode": "define",
+                            "api": "openai-completions",
+                            "baseUrl": format!("{}/v1", provider.uri()),
+                            "contextWindow": 32000,
+                            "maxTokens": 1024
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    write_json(
+        &root.path().join("agent/settings.json"),
+        &json!({"defaultProvider": "e2e", "defaultModel": "e2e-model-drop-in"}),
+    );
+
+    let plain = run_cli(
+        root.path(),
+        &["--provider", "e2e", "--model", "e2e-model", "-p", "probe"],
+    )
+    .await;
+    assert_success(&plain);
+
+    let json_output = run_cli(
+        root.path(),
+        &[
+            "--provider",
+            "e2e",
+            "--model",
+            "e2e-model",
+            "--output-format",
+            "json",
+            "-p",
+            "probe",
+        ],
+    )
+    .await;
+    assert_success(&json_output);
+
+    let drop_in = run_cli(
+        root.path(),
+        &[
+            "--provider",
+            "e2e",
+            "--model",
+            "e2e-model-drop-in",
+            "-p",
+            "probe",
+        ],
+    )
+    .await;
+    assert_success(&drop_in);
+
+    let configured_default = run_cli(root.path(), &["-p", "probe"]).await;
+    assert_success(&configured_default);
+
+    for flag in ["--help", "--version"] {
+        let output = run_cli(
+            root.path(),
+            &["--provider", "e2e", "--model", "e2e-model", flag],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(0), "{flag}: {:?}", output.stderr);
+        assert!(output.stderr.is_empty(), "{flag}: {:?}", output.stderr);
+    }
+
+    let unsupported_thinking = run_cli(
+        root.path(),
+        &[
+            "--provider",
+            "e2e",
+            "--model",
+            "e2e-model",
+            "--thinking",
+            "high",
+            "-p",
+            "probe",
+        ],
+    )
+    .await;
+    assert_eq!(unsupported_thinking.status.code(), Some(0));
+    let thinking_stderr = String::from_utf8_lossy(&unsupported_thinking.stderr);
+    assert!(
+        thinking_stderr.contains("这个型号没有按你选的强度发"),
+        "{thinking_stderr}"
+    );
+    assert!(
+        !thinking_stderr.contains("没能核对这个型号"),
+        "{thinking_stderr}"
+    );
+
+    let unknown = run_cli(
+        root.path(),
+        &[
+            "--provider",
+            "e2e",
+            "--model",
+            "not-in-models-json",
+            "-p",
+            "probe",
+        ],
+    )
+    .await;
+    assert_eq!(unknown.status.code(), Some(0), "{:?}", unknown.stderr);
+    let unknown_stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert_eq!(
+        unknown_stderr.matches("没能核对这个型号").count(),
+        1,
+        "{unknown_stderr}"
+    );
+
+    for flag in ["--help", "--version"] {
+        let output = run_cli(
+            root.path(),
+            &["--provider", "e2e", "--model", "not-in-models-json", flag],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(0), "{flag}: {:?}", output.stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("没能核对这个型号"), "{flag}: {stderr}");
+    }
+
+    assert_models(
+        &provider,
+        &[
+            "e2e-model",
+            "e2e-model",
+            "e2e-model-drop-in",
+            "e2e-model-drop-in",
+            "not-in-models-json",
+        ],
+    )
+    .await;
+}
