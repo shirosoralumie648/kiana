@@ -487,7 +487,7 @@ pub(crate) async fn fold_summary(
             cursor,
             end,
             room,
-            previous,
+            previous.as_deref(),
         );
         match request_window(&request, context, prefix_reused).await {
             Ok(response) => {
