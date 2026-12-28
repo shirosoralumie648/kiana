@@ -767,6 +767,11 @@ async fn configured_models_are_not_reported_as_unverified() {
 
     let configured_default = run_cli(root.path(), &["-p", "probe"]).await;
     assert_success(&configured_default);
+    let configured_default_stderr = String::from_utf8_lossy(&configured_default.stderr);
+    assert!(
+        !configured_default_stderr.contains("这个型号没有按你选的强度发"),
+        "implicit default thinking level must not warn: {configured_default_stderr}"
+    );
 
     for flag in ["--help", "--version"] {
         let output = run_cli(
