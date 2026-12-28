@@ -5,7 +5,6 @@ use std::ops::Range;
 use crate::messages::convert_to_llm;
 use crate::usage_totals::combine_usage;
 use kiana_agent_core::types::{AgentMessage, StreamFn};
-use kiana_ai::request_policy::estimate_input_tokens;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, Model, SimpleStreamOptions, StopReason,
     TranscriptContext, Usage,
@@ -17,7 +16,7 @@ use kiana_ai::utils::text::content_text_assistant;
 use kiana_ai::utils::uuid::uuidv7;
 
 use crate::compaction::pruning::tool_result_text;
-use crate::compaction::ptl::{MAX_PTL_RETRIES, paired_message_boundaries, retry_head_start};
+use crate::compaction::ptl::{MAX_PTL_RETRIES, paired_message_boundaries};
 use crate::compaction::structured_summary::evidence::{media_handles, message_anchor};
 use crate::compaction::structured_summary::finalize_summary;
 use crate::compaction::structured_summary::language::{chinese_was_lost, summary_requires_chinese};
@@ -30,6 +29,9 @@ use super::{
     CompactionError, SummaryWithUsage, build_summarization_context, complete_summarization,
     summarization_failure,
 };
+
+mod retry;
+use retry::{build_window_context, retry_after_context_overflow};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 64_000;
 const DEFAULT_SUMMARY_OUTPUT: u64 = 4_096;
@@ -478,14 +480,15 @@ pub(crate) async fn fold_summary(
             &render_prefix_prompt,
         );
         let prefix_reused = prefix_context.is_some();
-        let (context, sent_estimate) = match prefix_context {
-            Some(context) => (estimate_input_tokens(&context), context),
-            None => {
-                let prompt = render_prompt(&history.render(cursor..end, room), previous.as_deref());
-                let context = build_summarization_context(&prompt);
-                (context, estimate_request(&prompt))
-            }
-        };
+        let (context, sent_estimate) = build_window_context(
+            prefix_context,
+            &history,
+            &render_prompt,
+            cursor,
+            end,
+            room,
+            previous,
+        );
         match request_window(&request, context, prefix_reused).await {
             Ok(response) => {
                 check_summary_response(&response, request.label)?;
@@ -525,21 +528,20 @@ pub(crate) async fn fold_summary(
                 carry = Some(text);
             }
             Err(error @ CompactionError::ContextOverflow { .. }) if retries < MAX_PTL_RETRIES => {
-                let sent = sent_estimate.saturating_sub(if prefix_reused { 0 } else { overhead });
-                let next = sent / 2;
-                if next >= available || next < 2 {
-                    return Err(error);
-                }
-                if retries > 0
-                    && let Some(drop) = retry_head_start(
-                        &history.messages[cursor..end],
-                        &history.costs[cursor..end],
-                    )
-                {
-                    cursor += drop;
-                }
-                payload_limit = next;
-                retries += 1;
+                retry_after_context_overflow(
+                    error,
+                    prefix_reused,
+                    &mut request,
+                    sent_estimate,
+                    overhead,
+                    available,
+                    &history,
+                    &mut cursor,
+                    end,
+                    &mut payload_limit,
+                    &mut retries,
+                )?;
+                continue;
             }
             Err(error) => return Err(error),
         }

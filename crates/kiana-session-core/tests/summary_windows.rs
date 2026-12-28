@@ -89,33 +89,37 @@ fn mock(reject_count: usize, hard: bool) -> (StreamFn, Requests) {
             }
             let stream = create_assistant_message_event_stream();
             if sequence <= reject_count {
-                let _ = stream.push(AssistantMessageEvent::Error {
-                    reason: kiana_ai::types::ErrorReason::Error,
-                    error: Box::new(AssistantMessage {
-                        stop_reason: StopReason::Error,
-                        error_message: Some("prompt is too long".to_owned()),
-                        ..AssistantMessage::default()
-                    }),
-                });
+                stream
+                    .push(AssistantMessageEvent::Error {
+                        reason: kiana_ai::types::ErrorReason::Error,
+                        error: Box::new(AssistantMessage {
+                            stop_reason: StopReason::Error,
+                            error_message: Some("prompt is too long".to_owned()),
+                            ..AssistantMessage::default()
+                        }),
+                    })
+                    .expect("recording the overflow event");
             } else {
-                let _ = stream.push(AssistantMessageEvent::Done {
-                    reason: DoneReason::Stop,
-                    message: Box::new(AssistantMessage {
-                        content: vec![AssistantContentBlock::Text(TextContent {
-                            text: format!("## Objective\ncheckpoint-{sequence}"),
-                            kind_text: Default::default(),
-                            text_signature: None,
-                        })],
-                        usage: Usage {
-                            input: 17,
-                            output: 3,
-                            total_tokens: 20,
-                            ..Usage::default()
-                        },
-                        stop_reason: StopReason::Stop,
-                        ..AssistantMessage::default()
-                    }),
-                });
+                stream
+                    .push(AssistantMessageEvent::Done {
+                        reason: DoneReason::Stop,
+                        message: Box::new(AssistantMessage {
+                            content: vec![AssistantContentBlock::Text(TextContent {
+                                text: format!("## Objective\ncheckpoint-{sequence}"),
+                                kind_text: Default::default(),
+                                text_signature: None,
+                            })],
+                            usage: Usage {
+                                input: 17,
+                                output: 3,
+                                total_tokens: 20,
+                                ..Usage::default()
+                            },
+                            stop_reason: StopReason::Stop,
+                            ..AssistantMessage::default()
+                        }),
+                    })
+                    .expect("recording the completed event");
             }
             Ok(stream)
         })
@@ -280,6 +284,10 @@ struct CapturedSummaryRequest {
 type CapturedSummaryRequests = Arc<Mutex<Vec<CapturedSummaryRequest>>>;
 
 fn capturing_mock() -> (StreamFn, CapturedSummaryRequests) {
+    capturing_mock_with_rejections(0)
+}
+
+fn capturing_mock_with_rejections(reject_count: usize) -> (StreamFn, CapturedSummaryRequests) {
     let requests: CapturedSummaryRequests = Default::default();
     let recorded = Arc::clone(&requests);
     let stream: StreamFn = Arc::new(move |_, context, options| {
@@ -294,24 +302,39 @@ fn capturing_mock() -> (StreamFn, CapturedSummaryRequests) {
         };
         Box::pin(async move {
             let stream = create_assistant_message_event_stream();
-            let _ = stream.push(AssistantMessageEvent::Done {
-                reason: DoneReason::Stop,
-                message: Box::new(AssistantMessage {
-                    content: vec![AssistantContentBlock::Text(TextContent {
-                        text: format!("## Objective\ncheckpoint-{sequence}"),
-                        kind_text: Default::default(),
-                        text_signature: None,
-                    })],
-                    usage: Usage {
-                        input: 17,
-                        output: 3,
-                        total_tokens: 20,
-                        ..Usage::default()
-                    },
-                    stop_reason: StopReason::Stop,
-                    ..AssistantMessage::default()
-                }),
-            });
+            if sequence <= reject_count {
+                stream
+                    .push(AssistantMessageEvent::Error {
+                        reason: kiana_ai::types::ErrorReason::Error,
+                        error: Box::new(AssistantMessage {
+                            stop_reason: StopReason::Error,
+                            error_message: Some("prompt is too long".to_owned()),
+                            ..AssistantMessage::default()
+                        }),
+                    })
+                    .expect("recording the overflow event");
+            } else {
+                stream
+                    .push(AssistantMessageEvent::Done {
+                        reason: DoneReason::Stop,
+                        message: Box::new(AssistantMessage {
+                            content: vec![AssistantContentBlock::Text(TextContent {
+                                text: format!("## Objective\ncheckpoint-{sequence}"),
+                                kind_text: Default::default(),
+                                text_signature: None,
+                            })],
+                            usage: Usage {
+                                input: 17,
+                                output: 3,
+                                total_tokens: 20,
+                                ..Usage::default()
+                            },
+                            stop_reason: StopReason::Stop,
+                            ..AssistantMessage::default()
+                        }),
+                    })
+                    .expect("recording the completed event");
+            }
             Ok(stream)
         })
     });
@@ -434,6 +457,30 @@ async fn structured_summary_reuses_a_prefix_containing_a_custom_role_message() {
         &first.context.0.messages[..covered + 1],
         &prefix.0.messages[..covered + 1]
     );
+    assert!(result.summary.contains("checkpoint-"));
+}
+
+#[tokio::test]
+async fn prefix_overflow_retries_without_reusing_the_prefix() {
+    let messages = input_messages();
+    let prefix = prefix_context(&messages);
+    let (stream, requests) = capturing_mock_with_rejections(1);
+    let result = compact_with_prefix(
+        &prefix_preparation(messages.clone()),
+        &CompactModelOptions {
+            model: bounded_model(),
+            stream_fn: Some(stream),
+            ..CompactModelOptions::default()
+        },
+        Some(prefix),
+    )
+    .await
+    .unwrap();
+    let requests = requests.lock().unwrap();
+    assert!(requests.len() > 1, "the overflow must be retried");
+    assert!(context_json(&requests[0].context).contains("prefix sentinel system prompt"));
+    assert!(!context_json(&requests[1].context).contains("prefix sentinel system prompt"));
+    assert!(context_json(&requests[1].context).contains("<conversation>"));
     assert!(result.summary.contains("checkpoint-"));
 }
 
