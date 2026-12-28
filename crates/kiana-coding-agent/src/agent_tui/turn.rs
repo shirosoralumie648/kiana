@@ -248,6 +248,7 @@ impl Ui {
         }
         if packet["type"] == "response" {
             if self.compact_reply(&packet) {
+                self.after_compact_reply(rpc, &packet).await;
                 return Ok(());
             }
             if self.bash_response(rpc, &packet).await {
@@ -324,6 +325,7 @@ impl Ui {
                     if self.notice == "正在停止…" {
                         self.notice.clear();
                     }
+                    self.note_cache_miss();
                     self.context_percent.take();
                 }
                 self.feed.update(method, &msg["params"]);
@@ -357,6 +359,22 @@ impl Ui {
                 .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
         } else if !keep_for_retry {
             self.retry.request = None;
+        }
+    }
+
+    async fn after_compact_reply(&mut self, rpc: &mut Rpc, packet: &Value) {
+        if packet["success"] == true {
+            self.resend_after_compaction(rpc).await;
+        } else {
+            self.restore_stale_cache_draft();
+        }
+    }
+
+    fn note_cache_miss(&mut self) {
+        if self.notice.is_empty()
+            && let Some(notice) = self.cache_miss_notice()
+        {
+            self.notice = notice;
         }
     }
 

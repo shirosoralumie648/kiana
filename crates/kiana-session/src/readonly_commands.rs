@@ -4,12 +4,18 @@ mod adapter;
 
 use std::fmt::Write;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use kiana_ai::types::Model;
+use kiana_ai::request_policy::prompt_cache_lifetime_seconds;
+use kiana_ai::types::{CacheRetention, Model, PromptCacheTier};
 use kiana_core::config::VERSION;
 use kiana_ext_api::types::ContextUsage;
 use kiana_json::js_num::format_js_number;
 use kiana_json::js_object::stringify;
+use kiana_session_core::cache_stats::{
+    CACHE_TTL_MS, CacheMissReason, LONG_CACHE_TTL_MS, ModelPriceInfo, ModelPriceSource,
+    RecentCacheMiss, recent_cache_miss,
+};
 use kiana_session_core::usage_totals::get_usage_cost_breakdown;
 use serde_json::json;
 
@@ -315,6 +321,9 @@ pub fn format_status(session: &AgentSession, format: OutputFormat) -> String {
         || "Idle CPU: n/a".to_owned(),
         |percent| format!("Idle CPU: {percent:.1}%"),
     ));
+    if let Some(summary) = cache_miss_summary(session) {
+        lines.push(summary);
+    }
     lines.join("\n")
 }
 
@@ -350,6 +359,10 @@ pub fn format_cost(session: &AgentSession, format: OutputFormat) -> String {
             dollars(entry.cost),
         );
     }
+    if let Some(summary) = cache_miss_summary(session) {
+        text.push('\n');
+        text.push_str(&summary);
+    }
     text
 }
 
@@ -378,7 +391,7 @@ pub fn format_usage(session: &AgentSession, format: OutputFormat) -> String {
     } else {
         &cache_hit_rate
     };
-    format!(
+    let mut text = format!(
         "会话用量   ·   缓存命中 {hit}\n未缓存输入 {}   ·   输出 {}\n缓存读取 {}   ·   缓存写入 {}\n合计 {} token   ·   上下文占用 {}",
         format_js_number(tokens.input),
         format_js_number(tokens.output),
@@ -386,7 +399,128 @@ pub fn format_usage(session: &AgentSession, format: OutputFormat) -> String {
         format_js_number(tokens.cache_write),
         format_js_number(tokens.total),
         context_percent.map_or_else(|| "未知".to_string(), |p| format!("{p:.1}%")),
+    );
+    if let Some(summary) = cache_miss_summary(session) {
+        text.push('\n');
+        text.push_str(&summary);
+    }
+    text
+}
+
+/// 当前会话的缓存保留阈值（毫秒）。
+///
+/// 与请求路径共用 `agent_session::helpers::effective_cache_retention` 的判定：能力门控、
+/// `KIANA_CACHE_RETENTION` 覆盖和 `auto` 的 token 估算口径都只有这一份。模型没声明
+/// 时长时 Long 档按 1 小时、Short 档按 5 分钟回落。
+pub fn cache_retention_ttl_ms(session: &AgentSession) -> f64 {
+    let Some(model) = selected_model(session) else {
+        return CACHE_TTL_MS;
+    };
+    let input_tokens = crate::agent_session::helpers::cache_retention_input_tokens(session, &model);
+    let retention = crate::agent_session::helpers::effective_cache_retention(
+        session.settings_manager().get_cache_retention(),
+        &model,
+        input_tokens,
+    );
+    let tier = if retention == CacheRetention::Long {
+        PromptCacheTier::Long
+    } else {
+        PromptCacheTier::Short
+    };
+    let fallback = if tier == PromptCacheTier::Long {
+        LONG_CACHE_TTL_MS
+    } else {
+        CACHE_TTL_MS
+    };
+    prompt_cache_lifetime_seconds(&model, tier).map_or(fallback, |seconds| seconds * 1000.0)
+}
+
+struct SessionModelPrices<'a>(&'a AgentSession);
+
+impl ModelPriceSource for SessionModelPrices<'_> {
+    fn get_model(&self, provider: &str, model_id: &str) -> Option<ModelPriceInfo> {
+        self.0
+            .model_runtime()
+            .get_model(provider, model_id)
+            .map(|model| ModelPriceInfo {
+                cache_read: model.cost.cache_read,
+            })
+    }
+}
+
+/// 最近一次缓存未命中的一句话说明；没有未命中时返回 `None`。
+pub fn cache_miss_summary(session: &AgentSession) -> Option<String> {
+    let entries = session.session_manager().get_entries();
+    let prices = SessionModelPrices(session);
+    let miss = recent_cache_miss(&entries, &prices, cache_retention_ttl_ms(session))?;
+    Some(format_recent_cache_miss(&miss))
+}
+
+/// 把 [`RecentCacheMiss`] 翻成用户看得懂的一行：原因、未命中 token、预计多花、时间。
+pub fn format_recent_cache_miss(miss: &RecentCacheMiss) -> String {
+    let cost = if miss.missed_cost.is_finite() {
+        format!("${:.2}", (miss.missed_cost * 100.0).round() / 100.0)
+    } else {
+        "unknown".to_string()
+    };
+    format!(
+        "最近一次缓存未命中：{} · 未命中 {} token · 多花 {cost} · {}",
+        cache_miss_cause_label(miss),
+        format_js_number(miss.missed_tokens),
+        elapsed_label(miss.timestamp_ms),
     )
+}
+
+fn cache_miss_cause_label(miss: &RecentCacheMiss) -> String {
+    let ttl_note = if miss.ttl_from_snapshot {
+        ""
+    } else {
+        "，按当前设置估算"
+    };
+    match miss.cause {
+        CacheMissReason::UpstreamTtlExpired => format!(
+            "空闲太久过期（已空闲 {}，阈值 {}{ttl_note}）",
+            duration_label(miss.idle_ms),
+            duration_label(miss.ttl_ms),
+        ),
+        CacheMissReason::NormalSuffixGrowth => "新增内容未缓存".to_string(),
+        CacheMissReason::ModelOrPrefixChanged => "模型或前缀变了".to_string(),
+        CacheMissReason::CompactionRepay => "刚压缩过上下文".to_string(),
+        CacheMissReason::ProviderMiss => "服务商没有命中".to_string(),
+    }
+}
+
+fn duration_label(ms: f64) -> String {
+    if !ms.is_finite() || ms < 0.0 {
+        return "未知".to_string();
+    }
+    let seconds = ms / 1000.0;
+    if seconds < 60.0 {
+        format!("{seconds:.0} 秒")
+    } else if seconds < 3600.0 {
+        format!("{:.0} 分钟", seconds / 60.0)
+    } else {
+        format!("{:.1} 小时", seconds / 3600.0)
+    }
+}
+
+fn elapsed_label(timestamp_ms: f64) -> String {
+    if !timestamp_ms.is_finite() || timestamp_ms <= 0.0 {
+        return "时间未知".to_string();
+    }
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return "时间未知".to_string();
+    };
+    let delta = now.as_millis() as f64 - timestamp_ms;
+    if delta < 60_000.0 {
+        "刚刚".to_string()
+    } else if delta < 3_600_000.0 {
+        format!("{:.0} 分钟前", delta / 60_000.0)
+    } else if delta < 86_400_000.0 {
+        format!("{:.0} 小时前", delta / 3_600_000.0)
+    } else {
+        format!("{:.0} 天前", delta / 86_400_000.0)
+    }
 }
 
 /// Formats an existing context estimate and session message counts.

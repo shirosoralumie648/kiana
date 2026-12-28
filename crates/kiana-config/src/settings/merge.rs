@@ -462,6 +462,7 @@ impl_settings_merge!(Settings {
     http: "http": (object HttpSettings),
     credentials: "credentials": (object CredentialsSettings),
     cache_warming: "cacheWarming": (scalar),
+    cache_retention: "cacheRetention": (scalar),
     websocket_connect_timeout_ms: "websocketConnectTimeoutMs": (scalar),
     tui_mode: "tuiMode": (scalar),
     fullscreen_exit_output: "fullscreenExitOutput": (scalar),

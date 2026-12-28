@@ -549,7 +549,7 @@ settings_enum! {
         Idle = "idle",
     }
 }
-
+settings_enum! { pub enum CacheRetentionMode { Auto = "auto", FiveMinutes = "5m", OneHour = "1h", } }
 settings_enum! {
     /// `tuiMode`：`"regular" | "fullscreen"`。
     pub enum TuiMode {
@@ -1522,7 +1522,7 @@ settings_object! {
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
         http: HttpSettings = "http" => http_schema(),
         credentials: CredentialsSettings = "credentials" => credentials_schema(),
-        cache_warming: CacheWarmingMode = "cacheWarming",
+        cache_warming: CacheWarmingMode = "cacheWarming", cache_retention: CacheRetentionMode = "cacheRetention",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
         fullscreen_exit_output: FullscreenExitOutput = "fullscreenExitOutput",
@@ -1636,7 +1636,7 @@ settings_object! {
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
         http: HttpSettings = "http" => http_schema(),
         credentials: CredentialsSettings = "credentials" => credentials_schema(),
-        cache_warming: CacheWarmingMode = "cacheWarming",
+        cache_warming: CacheWarmingMode = "cacheWarming", cache_retention: CacheRetentionMode = "cacheRetention",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
         fullscreen_exit_output: FullscreenExitOutput = "fullscreenExitOutput",

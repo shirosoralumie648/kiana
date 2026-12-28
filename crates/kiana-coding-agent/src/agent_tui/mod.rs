@@ -52,6 +52,7 @@ mod sessions;
 mod settings;
 mod setup_github;
 mod side;
+mod stale_cache;
 mod start;
 mod turn;
 mod upstream;
@@ -188,6 +189,8 @@ struct Ui {
     can_return_to_desk: bool,
     background_notice_shown: bool,
     pending_key: Option<PendingKey>,
+    stale_cache: Option<stale_cache::Pending>,
+    stale_cache_resend: Option<String>,
     exit: Option<Exit>,
     exit_prompt: Option<exit_prompt::Prompt>,
     status_sync: Option<String>,
@@ -296,6 +299,8 @@ impl Ui {
             can_return_to_desk,
             background_notice_shown: false,
             pending_key: None,
+            stale_cache: None,
+            stale_cache_resend: None,
             exit: None,
             exit_prompt: None,
             status_sync: None,

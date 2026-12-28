@@ -194,6 +194,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("httpProxy", "启动时使用的 HTTP 和 HTTPS 代理地址。"),
             SchemaFieldMeta::typed("httpIdleTimeoutMs", "HTTP 请求的空闲超时，单位为毫秒。"),
             SchemaFieldMeta::typed("cacheWarming", "模型缓存的预热方式。"),
+            SchemaFieldMeta::typed("cacheRetention", "模型提示缓存的保留时长：auto、5m 或 1h。"),
             SchemaFieldMeta::typed(
                 "websocketConnectTimeoutMs",
                 "WebSocket 建连超时，单位为毫秒。",
@@ -233,9 +234,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
         ];
         fields.extend(policy::POLICY_FIELDS);
         for field in &mut fields {
-            if field.kind == Typed
-                && let FieldKind::Enum(values) = field.input_schema().kind
-            {
+            if let (Typed, FieldKind::Enum(values)) = (field.kind, field.input_schema().kind) {
                 field.enum_values = Some(values);
             }
         }

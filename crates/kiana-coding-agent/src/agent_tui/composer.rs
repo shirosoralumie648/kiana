@@ -123,6 +123,14 @@ impl Ui {
             // hooks. It can no longer consume a live steering message.
             return self.enqueue();
         } else {
+            if !text.trim().is_empty()
+                && let Some(estimate) = self.stale_cache_prompt()
+            {
+                let pending = stale_cache::Pending::new(estimate);
+                self.notice = pending.notice();
+                self.stale_cache = Some(pending);
+                return Ok(());
+            }
             self.send(rpc, &text).await?;
             self.queue.finish_edit();
             self.keep_text_path = None;

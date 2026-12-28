@@ -25,7 +25,7 @@ use crate::types::{Model, PromptCacheTier};
 use serde::{Deserialize, Serialize};
 
 mod breakpoints;
-pub use breakpoints::apply_cache_breakpoints;
+pub use breakpoints::{apply_cache_breakpoints, supports_long_cache_retention};
 pub(crate) use breakpoints::{
     apply_payload, count_cache_breakpoints, count_payload_breakpoints, explicit_cache_system_blocks,
 };

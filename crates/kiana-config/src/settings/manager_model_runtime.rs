@@ -2,7 +2,6 @@
 
 use kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS;
 
-use super::CACHE_WARMING_MODES;
 use super::defaults::SETTINGS_DEFAULTS;
 use super::manager::{SettingsManager, invalid_setting_error, mark_modified};
 use super::manager_types::{
@@ -14,9 +13,11 @@ use super::raw_values::{
     optional_nested_number_setting, timeout_setting,
 };
 use super::schema::{
-    BranchSummarySettings, CacheWarmingMode, CompactionSettings, CredentialsStoreMode,
-    HttpSettings, RetrySettings, SessionShareDestination, TimeoutSetting, TransportSetting,
+    BranchSummarySettings, CacheRetentionMode, CacheWarmingMode, CompactionSettings,
+    CredentialsStoreMode, HttpSettings, RetrySettings, SessionShareDestination, TimeoutSetting,
+    TransportSetting,
 };
+use super::{CACHE_RETENTION_MODES, CACHE_WARMING_MODES};
 
 impl SettingsManager {
     /// `getTransport()`。
@@ -353,6 +354,29 @@ impl SettingsManager {
                 .extra
                 .shift_remove("cacheWarming");
             mark_modified(state, "cacheWarming", None);
+        });
+    }
+
+    /// `getCacheRetention()`：只读全局设置。
+    pub fn get_cache_retention(&self) -> CacheRetentionMode {
+        self.read_state()
+            .global_settings
+            .typed
+            .cache_retention
+            .filter(|mode| CACHE_RETENTION_MODES.contains(mode))
+            .unwrap_or(SETTINGS_DEFAULTS.cache_retention)
+    }
+
+    /// `setCacheRetention(mode)`。
+    pub fn set_cache_retention(&self, mode: CacheRetentionMode) {
+        self.mutate_global_and_save(|state| {
+            state.global_settings.typed.cache_retention = Some(mode);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("cacheRetention");
+            mark_modified(state, "cacheRetention", None);
         });
     }
 

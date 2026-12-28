@@ -196,6 +196,9 @@ impl Ui {
             }
             return Ok(());
         }
+        if self.stale_cache.is_some() && self.stale_cache_key(rpc, key).await? {
+            return Ok(());
+        }
         self.notice.clear();
         if self.nav.link.as_ref().is_some_and(|link| link.confirm(key)) {
             return Ok(());

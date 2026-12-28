@@ -216,6 +216,7 @@ async fn all_typed_keys_come_from_merged_layers() {
             http
         ),
         key_case!("cacheWarming", "idle", cache_warming),
+        key_case!("cacheRetention", "1h", cache_retention),
         key_case!(
             "websocketConnectTimeoutMs",
             "disabled",

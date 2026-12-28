@@ -224,6 +224,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `sessionDir` | string | — | 会话存储目录；优先级 `--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > `sessionDir` > 默认目录 |
 | `sessionRetention` | object | 见下表 | 会话文件清理策略 |
 | `cacheWarming` | `off` / `streaming` / `idle` | `streaming` | 缓存预热策略 |
+| `cacheRetention` | `auto` / `5m` / `1h` | `auto` | 提示缓存的保留时长：`auto` 按模型能力与对话规模自动选择（上下文估算达到 32k token 且渠道支持长保留时用 1 小时），`5m` 固定 5 分钟，`1h` 固定 1 小时。1 小时写缓存更贵，但能避免空闲后重付全部输入；短对话或不会久置时 5 分钟更省。不支持长保留的渠道不会收到 1 小时参数。显式的 `5m` / `1h` 优先于 `KIANA_CACHE_RETENTION` 环境变量；`KIANA_CACHE_RETENTION=long` 在 `auto` 未选择长保留时仍生效。`KIANA_CACHE_RETENTION` 只读进程环境变量，scoped `ProviderEnv` 里的同名变量读不到 |
 | `httpProxy` | string | — | HTTP/HTTPS 代理地址；启动时从全局设置读取 |
 | `httpIdleTimeoutMs` | number 或 `"disabled"` | `300000`（5 分钟） | 等待响应头/响应体的最大空闲间隔；`disabled` 表示不限制 |
 | `websocketConnectTimeoutMs` | number 或 `"disabled"` | — | WebSocket 连接超时；`disabled` 表示不限制 |
@@ -246,7 +247,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `fullscreenCopyOnSelect` | bool | `true` | 旧 Kiana TUI 的全屏选中复制设置 |
 | `fullscreenWheelScrollLines` | number 或 `"auto"` | `auto` | 旧 Kiana TUI 的滚轮滚动设置 |
 | `hideThinkingBlock` | bool | `false` | 旧版会话的思考块开关。Agent 终端请使用 `ui.thinking` |
-| `showCacheMissNotices` | bool | `false` | 旧版缓存成本与渠道恢复诊断的显示项。当前终端未使用 |
+| `showCacheMissNotices` | bool | `false` | 打开后，终端在最近一次缓存未命中时主动提示原因；`/status`、`/cost` 与 `/usage` 始终显示最近一次未命中原因 |
 | `quietStartup` | bool 或 `"header"` | `false` | 关闭启动期详细输出；`header` 只保留启动 header |
 | `collapseChangelog` | bool | `false` | 更新后显示精简 changelog |
 | `terminal` | object | 见下表 | 终端显示能力与图片设置 |

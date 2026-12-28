@@ -49,7 +49,7 @@ pub use budget::{
 };
 pub use cache::{
     CacheSemantics, apply_cache_breakpoints, cache_warmer_eligible,
-    has_known_prompt_cache_lifetime, prompt_cache_lifetime_seconds,
+    has_known_prompt_cache_lifetime, prompt_cache_lifetime_seconds, supports_long_cache_retention,
 };
 pub use capabilities::{
     CapabilityGate, CapabilitySet, CapabilitySide, MissingCapability, ModelOperation,
