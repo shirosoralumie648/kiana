@@ -302,6 +302,11 @@ async fn dispatch_matrix() {
                                     "{outcome:?}"
                                 );
                             }
+                            "init" => {
+                                assert_eq!(outcome.exit, 0, "{input}: {outcome:?}");
+                                assert!(outcome.stderr.is_empty(), "{input}: {outcome:?}");
+                                assert_eq!(outcome.prompts, [input]);
+                            }
                             _ => {
                                 assert_eq!(outcome.exit, 2, "{input}: {outcome:?}");
                                 assert!(outcome.stdout.is_empty(), "{input}: {outcome:?}");
@@ -331,6 +336,20 @@ async fn dispatch_matrix() {
                 "/rewind is not available in non-interactive mode\n"
             );
             assert!(checkpoint.prompts.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn init_with_leading_whitespace_reaches_prompt_with_arguments() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            let outcome = text(&session, "  /init focus on scripts").await;
+            assert_eq!(outcome.exit, 0, "{outcome:?}");
+            assert!(outcome.stderr.is_empty(), "{outcome:?}");
+            assert_eq!(outcome.prompts, ["/init focus on scripts"]);
         })
         .await;
 }
@@ -532,7 +551,7 @@ async fn doctor_via_host_hook() {
 }
 
 #[tokio::test]
-async fn builtin_commands_never_reach_the_model_in_print_mode() {
+async fn builtin_commands_except_init_never_reach_the_model_in_print_mode() {
     LocalSet::new()
         .run_until(async {
             let project = Project::new();
@@ -548,7 +567,7 @@ async fn builtin_commands_never_reach_the_model_in_print_mode() {
                     outcome
                         .prompts
                         .iter()
-                        .all(|prompt| !prompt.starts_with('/')),
+                        .all(|prompt| command.name == "init" || !prompt.starts_with('/')),
                     "{input} sent a builtin slash command to the model: {outcome:?}"
                 );
                 if lookup_command_metadata(&command.name)
@@ -557,7 +576,13 @@ async fn builtin_commands_never_reach_the_model_in_print_mode() {
                     != HeadlessPolicy::Prompt
                     || !matches!(
                         command.name.as_str(),
-                        "ide" | "review" | "commit" | "pr" | "worktree" | "security-review"
+                        "ide"
+                            | "review"
+                            | "commit"
+                            | "pr"
+                            | "worktree"
+                            | "security-review"
+                            | "init"
                     )
                 {
                     assert!(

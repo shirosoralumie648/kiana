@@ -5,6 +5,19 @@ use super::*;
 #[path = "goal.rs"]
 mod goal;
 
+fn normalize_init_command_text(text: &mut String) {
+    let is_init_command = text
+        .trim()
+        .strip_prefix('/')
+        .and_then(|slash| slash.split_whitespace().next())
+        .is_some_and(|name| name == "init");
+    if is_init_command {
+        // Command recognition trims surrounding whitespace, and template expansion
+        // requires the slash to be the first character.
+        *text = text.trim_start().to_owned();
+    }
+}
+
 impl PrintRun {
     /// Suppress the previous assistant projection, including on local errors.
     fn mark_local(&self) {
@@ -62,8 +75,9 @@ impl PrintRun {
             Some(Ok(2))
         };
         let output = match metadata.headless_policy {
-            // 集成命令由后面的 execute_integration_command 处理；其余 Prompt 命令在非交互模式
-            // 不能展开模板或调用模型，直接说明不可用，避免把斜杠命令当普通消息发给模型。
+            // `/init` 在文本模式仍需展开提示模板，供脚本生成 AGENTS.md；其他 Prompt
+            // 命令仍在这里拦截，只有集成命令交给后续处理。
+            HeadlessPolicy::Prompt if name == "init" => return None,
             HeadlessPolicy::Prompt if is_integration_command(name) => return None,
             HeadlessPolicy::Prompt => return unavailable(),
             HeadlessPolicy::Unsupported => return unavailable(),
@@ -101,6 +115,9 @@ impl PrintRun {
         last_message: Option<&mut LastMessageWriter>,
         interrupt: Option<&CancellationToken>,
     ) -> Option<Result<i32, String>> {
+        if self.mode == PrintOutputMode::Text {
+            normalize_init_command_text(text);
+        }
         if let Some(slash) = text.trim().strip_prefix('/') {
             let (name, args) = slash
                 .split_once(char::is_whitespace)
