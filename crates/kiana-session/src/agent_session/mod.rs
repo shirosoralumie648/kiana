@@ -241,7 +241,8 @@ use helpers::{
     image_resize_options_from_model, js_thrown_value_is_error, message_key, models_equal,
     normalize_message_content, normalized_to_build_options, queue_mode_from_settings,
     session_event_from_agent_event, session_event_from_agent_event_with_message, spawn_local_event,
-    text_content, thinking_level_text, tool_call_event_from_json, tool_result_event_from_json,
+    text_content, thinking_level_text, throw_provider_error, tool_call_event_from_json,
+    tool_result_event_from_json,
 };
 
 mod provider_config;
@@ -725,14 +726,6 @@ pub(crate) struct Core {
     background_model: OnceLock<Arc<background_model::BackgroundModelService>>,
 }
 
-/// 扩展注册失败时按 TS 的同步抛出语义中断动作。
-///
-/// `kiana-ext-api` 的 provider 动作签名返回 `()`（冻结契约）；`kiana-extensions` 的 runner 把
-/// 注入的 Rust 闭包装进 `catch_item`，panic 的 payload 会经 `PROVIDER_ACTION_ERROR`
-/// 变成扩展调用点的同步 JS 异常（见 `runner/mod.rs#bind_core`）。
-fn throw_provider_error(error: impl std::fmt::Display) -> ! {
-    panic!("{error}");
-}
 mod setup;
 pub use setup::session_config_diagnostics;
 pub(crate) use setup::{
@@ -750,6 +743,10 @@ pub(crate) mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;
+mod pending_questions;
+pub use pending_questions::{PendingQuestion, PendingQuestionOutcome};
+mod notice_tool;
+mod wait_tool;
 pub use approval::AUTO_APPROVE_REASON;
 pub(crate) use approval::with_shell_command_prefix;
 use approval::{

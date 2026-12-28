@@ -129,12 +129,14 @@ async fn keeps_extension_tools_active_when_builtin_defaults_are_disabled() {
                 "notebook_edit",
                 "powershell",
                 "read",
+                "send_message_to_user",
                 "task",
                 "task_interrupt",
                 "task_resume",
                 "task_send",
                 "task_wait",
                 "update_plan",
+                "wait",
                 "write"
             ]
         );

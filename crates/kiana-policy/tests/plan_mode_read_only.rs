@@ -175,6 +175,8 @@ fn built_in_plan_session_tools_are_allowed_in_each_supported_mode() {
             "EnterPlanMode",
             "ExitPlanMode",
             "AskUserQuestion",
+            "wait",
+            "send_message_to_user",
         ] {
             let request = PermissionRequest::from_tool_call(tool, &json!({}), workspace.path());
             assert!(

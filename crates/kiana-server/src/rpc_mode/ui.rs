@@ -327,10 +327,15 @@ impl ExtensionUiContext for RpcUiContext {
                 opts,
                 None,
                 |id| {
-                    send(&json!({
+                    // 只在挂起提问时带 pending：blocking 的老客户端（deny_unknown_fields）仍能解析。
+                    let mut packet = json!({
                         "type":"extension_ui_request","method":"ask_user","id":id,
                         "questions":request.questions,
-                    }))
+                    });
+                    if request.pending {
+                        packet["pending"] = json!(true);
+                    }
+                    send(&packet)
                 },
                 |reply| {
                     if is_truthy(reply.get("cancelled")) {
@@ -630,7 +635,10 @@ mod tests {
             ui.permission_card(card()).await,
             Some(PermissionCardChoice::Reject { .. })
         ));
-        let request = AskUserRequest { questions: vec![] };
+        let request = AskUserRequest {
+            questions: vec![],
+            pending: false,
+        };
         assert_eq!(
             ui.ask_user(request, None).await.unwrap_err(),
             ASK_USER_DECLINED
@@ -651,7 +659,10 @@ mod tests {
         let mut prompt = ui.permission_card(card());
         assert!(futures::poll!(&mut prompt).is_pending());
         drop(prompt);
-        let request = AskUserRequest { questions: vec![] };
+        let request = AskUserRequest {
+            questions: vec![],
+            pending: false,
+        };
         assert_eq!(
             ui.ask_user(request, None).await.unwrap_err(),
             ASK_USER_REQUIRES_UI

@@ -162,12 +162,14 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
                 "notebook_edit",
                 "powershell",
                 "read",
+                "send_message_to_user",
                 "task",
                 "task_interrupt",
                 "task_resume",
                 "task_send",
                 "task_wait",
                 "update_plan",
+                "wait",
                 "write"
             ]
         );
@@ -275,7 +277,9 @@ async fn activates_an_inactive_extension_tool_with_plus_name() {
                 "inactive_tool",
                 "ls",
                 "read",
-                "update_plan"
+                "send_message_to_user",
+                "update_plan",
+                "wait"
             ]
         );
         session.dispose();
@@ -410,7 +414,9 @@ async fn applies_plus_and_minus_tool_options_to_the_default_selection() {
                 "inactive_tool",
                 "ls",
                 "read",
-                "update_plan"
+                "send_message_to_user",
+                "update_plan",
+                "wait"
             ]
         );
         session.dispose();
@@ -534,12 +540,14 @@ async fn applies_through_service_based_session_creation() {
                 "notebook_edit",
                 "powershell",
                 "read",
+                "send_message_to_user",
                 "task",
                 "task_interrupt",
                 "task_resume",
                 "task_send",
                 "task_wait",
                 "update_plan",
+                "wait",
                 "write"
             ]
         );
@@ -791,7 +799,9 @@ async fn resume_uses_default_tools_when_the_transcript_records_no_loadout() {
                 "ls",
                 "notebook_edit",
                 "read",
+                "send_message_to_user",
                 "update_plan",
+                "wait",
                 "write"
             ]
         );
@@ -886,12 +896,14 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
                 "ls",
                 "notebook_edit",
                 "read",
+                "send_message_to_user",
                 "task",
                 "task_interrupt",
                 "task_resume",
                 "task_send",
                 "task_wait",
                 "update_plan",
+                "wait",
                 "write"
             ]
         );
@@ -996,12 +1008,14 @@ async fn reload_keeps_explicit_tool_options() {
                 "ls",
                 "notebook_edit",
                 "read",
+                "send_message_to_user",
                 "task",
                 "task_interrupt",
                 "task_resume",
                 "task_send",
                 "task_wait",
                 "update_plan",
+                "wait",
                 "write"
             ]
         );

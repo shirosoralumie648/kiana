@@ -27,12 +27,13 @@ type AsyncCompletion = (
 );
 
 #[derive(Default)]
-struct AsyncHookState {
+pub(super) struct AsyncHookState {
     cancel: Arc<CancellationToken>,
     cancelled: bool,
     completions: Option<mpsc::UnboundedSender<AsyncCompletion>>,
     pending: VecDeque<(RewakeKey, CustomMessage)>,
     recent: VecDeque<RewakeKey>,
+    pub(super) pending_state: Arc<pending_questions::PendingState>,
 }
 
 impl AsyncHookState {
@@ -50,7 +51,7 @@ pub(crate) struct HookRuntime {
     hook_turn_lock: tokio::sync::Mutex<()>,
     listeners: SessionEventListeners,
     prompt_executor: OnceLock<Arc<dyn PromptHookExecutor>>,
-    async_hooks: Mutex<AsyncHookState>,
+    pub(super) async_hooks: Mutex<AsyncHookState>,
     lifetime: watch::Sender<Option<CancellationToken>>,
     pub(super) rewake_ready: Notify,
     pub(super) rewake_bound: OnceLock<()>,

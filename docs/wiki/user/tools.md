@@ -52,6 +52,8 @@ kiana --no-builtin-tools
 | `task_resume` | 为可恢复的 Work 启动后续运行 | 同上 |
 | `apply_patch` | 用补丁修改一个或多个文件 | 当前模型命中配置时替换 `edit` |
 | `lsp` | 查询语言服务器的符号、位置和调用关系 | 否 |
+| `wait` | 等超时、用户消息或后台任务变化，等待期间不发模型请求 | 是 |
+| `send_message_to_user` | 边干边给用户发一条不结束 turn 的进度消息 | 是 |
 
 标准会话默认激活上表标为「是」的工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
 
@@ -459,7 +461,9 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | `TodoWrite` | `todos` 数组，每项含非空 `content`、`activeForm` 和 `status` | 替换列表，全部完成或传 `[]` 时清空。支持 `pending`、`in_progress`、`completed`，成功返回确认文本 |
 | `EnterPlanMode` | `{}` | 进入计划模式并切换到只读权限，返回确认文本 |
 | `ExitPlanMode` | `{}` | 请求批准非空计划。批准后退出并写 Markdown 文件。继续规划时返回 `Plan rejected; still in plan mode` |
-| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other` | 交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`。取消、超时或无 UI 时返回工具错误。无人值守的 `-p` / `--mode json` 运行不提供此工具（从工具表、工具定义和 active 工具列表移除） |
+| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other`。可选顶层 `mode`：`blocking`（默认）或 `default`；`default` 模式每个问题要带合法 `default`（单选为选项 `label` 字符串，多选为 `label` 数组） | `blocking`：交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`；取消、超时或无 UI 时返回工具错误。`default`：立即返回 `{answers, cancelled: false, pending: true, usedDefaults: true, questionId}`，问题挂起在输入框上方，用户回答与默认不同时再让模型按回答修改；删数据、花钱、不可逆等危险操作必须用 `blocking`。无人值守的 `-p` / `--mode json` 运行不提供此工具（从工具表、工具定义和 active 工具列表移除） |
+| `wait` | `timeout_ms`（0–3600000，默认 60000），可选 `task_id`（等指定后台任务到终态） | 不轮询：同时等超时、取消、用户消息和后台变化。返回 `{reason: "timeout" \| "background_task" \| "user_message" \| "cancelled", elapsed_ms}`，有 `task_id` 时附任务状态与输出尾部。等待期间 0 次模型请求，超时不取消后台任务 |
+| `send_message_to_user` | `message`（trim 后非空，≤2000 字符），可选 `level: "info" \| "warning"` | 不结束 turn 的异步捎话：发 `HookNotification`（`hook_event: "agent_message"`），TUI 显示为普通通知。会话级限频 60 秒 5 条，超限返回工具错误。成功返回 `{"delivered": true}` |
 
 下表以默认基础工具集为起点。各行独立，未列出的设置沿用默认值。
 
@@ -473,7 +477,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | 子代理 | 按子代理工具范围继承 `AskUserQuestion` 及当前跟踪工具。计划模式开关仅供父会话模型调用 |
 | `--exclude-tools update_plan` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，仍可用 `/plan approve` 审批已有计划 |
 
-无人值守运行（`-p` / `--mode json`）不提供 `AskUserQuestion`，无论上表如何设置；系统提示会说明不要提问、信息不全时按最合理理解继续并把假设写进最终回复。有交互 UI、RPC 或 ACP 时照常提供。
+无人值守运行（`-p` / `--mode json`）不提供 `AskUserQuestion`，无论上表如何设置；系统提示会说明不要提问、信息不全时按最合理默认继续，并在最终回复末尾用 `我替你决定了什么` 小节逐条列出（决定/默认、影响、用户若不同意怎么改），删数据、花钱、不可逆等危险操作不得自行执行。有交互 UI、RPC 或 ACP 时照常提供。
 
 使用 Anthropic API 时，Kiana 按注册名发送工具，并保留返回的工具名称和大小写。自定义工具应使用与注册时一致的名称。
 

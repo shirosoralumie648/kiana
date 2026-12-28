@@ -31,6 +31,7 @@ pub(super) enum Target {
     IdleRetry,
     IdleModel,
     ExitChoice(usize),
+    PendingQuestion(usize),
 }
 
 /// Keep a click on a stable, local control if another area changed between
@@ -172,6 +173,31 @@ impl Ui {
                     return self.exit_prompt_key(rpc, "\r").await;
                 }
             }
+            Target::PendingQuestion(index) => return self.open_pending_question(rpc, index).await,
+        }
+        Ok(())
+    }
+
+    async fn open_pending_question(&mut self, rpc: &mut Rpc, index: usize) -> Result<(), String> {
+        let Some((packet, source)) = self.events.open_pending_question(index) else {
+            return Ok(());
+        };
+        if let Some(mut dialog) = Dialog::new(&packet, &source, &self.feed, &self.cwd, self.locale)
+        {
+            if self
+                .last_typed
+                .is_some_and(|t| t.elapsed() < super::dialog::IDLE_HOLD)
+            {
+                dialog.note_draft(&self.draft.text);
+            }
+            self.notifier.approval(&self.session);
+            self.dialogs.push_back(dialog);
+            self.pause_auto_resume(true);
+        } else if let Some(reply) = self
+            .events
+            .answer(&json!({"id": packet["id"], "error": "unsupported"}))
+        {
+            rpc.send(&reply).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }

@@ -529,7 +529,8 @@ impl Core {
     /// 审批处理器仍可能放行部分操作。
     const UNATTENDED_MODE_PROMPT: &'static str = "\
 This run is non-interactive: no interactive user is available to answer questions. The AskUserQuestion tool is not available.
-- Do not ask the user questions or wait for an answer. When information is missing, proceed with the most reasonable interpretation and state your assumptions in your final response.
+- Do not ask the user questions or wait for an answer. When information is missing, proceed with the most reasonable default and keep going. At the end of your final response, list every decision you made on your own under the heading `我替你决定了什么`, one per line: what you decided and the default you chose, what it affects, and how the user can change it if they disagree.
+- Never take a dangerous action on your own: deleting data, spending money, or anything else that cannot be undone. Stop and list it in your final response instead.
 - Approval rules, `--yes`, or an external approval handler may still allow some actions, but when an action is denied because no one can approve it, do not retry the same command or tool call or try the same action with different arguments. Use an approach that does not require approval, or skip it and list in your final response what was not done and why, including any `--allow` parameter suggested by the denial.";
 
     pub(super) fn is_unattended(&self) -> bool {

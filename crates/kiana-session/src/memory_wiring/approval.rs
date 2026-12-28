@@ -153,6 +153,7 @@ fn build_ask(preview: &str, scope_label: &str) -> AskUserRequest {
             ],
             multi_select: false,
         }],
+        pending: false,
     }
 }
 

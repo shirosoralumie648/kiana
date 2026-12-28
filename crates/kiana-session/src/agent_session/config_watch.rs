@@ -208,6 +208,13 @@ impl Drop for Core {
     fn drop(&mut self) {
         // 即使未调用 `dispose`，空闲 watcher 也能在会话释放时退出。
         self.config_watch_cancel.cancel();
+        let state = self.pending_state();
+        for record in lock(&state.questions).drain(..) {
+            record.cancel.cancel();
+        }
+        for (_, handle) in lock(&state.listeners).drain() {
+            handle.abort();
+        }
     }
 }
 

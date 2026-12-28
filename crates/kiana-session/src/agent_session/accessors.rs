@@ -204,14 +204,6 @@ impl AgentSession {
         }
     }
 
-    pub(crate) async fn dispose_and_reap(&self) {
-        self.dispose();
-        self.core.reap_background_model_tasks().await;
-        if let Some(remote) = &self.core.remote_tools {
-            remote.shutdown().await;
-        }
-    }
-
     pub fn dispose(&self) {
         // 技能激活只在会话内有效；销毁时全部撤销（`allowed-tools` 不会泄漏到后续会话）。
         self.core.end_skill_session();
@@ -220,6 +212,7 @@ impl AgentSession {
         self.core.abort_branch_summary();
         self.core.config_watch_cancel.cancel();
         self.core.cancel_background_model();
+        self.core.cancel_pending_questions();
         for (_id, token) in lock(&self.core.bash_abort).iter() {
             token.cancel();
         }

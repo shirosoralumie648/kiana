@@ -29,6 +29,11 @@
 continuity 的 `background` 启用时注册为默认工具；显式配置了 `defaultTools` 且名单里没有它们时
 需要按名加入。
 
+`wait` 工具用来等：`timeout_ms`（0–3600000，默认 60000）内不轮询，同时等超时、取消、用户消息
+和后台变化。带 `task_id` 时任务到终态立即返回（同样只认本会话的任务），不带时任何后台变化都
+唤醒；等待期间 0 次模型请求，超时不取消任务。返回 `reason`（`timeout` / `background_task` /
+`user_message` / `cancelled`）和 `elapsed_ms`，带 `task_id` 时附任务状态和输出尾部。
+
 任务在后台继续运行，不随当前 turn 结束而取消；终态通过会话的后台通知送达，通知正文末尾附上
 输出文件最后 2 KiB 的输出尾部（`content` 仍是字符串，`details` 额外带 `outputTail`）。
 用户明确放到后台的任务不随 Ctrl+C、关窗口或 Kiana 进程退出而终止；普通前台 `bash` 调用在

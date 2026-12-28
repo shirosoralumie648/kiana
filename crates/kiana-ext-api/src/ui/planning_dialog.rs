@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub struct AskUserRequest {
     /// 要依次向用户展示的问题；顺序即展示顺序。
     pub questions: Vec<AskUserPromptQuestion>,
+    /// 默认模式的问题不等待回答，挂起后先按默认继续；UI 收到后不能弹模态框。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// 带标题芯片的单选或多选问题。UI 会为每题追加 Other。

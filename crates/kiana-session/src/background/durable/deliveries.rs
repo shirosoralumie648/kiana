@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::continuity::BackgroundReady;
+
 impl DurableTaskJournal {
     /// 取走待投递的 terminal 通知（父会话在下一轮 run 开始时消费）。
     pub fn take_notifications(&self) -> Vec<BackgroundTaskNotification> {
@@ -92,9 +94,36 @@ impl DurableTaskJournal {
             .len()
     }
 
+    /// 某个父会话的待投递通知数（别的会话的不算）。
+    pub fn pending_notifications_for(&self, session_id: &str) -> usize {
+        self.notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|notification| notification.parent_session_id == session_id)
+            .count()
+    }
+
+    /// 某个父会话的后台变化版本号（首次取时建一个 0 的计数器）。
+    pub(crate) fn ready_version_for(&self, session_id: &str) -> Arc<std::sync::atomic::AtomicU64> {
+        let mut versions = self
+            .ready_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(versions.entry(session_id.to_owned()).or_default())
+    }
+
+    /// 取一次后台变化快照：唤醒信号、版本号、待投递数。
+    pub(crate) fn ready_snapshot(&self, session_id: &str) -> BackgroundReady {
+        let version = self.ready_version_for(session_id);
+        let pending = self.pending_notifications_for(session_id);
+        (Arc::clone(&self.ready), version, pending)
+    }
+
     /// 把通知放进进程内待投递队列（按 `task_id:terminal_seq` 去重）。
     pub(super) fn enqueue_notification(&self, notification: BackgroundTaskNotification) {
         let key = notification_key(&notification);
+        let parent = notification.parent_session_id.clone();
         let mut notifications = self
             .notifications
             .lock()
@@ -105,6 +134,22 @@ impl DurableTaskJournal {
         {
             notifications.push(notification);
             drop(notifications);
+            // wait 工具也等这个 Notify；notify_waiters 叫醒所有在等的人，notify_one 留一个许可给后来的。
+            // 版本号让 wait 不必依赖 notify_one 的许可：等待前后比较版本就知道有没有新变化。
+            // 版本按父会话分开记：别的会话的通知不该唤醒这个会话的 wait。
+            {
+                let mut versions = self
+                    .ready_versions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let version = Arc::clone(
+                    versions
+                        .entry(parent)
+                        .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0))),
+                );
+                version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.ready.notify_waiters();
             self.ready.notify_one();
         }
     }

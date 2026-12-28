@@ -454,7 +454,7 @@ impl Core {
         }
         for mut definition in self
             .plan_session_tool_definitions(&planning)
-            .chain(std::iter::once(self.ask_user_tool_definition()))
+            .chain(self.pending_question_tool_definitions())
         {
             if matches!(definition.name.as_str(), "EnterPlanMode" | "ExitPlanMode") {
                 // 子代理工具池从父会话的 callable 工具构造，计划开关只供父模型调用。

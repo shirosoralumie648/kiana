@@ -77,7 +77,7 @@ impl Core {
         let background = self
             .continuity
             .as_ref()
-            .and_then(|state| state.background_ready());
+            .and_then(|state| state.background_ready(&self.session_id()));
         local.spawn_local(async move {
             loop {
                 tokio::select! {
@@ -89,7 +89,7 @@ impl Core {
                     () = runtime.rewake_ready.notified() => {}
                     () = async {
                         match &background {
-                            Some(ready) => ready.notified().await,
+                            Some((ready, _, _)) => ready.notified().await,
                             None => std::future::pending::<()>().await,
                         }
                     } => {}

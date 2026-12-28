@@ -433,6 +433,7 @@ fn env_truthy(value: &str) -> bool {
     )
 }
 
+pub(crate) type BackgroundReady = (Arc<tokio::sync::Notify>, Arc<AtomicU64>, usize);
 /// 会话持有的连续性状态。
 pub struct ContinuityRuntime {
     options: ContinuityOptions,
@@ -736,10 +737,9 @@ impl ContinuityRuntime {
         notifications
     }
 
-    pub(crate) fn background_ready(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.background_journal
-            .as_ref()
-            .map(|journal| Arc::clone(&journal.ready))
+    pub(crate) fn background_ready(&self, sid: &str) -> Option<BackgroundReady> {
+        let j = self.background_journal.as_ref()?;
+        Some(j.ready_snapshot(sid))
     }
 
     fn track_pending_background_acks(&self, notifications: &[BackgroundTaskNotification]) {

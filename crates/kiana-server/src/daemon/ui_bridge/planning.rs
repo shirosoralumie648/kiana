@@ -30,7 +30,7 @@ impl UiBridge {
         let requests: Vec<&Value> = pending
             .values()
             .filter(|entry| {
-                entry.deadline > now
+                entry.deadline.is_none_or(|deadline| deadline > now)
                     && !entry.signal.is_cancelled()
                     && !entry.shutdown.is_cancelled()
             })

@@ -22,6 +22,7 @@ mod planning_cli;
 mod startup_project_trust;
 mod startup_session_name;
 mod u3_cjk_diff;
+mod u3_pending_question;
 mod u3_side;
 mod u3_terminal;
 mod work_d6_migration_backup_rollback;
