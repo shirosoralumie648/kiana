@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import Module, { createRequire } from 'node:module';
 import { test } from 'node:test';
 
@@ -169,13 +170,13 @@ test('保存流程把最近一条用户要求、名字和 paths 发给接口', a
       return { path: '.kiana/rules/naming.md', etag: 'sha256:abc' };
     },
   });
-  state.answers.push('请使用描述性的变量名', 'naming', 'src/**/*.ts\nsrc/**/*.tsx');
+  state.answers.push('请使用描述性的变量名', 'naming', 'src/**/*.{ts,tsx},app/**/*.css');
   await rules.saveRuleFromConversation({ host });
   assert.deepEqual(calls, [
-    { name: 'naming', content: '请使用描述性的变量名', paths: ['src/**/*.ts', 'src/**/*.tsx'] },
+    { name: 'naming', content: '请使用描述性的变量名', paths: ['src/**/*.{ts,tsx}', 'app/**/*.css'] },
   ]);
   assert.equal(state.inputs[0].value, '请使用描述性的变量名');
-  assert.equal(state.shown[0][0].fsPath, '/repo/.kiana/rules/naming.md');
+  assert.equal(state.shown[0][0].fsPath, join('/repo', '.kiana', 'rules', 'naming.md'));
   assert.equal(state.messages[0][0], 'info');
   assert.match(state.messages[0][1], /已保存规则/);
 });
@@ -201,6 +202,21 @@ test('保存失败时显示具体原因', async () => {
   assert.deepEqual(state.messages[0], ['error', '已存在同名规则，请换一个名字。']);
 });
 
+test('不完整的路径 glob 仍由保存接口拒绝', async () => {
+  reset();
+  const calls = [];
+  const host = fakeHost({
+    saveRule: async (request) => {
+      calls.push(request);
+      throw new HostError('E_INVALID_RULE_PATH');
+    },
+  });
+  state.answers.push('内容', 'invalid-path', '[');
+  await rules.saveRuleFromConversation({ host });
+  assert.deepEqual(calls, [{ name: 'invalid-path', content: '内容', paths: ['['] }]);
+  assert.deepEqual(state.messages[0], ['error', 'paths 里有不合法的匹配模式，请检查后重试。']);
+});
+
 test('没连上 Host 时给出提示', async () => {
   reset();
   await rules.openRules({});
@@ -208,7 +224,24 @@ test('没连上 Host 时给出提示', async () => {
   assert.match(state.messages[0][1], /Host/);
 });
 
-test('paths 支持逗号或换行分隔并去掉空白', () => {
-  assert.deepEqual(rules.parseRulePaths(' a/** \nb/**，c '), ['a/**', 'b/**', 'c']);
+test('paths 保留 glob 花括号中的英文逗号并支持外部分隔符', () => {
+  assert.deepEqual(rules.parseRulePaths('src/**/*.{ts,tsx}'), ['src/**/*.{ts,tsx}']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*.[t,s],app/**/*.css'), ['src/**/*.[t,s]', 'app/**/*.css']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*[[],app/**/*.css'), ['src/**/*[[]', 'app/**/*.css']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*[],],app/**/*.css'), ['src/**/*[],]', 'app/**/*.css']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*[!],],app/**/*.css'), ['src/**/*[!],]', 'app/**/*.css']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*[^],],app/**/*.css'), ['src/**/*[^],]', 'app/**/*.css']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*.ts,src/**/*.tsx'), ['src/**/*.ts', 'src/**/*.tsx']);
+  assert.deepEqual(rules.parseRulePaths('src/**/*.{ts,tsx},app/**/*.css'), [
+    'src/**/*.{ts,tsx}',
+    'app/**/*.css',
+  ]);
+  assert.deepEqual(rules.parseRulePaths('src/**/*.{ts,tsx}，app/**/*.css\n docs/**/*.md'), [
+    'src/**/*.{ts,tsx}',
+    'app/**/*.css',
+    'docs/**/*.md',
+  ]);
   assert.deepEqual(rules.parseRulePaths('  '), []);
+  assert.deepEqual(rules.parseRulePaths('['), ['[']);
+  assert.deepEqual(rules.parseRulePaths('invalid{\nsrc/**/*.{ts,tsx}'), ['invalid{', 'src/**/*.{ts,tsx}']);
 });

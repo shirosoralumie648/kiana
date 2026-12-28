@@ -84,10 +84,55 @@ export async function openRules(project: Project): Promise<void> {
 }
 
 export function parseRulePaths(text: string): string[] {
-  return text
-    .split(/[\n,，]/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const paths: string[] = [];
+  let current = '';
+  let braceDepth = 0;
+  let inCharClass = false;
+  let charClassNeedsFirstLiteral = false;
+  let charClassNegated = false;
+
+  const pushCurrent = () => {
+    const path = current.trim();
+    if (path) paths.push(path);
+    current = '';
+    braceDepth = 0;
+    inCharClass = false;
+    charClassNeedsFirstLiteral = false;
+    charClassNegated = false;
+  };
+
+  for (const character of text) {
+    if (
+      character === '\n' ||
+      character === '，' ||
+      (character === ',' && braceDepth === 0 && !inCharClass)
+    ) {
+      pushCurrent();
+      continue;
+    }
+    if (inCharClass) {
+      if (charClassNeedsFirstLiteral) {
+        if (!charClassNegated && (character === '!' || character === '^')) {
+          charClassNegated = true;
+        } else {
+          charClassNeedsFirstLiteral = false;
+        }
+      } else if (character === ']') {
+        inCharClass = false;
+      }
+    } else if (character === '[') {
+      inCharClass = true;
+      charClassNeedsFirstLiteral = true;
+      charClassNegated = false;
+    } else if (character === '{') {
+      braceDepth += 1;
+    } else if (character === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+    }
+    current += character;
+  }
+  pushCurrent();
+  return paths;
 }
 
 function messageText(content: Entry['message']['content']): string {
@@ -152,7 +197,7 @@ export async function saveRuleFromConversation(project: Project): Promise<void> 
   if (name === undefined) return;
   const pathText = await vscode.window.showInputBox({
     title: '适用路径',
-    prompt: 'paths，用逗号或换行分隔；留空就是开场加载',
+    prompt: 'paths，用逗号或换行分隔；花括号里的逗号保留；留空就是开场加载',
     ignoreFocusOut: true,
   });
   if (pathText === undefined) return;
