@@ -4,7 +4,7 @@
 //!
 //! 清单顺序决定 `/tools` 的展示顺序；`replaceable` 标志决定同名扩展的覆盖关系。两者都必须
 //! 与 TS 逐项一致：
-//! `llama.cpp` 在前且**不可替换**；`codemode`、`tool-search`、`mcp` 都标记 `replaceable`：
+//! `llama.cpp` 在前且**不可替换**；`codemode`、`tool-search`、`mcp`、`xlsx-form` 都标记 `replaceable`：
 //! 注册了同名工具/命令（例如第三方 MCP 扩展注册 `/mcp`）的扩展会**整体替换**内建项，而不是
 //! 与之并行运行。替换语义由 `kiana-resources` 的 loader 实现；本模块只负责名字、顺序与标志位。
 //!
@@ -31,7 +31,7 @@
 //! # 修改须知
 //!
 //! 名字与顺序是可观察契约：`tests/builtin_registry.rs` 逐项断言名字、顺序与两个标志位，并
-//! 实际调用四个工厂验证它们注册的 tool/command。改名还会让 settings/CLI 里已有的
+//! 实际调用五个工厂验证它们注册的 tool/command。改名还会让 settings/CLI 里已有的
 //! `builtin:<name>` 引用变成 `Unknown built-in extension` 加载错误。
 
 use std::sync::Arc;
@@ -42,6 +42,7 @@ use crate::builtins::codemode::index::{CodemodeExtensionOptions, create_codemode
 use crate::builtins::llama::index::llama_extension;
 use crate::builtins::mcp::index::{McpExtensionOptions, create_mcp_extension};
 use crate::builtins::tool_search::index::create_tool_search_extension;
+use crate::builtins::xlsx_form::index::create_xlsx_form_extension;
 
 /// `llamaExtension(kiana)` 的工厂包装（TS 的 `llamaExtension` 是同步函数）。
 ///
@@ -57,9 +58,9 @@ fn llama_factory() -> ExtensionFactory {
     })
 }
 
-/// 四个内置扩展，顺序与 TS 逐项一致。
+/// 五个内置扩展，顺序与 TS 逐项一致。
 ///
-/// 返回长度为 4 的 `Vec<InlineExtension>`，元素全部是 `InlineExtension::Named` 且带
+/// 返回长度为 5 的 `Vec<InlineExtension>`，元素全部是 `InlineExtension::Named` 且带
 /// `builtin: Some(true)`。每次调用都会新建工厂闭包；`codemode` 与 `mcp` 分别使用
 /// `CodemodeExtensionOptions::default()` 与 `McpExtensionOptions::default()`（工厂被调用时
 /// 再克隆选项）。
@@ -95,6 +96,13 @@ pub fn builtin_extensions() -> Vec<InlineExtension> {
         InlineExtension::Named {
             name: "tool-search".to_string(),
             factory: create_tool_search_extension(),
+            hidden: None,
+            replaceable: Some(true),
+            builtin: Some(true),
+        },
+        InlineExtension::Named {
+            name: "xlsx-form".to_string(),
+            factory: create_xlsx_form_extension(),
             hidden: None,
             replaceable: Some(true),
             builtin: Some(true),

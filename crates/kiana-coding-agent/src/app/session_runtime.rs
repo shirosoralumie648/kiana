@@ -121,8 +121,15 @@ pub(super) async fn create_runtime_factory(
         project_trust_context,
     )
     .await?;
-    let (services, integrations) =
-        load_runtime_services(&mut captures, &mut project, &cwd, &agent_dir).await?;
+    let xlsx_guard = kiana_host::xlsx_form_guard::XlsxFormGuardState::new(cwd.clone());
+    let (services, integrations) = load_runtime_services(
+        &mut captures,
+        &mut project,
+        &cwd,
+        &agent_dir,
+        Some(xlsx_guard.guard()),
+    )
+    .await?;
     let settings_manager = services.settings_manager.clone();
     let SessionPlanning {
         plan_mode,
@@ -167,6 +174,7 @@ pub(super) async fn create_runtime_factory(
         legacy_settings_plan,
     })
     .await?;
+    xlsx_guard.bind(&result.session);
     Ok(result)
 }
 

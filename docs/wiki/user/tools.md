@@ -483,6 +483,21 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 
 `planning.readOnlyShell` 在只读权限模式下按字面 argv 前缀逐段检查内建 `bash`。每段须命中 allow，deny 优先。写重定向、动态展开和被识别为写入的子命令会被拒绝。详见[计划模式与只读命令](permissions.md#计划模式与只读命令)。
 
+### Excel 模板填写（`xlsx_form`）
+
+`xlsx_form` 是内置 `xlsx-form` 扩展注册的工具（默认不激活：用 `--tools xlsx_form`、settings 的 `defaultTools` 或 `setActiveTools()` 按需启用）。它把 Excel 模板按“标签 → 值”填成新副本：先 `preview` 看清每个值要写到哪一格，再 `fill`；写错用 `verify` 找差异、`repair` 只修疑似区域。
+
+| 动作 | 参数 | 做什么 |
+| --- | --- | --- |
+| `preview` | `template`、`items`（`label`、`value`，可选 `source`、`occurrence`、`cell`）、可选 `preserve`、`plan_path` | 只读扫描工作簿：工作表、区块、每个标签出现次数与候选格。自动定位只在标签唯一出现且只有一个候选格时成立；多候选、同名多次、同目标格不同值标 `ambiguous` / `conflict` 并列出候选项，保持待定不写。`plan_path` 给出时把计划（`version: 1`、`template_sha256`、`plan_sha256`）原子写到该文件 |
+| `fill` | `template`、`output`、`plan` 或 `plan_path` | 重算模板 sha256 与计划的 `template_sha256` 比对，不一致立即失败并要重新预览；拒绝 `output == template` 和已存在的输出，只写新副本。只写状态 `ready` 的项，待定项留空。写完立刻 `verify` 并更新计划的 `output_sha256` 与 `written` |
+| `verify` | `template`、`output`、`plan` 或 `plan_path` | 重新读磁盘：核对模板摘要（变了要重预览）和输出摘要（与计划记录不一致 → `manual_modification`），逐项核对目标格地址和值，并列 `unexpected_changes` 与疑似区域（sheet + range） |
+| `repair` | `template`、`output`、`plan`、`suspect_region`（`{sheet, range}`）、`apply`（默认 `false`） | 只在疑似区域从原模板恢复（单元格、合并、公式、样式按模板还原），再在已确认单元格内按计划重填；`apply=false` 只返回改动预览，`true` 原子写回输出并重新 `verify`。区域内有冲突/待定项或补丁会溢出区域时列 `pending`，不写文件 |
+
+`preview` 的可读输出逐项写一行，例如 `联系人姓名 ← 附件第 2 页 → 申请表!E16`。标签出现多次时用 `occurrence`（按工作表、区块、行序 1-based）或 `cell`（`Sheet!E16`）在下一轮指定。
+
+局限：`.csv` 等非 xlsx 直接拒绝；加密工作簿、ZIP64、旧版 OLE 工作簿和超过 ZIP 读取上限（4096 条目 / 单条目 32 MiB / 总量 128 MiB）的文件同样拒绝，并给出中文说明。`.xlsm` 的宏、外部链接、透视表、数据验证、条件格式、绘图、表格等写进 `limitations`；受保护工作表（`sheetProtection`）下 `preview` 仍给完整填写清单但 `deliver_plan_only=true`，`fill` 不写文件。只改目标 sheet XML 中目标单元格的 `<c>` 片段（字符串用 `inlineStr`），其他 ZIP 条目解压后的内容不变，但 ZIP 容器元数据（extra/comment/外部属性、时间戳）与压缩字节会归一化；写入不重算公式缓存、不更新 `dimension`、不复制相邻样式。`output` 不得是当前 Work 的受保护文件（宿主执行前会检查并拒绝）；`plan_path` 已存在且不是本计划的文件时不覆盖；`repair` 在输出摘要与计划记录不一致时拒绝并列 `pending`，区域内有冲突/待定项或补丁会溢出区域时也不写，仍不确定的项保持待定不写。
+
 ## BashExecutionStatus
 
 `BashExecutionStatus` 是 bash 执行结果的结构化状态，定义在扩展 API 中，不依赖沙箱实现。JSON 使用外部标签 + camelCase 变体名：

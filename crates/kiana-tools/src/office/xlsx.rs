@@ -230,23 +230,34 @@ fn cell_display(
     }
 }
 
-fn parse_cell_ref(reference: &str) -> Option<(u32, u32)> {
-    let reference = reference.split(':').next().unwrap_or(reference);
+pub(super) fn parse_cell_ref(reference: &str) -> Option<(u32, u32)> {
+    if reference.contains(':') {
+        return None;
+    }
     let letters_end = reference.find(|c: char| c.is_ascii_digit())?;
     let letters = &reference[..letters_end];
     let digits = &reference[letters_end..];
-    if letters.is_empty() || !letters.chars().all(|c| c.is_ascii_alphabetic()) {
+    if letters.is_empty() || letters.len() > 3 || !letters.chars().all(|c| c.is_ascii_alphabetic())
+    {
         return None;
     }
     let mut column = 0u32;
     for c in letters.chars() {
-        column = column * 26 + (c.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
+        column = column
+            .checked_mul(26)?
+            .checked_add(c.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
+    }
+    if column == 0 || column > 16_384 {
+        return None;
     }
     let row = digits.parse::<u32>().ok()?;
+    if row == 0 || row > 1_048_576 {
+        return None;
+    }
     Some((row, column))
 }
 
-fn column_letter(mut column: u32) -> String {
+pub(super) fn column_letter(mut column: u32) -> String {
     let mut letters = Vec::new();
     while column > 0 {
         let remainder = (column - 1) % 26;
@@ -256,7 +267,7 @@ fn column_letter(mut column: u32) -> String {
     letters.iter().rev().collect()
 }
 
-fn translate_formula(formula: &str, drow: i64, dcol: i64) -> String {
+pub(super) fn translate_formula(formula: &str, drow: i64, dcol: i64) -> String {
     if drow == 0 && dcol == 0 {
         return formula.to_string();
     }
