@@ -72,6 +72,17 @@ pub(super) async fn session_models(
     has_existing_session: bool,
 ) -> Result<BuiltSessionOptions, AgentSessionRuntimeError> {
     let parsed = &captures.parsed;
+    if parsed.help || parsed.version {
+        return Ok(build_session_options(
+            parsed,
+            &[],
+            has_existing_session,
+            false,
+            None,
+            runtime,
+            settings,
+        ));
+    }
     let store = captures.temporary_credentials.as_deref();
     let key = captures
         .temporary_api_key
@@ -227,7 +238,7 @@ fn push_warning_once(built: &mut BuiltSessionOptions, message: String) {
     }
 }
 
-/// 设置里的模型用不了时不悄悄换型号：列表没取到按原名发并提示未核对，账号列表已取到
+/// 显式型号命中运行时目录就直接使用；未命中时按推断的原名发并提示未核对，账号目录已取到
 /// 但缺失时报错（非交互退出 1）或留空交给用户在界面里选（交互模式不发请求）。
 fn apply_startup_model_guard(
     parsed: &Args,
@@ -238,6 +249,9 @@ fn apply_startup_model_guard(
     built: &mut BuiltSessionOptions,
 ) {
     let interactive = app_mode == AppMode::Interactive;
+    if parsed.help || parsed.version {
+        return;
+    }
     if js_truthy(parsed.model.as_deref()).is_some() {
         let mut found_in_runtime = false;
         let mut warning = None;
@@ -248,10 +262,7 @@ fn apply_startup_model_guard(
                     .thinking
                     .or(built.thinking_level)
                     .unwrap_or(ModelThinkingLevel::Off);
-                if !runtime.has_account_catalog(&model.provider) {
-                    let sent = thinking_level_sent(model, requested);
-                    warning = Some(unverified_model_notice(&model.id, sent, requested));
-                } else if !thinking_level_sent(model, requested) {
+                if !thinking_level_sent(model, requested) {
                     warning = Some(format!(
                         "Model \"{}\" does not support thinking level {requested:?}; {UNMAPPED_THINKING_NOTICE}.",
                         model.id

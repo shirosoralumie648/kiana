@@ -83,6 +83,7 @@ pub(super) fn build_session_options(
     let mut thinking_level = None;
     let mut diagnostics = Vec::new();
     let mut cli_thinking_from_model = false;
+    let information_only = parsed.help || parsed.version;
 
     if js_truthy(parsed.provider.as_deref()).is_some()
         && js_truthy(parsed.model.as_deref()).is_none()
@@ -97,7 +98,9 @@ pub(super) fn build_session_options(
         ));
     }
 
-    if let Some(cli_model) = js_truthy(parsed.model.as_deref()).map(str::to_string) {
+    if !information_only
+        && let Some(cli_model) = js_truthy(parsed.model.as_deref()).map(str::to_string)
+    {
         let resolved = resolve_cli_model(&ResolveCliModelOptions {
             cli_provider: key_provider
                 .map(str::to_owned)
@@ -130,7 +133,11 @@ pub(super) fn build_session_options(
         }
     }
 
-    if model.is_none() && !has_existing_session && js_truthy(parsed.model.as_deref()).is_none() {
+    if !information_only
+        && model.is_none()
+        && !has_existing_session
+        && js_truthy(parsed.model.as_deref()).is_none()
+    {
         model = default_session_model(
             parsed,
             scoped_models,
