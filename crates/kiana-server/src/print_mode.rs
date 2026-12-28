@@ -73,7 +73,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -836,8 +836,9 @@ struct SharedState {
     /// `disposed`：dispose 只执行一次（信号 + finally 竞争）。
     disposed: AtomicBool,
     external_permission_handler: Option<Arc<dyn ExternalPermissionHandler>>,
-    /// 信号路径已开始（finally 不再 flush）。
+    /// 信号路径已开始，首个信号的退出码已写入（finally 不再 flush）。
     signal_triggered: AtomicBool,
+    signal_exit_code: AtomicI32,
     /// `session.subscribe` 的退订句柄。
     unsubscribe: Mutex<Option<AgentSessionUnsubscribe>>,
     /// agent 级背压订阅的退订句柄；rebind 时先退订旧订阅再建新的（字段与
@@ -1358,10 +1359,15 @@ impl PrintRun {
             cleanup();
         }
         dispose_runtime(&self.host, &self.shared).await;
-        if !self.shared.signal_triggered.load(Ordering::SeqCst) {
-            self.io.flush().await;
+        let signal_exit_code = self.shared.signal_exit_code.load(Ordering::SeqCst);
+        if signal_exit_code != 0 {
+            return signal_exit_code;
         }
-        exit_code
+        self.io.flush().await;
+        match self.shared.signal_exit_code.load(Ordering::SeqCst) {
+            0 => exit_code,
+            signal_exit_code => signal_exit_code,
+        }
     }
 
     pub(crate) fn session(&self) -> Arc<dyn PrintSession> {
@@ -2116,28 +2122,12 @@ fn make_command_context_actions(
 // 信号
 // ============================================================================
 
-/// 注册 SIGTERM（始终）与 SIGHUP（非 win32）。
+/// 注册 SIGTERM、SIGHUP 与 SIGINT。
 ///
-/// # 实现机制（Unix）
-///
-/// 对每个信号：
-/// 1. `crate::signal::register` 用 `sigaction` 装一个只做单字节 `write` 的 libc 处理器
-///    （async-signal-safe），并把注册前的 disposition 保存到 `Registration::previous`；
-/// 2. 管道读端包进 [`tokio::io::unix::AsyncFd`]，`spawn_local` 的任务 select 等待
-///    “读到信号字节”与“收到取消”两个分支；
-/// 3. 清理闭包（finally 阶段执行）还原 `previous` 并向 watch 通道发取消。
-///
-/// # 失败路径
-///
-/// `register` 返回 `None` 或 `AsyncFd` 注册失败时跳过该信号：该信号恢复默认处置语义
-/// （没有自定义处理器），另一个信号不受影响。
-///
-/// 用 `sigaction` + self-pipe 而不是 `tokio::signal::unix`：tokio 的 libc 信号处理器
-/// **永不注销**（其文档明说），无法复刻 TS `process.off` 的两个语义（review findings 1/2）：
-/// 已触发的处理器不可被清理取消；移除监听器后恢复信号默认处置。
-///
-/// 清理闭包只做两件事：还原注册前的 `sigaction`、唤醒等待任务让它退出；如果信号分支
-/// 已经胜出（处理器正在 dispose），清理不会影响它——与 `process.off` 相同。
+/// Unix 使用 `sigaction` + self-pipe。异步信号处理器只写一个字节，任务负责读取管道并
+/// 执行 shutdown。每个注册保存旧的 disposition，清理时恢复它并唤醒等待任务。
+/// 清理只取消等待信号的分支，已经读到信号的处理器继续执行 dispose -> exit，符合
+/// `process.off` 语义。注册或 `AsyncFd` 失败只跳过当前信号。
 #[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
@@ -2230,6 +2220,15 @@ async fn run_signal_shutdown(
     shared: Arc<SharedState>,
     signal: PrintSignal,
 ) -> i32 {
+    let exit_code = shared
+        .signal_exit_code
+        .compare_exchange(
+            0,
+            print_signal_exit_code(signal),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .unwrap_or_else(|recorded| recorded);
     shared.signal_triggered.store(true, Ordering::SeqCst);
     let session = host.session();
     session.request_abort();
@@ -2244,7 +2243,7 @@ async fn run_signal_shutdown(
     if !print_signal_skips_flush(signal) {
         io.flush().await;
     }
-    print_signal_exit_code(signal)
+    exit_code
 }
 
 /// `disposeRuntime()`：幂等；先退订（避免 dispose 期间继续写协议），再 dispose。

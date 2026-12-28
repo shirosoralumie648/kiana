@@ -1150,7 +1150,7 @@ manifest 每个 item 含 `id`、`tool`、`kind`、`scope`、`source`、`target`�
 
 说明：
 
-- Print/JSON 模式的信号处理覆盖 SIGINT/SIGHUP/SIGTERM，退出码固定为 `130`/`129`/`143`；信号路径先有界中断会话并落盘、停止命令及其子进程，再退出，不等待输出队列冲刷。中断后用 `-c` 打开会显示上次在这里中断。
+- Print/JSON 模式的信号处理覆盖 SIGINT/SIGHUP/SIGTERM，退出码固定为 `130`/`129`/`143`；正常完成与信号 shutdown 竞争时仍以信号退出码为准。信号路径先有界中断会话并落盘、停止命令及其子进程，再退出，不等待输出队列冲刷。中断后用 `-c` 打开会显示上次在这里中断。Closes #857
 - `--mode json` / `--output-format stream-json` 在最后一条 `result.is_error` 为 `true` 时退出 `1`（或对应的标准化 CI 退出码），为 `false` 时退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
 - 包管理路径的 `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
