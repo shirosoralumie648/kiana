@@ -31,13 +31,13 @@ pub fn write_cells(sheet_xml: &str, writes: &[CellWrite]) -> Result<String, Xlsx
     let mut seen: BTreeMap<(u32, u32), Value> = BTreeMap::new();
     for write in writes {
         super::validate_value(&write.value)?;
-        if let Some(previous) = seen.get(&(write.row, write.col)) {
-            if previous != &write.value {
-                return Err(XlsxFormError::InvalidArguments(format!(
-                    "同一格 {} 有两个不同的值",
-                    cell_ref(write.row, write.col)
-                )));
-            }
+        if let Some(previous) = seen.get(&(write.row, write.col))
+            && previous != &write.value
+        {
+            return Err(XlsxFormError::InvalidArguments(format!(
+                "同一格 {} 有两个不同的值",
+                cell_ref(write.row, write.col)
+            )));
         }
         seen.insert((write.row, write.col), write.value.clone());
     }
@@ -212,7 +212,6 @@ fn rewrite_sheet_data_inner(
             missing_index += 1;
         }
         out.push_str(&inner[cursor..row_span.start]);
-        cursor = row_span.start;
         if let Some(row_edits) = edits.get(&row_span.row) {
             let row_inner = &inner[row_span.inner_start..row_span.inner_end];
             let new_inner = rewrite_row_with_edits(row_inner, row_span.row, row_edits);
@@ -280,7 +279,6 @@ fn rewrite_row_with_edits(row_inner: &str, _row: u32, edits: &BTreeMap<u32, Cell
             missing_index += 1;
         }
         out.push_str(&row_inner[cursor..span.start]);
-        cursor = span.start;
         match edits.get(&span.col) {
             Some(CellEdit::Set(xml)) => out.push_str(xml),
             Some(CellEdit::Remove) => {}

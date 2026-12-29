@@ -220,10 +220,13 @@ fn is_preserved_target(plan: &Plan, sheet_name: &str, row: u32, col: u32) -> boo
         if sheet != sheet_name {
             continue;
         }
-        if let Some((r1, c1, r2, c2)) = super::parse_range_ref(reference) {
-            if row >= r1 && row <= r2 && col >= c1 && col <= c2 {
-                return true;
-            }
+        if let Some((r1, c1, r2, c2)) = super::parse_range_ref(reference)
+            && row >= r1
+            && row <= r2
+            && col >= c1
+            && col <= c2
+        {
+            return true;
         }
     }
     false

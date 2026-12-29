@@ -1,7 +1,6 @@
 //! 工作表 XML 的轻量标签扫描器：只找跨度，不做 DOM 往返。
 
 pub(super) struct Tag {
-    pub(super) start: usize,
     pub(super) end: usize,
     pub(super) name: String,
     pub(super) attrs: Vec<(String, String)>,
@@ -165,7 +164,6 @@ pub(super) fn parse_tag(text: &str, start: usize) -> Option<Tag> {
         }
         if bytes[index] == b'>' {
             return Some(Tag {
-                start,
                 end: index + 1,
                 name,
                 attrs,
@@ -174,7 +172,6 @@ pub(super) fn parse_tag(text: &str, start: usize) -> Option<Tag> {
         }
         if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'>') {
             return Some(Tag {
-                start,
                 end: index + 2,
                 name,
                 attrs,
