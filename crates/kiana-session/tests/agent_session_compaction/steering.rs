@@ -142,7 +142,8 @@ async fn includes_steering_queued_during_compaction_in_the_resumed_assistant_req
         assert_eq!(
             run_compactions.load(Ordering::SeqCst),
             1,
-            "expected exactly one compaction during the tool run"
+            "expected exactly one compaction during the tool run; timeline={:?}",
+            harness.compaction_diagnostics()
         );
         assert!(resumed_request.lock().unwrap().contains("change direction"));
         assert_eq!(harness.faux.state().call_count(), 4);
