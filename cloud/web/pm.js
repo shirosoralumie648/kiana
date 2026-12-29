@@ -5,7 +5,7 @@ const fresh=()=>({access:'read',network:false,acceptanceCriteria:[]});
 let view=null, account='', deadline=0, sequence=0, timer, expiry, pending=null, busy=false;
 let tab='active', mobileTab='chat', options=fresh(), ready=false, retry=null;
 let socket, reconnect, reading=false, dirty=false, submissionAbort=null;
-let delivery=null;
+let delivery=null, composing=false;
 function unwatch(){
   clearTimeout(reconnect);
   if(socket){const current=socket;socket=null;current.close();}
@@ -75,6 +75,7 @@ function reportDecisionFailure(action,result){
 function controls(){
   $('#send').disabled=busy||!ready||!input.value.trim();
   $('#scope').disabled=busy;
+  for(const button of document.querySelectorAll('#suggestions button'))button.disabled=busy;
   $('#pm-draft-pending-continue').disabled=busy;
   $('#auto-read').disabled=$('#planner').disabled=$('#project').disabled=busy;
   input.readOnly=busy;
@@ -92,7 +93,7 @@ function clearDecision(){
 }
 function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
-  unwatch();reading=false;dirty=false;
+  unwatch();reading=false;dirty=false;composing=false;
   clearDecision();submissionAbort?.abort();
   chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
@@ -358,6 +359,8 @@ $('#composer').onsubmit=e=>{
   else review(null,action,pmText("派工","Dispatch"),contract({...action,objective:text,project:action.project||pmText("自动选择","Automatic")}));
 };
 input.oninput=()=>{saveDraft();controls();updateProjectControls();};
+input.addEventListener('compositionstart',()=>{composing=true;});
+input.addEventListener('compositionend',()=>{composing=false;});
 input.onkeydown=e=>{
   if(e.key==='ArrowUp'&&!input.value&&!busy){
     const latest=view?.conversation.findLast(message=>message.role==='user');
@@ -367,9 +370,18 @@ input.onkeydown=e=>{
     e.preventDefault();$('#composer').requestSubmit();
   }
 };
-for(const item of document.querySelectorAll('#suggestions button'))item.onclick=()=>{
-  input.value=item.textContent;input.focus();saveDraft();controls();
-};
+for(const item of document.querySelectorAll('#suggestions button')){
+  // Keep the textarea focused while an IME owns the unfinished composition.
+  item.addEventListener('pointerdown',event=>{if(composing)event.preventDefault();});
+  item.onclick=()=>{
+    if(busy)return;
+    if(composing||input.value){
+      warn(pmText('输入框已有草稿或正在输入，请先处理当前内容。','The composer has a draft or an active composition. Finish it before choosing a suggestion.'));
+      return;
+    }
+    input.value=item.textContent;input.focus();saveDraft();controls();
+  };
+}
 for(const item of document.querySelectorAll('[data-tab]'))item.onclick=()=>showTab(item.dataset.tab);
 mobile.onchange=()=>{
   if(!view)return;
