@@ -6,9 +6,8 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::plan::{self, Plan, pending_items};
+use super::plan::{self, Plan};
 use super::scan::{self, SheetScan, WorkbookScan};
-use super::verify::VerifyReport;
 use super::write::{self, CellEdit, CellWrite};
 use super::{
     ActionOutcome, XlsxFormError, cell_ref, check_cancel, parse_range_ref, range_ref, read_bytes,
@@ -45,7 +44,6 @@ impl Region {
 }
 
 struct RegionXml {
-    template_entries: HashMap<String, Vec<u8>>,
     output_entries: HashMap<String, Vec<u8>>,
     template_xml: String,
     output_xml: String,
@@ -161,9 +159,7 @@ pub fn run(
     Ok(applied_outcome(
         output_raw,
         &region,
-        &changes,
-        &confirmed,
-        &refilled,
+        (&changes, &confirmed, &refilled),
         &report,
         written_sha,
         &updated,
@@ -220,7 +216,6 @@ fn read_region_xml(
         .map_err(|err| XlsxFormError::Xml(format!("输出工作表 XML 不是 UTF-8：{err}")))?
         .to_string();
     Ok(RegionXml {
-        template_entries,
         output_entries,
         template_xml,
         output_xml,
@@ -277,13 +272,13 @@ fn restore_merges(
     let mut template_region_merges = Vec::new();
     let mut spill = Vec::new();
     for reference in &template_merges {
-        if let Some((r1, c1, r2, c2)) = parse_range_ref(reference.as_str()) {
-            if region.intersects(r1, c1, r2, c2) {
-                if !region.contains_range(r1, c1, r2, c2) {
-                    spill.push(reference.clone());
-                }
-                template_region_merges.push(reference.clone());
+        if let Some((r1, c1, r2, c2)) = parse_range_ref(reference.as_str())
+            && region.intersects(r1, c1, r2, c2)
+        {
+            if !region.contains_range(r1, c1, r2, c2) {
+                spill.push(reference.clone());
             }
+            template_region_merges.push(reference.clone());
         }
     }
     let mut final_merges: Vec<String> = Vec::new();
@@ -415,24 +410,21 @@ fn unresolved_in_region(plan: &Plan, region: &Region) -> Vec<Value> {
             continue;
         }
         let mut hit = false;
-        if item.sheet.as_deref() == Some(region.sheet.as_str()) {
-            if let Some(cell) = &item.cell {
-                if crate::office::xlsx::parse_cell_ref(cell)
-                    .map(|(row, col)| region.contains(row, col))
-                    .unwrap_or(false)
-                {
-                    hit = true;
-                }
-            }
+        if item.sheet.as_deref() == Some(region.sheet.as_str())
+            && let Some(cell) = &item.cell
+            && crate::office::xlsx::parse_cell_ref(cell)
+                .map(|(row, col)| region.contains(row, col))
+                .unwrap_or(false)
+        {
+            hit = true;
         }
         for candidate in &item.candidates {
-            if candidate.sheet == region.sheet {
-                if crate::office::xlsx::parse_cell_ref(&candidate.cell)
+            if candidate.sheet == region.sheet
+                && crate::office::xlsx::parse_cell_ref(&candidate.cell)
                     .map(|(row, col)| region.contains(row, col))
                     .unwrap_or(false)
-                {
-                    hit = true;
-                }
+            {
+                hit = true;
             }
         }
         if hit {

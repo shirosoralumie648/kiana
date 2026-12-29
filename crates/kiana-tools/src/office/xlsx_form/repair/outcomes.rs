@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::super::{
     ActionOutcome, cell_ref,
-    plan::{self, Plan, pending_items},
+    plan::{Plan, pending_items},
     range_ref, value_display,
     verify::VerifyReport,
     write::CellWrite,
@@ -69,9 +69,7 @@ pub(super) fn preview_outcome(
 pub(super) fn applied_outcome(
     output_raw: &str,
     region: &Region,
-    changes: &[Value],
-    confirmed: &[CellWrite],
-    refilled: &[Value],
+    (changes, confirmed, refilled): (&[Value], &[CellWrite], &[Value]),
     report: &VerifyReport,
     new_sha: String,
     plan: &Plan,
@@ -127,7 +125,7 @@ pub(super) fn refusal(plan: &Plan, reason: &str, message: &str) -> ActionOutcome
 }
 
 pub(super) fn blocked(
-    plan: &Plan,
+    _plan: &Plan,
     region: &Region,
     reason: &str,
     message: &str,

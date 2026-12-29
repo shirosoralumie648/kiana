@@ -282,10 +282,10 @@ fn parse_merges(root: &Element) -> Vec<MergeRange> {
     let mut merges = Vec::new();
     if let Some(merge_cells) = root.first_named("mergeCells") {
         for merge in merge_cells.children_named("mergeCell") {
-            if let Some(reference) = merge.attr("ref") {
-                if let Some((r1, c1, r2, c2)) = super::parse_range_ref(reference) {
-                    merges.push(MergeRange { r1, c1, r2, c2 });
-                }
+            if let Some(reference) = merge.attr("ref")
+                && let Some((r1, c1, r2, c2)) = super::parse_range_ref(reference)
+            {
+                merges.push(MergeRange { r1, c1, r2, c2 });
             }
         }
     }
@@ -403,10 +403,10 @@ pub fn candidate_cells(
             candidate_col += 1;
             continue;
         }
-        if let Some(info) = sheet.cells.get(&(row, candidate_col)) {
-            if info.is_filled() {
-                break;
-            }
+        if let Some(info) = sheet.cells.get(&(row, candidate_col))
+            && info.is_filled()
+        {
+            break;
         }
         out.push((row, candidate_col));
         candidate_col += 1;
@@ -417,10 +417,10 @@ pub fn candidate_cells(
             candidate_row += 1;
             continue;
         }
-        if let Some(info) = sheet.cells.get(&(candidate_row, col)) {
-            if info.is_filled() {
-                break;
-            }
+        if let Some(info) = sheet.cells.get(&(candidate_row, col))
+            && info.is_filled()
+        {
+            break;
         }
         out.push((candidate_row, col));
         candidate_row += 1;

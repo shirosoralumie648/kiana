@@ -101,10 +101,10 @@ impl Renderer<'_> {
         for image in &data.images {
             self.out.push_str(&format!("第 {no} 段 [图片]: {image}\n"));
         }
-        self.render_comments(no, &data.comments);
+        self.render_comments(&data.comments);
     }
 
-    fn render_comments(&mut self, no: usize, ids: &[String]) {
+    fn render_comments(&mut self, ids: &[String]) {
         let mut seen = HashSet::new();
         for id in ids {
             if !seen.insert(id.as_str()) || !self.shown_comments.insert(id.clone()) {

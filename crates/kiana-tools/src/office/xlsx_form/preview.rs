@@ -295,14 +295,14 @@ fn resolve_item(scan: &WorkbookScan, preserve: &[PreserveRange], raw: &RawItem) 
         }
         let occurrence = &all[number as usize - 1];
         item.occurrence = Some(number);
-        if let Some(sheet) = &raw.sheet {
-            if &occurrence.sheet_name != sheet {
-                item.note = Some(format!(
-                    "occurrence {number} 不在工作表 {sheet}（它在 {}）",
-                    occurrence.sheet_name
-                ));
-                return item;
-            }
+        if let Some(sheet) = &raw.sheet
+            && &occurrence.sheet_name != sheet
+        {
+            item.note = Some(format!(
+                "occurrence {number} 不在工作表 {sheet}（它在 {}）",
+                occurrence.sheet_name
+            ));
+            return item;
         }
         resolve_occurrence(scan, preserve, &mut item, occurrence);
         return item;
