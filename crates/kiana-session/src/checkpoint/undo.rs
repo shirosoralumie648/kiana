@@ -46,6 +46,9 @@ pub(super) fn apply_restore_undo_report_with_sync(
         }
         verify_undo_target(&root, file)?;
     }
+    // Recreate or restore content before removing files created by the rewind.
+    // A failed write must not first remove the only surviving half of a move.
+    files.sort_by_key(|file| file.previous_bytes.is_none());
     let mut report = RestoreUndoReport::default();
     let mut completed = 0;
     while completed < files.len() {

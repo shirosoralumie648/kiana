@@ -224,6 +224,16 @@ fn apply_plan(
     mut report: RestoreReport,
     sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
 ) -> Result<RestoreReport, CheckpointError> {
+    // Publish content before removing any path. For a move, a failed creation
+    // must leave the other name intact regardless of their lexical order.
+    let snapshot = snapshot_blobs(git, commit)?;
+    plan.to_restore.sort_by_key(|path| {
+        let creates_content = plan
+            .history_contents
+            .get(path)
+            .map_or_else(|| snapshot.contains_key(path), Option::is_some);
+        !creates_content
+    });
     // 恢复前的内存快照。
     for relative in &plan.to_restore {
         let absolute = undo::undo_target(git.workdir, relative)?;
