@@ -11,13 +11,29 @@ const draftMode='kiana.pm.draft.enabled';
 const draftKey=()=> 'kiana.pm.draft.'+draftOwner;
 const draftScopeKey=()=>draftKey()+'.scope';
 const draftPendingKey=()=>draftKey()+'.pending';
-let draftReview=null, draftPending=false;
-function markDraftPending(pending){
-  draftPending=pending;draftPendingNotice();
+let draftReview=null, draftPending=false, pendingRetry=null, retrySelected=false;
+function markDraftPending(pending, request=null){
+  draftPending=pending;pendingRetry=pending?request:null;retrySelected=false;draftPendingNotice();
   if(!draftOwner||!draftEnabled())return;
-  try{if(pending)sessionStorage.setItem(draftPendingKey(),'1');else sessionStorage.removeItem(draftPendingKey());}catch{}
+  try{if(pending)sessionStorage.setItem(draftPendingKey(),request?JSON.stringify(request):'1');else sessionStorage.removeItem(draftPendingKey());}catch{}
 }
-function draftPendingNotice(){document.getElementById('pm-draft-pending').hidden=!draftPending;}
+function draftPendingNotice(){
+  document.getElementById('pm-draft-pending').hidden=!draftPending;
+  document.getElementById('pm-draft-pending-retry').hidden=!pendingRetry;
+  const detail=document.getElementById('pm-draft-pending-original');
+  const content=document.getElementById('pm-draft-pending-content');
+  detail.hidden=true;content.textContent='';
+  try{
+    const action=JSON.parse(pendingRetry?.key);
+    if(action?.type!=='message'||typeof action.text!=='string')return;
+    content.textContent=pmText('正文：','Text: ')+action.text+'\n'+
+      pmText('项目 / 设备：','Project / device: ')+(action.project||pmText('自动选择','Automatic'))+' / '+(action.device||pmText('自动选择','Automatic'))+'\n'+
+      pmText('权限：','Access: ')+action.access+(action.network?' + '+pmText('联网','network'):'')+'\n'+
+      pmText('验收条件：','Criteria: ')+(action.acceptanceCriteria||[]).join('；')+'\n'+
+      pmText('时间要求：','Time: ')+(action.time?JSON.stringify(action.time):pmText('无','None'));
+    detail.hidden=false;
+  }catch{}
+}
 const phase=()=>document.getElementById('pm-phase');
 const stopButton=()=>document.getElementById('pm-stop');
 
@@ -67,9 +83,11 @@ function setupComposer(owner){
   if(owner!==draftOwner){
     draftOwner=owner;
     document.getElementById('pm-draft').checked=draftEnabled();
-    options=fresh();draftReview=null;draftPending=false;clearTime();
+    options=fresh();draftReview=null;draftPending=false;pendingRetry=null;retrySelected=false;clearTime();
     try{
-      draftPending=draftEnabled()&&sessionStorage.getItem(draftPendingKey())==='1';
+      const rawPending=draftEnabled()?sessionStorage.getItem(draftPendingKey()):null;
+      draftPending=!!rawPending;
+      try{const saved=JSON.parse(rawPending);if(saved?.version===1&&typeof saved.id==='string'&&typeof saved.key==='string')pendingRetry=saved;}catch{}
       input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';
       if(input.value){
         const raw=sessionStorage.getItem(draftScopeKey());
@@ -161,12 +179,13 @@ async function readHistory(reset=false){
 }
 
 stopButton().onclick=stopPlanning;
+document.getElementById('pm-draft-pending-retry').onclick=()=>{if(!pendingRetry)return;retrySelected=true;warn(pmText('请核对原文、目标和权限后点发送；改动后的内容不能使用原编号。','Review the original text, target and permissions, then send. Changes cannot reuse the original ID.'));};
 document.getElementById('pm-draft-pending-continue').onclick=()=>{retry=null;markDraftPending(false);};
 document.getElementById('pm-draft').onchange=event=>{
   try{
     sessionStorage.setItem(draftMode,event.target.checked?'on':'off');
     if(!event.target.checked&&draftOwner){sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());sessionStorage.removeItem(draftPendingKey());}
-    else saveDraft();
+    else {saveDraft();if(draftPending)markDraftPending(true,pendingRetry);}
   }catch{}
 };
 document.getElementById('pm-history-form').onsubmit=event=>{event.preventDefault();void readHistory(true);};

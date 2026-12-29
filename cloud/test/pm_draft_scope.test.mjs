@@ -26,6 +26,13 @@ function page(storage,devices){
   return {context,element,run:source=>vm.runInContext(source,context)};
 }
 const devices=[{id:'one',name:'One',online:true,ceiling:{projects:['gallery']}},{id:'two',name:'Two',online:true,ceiling:{projects:['catalog']}},{id:'three',name:'Three',online:true,ceiling:{projects:['catalog']}}];
+test('unavailable session storage leaves the unconfirmed request in memory only',()=>{
+  const context=vm.createContext({sessionStorage:{getItem(){throw Error('blocked');},setItem(){throw Error('blocked');}},document:{getElementById:()=>({hidden:false})}});
+  vm.runInContext(between(conversation,"let draftOwner=''",'const phase='),context);
+  vm.runInContext(between(conversation,'function draftEnabled()','function saveDraft()'),context);
+  vm.runInContext("draftOwner='alice';markDraftPending(true,{version:1,id:'one',key:'{}'})",context);
+  assert.equal(vm.runInContext('draftPending && pendingRetry.id',context),'one');
+});
 test('scope and criteria survive a reload and require review without restoring rights',()=>{
   const storage=new Map();const a=page(storage,devices);a.run("setupComposer('alice'); input.value='检查 README'; options={project:'catalog',device:'two',access:'execute',network:true,acceptanceCriteria:['file:proof.txt exists']};saveDraft()");
   const b=page(storage,devices);b.run("setupComposer('alice')");
@@ -54,17 +61,20 @@ test('real page reload checks target, criteria, availability and uncertain submi
   t.after(()=>browser.close());
   const page=await browser.newPage({locale:'zh-CN'});
   page.setDefaultTimeout(10000);
-  let posted=[], offline=false, failPost=false;
+  let posted=[], offline=false, failPost=false, unauthorized=false, owner='alice', holdPost=null;
   const snapshot=()=>({revision:1,conversation:[],tickets:[],preferences:{project:'gallery',model:null,autoRead:true},
     devices:devices.map(d=>({...d,online:offline&&d.id==='two'?false:d.online,ceiling:{...d.ceiling,capabilities:['filesystem'],allowWrite:false,allowNetwork:false}}))});
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
+    if(url.pathname==='/api/auth/logout')return route.fulfill({status:200});
     if(url.pathname==='/api/pm'){
+      if(unauthorized)return route.fulfill({status:401});
       if(route.request().method()==='POST'){
         posted.push(route.request().postDataJSON());
+        if(holdPost)await holdPost;
         if(failPost)return route.abort('failed');
       }
-      return route.fulfill({status:200,contentType:'application/json',headers:{'X-Kiana-Account':'alice','X-Kiana-Expires':String(Date.now()+600000)},body:JSON.stringify(snapshot())});
+      return route.fulfill({status:200,contentType:'application/json',headers:{'X-Kiana-Account':owner,'X-Kiana-Expires':String(Date.now()+600000)},body:JSON.stringify(snapshot())});
     }
     const name=url.pathname==='/pm'?'pm.html':url.pathname.slice(1);
     if(!/^[a-z0-9.-]+$/u.test(name))return route.fulfill({status:404});
@@ -101,15 +111,59 @@ test('real page reload checks target, criteria, availability and uncertain submi
   t.diagnostic('submit and simulate lost reply');
   offline=false;await page.reload();
   await page.locator('#scope').click();await page.locator('#options button[value=ok]').click();
-  failPost=true;await page.locator('#send').click();
+  failPost=true;let releasePost;holdPost=new Promise(resolve=>{releasePost=resolve;});
+  await page.locator('#send').click();
+  await page.waitForFunction(()=>document.querySelector('#send').disabled);
+  await page.evaluate(()=>refresh());
+  assert.equal(await page.locator('#send').isDisabled(),true);
+  assert.equal(posted.length,1);
+  holdPost=null;releasePost();
   await page.waitForFunction(()=>document.querySelector('#notice').textContent.includes('未收到确认'));
   assert.equal(posted.length,1);assert.equal(posted[0].action.device,'two');assert.deepEqual(posted[0].action.acceptanceCriteria,['file:proof.txt exists']);
   await page.locator('#pm-draft-pending').waitFor({state:'visible'});
+  await page.waitForFunction(()=>!document.querySelector('#send').disabled);
+  await page.locator('#pm-draft-pending-retry').click();await page.locator('#send').click();
+  await page.waitForFunction(()=>!document.querySelector('#send').disabled);
+  assert.equal(posted.length,2);assert.deepEqual(posted[1],posted[0]);
+  await page.reload();await page.locator('#pm-draft-pending-retry').waitFor({state:'visible'});
+  await page.locator('#scope').click();await page.locator('#options button[value=ok]').click();
+  await page.locator('#pm-draft-pending-retry').click();await page.locator('#send').click();
+  await page.waitForFunction(()=>!document.querySelector('#send').disabled);
+  assert.equal(posted.length,3);assert.deepEqual(posted[2],posted[0]);
+  await page.locator('#pm-draft-pending-retry').click();
   await page.locator('#composer textarea').fill('改变正文');
+  await page.locator('#pm-draft-pending-original summary').click();
+  assert.match(await page.locator('#pm-draft-pending-content').textContent(),/检查 README/);
+  assert.match(await page.locator('#pm-draft-pending-content').textContent(),/catalog \/ two/);
   await page.locator('#scope').click();await page.locator('#target').selectOption(JSON.stringify({project:'gallery',device:'one'}));await page.locator('#options button[value=ok]').click();
-  await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,1);
+  await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,3);
   t.diagnostic('reload unconfirmed submission');
   await page.reload();await page.locator('#pm-draft-pending').waitFor({state:'visible'});
-  await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,1);
-  await page.locator('#pm-draft-pending-continue').click();assert.equal(posted.length,1);
+  await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,3);
+  await page.locator('#pm-draft-pending-continue').click();assert.equal(posted.length,3);
+  failPost=false;await page.locator('#composer textarea').fill('检查 README');
+  await page.locator('#scope').click();await page.locator('#target').selectOption(JSON.stringify({project:'catalog',device:'two'}));await page.locator('#options button[value=ok]').click();await page.locator('#send').click();
+  await page.waitForFunction(()=>document.querySelector('#composer textarea').value==='');
+  assert.equal(posted.length,4);assert.notEqual(posted[3].id,posted[0].id);assert.deepEqual(posted[3].action,posted[0].action);
+  failPost=true;await page.locator('#composer textarea').fill('私人草稿');await page.locator('#send').click();
+  await page.locator('#pm-draft-pending').waitFor({state:'visible'});
+  assert.ok(await page.evaluate(()=>sessionStorage.getItem('kiana.pm.draft.alice.pending')));
+  await page.locator('#pm-draft').uncheck();
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('kiana.pm.draft.alice.pending')),null);
+  await page.locator('#pm-draft').check();
+  await page.reload();await page.locator('#pm-draft-pending-retry').waitFor({state:'visible'});
+  assert.ok(await page.evaluate(()=>sessionStorage.getItem('kiana.pm.draft.alice.pending')));
+  unauthorized=true;await page.evaluate(()=>refresh());await page.locator('#login').waitFor({state:'visible'});
+  assert.equal(await page.evaluate(()=>eval('pendingRetry')),null);
+  unauthorized=false;owner='bob';await page.evaluate(()=>refresh());
+  await page.locator('#composer textarea').waitFor({state:'visible'});
+  assert.equal(await page.locator('#composer textarea').inputValue(),'');
+  assert.equal(await page.locator('#pm-draft-pending').isHidden(),true);
+  unauthorized=true;await page.evaluate(()=>refresh());await page.locator('#login').waitFor({state:'visible'});
+  unauthorized=false;owner='alice';await page.evaluate(()=>refresh());
+  await page.locator('#pm-draft-pending-retry').waitFor({state:'visible'});
+  await page.locator('#settings').click();await page.locator('#logout').click();
+  await page.locator('#login').waitFor({state:'visible'});
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('kiana.pm.draft.alice.pending')),null);
+
 });
