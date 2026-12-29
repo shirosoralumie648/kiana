@@ -26,22 +26,22 @@ use std::time::Instant;
 
 const PER_CALL: f64 = 0.09;
 const TOTAL: f64 = 0.60;
+const MAX_OUTPUT: u64 = 512;
 const GOAL: &str = "Choose a candidate that passes normal, empty, and duplicate checks.";
 
 async fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 5
-        || args[1] != "--isolated-model-dir"
-        || !["six", "edge"].contains(&args[4].as_str())
-    {
-        return Err(
-            "usage: kiana-ultra-review-trial --isolated-model-dir DIR PROVIDER six|edge".into(),
-        );
-    }
-    let (_root, session) = open_session(std::path::Path::new(&args[2]), &args[3]).await?;
+    let args = parse_cli(&args)?;
+    let (_root, session, unpriced) = open_session(
+        std::path::Path::new(args.dir),
+        args.provider,
+        args.model_id,
+        args.unpriced,
+    )
+    .await?;
     let issuer = session.session_id();
     let work = prepare_work(&session)?;
-    let trials = if args[4] == "six" {
+    let trials = if args.suite == "six" {
         fixtures::trials()
     } else {
         fixtures::edge_trials()
@@ -82,9 +82,15 @@ async fn run() -> Result<(), String> {
             .fleet()
             .inspect(reviewer)
             .map_err(|_| "missing reviewer usage")?;
+        let budget = work
+            .budget()
+            .map_err(|_| "cannot read retained Work budget")?;
         let record = json!({"case_id":trial.id, "preferred_agent":decision.preferred_agent,
             "rationale":decision.rationale, "falsified_hypotheses":decision.falsified_hypotheses,
-            "citation_correct":null, "cost_usd":snapshot.cost_usd, "latency_ms":elapsed});
+            "citation_correct":null, "cost_usd": if unpriced { None } else { Some(snapshot.cost_usd) },
+            "pricing": if unpriced { "unpriced" } else { "priced" },
+            "work_reserved_usd": budget.reserved_usd, "work_limit_usd": budget.limit_usd,
+            "latency_ms":elapsed});
         writeln!(
             std::io::stdout().lock(),
             "{}",
@@ -94,6 +100,46 @@ async fn run() -> Result<(), String> {
     }
     session.dispose();
     Ok(())
+}
+
+struct TrialArgs<'a> {
+    dir: &'a str,
+    provider: &'a str,
+    model_id: &'a str,
+    suite: &'a str,
+    unpriced: bool,
+}
+
+fn parse_cli(args: &[String]) -> Result<TrialArgs<'_>, String> {
+    if !(args.len() == 7 || args.len() == 8)
+        || args[1] != "--isolated-model-dir"
+        || args[4] != "--model-id"
+        || !["gpt-6-luna", "codex/gpt-6-luna"].contains(&args[5].as_str())
+        || !["six", "edge"].contains(&args[6].as_str())
+        || (args.len() == 8 && (args[7] != "--accept-unpriced" || args[6] != "six"))
+    {
+        return Err("usage: kiana-ultra-review-trial --isolated-model-dir DIR PROVIDER --model-id MODEL six|edge [--accept-unpriced]".into());
+    }
+    Ok(TrialArgs {
+        dir: &args[2],
+        provider: &args[3],
+        model_id: &args[5],
+        suite: &args[6],
+        unpriced: args.len() == 8,
+    })
+}
+
+fn model_is_unpriced(cost: &kiana_ai::types::ModelCost) -> bool {
+    [cost.input, cost.output, cost.cache_read, cost.cache_write]
+        .into_iter()
+        .all(|n| n == 0.0)
+        && cost.tiers.as_ref().is_none_or(|tiers| {
+            tiers.iter().all(|tier| {
+                [tier.input, tier.output, tier.cache_read, tier.cache_write]
+                    .into_iter()
+                    .all(|n| n == 0.0)
+            })
+        })
 }
 
 fn prepare_work(session: &AgentSession) -> Result<WorkProject, String> {
@@ -116,7 +162,9 @@ fn prepare_work(session: &AgentSession) -> Result<WorkProject, String> {
     })
     .map_err(|_| "invalid trial goal")?;
     let work = WorkProject::new(
-        session.work_fleet(authority.clone()),
+        session
+            .work_fleet_for_review_trial(authority.clone())
+            .map_err(|_| "cannot create isolated review transport")?,
         authority,
         WorkInitiation {
             work: WorkUid("ultra-review-trial".into()),
@@ -140,11 +188,13 @@ fn prepare_work(session: &AgentSession) -> Result<WorkProject, String> {
 async fn open_session(
     dir: &std::path::Path,
     provider: &str,
-) -> Result<(tempfile::TempDir, AgentSession), String> {
+    model_id: &str,
+    accept_unpriced: bool,
+) -> Result<(tempfile::TempDir, AgentSession, bool), String> {
     let config = std::fs::read_to_string(dir.join("models.json"))
         .map_err(|_| "cannot read isolated model configuration")?;
     let config = kiana_json::parse_native(&config).map_err(|_| "invalid model configuration")?;
-    if !safe_config(&config, provider) {
+    if !safe_config(&config, provider, model_id, accept_unpriced) {
         return Err(
             "model configuration must not contain auth, headers, environment or command values"
                 .into(),
@@ -184,17 +234,7 @@ async fn open_session(
         .await
         .map_err(|_| "cannot set temporary credential")?;
     drop(credential);
-    let model = runtime
-        .get_model(provider, "gpt-6-luna")
-        .ok_or("gpt-6-luna is not configured in the isolated model directory")?;
-    // Refuse unpriced models: the native Work admission needs a usable price.
-    if !(model.cost.input.is_finite()
-        && model.cost.output.is_finite()
-        && model.cost.input > 0.0
-        && model.cost.output > 0.0)
-    {
-        return Err("model prices must be configured before the trial".into());
-    }
+    let (model, unpriced) = validate_resolved_model(&runtime, provider, model_id, accept_unpriced)?;
     let cwd = root.path().to_string_lossy().into_owned();
     let settings = SettingsManager::in_memory(
         serde_json::from_value(json!({
@@ -214,6 +254,7 @@ async fn open_session(
         no_context_files: true,
         ..Default::default()
     }));
+    let selected_model = model.clone();
     let session = create_agent_session(CreateAgentSessionOptions {
         cwd: Some(cwd.clone()),
         agent_dir: Some(cwd.clone()),
@@ -238,7 +279,63 @@ async fn open_session(
     .await
     .map_err(|_| "cannot start isolated session")?
     .session;
-    Ok((root, session))
+    if session.model().as_ref() != Some(&selected_model) {
+        return Err("session did not retain the selected model".into());
+    }
+    Ok((root, session, unpriced))
+}
+
+fn validate_resolved_model(
+    runtime: &ModelRuntime,
+    provider: &str,
+    model_id: &str,
+    accept_unpriced: bool,
+) -> Result<(kiana_ai::types::Model, bool), String> {
+    let model = runtime
+        .get_model(provider, model_id)
+        .ok_or("the selected model is not configured in the isolated model directory")?;
+    if model.provider != provider
+        || model.id != model_id
+        || model.api != "openai-completions"
+        || model.sampling_params.is_some()
+        || model.sampling_params_by_thinking_level.is_some()
+        || !["max_tokens", "max_completion_tokens"].contains(
+            &kiana_ai::api::openai_completions::get_compat(&model)
+                .max_tokens_field
+                .as_str(),
+        )
+        || !model
+            .max_tokens
+            .is_some_and(|limit| (1..=MAX_OUTPUT).contains(&limit))
+    {
+        return Err("resolved model differs from the selected route or output limit".into());
+    }
+    let unpriced = model_is_unpriced(&model.cost);
+    if unpriced != accept_unpriced
+        || (!unpriced
+            && !(model.cost.input.is_finite()
+                && model.cost.output.is_finite()
+                && model.cost.input > 0.0
+                && model.cost.output > 0.0))
+    {
+        return Err("model pricing does not match the selected pricing mode".into());
+    }
+    // Match the same first-match rule used by resolve_subagent_model, so a
+    // model ID or display-name collision cannot silently change the provider.
+    let route = format!("{provider}/{model_id}");
+    let first = runtime
+        .get_models(None)
+        .into_iter()
+        .find(|candidate| {
+            candidate.id == route
+                || format!("{}/{}", candidate.provider, candidate.id) == route
+                || candidate.name == route
+        })
+        .ok_or("selected route cannot be resolved")?;
+    if first != model {
+        return Err("selected route is ambiguous".into());
+    }
+    Ok((model, unpriced))
 }
 
 /// Deny provider discovery from the parent environment or filesystem.
@@ -255,7 +352,12 @@ impl AuthContext for IsolatedAuthContext {
 }
 
 /// Accept only the small, auditable subset needed for this one model.
-fn safe_config(value: &serde_json::Value, provider: &str) -> bool {
+fn safe_config(
+    value: &serde_json::Value,
+    provider: &str,
+    model_id: &str,
+    accept_unpriced: bool,
+) -> bool {
     fn keys(value: &serde_json::Value, allowed: &[&str]) -> bool {
         value
             .as_object()
@@ -266,6 +368,7 @@ fn safe_config(value: &serde_json::Value, provider: &str) -> bool {
         || !provider
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        || !["gpt-6-luna", "codex/gpt-6-luna"].contains(&model_id)
         || !keys(value, &["providers"])
     {
         return false;
@@ -297,10 +400,7 @@ fn safe_config(value: &serde_json::Value, provider: &str) -> bool {
     {
         return false;
     }
-    if !matches!(
-        config["api"].as_str(),
-        Some("openai-completions" | "openai-responses")
-    ) {
+    if !matches!(config["api"].as_str(), Some("openai-completions")) {
         return false;
     }
     let Some(models) = config["models"].as_array() else {
@@ -321,33 +421,50 @@ fn safe_config(value: &serde_json::Value, provider: &str) -> bool {
             "maxTokens",
             "cost",
         ],
-    ) || model["id"] != "gpt-6-luna"
-        || model.get("name").is_some_and(|v| v != "gpt-6-luna")
+    ) || model["id"] != model_id
+        || model.get("name").is_some_and(|v| v != model_id)
         || model.get("reasoning").is_some_and(|v| !v.is_boolean())
         || model.get("input").is_some_and(|v| v != &json!(["text"]))
     {
         return false;
     }
-    for key in ["contextWindow", "maxTokens"] {
-        if model
-            .get(key)
+    if !model["maxTokens"]
+        .as_u64()
+        .is_some_and(|n| (1..=MAX_OUTPUT).contains(&n))
+        || model
+            .get("contextWindow")
             .is_some_and(|v| !v.as_u64().is_some_and(|n| n > 0))
-        {
-            return false;
-        }
+    {
+        return false;
+    }
+    if accept_unpriced {
+        return model.get("cost").is_none();
     }
     let cost = &model["cost"];
     if !keys(cost, &["input", "output", "cacheRead", "cacheWrite"]) {
         return false;
     }
-    ["input", "output"].iter().all(|key| {
-        cost[*key]
-            .as_f64()
-            .is_some_and(|n| n.is_finite() && n > 0.0)
-    }) && ["cacheRead", "cacheWrite"].iter().all(|key| {
-        cost.get(*key)
-            .is_none_or(|v| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0))
-    })
+    let Some(input) = cost["input"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+    else {
+        return false;
+    };
+    let Some(output) = cost["output"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+    else {
+        return false;
+    };
+    let cache =
+        ["cacheRead", "cacheWrite"].map(|key| cost.get(key).map_or(Some(0.0), |v| v.as_f64()));
+    if cache
+        .iter()
+        .any(|n| !n.is_some_and(|n| n.is_finite() && n >= 0.0))
+    {
+        return false;
+    }
+    input > 0.0 && output > 0.0
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -361,85 +478,4 @@ async fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn model_configuration_rejects_embedded_credentials_and_unknown_fields() {
-        let valid = json!({"providers":{"trial":{"baseUrl":"https://example.invalid/v1", "api":"openai-completions", "models":[{"id":"gpt-6-luna", "cost":{"input":1.0,"output":1.0}}]}}});
-        assert!(safe_config(&valid, "trial"));
-        for endpoint in [
-            "https://user:secret@example.invalid/v1",
-            "https://example.invalid/v1?token=secret",
-            "https://example.invalid/secret",
-        ] {
-            let mut invalid = valid.clone();
-            invalid["providers"]["trial"]["baseUrl"] = json!(endpoint);
-            assert!(!safe_config(&invalid, "trial"));
-        }
-        for field in ["apiKey", "auth", "headers", "samplingParams", "baseUrl"] {
-            let mut invalid = valid.clone();
-            invalid["providers"]["trial"]["models"][0][field] = json!("secret");
-            assert!(!safe_config(&invalid, "trial"));
-        }
-    }
-
-    /// Constructs the actual Work and freezes its plan without a provider,
-    /// model request, candidate, or synthetic executor.
-    #[tokio::test(flavor = "current_thread")]
-    async fn offline_work_prerequisites_accept_the_trial_contract() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let root = tempfile::tempdir().unwrap();
-                let cwd = root.path().to_string_lossy().into_owned();
-                let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
-                    credentials: Some(Arc::new(InMemoryCredentialStore::new())),
-                    models_store: Some(Arc::new(InMemoryModelsStore::new())),
-                    models_path: ModelsPathOption::Disabled,
-                    allow_model_network: false,
-                    refresh_on_create: Some(false),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-                let settings = SettingsManager::in_memory(Default::default());
-                #[expect(clippy::arc_with_non_send_sync, reason = "single-threaded test")]
-                let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
-                    cwd: cwd.clone(),
-                    agent_dir: cwd.clone(),
-                    settings_manager: Some(settings.clone()),
-                    no_extensions: true,
-                    no_skills: true,
-                    no_prompt_templates: true,
-                    no_themes: true,
-                    no_context_files: true,
-                    ..Default::default()
-                }));
-                let session = create_agent_session(CreateAgentSessionOptions {
-                    cwd: Some(cwd.clone()),
-                    agent_dir: Some(cwd.clone()),
-                    model_runtime: Some(runtime),
-                    skip_default_model_discovery: true,
-                    no_tools: Some(NoTools::All),
-                    session_manager: Some(SessionManager::in_memory(&cwd, None, None).unwrap()),
-                    settings_manager: Some(settings),
-                    resource_loader: Some(loader),
-                    memory_enabled_override: Some(false),
-                    continuity: Some(ContinuityOptions {
-                        execution: false,
-                        checkpoints: false,
-                        background: false,
-                        ..ContinuityOptions::new(root.path().join("continuity"))
-                    }),
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .session;
-                let work = prepare_work(&session).expect("trial prerequisites must be accepted");
-                assert!(work.plan().is_some());
-                session.dispose();
-            })
-            .await;
-    }
-}
+mod tests;

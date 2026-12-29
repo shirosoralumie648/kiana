@@ -314,3 +314,16 @@ async fn retries_and_redirected_requests_cannot_spend_the_same_ticket_twice() {
     assert!(client.execute(request, None).await.is_err());
     assert_eq!(inner.0.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn review_trial_rejects_a_second_attempt_even_when_unpriced() {
+    let mut ledger = budget(0.09);
+    ledger.1 = true;
+    let mut free = model();
+    free.cost = Default::default();
+    assert!(ledger.admit_request(&free, &mut options()).is_ok());
+    assert!(ledger.admit_request(&free, &mut options()).is_err());
+    assert!(ledger.seal("worker").is_none());
+    let missing = Admission(Default::default(), true);
+    assert!(missing.admit_request(&free, &mut options()).is_err());
+}

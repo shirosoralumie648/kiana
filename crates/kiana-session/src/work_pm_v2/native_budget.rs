@@ -1,5 +1,6 @@
 //! Conservative provider admission for governed Work using the native Fleet executor.
 
+mod review_transport;
 mod settlement;
 mod text_request;
 
@@ -43,13 +44,14 @@ struct RequestBudget {
     admitted_usd: f64,
     limit_usd: f64,
     unpriced: bool,
+    attempts_started: u64,
     sealed: bool,
     pending: Option<Pending>,
     activity: ProviderActivity,
 }
 
 #[derive(Default, Clone)]
-struct Admission(Arc<Mutex<BTreeMap<String, RequestBudget>>>);
+struct Admission(Arc<Mutex<BTreeMap<String, RequestBudget>>>, bool);
 
 struct WorkFleetExecutor {
     session: SessionFleetExecutor,
@@ -60,11 +62,78 @@ impl AgentSession {
     /// Construct AF-S2 Fleet with native Work request admission. The executor's
     /// agent loop, tools, permission gates, and lifecycle remain the shared ones.
     pub fn work_fleet(&self, authority: FleetAuthority) -> Fleet {
-        let admission = Admission::default();
+        self.work_fleet_with_limit(authority, None, None)
+    }
+
+    /// Evaluation-only Fleet that permits at most one provider attempt per reviewer.
+    #[cfg(feature = "eval-review")]
+    #[doc(hidden)]
+    pub fn work_fleet_for_review_trial(
+        &self,
+        authority: FleetAuthority,
+    ) -> Result<Fleet, FleetError> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
+            .no_zstd()
+            .build()
+            .map_err(|_| FleetError::Executor("cannot create isolated review transport".into()))?;
+        let client =
+            kiana_ai::http::reqwest_client::ReqwestHttpClient::from_client(client).shared();
+        Ok(self.work_fleet_with_limit(authority, Some(client), self.model()))
+    }
+
+    fn work_fleet_with_limit(
+        &self,
+        authority: FleetAuthority,
+        trial_client: Option<kiana_ai::http::SharedHttpClient>,
+        expected_model: Option<Model>,
+    ) -> Fleet {
+        let admission = Admission(Default::default(), trial_client.is_some());
         let guard = admission.clone();
         let models = self.model_runtime().clone();
         let stream: StreamFn = Arc::new(move |model, context, options| {
             let mut options = options.unwrap_or_default();
+            if let Some(client) = &trial_client {
+                if expected_model.as_ref() != Some(&model) {
+                    return Box::pin(async {
+                        Err(AiError::new(
+                            AiErrorKind::Request,
+                            "review trial model changed",
+                        ))
+                    });
+                }
+                if options.base.fetch.is_some() || options.base.upstream_gateway.is_some() {
+                    return Box::pin(async {
+                        Err(AiError::new(
+                            AiErrorKind::Request,
+                            "review trial requires its isolated transport",
+                        ))
+                    });
+                }
+                options.base.fetch = Some(review_transport::once(client.clone()));
+                let Some(max) = model.max_tokens.filter(|max| (1..=512).contains(max)) else {
+                    return Box::pin(async {
+                        Err(AiError::new(
+                            AiErrorKind::Request,
+                            "review trial requires a bounded output",
+                        ))
+                    });
+                };
+                if options.base.max_tokens == Some(0) {
+                    return Box::pin(async {
+                        Err(AiError::new(
+                            AiErrorKind::Request,
+                            "review trial requires a bounded output",
+                        ))
+                    });
+                }
+                options.base.max_tokens = Some(options.base.max_tokens.unwrap_or(max).min(max));
+            }
             let grant = match guard.admit_request(&model, &mut options.base) {
                 Ok(grant) => grant,
                 Err(message) => {

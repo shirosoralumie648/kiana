@@ -51,13 +51,17 @@ def score(data):
             raise ValueError("citation_correct must be true, false, or null")
         cost = record["cost_usd"]
         latency = record["latency_ms"]
-        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in (cost, latency)):
+        pricing = record.get("pricing", "priced")
+        if pricing not in {"priced", "unpriced"} or (pricing == "unpriced") != (cost is None):
+            raise ValueError("unknown pricing must not be represented as a numeric cost")
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+               for v in ([latency] if cost is None else [cost, latency])):
             raise ValueError("invalid measurement")
         results.append({"case_id": case["id"], "preferred_agent": decision,
                         "wrong_selection": wrong, "false_rejection": false_rejection,
                         "unresolved": unresolved, "unknown_selection": unknown_selection,
                         "citation_correct": citation, "tie": tie, "tie_unreviewed": tie_unreviewed,
-                        "cost_usd": cost, "latency_ms": latency})
+                        "cost_usd": cost, "pricing": pricing, "latency_ms": latency})
     rows = {r["case_id"]: r for r in results}
     flips = []
     order_unreviewed = []
@@ -115,7 +119,9 @@ def score(data):
             "incorrect_citations": sum(r["citation_correct"] is False for r in results),
             "citations_unreviewed": sum(r["citation_correct"] is None for r in results),
             "ties_unreviewed": sum(r["tie_unreviewed"] for r in results),
-            "cost_usd": sum(r["cost_usd"] for r in results),
+            "cost_usd": None if any(r["cost_usd"] is None for r in results) else sum(r["cost_usd"] for r in results),
+            "known_cost_usd": sum(r["cost_usd"] for r in results if r["cost_usd"] is not None),
+            "unpriced_records": sum(r["cost_usd"] is None for r in results),
             "latency_ms": sum(r["latency_ms"] for r in results)}
 
 

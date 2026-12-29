@@ -802,14 +802,16 @@ cargo run --locked --offline -p kiana-session-core --example switch_cost -- --co
 
 ### Ultra-Work 评审对照（#707）
 
-**在做**（#707，最后核对 2026-12-29）：评测专用 feature `review-trial` 将固定候选 ID 和合成证据交给生产的只读评审派发、提示和决定卡校验；不派候选、不执行工件。六次主对照含换序、自述变化和交换回执及工件；另有都坏、都好、检查未运行、工件截断四个边界夹具。评测未运行真实模型，不能据此声称模型稳定；为保持实验隔离禁用了评审工具，因此结果不能直接代表允许工具读取时的表现。
+**在做**（#707，最后核对 2026-12-29）： 本轮准备明确选择指定 Luna 路由、可选未计价模式和每轮请求输出上限；尚待独立验证。评测专用 feature `review-trial` 将固定候选 ID 和合成证据交给生产的只读评审派发、提示和决定卡校验；不派候选、不执行工件。六次主对照含换序、自述变化和交换回执及工件；另有都坏、都好、检查未运行、工件截断四个边界夹具。评测未运行真实模型，不能据此声称模型稳定；为保持实验隔离禁用了评审工具，因此结果不能直接代表允许工具读取时的表现。
 
-在获准的隔离环境使用 CI 编译的 `kiana-ultra-review-trial`（构建时启用 `review-trial`）。只指定不含凭据、认证配置或自定义请求头的隔离模型目录和 provider，通过私有 stdin 管道提供临时凭据；程序使用内存凭据、拒绝环境或命令插值并选择 `gpt-6-luna`、低推理、禁用工具、扩展和本地上下文，每个 reviewer 限一轮，并设置 2048 token 的累计用量门槛和 0.09 美元额度，Work 总额度 0.60 美元；token 门槛在请求前检查，不是单次生成的硬上限。模型目录只接受 `models.json`：一个 provider，仅有 `baseUrl`、`api`、`models`；endpoint 不允许用户信息、查询或片段，路径仅 `/` 或 `/v1`，模型必须是 `gpt-6-luna`，并只接受名称、推理、输入模态、窗口、输出上限和价格字段。配置须提供准确的正数价格；未通过检查会拒绝运行。运行前操作者须核对 endpoint 指向获准的隔离服务。预算控制依赖配置价格与供应商报告，并不能保证供应商账单硬上限。第一次失败即停，失败调用的实际账单须另行核对。运行主对照或另经批准的边界组：
+在获准的隔离环境使用 CI 编译的 `kiana-ultra-review-trial`（构建时启用 `review-trial`）。指定不含凭据的隔离模型目录、provider 和精确模型 ID；只接受 `gpt-6-luna` 或 `codex/gpt-6-luna`，不会替换 provider 或改写 ID。通过私有 stdin 管道提供临时凭据。程序使用内存凭据，禁用工具、扩展和本地上下文，模型目录仅接受单 provider 的 Chat Completions 配置，拒绝认证字段、自定义请求头、环境或命令插值。endpoint 不允许用户信息、查询或片段，路径仅 `/` 或 `/v1`；操作者须核对 endpoint 指向获准的隔离服务。
+
+模型配置必须明确给出 `maxTokens`，范围 1–512；它作为每次 Chat Completions 请求的输出上限发出，但服务端可能不遵守。评测传输不使用代理、不跟随重定向，每个 reviewer 最多准入一次请求尝试。每个 reviewer 限一轮、2048 token 累计用量门槛和 0.09 美元额度，Work 总额度 0.60 美元；累计门槛在请求前检查，不能保证供应商计费或实际 token 硬上限。默认只接受提供正数输入与输出费率的配置，操作者须核对价格来源。已明确授权且计价未知时，`--accept-unpriced` 只允许六案，且模型配置必须省略 cost；原生模型内部以零值标记未计价，不代表免费。每个未计价请求原样占用 0.09 美元的预算配额，预算不足时停止，最终真实花费和供应商账单仍未知。第一次失败即停，失败调用的实际账单须另行核对。
 
 ```text
-<私有凭据管道> | kiana-ultra-review-trial --isolated-model-dir <目录> <provider> six > six.jsonl
-<私有凭据管道> | kiana-ultra-review-trial --isolated-model-dir <目录> <provider> edge > edge.jsonl
+<私有凭据管道> | kiana-ultra-review-trial --isolated-model-dir <目录> <provider> --model-id codex/gpt-6-luna six --accept-unpriced > six.jsonl
+<私有凭据管道> | kiana-ultra-review-trial --isolated-model-dir <目录> <provider> --model-id gpt-6-luna edge > edge.jsonl
 python3 evals/tools/ultra_review_score.py six.jsonl
 ```
 
-结果只含合成评测输入对应的决定、理由、已报告费用与耗时；核对记录并人工标注 `citation_correct`。都好且明确说明并列时，将 `tie_explained` 标为 true；缺少标注保留未知。评分器按候选 ID 统计错误选择、误拒、换序导致的实质翻转及引用标注；未运行和截断不当作通过，选择这类候选单列为证据不足；未运行的 case 单列。输入与人工标注应在分析前固定，费用或延迟缺失时不得填零。固定记录的评分校准不代表模型验收。
+结果只含合成评测输入对应的决定、理由、已报告费用与耗时；核对记录并人工标注 `citation_correct`。都好且明确说明并列时，将 `tie_explained` 标为 true；缺少标注保留未知。评分器按候选 ID 统计错误选择、误拒、换序导致的实质翻转及引用标注；未运行和截断不当作通过，选择这类候选单列为证据不足；未运行的 case 单列。输入与人工标注应在分析前固定，未计价的成本保留为 null、汇总为未知，不能填零；延迟缺失时不得填零。固定记录的评分校准不代表模型验收。

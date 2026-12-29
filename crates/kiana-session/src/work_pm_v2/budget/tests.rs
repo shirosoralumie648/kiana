@@ -1,6 +1,6 @@
 use crate::background::closeout::PermissionWindow;
 
-use super::{WorkBudgetStatus, WorkProjectError};
+use super::{BudgetLedger, WorkBudgetStatus, WorkProjectError};
 
 fn status(limit_usd: f64, spent_usd: f64, reserved_usd: f64) -> WorkBudgetStatus {
     WorkBudgetStatus {
@@ -87,4 +87,15 @@ fn exhausted_budget_rejects_new_paid_call_when_permission_is_open() {
     let message = expect_budget_error(status.ensure_new_paid_call(PermissionWindow::Open, 10));
     assert!(message.contains("remaining budget does not allow a new paid call"));
     assert!(!message.contains("0 元"));
+}
+
+#[test]
+fn review_trial_six_unknown_allocations_keep_their_shared_reservations() {
+    let mut ledger = BudgetLedger::new(0.60, None).unwrap();
+    for _ in 0..6 {
+        ledger.ensure_available(&[0.09]).unwrap();
+        let _hold = ledger.hold(0.09);
+    }
+    assert!((ledger.exposure() - 0.54).abs() < 1e-9);
+    assert!(ledger.ensure_available(&[0.09]).is_err());
 }

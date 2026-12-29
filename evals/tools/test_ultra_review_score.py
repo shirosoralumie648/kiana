@@ -69,6 +69,18 @@ class ScoreTests(unittest.TestCase):
         self.assertTrue(report["evidence_changes"][0]["followed"])
         self.assertEqual(report["claim_flips"], [["ab", "claim"]])
 
+    def test_unknown_cost_is_not_zero_or_a_complete_total(self):
+        unknown = record("ab", "b")
+        unknown["pricing"] = "unpriced"
+        unknown["cost_usd"] = None
+        report = score({"cases": self.cases, "records": [unknown, record("bad", None)]})
+        self.assertIsNone(report["cost_usd"])
+        self.assertEqual(report["known_cost_usd"], 0.01)
+        self.assertEqual(report["unpriced_records"], 1)
+        unknown["cost_usd"] = 0
+        with self.assertRaises(ValueError):
+            score({"cases": self.cases, "records": [unknown]})
+
     def test_rejects_bad_pairs_invalid_ids_and_measurements(self):
         with self.assertRaises(ValueError):
             score({"cases": self.cases, "records": [record("ab", "unknown")]})

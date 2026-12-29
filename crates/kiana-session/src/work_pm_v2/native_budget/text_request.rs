@@ -30,8 +30,18 @@ impl Admission {
         let remaining = {
             let mut budgets = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let Some(budget) = budgets.get_mut(id) else {
-                return Ok(Grant::Unmetered);
+                return if self.1 {
+                    Err(INVALID)
+                } else {
+                    Ok(Grant::Unmetered)
+                };
             };
+            if self.1 {
+                if budget.attempts_started > 0 {
+                    return Err(INVALID);
+                }
+                budget.attempts_started += 1;
+            }
             budget.settle();
             budget.limit_usd - budget.admitted_usd
         };
