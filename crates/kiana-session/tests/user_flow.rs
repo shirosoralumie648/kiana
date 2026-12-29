@@ -3,8 +3,12 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
+use kiana_session::agent_session::{ExternalPermissionFuture, ExternalPermissionHandler};
 use kiana_session::panel_commands::{execute_headless, execute_headless_with_cancel};
 use kiana_session::workflow::{
     AgentInvocation, CommandInvocation, CommandOutput, GateDecision, Outcome, WorkflowDefinition,
@@ -29,6 +33,63 @@ async fn flow(harness: &common::Harness, text: &str) -> Result<String, String> {
 
 fn run_ids(harness: &common::Harness) -> Vec<String> {
     harness.session.work_engine().workflow_runs().unwrap()
+}
+
+struct FixtureApprover {
+    commands: Vec<String>,
+    requested: Mutex<Vec<String>>,
+}
+
+impl ExternalPermissionHandler for FixtureApprover {
+    fn decide(
+        &self,
+        request: PermissionPromptRequest,
+        _cancel: CancellationToken,
+    ) -> ExternalPermissionFuture<'_> {
+        let command = request.input["command"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.requested.lock().unwrap().push(command.clone());
+        let allowed = request.tool_name == "bash" && self.commands.contains(&command);
+        Box::pin(async move {
+            Ok(if allowed {
+                PermissionPromptOutcome::Allow {
+                    updated_input: None,
+                    updated_permissions: Vec::new(),
+                    tool_use_id: request.tool_use_id,
+                }
+            } else {
+                PermissionPromptOutcome::Deny {
+                    message: "unexpected fixture command".into(),
+                    interrupt: false,
+                    tool_use_id: request.tool_use_id,
+                }
+            })
+        })
+    }
+}
+
+fn ask_for_bash(harness: &common::Harness) {
+    harness.session.set_permission_mode(PermissionMode::Default);
+    harness
+        .session
+        .set_permission_rules(vec![PermissionRule::tool("bash", RuleDecision::Ask)]);
+}
+
+fn approve_fixture_commands(harness: &common::Harness, scripts: &[&str]) -> Arc<FixtureApprover> {
+    ask_for_bash(harness);
+    let approver = Arc::new(FixtureApprover {
+        commands: scripts
+            .iter()
+            .map(|script| format!("command -- 'sh' '-c' '{}'", script))
+            .collect(),
+        requested: Mutex::new(Vec::new()),
+    });
+    harness
+        .session
+        .set_external_permission_handler(Some(approver.clone()));
+    approver
 }
 
 #[tokio::test]
@@ -252,6 +313,16 @@ nodes:
 async fn flow_resume_reruns_only_the_failed_node_and_its_downstream() {
     common::run(async {
         let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let approver = approve_fixture_commands(
+            &harness,
+            &[
+                "echo 1 >> counts.txt",
+                "echo 2 >> counts.txt",
+                "echo 3 >> counts.txt",
+                "if [ -f ok ]; then echo 4 >> counts.txt; else sleep 5; fi",
+                "echo 5 >> counts.txt",
+            ],
+        );
         let root = harness.temp_dir.path().canonicalize().unwrap();
         write_workflow(&harness, "resumable", RESUMABLE_FLOW);
 
@@ -280,6 +351,7 @@ async fn flow_resume_reruns_only_the_failed_node_and_its_downstream() {
             std::fs::read_to_string(root.join("counts.txt")).unwrap(),
             "1\n2\n3\n4\n5\n"
         );
+        assert_eq!(approver.requested.lock().unwrap().len(), 6);
         assert!(matches!(
             harness
                 .session
@@ -332,6 +404,7 @@ async fn another_session_in_the_same_project_sees_and_approves_the_gate() {
             ..Default::default()
         })
         .await;
+        let approver = approve_fixture_commands(&harness, &["echo worked >> worked.txt"]);
         assert_ne!(harness.session.session_id(), first_session);
 
         let listed = flow(&harness, "/flow status").await.unwrap();
@@ -357,6 +430,7 @@ async fn another_session_in_the_same_project_sees_and_approves_the_gate() {
             std::fs::read_to_string(harness.temp_dir.path().join("worked.txt")).unwrap(),
             "worked\n"
         );
+        assert_eq!(approver.requested.lock().unwrap().len(), 1);
         harness.cleanup();
     })
     .await;
@@ -382,6 +456,11 @@ nodes:
 async fn another_session_in_the_same_project_resumes_a_failed_run() {
     common::run(async {
         let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let scripts = [
+            "echo 1 >> failcounts.txt",
+            "if [ -f ready ]; then echo 2 >> failcounts.txt; else sleep 5; fi",
+        ];
+        let first_approver = approve_fixture_commands(&harness, &scripts);
         write_workflow(&harness, "reopenfail", REOPEN_FAIL_FLOW);
         let first = flow(&harness, "/flow run --yes reopenfail").await.unwrap();
         assert!(first.contains("在节点 step2 失败"), "{first}");
@@ -389,6 +468,7 @@ async fn another_session_in_the_same_project_resumes_a_failed_run() {
         assert_eq!(runs.len(), 1);
         let run_id = runs[0].clone();
         let first_session = harness.session.session_id();
+        assert_eq!(first_approver.requested.lock().unwrap().len(), 2);
 
         harness.cleanup();
         let temp_dir = harness.temp_dir;
@@ -397,6 +477,7 @@ async fn another_session_in_the_same_project_resumes_a_failed_run() {
             ..Default::default()
         })
         .await;
+        let second_approver = approve_fixture_commands(&harness, &scripts);
         assert_ne!(harness.session.session_id(), first_session);
         let root = harness.temp_dir.path().canonicalize().unwrap();
 
@@ -419,6 +500,25 @@ async fn another_session_in_the_same_project_resumes_a_failed_run() {
             std::fs::read_to_string(root.join("failcounts.txt")).unwrap(),
             "1\n2\n"
         );
+        assert_eq!(second_approver.requested.lock().unwrap().len(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn flow_yes_does_not_authorize_a_command_without_an_approver() {
+    common::run(async {
+        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        ask_for_bash(&harness);
+        write_workflow(&harness, "reopenfail", REOPEN_FAIL_FLOW);
+        let result = flow(&harness, "/flow run --yes reopenfail").await.unwrap();
+        assert!(result.contains("在节点 step1 失败"), "{result}");
+        assert!(
+            result.contains("No interactive UI is available to approve this action."),
+            "{result}"
+        );
+        assert!(!harness.temp_dir.path().join("failcounts.txt").exists());
         harness.cleanup();
     })
     .await;
