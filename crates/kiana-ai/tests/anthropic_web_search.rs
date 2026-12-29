@@ -271,7 +271,7 @@ async fn parses_server_search_blocks_citations_and_usage() {
             .any(|block| matches!(block, AssistantContentBlock::ToolCall(_))),
         "服务端搜索不能被当成需要本地执行的工具"
     );
-    assert_eq!(output.content.len(), 4, "{:?}", output.content);
+    assert_eq!(output.content.len(), 5, "{:?}", output.content);
 
     match &output.content[0] {
         AssistantContentBlock::ServerToolUse(block) => {
@@ -304,6 +304,18 @@ async fn parses_server_search_blocks_citations_and_usage() {
             assert_eq!(citation.end_index, Some(2));
         }
         other => panic!("expected citation, got {other:?}"),
+    }
+    match &output.content[4] {
+        AssistantContentBlock::Citation(citation) => {
+            assert_eq!(citation.kind, CitationKind::UrlCitation);
+            assert_eq!(citation.url, "https://example.com/b");
+            assert_eq!(citation.title.as_deref(), Some("B"));
+            assert_eq!(citation.cited_text, None);
+            assert_eq!(citation.encrypted_index, None);
+            assert_eq!(citation.start_index, None);
+            assert_eq!(citation.end_index, None);
+        }
+        other => panic!("expected second citation, got {other:?}"),
     }
     assert_eq!(output.usage.web_search_requests, 2);
 }
