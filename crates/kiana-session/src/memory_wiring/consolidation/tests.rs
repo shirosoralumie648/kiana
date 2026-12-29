@@ -27,7 +27,7 @@ impl MemoryModelBridge for Bridge {
                 ]})
                 .to_string())
             } else {
-                assert!(user.contains("user: 晚上不要发布"));
+                assert!(user.contains("user (spoken_at: 2026-01-01T00:00:01Z): 晚上不要发布"));
                 Ok(json!({"memories": [
                     {"name":"部署安排","description":"安排","type":"user","body":"晚上不要发布"}
                 ]})
