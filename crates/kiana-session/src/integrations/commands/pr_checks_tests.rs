@@ -266,3 +266,14 @@ fn unreadable_optional_checks_do_not_claim_none_or_ready() {
     assert!(text.contains("deploy"));
     assert!(text.contains("检查列表读取不完整"));
 }
+
+#[test]
+fn requirement_comparison_ignores_order_but_not_app_identity() {
+    assert!(req(&["ci", "lint"]).normalized_names() == req(&["lint", "ci"]).normalized_names());
+    let bound = RequiredChecks::Known(vec![RequiredCheck {
+        name: "ci".into(),
+        app_id: Some(42),
+    }]);
+    assert!(req(&["ci"]).normalized_names() != bound.normalized_names());
+    assert!(req(&["ci"]).normalized_names() != RequiredChecks::PermissionDenied.normalized_names());
+}

@@ -32,6 +32,11 @@ impl Ui {
             && self.reminders.owner.is_some();
         let mut deadline = self.reminders.next_deadline(now, reminders_active);
         deadline = earliest(deadline, self.unlocks.next_deadline(now, unlocks_active));
+        deadline = earliest(
+            deadline,
+            self.pr_watches
+                .deadline(now, self.pr_watches_active(visible && rows >= 12)),
+        );
         if let Some(at) = self.quit_confirmation {
             deadline = earliest(deadline, Some(at + Duration::from_secs(2)));
         }

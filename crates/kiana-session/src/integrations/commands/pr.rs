@@ -258,33 +258,107 @@ async fn fetch_pr_checks(
     cwd: &Path,
     cancel: &CancellationToken,
 ) -> Result<PrCheckSnapshot, String> {
+    let raw = read_pr_view(gh, cwd, &[], cancel).await?;
+    snapshot_from_view(gh, cwd, raw, cancel).await
+}
+
+/// Query an explicitly selected PR and recheck its head after reading checks.
+pub(crate) async fn fetch_watched_pr(
+    cwd: &Path,
+    repository: &str,
+    number: u64,
+    cancel: &CancellationToken,
+) -> Result<PrCheckSnapshot, String> {
+    let gh = authenticated_gh(cwd, &GhOptions::default(), cancel).await?;
+    let number_arg = number.to_string();
+    let args = [number_arg.as_str(), "--repo", repository];
+    let raw = read_pr_view(&gh, cwd, &args, cancel).await?;
+    if !watched_identity_matches(&raw, repository, number) || !valid_watched_head(&raw.head_ref_oid)
+    {
+        return Err("查询到的 PR 身份与关注项不一致".into());
+    }
+    let base_ref = raw.base_ref_name.clone();
+    let snapshot = snapshot_from_view(&gh, cwd, raw, cancel).await?;
+    let current_required =
+        fetch_required_checks(&gh, cwd, &snapshot.repository, &base_ref, cancel).await?;
+    let same_rules = match (
+        current_required.normalized_names(),
+        snapshot.required.normalized_names(),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => current_required == snapshot.required,
+    };
+    if !same_rules {
+        return Err("必需检查规则在查询期间发生变化或无法核对，请重试".into());
+    }
+    let current = read_pr_view(&gh, cwd, &args, cancel).await?;
+    if !watched_view_is_current(&current, repository, number, &snapshot.head_sha, &base_ref) {
+        return Err("PR 最新提交在查询期间发生变化，请重试".into());
+    }
+    Ok(snapshot)
+}
+
+fn valid_watched_head(head: &str) -> bool {
+    matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn watched_identity_matches(raw: &RawPr, repository: &str, number: u64) -> bool {
+    raw.number == number
+        && raw
+            .url
+            .eq_ignore_ascii_case(&format!("https://github.com/{repository}/pull/{number}"))
+}
+
+fn watched_view_is_current(
+    raw: &RawPr,
+    repository: &str,
+    number: u64,
+    head: &str,
+    base: &str,
+) -> bool {
+    watched_identity_matches(raw, repository, number)
+        && raw.head_ref_oid == head
+        && raw.base_ref_name == base
+}
+
+async fn read_pr_view(
+    gh: &dyn GitRunner,
+    cwd: &Path,
+    target: &[&str],
+    cancel: &CancellationToken,
+) -> Result<RawPr, String> {
+    let mut args = vec!["pr", "view"];
+    args.extend_from_slice(target);
+    args.extend_from_slice(&["--json", PR_VIEW_FIELDS]);
     let view = gh
-        .run(
-            cwd,
-            &["pr", "view", "--json", PR_VIEW_FIELDS],
-            GH_CHECKS_VIEW_LIMIT,
-            cancel,
-        )
+        .run(cwd, &args, GH_CHECKS_VIEW_LIMIT, cancel)
         .await
         .map_err(|error| gh_error("gh pr view", error))?;
     if !view.success() {
-        let detail = String::from_utf8_lossy(&view.stderr).trim().to_owned();
-        return Err(format!("gh pr view failed: {detail}"));
+        return Err(format!(
+            "gh pr view failed: {}",
+            String::from_utf8_lossy(&view.stderr).trim()
+        ));
     }
     if view.truncated {
-        return Err("gh pr view output exceeded the capture limit".to_owned());
+        return Err("gh pr view output exceeded the capture limit".into());
     }
     let raw: RawPr = serde_json::from_slice(&view.stdout)
         .map_err(|error| format!("gh pr view returned invalid JSON: {error}"))?;
     if raw.number == 0 || raw.head_ref_oid.is_empty() || raw.base_ref_name.is_empty() {
-        return Err("gh pr view returned incomplete pull request data".to_owned());
+        return Err("gh pr view returned incomplete pull request data".into());
     }
-    let repository = repository_from_pull_url(&raw.url).ok_or_else(|| {
-        format!(
-            "gh pr view returned an invalid pull request URL: {}",
-            raw.url
-        )
-    })?;
+    Ok(raw)
+}
+
+async fn snapshot_from_view(
+    gh: &dyn GitRunner,
+    cwd: &Path,
+    raw: RawPr,
+    cancel: &CancellationToken,
+) -> Result<PrCheckSnapshot, String> {
+    let repository = repository_from_pull_url(&raw.url)
+        .ok_or_else(|| "gh pr view returned an invalid pull request URL".to_owned())?;
     let required = fetch_required_checks(gh, cwd, &repository, &raw.base_ref_name, cancel).await?;
     let (checks, visibility) =
         fetch_check_rollup(gh, cwd, &repository, &raw.head_ref_oid, cancel).await?;

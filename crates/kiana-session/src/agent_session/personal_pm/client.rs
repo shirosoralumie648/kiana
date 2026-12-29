@@ -106,6 +106,49 @@ impl AgentSession {
         portfolio::ticket_watch_command(&self.client_desk()?, args)
     }
 
+    pub(crate) fn pr_watch_command(&self, args: &[&str]) -> Result<String, String> {
+        portfolio::pr_watch_command(&self.client_desk()?, args)
+    }
+
+    /// Refresh pending PR notices using only read-only GitHub queries.
+    pub async fn refresh_pr_watch_notifications(
+        &self,
+        owner: String,
+        visible: std::collections::BTreeSet<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<portfolio::PrWatchRefresh, portfolio::PrWatchError> {
+        let root = self.client_desk()?;
+        portfolio::refresh_pr_watches(&root, &owner, &visible, &cancel)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Recheck the exact PR and current head before presenting a notice.
+    pub async fn review_pr_watch_notification(
+        &self,
+        owner: String,
+        event: String,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String, portfolio::PrWatchError> {
+        let root = self.client_desk()?;
+        portfolio::review_pr_watch(&root, &owner, &event, &cancel)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Explicitly acknowledge a pending local PR notice.
+    pub async fn dismiss_pr_watch_notification(
+        &self,
+        owner: String,
+        event: String,
+    ) -> Result<(), portfolio::PrWatchError> {
+        let root = self.client_desk()?;
+        tokio::task::spawn_blocking(move || portfolio::dismiss_pr_watch(&root, &owner, &event))
+            .await
+            .map_err(|_| portfolio::PrWatchError::from("PR 提醒确认中断。".to_owned()))?
+            .map_err(Into::into)
+    }
+
     /// A notification is not a ticket claim. This only marks the local
     /// notification delivered, without dispatching any work.
     pub async fn take_ticket_notifications(
