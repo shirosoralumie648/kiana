@@ -31,7 +31,12 @@ impl Feed {
         }
         // The model sends progress notes to the user while working; they are
         // plain notices, not hook warnings.
-        if packet["type"] == "hook_notification" && packet["hookEvent"] == "agent_message" {
+        if packet["type"] == "hook_notification"
+            && matches!(
+                packet["hookEvent"].as_str(),
+                Some("agent_message" | "plan_reminder")
+            )
+        {
             let message = text(&packet["message"]).trim();
             if message.is_empty() {
                 return None;

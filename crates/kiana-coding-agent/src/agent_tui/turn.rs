@@ -27,14 +27,6 @@ impl Ui {
         !std::mem::replace(&mut self.background_notice_shown, true)
     }
 
-    fn note_unfinished_plan(&mut self, status: &Value) {
-        if status == "completed"
-            && let Some(notice) = super::plan::remaining_notice(&self.session.plan_state())
-        {
-            self.feed.note(false, notice);
-        }
-    }
-
     pub(super) async fn retry_turn(&mut self, rpc: &mut Rpc) -> Result<(), String> {
         self.ensure_writable()?;
         self.idle()?;
@@ -350,7 +342,6 @@ impl Ui {
     }
 
     fn finish_turn(&mut self, status: &Value) {
-        self.note_unfinished_plan(status);
         let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
         self.retry.ready =
             self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);

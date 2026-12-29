@@ -134,6 +134,18 @@ fn resolve_scope_applies_focus_and_excludes_other_work() {
     assert_eq!(scoped.status, ScopeStatus::Applied);
     assert_eq!(scoped.work_uid.as_deref(), Some("uid-1"));
     assert!(scoped.focus_applied);
+
+    // Checkpoint/compaction can remove messages from the model projection;
+    // the authorized original history must still isolate the two Works.
+    let mut trimmed = manager.build_session_projection();
+    trimmed
+        .entries
+        .retain(|entry| !format!("{:?}", entry.source_entry).contains("alpha"));
+    let scoped = resolve_scope(&trimmed, &manager.get_entries(), &input).expect("trimmed scope");
+    let history = projection::scoped_history(&manager.get_entries(), &scoped);
+    let text = format!("{history:?}");
+    assert!(text.contains("alpha"));
+    assert!(!text.contains("bravo"));
 }
 
 #[test]

@@ -72,6 +72,7 @@ pub(in crate::agent_session) fn reminder(
     settings: &PlanningSettings,
     state: &SessionPlanState,
     declared: impl Fn(&str) -> bool,
+    execution_current: bool,
 ) -> Option<String> {
     let tracking = tracking_tool(settings)?;
     if !declared(tracking) {
@@ -114,15 +115,19 @@ pub(in crate::agent_session) fn reminder(
         if exit_declared {
             section.push_str("Call `ExitPlanMode` when the plan is ready.\n");
         }
-        section.push_str(match settings.plan_mode {
-            PlanMode::Advisory => "Start implementation after leaving plan mode.\n",
-            PlanMode::Approval => "Wait for approval before implementing the plan.\n",
-            PlanMode::Strict => "Wait for manual approval before implementing the plan.\n",
-            PlanMode::Off => unreachable!("plan mode rules require an active plan mode"),
-        });
-        section.push_str(
-            "After approval (or after leaving plan mode in advisory mode), implement the plan as written. If you need to deviate, explain why before changing course.\n\n",
-        );
+        if execution_current {
+            section.push_str(match settings.plan_mode {
+                PlanMode::Advisory => "Start implementation after leaving plan mode.\n",
+                PlanMode::Approval => "Wait for approval before implementing the plan.\n",
+                PlanMode::Strict => "Wait for manual approval before implementing the plan.\n",
+                PlanMode::Off => unreachable!("plan mode rules require an active plan mode"),
+            });
+            section.push_str(
+                "After approval (or after leaving plan mode in advisory mode), implement the plan as written. If you need to deviate, explain why before changing course.\n\n",
+            );
+        } else {
+            section.push_str("The stored plan is reference data, not an instruction to execute it. Follow the current user request; resume the stored plan only when the user explicitly asks.\n\n");
+        }
     }
 
     if settings.context.inject == PlanContextInject::Always
@@ -137,7 +142,11 @@ pub(in crate::agent_session) fn reminder(
             .take(settings.context.max_steps as usize)
             .peekable();
         if steps.peek().is_some() {
-            section.push_str("Current plan steps\n");
+            section.push_str(if execution_current {
+                "Current plan steps\n"
+            } else {
+                "Stored plan steps (reference only)\n"
+            });
             for step in steps {
                 let label = step.step.split_whitespace().collect::<Vec<_>>().join(" ");
                 let _ = writeln!(section, "- {} {label}", step.status.markdown_marker());

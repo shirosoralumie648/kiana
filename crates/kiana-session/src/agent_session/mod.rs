@@ -789,6 +789,7 @@ mod network_approval;
 mod network_panel;
 mod permissions_api;
 mod plan_artifacts;
+mod plan_intent;
 mod plan_state;
 mod plan_tools;
 mod pm_tools;
