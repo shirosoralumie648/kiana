@@ -30,7 +30,9 @@ impl Ui {
             && base_open
             && self.form.is_none()
             && self.reminders.owner.is_some();
-        let mut deadline = self.reminders.next_deadline(now, reminders_active);
+        let mut deadline =
+            self.reminders
+                .next_deadline(now, reminders_active, visible && !self.quit);
         deadline = earliest(deadline, self.unlocks.next_deadline(now, unlocks_active));
         deadline = earliest(
             deadline,
