@@ -60,6 +60,7 @@ fn ticket(run: &str) -> Ticket {
             phase: None,
             progress: None,
         }),
+        receipt_history: Vec::new(),
         site_check: None,
         assignment: None,
         device: None,

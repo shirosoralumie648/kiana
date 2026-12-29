@@ -95,6 +95,7 @@ pub(crate) fn claim_for_team_test(root: &Path, id: &str) -> Result<()> {
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or("missing ticket")?;
+        ticket.archive_receipt(None);
         ticket.state = State::Running;
         ticket.reserved_run_id = Some(crate::subagent::new_run_id().0);
         ticket.receipt = None;
