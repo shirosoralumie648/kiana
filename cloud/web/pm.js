@@ -356,7 +356,7 @@ input.onkeydown=e=>{
     const latest=view?.conversation.findLast(message=>message.role==='user');
     if(latest){e.preventDefault();input.value=latest.text;saveDraft();controls();return;}
   }
-  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&!mobile.matches){
+  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229&&!mobile.matches){
     e.preventDefault();$('#composer').requestSubmit();
   }
 };
