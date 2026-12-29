@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use crate::checkpoint::undo::apply_restore_undo_report_with_sync;
 use crate::checkpoint::{
-    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, TakeOutcome,
-    apply_restore_undo,
+    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, CheckpointOutcome,
+    TakeOutcome, apply_restore_undo,
 };
 use crate::provenance::FileChangeKind;
 
@@ -69,7 +69,11 @@ fn fixture(mode: u8) -> Fixture {
 
 impl Fixture {
     fn snapshot(&self) -> String {
-        match self.manager.take(&self.workdir, "test", true).unwrap() {
+        match self
+            .manager
+            .take(&self.workdir.canonicalize().unwrap(), "test", true)
+            .unwrap()
+        {
             TakeOutcome::Created(m) | TakeOutcome::Unchanged(m) => m.commit,
             TakeOutcome::Skipped(s) => panic!("skipped: {s:?}"),
         }
@@ -102,6 +106,22 @@ impl Fixture {
     fn ledger(&self) -> AgentWriteLedger {
         self.manager.ledger(&self.workdir).unwrap()
     }
+}
+
+#[test]
+fn public_checkpoint_can_be_previewed_using_original_path() {
+    let fx = fixture(1);
+    let before = fx.tree();
+    let commit = match fx.manager.ensure_checkpoint(&fx.workdir, "test").unwrap() {
+        CheckpointOutcome::Created(meta) | CheckpointOutcome::Unchanged(meta) => meta.commit,
+        outcome => panic!("unexpected checkpoint outcome: {outcome:?}"),
+    };
+    let preview = fx
+        .manager
+        .preview_restore(&fx.workdir, &commit, &fx.ledger())
+        .unwrap();
+    assert!(preview.affected_files.is_empty());
+    assert_eq!(fx.tree(), before);
 }
 
 fn observe(ledger: &mut AgentWriteLedger, items: &[(FileChangeKind, &str, Option<&str>)]) {
