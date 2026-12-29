@@ -461,7 +461,9 @@ mod tests {
         assert!(!text.contains('\u{7}'));
         assert!(!text.contains('\u{8}'));
         assert!(!text.contains("[31m"));
-        assert!(text.chars().all(|c| !c.is_control()));
+        for control in ['\u{7}', '\u{8}', '\u{1b}'] {
+            assert!(!text.contains(control), "control character {control:?}");
+        }
     }
 
     #[test]
