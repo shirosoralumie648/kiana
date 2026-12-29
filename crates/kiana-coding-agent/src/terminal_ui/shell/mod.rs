@@ -106,6 +106,9 @@ impl Link {
             ..self.clone()
         }
     }
+    pub(super) fn tab(&self) -> Tab {
+        self.tab
+    }
     pub(super) fn active(&self) -> bool {
         self.state.borrow().active == self.tab
     }
@@ -290,6 +293,7 @@ where
                 match companion(screen.child(link.sibling())).await {
                     Ok(code) => return Ok(code),
                     Err(error) => {
+                        screen.clear_session_view(first.other());
                         let mut s = link.state.borrow_mut();
                         if s.closed {
                             return Err(error);

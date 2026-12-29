@@ -120,7 +120,7 @@ pub(super) async fn outgoing(
     if sse {
         streamed(ctx, db, id, model, body_stream(body, state), mime, result)
     } else {
-        buffered(ctx, db, id, model, body, mime, state, result).await
+        buffered(ctx, db, id, model, (body, state), mime, result).await
     }
 }
 
@@ -199,11 +199,11 @@ async fn buffered(
     db: D1Database,
     id: String,
     model: Model,
-    mut body: ByteStream,
+    body_and_state: (ByteStream, BodyMeter),
     mime: &str,
-    mut state: BodyMeter,
     result: oneshot::Receiver<End>,
 ) -> Api {
+    let (mut body, mut state) = body_and_state;
     let mut prefix: Vec<u8> = Vec::new();
     loop {
         match deadline(body.next(), state.started, state.timeout_ms).await {

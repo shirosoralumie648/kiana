@@ -193,7 +193,6 @@ struct Ui {
     stale_cache_resend: Option<String>,
     exit: Option<Exit>,
     exit_prompt: Option<exit_prompt::Prompt>,
-    status_sync: Option<String>,
 }
 
 impl Ui {
@@ -303,7 +302,6 @@ impl Ui {
             stale_cache_resend: None,
             exit: None,
             exit_prompt: None,
-            status_sync: None,
         }
     }
 
@@ -361,12 +359,11 @@ impl Ui {
             .settings_manager()
             .get_terminal_title_settings()
             .enabled;
-        screen.set_title(
-            self.locale
-                .agent_title(enabled, waiting, self.busy(), minutes)
-                .as_deref(),
-        );
-        self.sync_terminal_status(waiting, minutes);
+        let title = self
+            .locale
+            .agent_title(enabled, waiting, self.busy(), minutes);
+        self.sync_session_status(screen, waiting, minutes, title.as_deref());
+        screen.set_title(title.as_deref());
         let painted = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         stale |= dialog != *last_dialog
             || (painted && dialog.is_some())
@@ -467,7 +464,7 @@ impl Ui {
         }
     }
 
-    async fn shared_updates(&mut self, rpc: &mut Rpc) -> bool {
+    async fn shared_updates(&mut self, rpc: &mut Rpc, screen: &Screen) -> bool {
         let mut dirty = false;
         if let Some(link) = self.nav.link.clone() {
             dirty |= self
@@ -480,6 +477,7 @@ impl Ui {
                 )
                 .await;
             if let Some(command) = link.command(&mut self.notice) {
+                screen.begin_submission();
                 if self.overlay_open() {
                     self.notice = "请先完成当前对话框，再执行跨标签命令。".into()
                 } else if let Err(e) = Box::pin(self.command(rpc, &command)).await {
@@ -521,7 +519,7 @@ pub(crate) async fn open(
             ui.finish_open(rpc, &mut screen, benchmark, &mut idle).await;
             return Err(error);
         }
-        dirty |= ui.shared_updates(rpc).await;
+        dirty |= ui.shared_updates(rpc, &screen).await;
         let (resized, mut keys) = screen.poll();
         dirty |= ui.phone_keys(&mut keys).await;
         dirty |= screen.repaint_requested();
@@ -542,6 +540,7 @@ pub(crate) async fn open(
         }
         ui.pause_auto_resume(!keys.is_empty());
         stall_monitor.beat("agent_input");
+        let submission = screen.protect_submission(&keys);
         dirty = ui
             .handle_inputs(
                 &mut screen,
@@ -556,6 +555,7 @@ pub(crate) async fn open(
                 },
             )
             .await;
+        dirty |= submission;
         if ui.exit.is_some() {
             break;
         }

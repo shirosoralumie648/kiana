@@ -452,7 +452,6 @@ impl Workspace {
         self.root.path().join("project")
     }
 
-    /// 真实二进制的公共启动环境（`kiana` 与 `kiana-rpc` 共用）。
     fn command_for(&self, binary: &str, args: &[&str]) -> Command {
         let mut command = self.isolated_command(binary);
         command
@@ -477,6 +476,7 @@ impl Workspace {
             .env("KIANA_CONTINUITY", "1")
             .env("KIANA_CONTINUITY_DIR", self.root.path().join("continuity"))
             .env("KIANA_OFFLINE", "1")
+            .env("KIANA_KEEP_ALIVE", "0")
             .env("KIANA_SKIP_VERSION_CHECK", "1")
             .env("FORCE_COLOR", "0")
             .env("TERM", "dumb");

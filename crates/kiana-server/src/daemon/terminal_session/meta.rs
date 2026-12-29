@@ -240,9 +240,11 @@ pub(super) fn remove_lock(path: &Path) {
 
 pub(super) fn status_label(status: &str) -> &'static str {
     match status {
+        "starting" => "正在启动",
         "working" => "在做",
         "waiting" => "等你确认",
         "done" => "做完了",
+        "draft" => "有草稿",
         _ => "空闲",
     }
 }
@@ -308,10 +310,11 @@ mod tests {
     }
 
     #[test]
-    fn status_labels_cover_the_four_states() {
+    fn status_labels_include_unsent_drafts() {
         assert_eq!(status_label("working"), "在做");
         assert_eq!(status_label("waiting"), "等你确认");
         assert_eq!(status_label("done"), "做完了");
+        assert_eq!(status_label("draft"), "有草稿");
         assert_eq!(status_label("idle"), "空闲");
         assert_eq!(status_label("other"), "空闲");
     }

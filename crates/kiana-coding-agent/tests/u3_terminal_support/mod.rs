@@ -74,6 +74,7 @@ impl Sandbox {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package_root"),
             )
             .env("KIANA_OFFLINE", "1")
+            .env("KIANA_KEEP_ALIVE", "0")
             .env("KIANA_SKIP_VERSION_CHECK", "1")
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
