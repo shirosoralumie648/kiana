@@ -12,8 +12,10 @@ use kiana_agent_core::budget::{
     BudgetConfig, BudgetController, BudgetSnapshot, BudgetStatus, BudgetStopReason,
 };
 use kiana_agent_core::{Agent, AgentMessage, AgentOptions};
+use kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC;
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, Message, StopReason, TextContent, TextKind,
+    AssistantContentBlock, AssistantMessage, AssistantMessageDiagnostic, Message, StopReason,
+    TextContent, TextKind,
 };
 use kiana_config::auth::storage::AuthStorage;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
@@ -133,6 +135,7 @@ struct Turn {
     error: bool,
     structured: Option<Value>,
     exhausted: bool,
+    refused: bool,
     cost: f64,
     wait: Wait,
     denials: Vec<PermissionDenial>,
@@ -146,6 +149,7 @@ impl Default for Turn {
             error: false,
             structured: None,
             exhausted: false,
+            refused: false,
             cost: 0.25,
             wait: Wait::None,
             denials: Vec::new(),
@@ -301,7 +305,7 @@ impl PrintSession for ScriptedSession {
                 state.permission.clone(),
             )
         };
-        if let Some(listener) = listener {
+        if let Some(listener) = &listener {
             listener(&AgentSessionEvent::AgentStart);
         }
         self.prompt_started.notify_one();
@@ -352,18 +356,31 @@ impl PrintSession for ScriptedSession {
                     })
                 })
                 .collect();
-            state
-                .messages
-                .push(AgentMessage::Standard(Message::Assistant(
-                    AssistantMessage {
-                        content,
-                        stop_reason,
-                        error_message: turn.error.then(|| "provider secret error".into()),
+            let message = AgentMessage::Standard(Message::Assistant(AssistantMessage {
+                content,
+                stop_reason,
+                diagnostics: turn.refused.then(|| {
+                    vec![AssistantMessageDiagnostic {
+                        kind: MODEL_REFUSAL_DIAGNOSTIC.into(),
+                        details: Some(kiana_ai::types::JsonObject::from([(
+                            "contentIndex".to_owned(),
+                            json!(0),
+                        )])),
                         ..Default::default()
-                    },
-                )));
+                    }]
+                }),
+                error_message: turn.error.then(|| "provider secret error".into()),
+                ..Default::default()
+            }));
+            state.messages.push(message.clone());
             state.turns += 1;
             state.cost += turn.cost;
+            drop(state);
+            if turn.refused
+                && let Some(listener) = listener
+            {
+                listener(&AgentSessionEvent::MessageEnd { message });
+            }
         }
         if turn.error {
             Err(AgentSessionError::Other("provider secret error".into()))
@@ -1303,5 +1320,73 @@ fn stream_permission_response_cancel_and_eof_wake_pending_requests() {
                 1
             );
         }
+    });
+}
+
+#[test]
+fn refusal_remains_a_failure_with_structured_output_enabled() {
+    run(async {
+        const REFUSAL: &str = "模型拒答：无法完成这个虚构请求。";
+        for stop_reason in [StopReason::Error, StopReason::Length] {
+            let session = Arc::new(ScriptedSession {
+                schema: true,
+                ..ScriptedSession::scripted([Turn {
+                    reply: Some(REFUSAL),
+                    stop: Some(stop_reason),
+                    refused: true,
+                    ..Default::default()
+                }])
+            });
+            let (exit, output) = print(
+                session.clone(),
+                PrintOutputMode::JsonResult,
+                &["prompt"],
+                None,
+            )
+            .await;
+            assert_eq!(exit, 1);
+            assert_eq!(session.prompts(), ["prompt"]);
+            let results = output.results();
+            assert_eq!(results[0]["is_error"], true);
+            assert_eq!(results[0]["result"], REFUSAL);
+            assert!(results[0]["structured_output"].is_null());
+        }
+        let (exit, output) = print(
+            Arc::new(ScriptedSession::scripted([Turn {
+                reply: Some(REFUSAL),
+                stop: Some(StopReason::Error),
+                refused: true,
+                ..Default::default()
+            }])),
+            PrintOutputMode::Json,
+            &["prompt"],
+            None,
+        )
+        .await;
+        assert_eq!(exit, 1);
+        let event = output
+            .values()
+            .into_iter()
+            .find(|value| value["type"] == "message_end")
+            .expect("stream-json assistant event");
+        let message = &event["message"];
+        assert_eq!(message["diagnostics"][0]["type"], MODEL_REFUSAL_DIAGNOSTIC);
+        assert_eq!(message["diagnostics"][0]["details"]["contentIndex"], 0);
+        assert_eq!(message["content"][0]["text"], REFUSAL);
+
+        let (exit, output) = print(
+            Arc::new(ScriptedSession::scripted([Turn {
+                reply: Some(REFUSAL),
+                stop: Some(StopReason::Error),
+                refused: true,
+                ..Default::default()
+            }])),
+            PrintOutputMode::Text,
+            &["prompt"],
+            None,
+        )
+        .await;
+        assert_eq!(exit, 1);
+        assert_eq!(*output.lines.lock().unwrap(), [format!("{REFUSAL}\n")]);
     });
 }

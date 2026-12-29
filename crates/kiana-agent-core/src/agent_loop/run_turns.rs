@@ -173,7 +173,9 @@ impl Run<'_> {
                 true,
                 false,
             )
-        } else if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+        } else if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+            || message.is_model_refusal()
+        {
             (
                 self.skip_calls(
                     &calls,

@@ -253,6 +253,66 @@ impl Core {
         });
     }
 
+    pub(super) fn will_retry_after_agent_end(&self, messages: &[AgentMessage]) -> bool {
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        let settings = self.settings_manager.get_retry_settings();
+        if !settings.enabled {
+            return false;
+        }
+        let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
+        let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
+        for message in messages.iter().rev() {
+            if let Some(assistant) = as_assistant(message) {
+                if assistant.is_model_refusal() {
+                    return false;
+                }
+                if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
+                    return content_retry_attempt
+                        < kiana_core::content_retry::MAX_CONTENT_RETRY_ATTEMPTS;
+                }
+                return (retry_attempt as f64) < settings.max_retries
+                    && self.is_retryable_error(assistant);
+            }
+        }
+        false
+    }
+
+    pub(super) fn should_stop_post_run(&self) -> bool {
+        let persistence_failed = lock(&self.persistence_error).is_some();
+        persistence_failed || self.finish_model_refusal()
+    }
+
+    /// An explicit refusal ends this run before any recovery or settle hook can continue it.
+    fn finish_model_refusal(&self) -> bool {
+        let message = {
+            let mut last = lock(&self.last_assistant_message);
+            if !last
+                .as_ref()
+                .is_some_and(AssistantMessage::is_model_refusal)
+            {
+                return false;
+            }
+            last.take()
+        };
+        let attempt = self
+            .reset_retry_budget()
+            .max(self.content_retry_attempt.swap(0, Ordering::SeqCst));
+        lock(&self.pending_content_retry_reminder).take();
+        if attempt > 0 {
+            let error = message
+                .and_then(|message| message.error_message)
+                .unwrap_or_else(|| "模型明确拒答".into());
+            self.emit(AgentSessionEvent::AutoRetryEnd {
+                success: false,
+                attempt,
+                final_error: Some(error),
+            });
+        }
+        true
+    }
+
     /// run 后处理：取走 `last_assistant_message`，按 abort → 可重试（`prepare_retry`，
     /// 退避可被取消）→ 报告 `AutoRetryEnd` 失败 → 压缩检查 → 是否还有排队消息的顺序
     /// 决定返回值；`true` 表示 `start_run` 的循环应该 `continue_()` 推进下一轮。
