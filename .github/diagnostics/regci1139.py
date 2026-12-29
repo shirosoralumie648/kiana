@@ -14,6 +14,13 @@ expected_changes = {'.github/diagnostics/regci1139.json', '.github/diagnostics/r
 if changed != expected_changes:
     raise SystemExit('DIAGNOSTIC TREE MISMATCH')
 print(f'BASE {base}', flush=True)
+
+
+def runnable(case):
+    return (case.get("disposition") == "run"
+            and case.get("status") != "candidate; not run")
+
+
 def parser_fixture_self_check():
     fixtures = [
         ("Summary [0.123s] 1 test run: 1 passed, 0 skipped", 0, True),
@@ -33,12 +40,6 @@ def parser_fixture_self_check():
     assert not runnable({"disposition": "unverified"})
     assert not runnable({"disposition": "run", "status": "candidate; not run"})
     assert runnable({"disposition": "run"})
-
-
-def runnable(case):
-    return (case.get("disposition") == "run"
-            and case.get("status") != "candidate; not run")
-
 parser_fixture_self_check()
 cases = json.loads(Path('.github/diagnostics/regci1139.json').read_text())
 assert len(cases) == 114 and len({case['id'] for case in cases}) == 114
