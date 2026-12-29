@@ -25,6 +25,7 @@ mod agent_session_dynamic_provider;
 mod agent_session_dynamic_tools;
 mod agent_session_fallback_models;
 mod agent_session_model_extension;
+mod agent_session_plan_unattended;
 mod agent_session_prompt;
 mod agent_session_prompt_extra;
 mod agent_session_queue;

@@ -73,6 +73,7 @@ pub(in crate::agent_session) fn reminder(
     state: &SessionPlanState,
     declared: impl Fn(&str) -> bool,
     execution_current: bool,
+    unattended: bool,
 ) -> Option<String> {
     let tracking = tracking_tool(settings)?;
     if !declared(tracking) {
@@ -95,7 +96,10 @@ pub(in crate::agent_session) fn reminder(
         );
         let ask_declared = declared(ASK_USER_QUESTION_NAME);
         let exit_declared = declared(EXIT_PLAN_MODE_NAME);
-        match (ask_declared, exit_declared) {
+        if unattended {
+            section.push_str("For noncritical missing information, use conservative assumptions and list them in the final response. If a critical decision is missing, deliver the verified partial work, identify what is missing and how to resume; do not ask or wait for a chat reply, exit plan mode, or implement the blocked work.\n");
+        } else {
+            match (ask_declared, exit_declared) {
             (true, true) => section.push_str(
                 "When you need the user's input, use `AskUserQuestion` to ask all questions in one call and state what each question affects. Do not use `AskUserQuestion` to ask whether the plan is acceptable; use `ExitPlanMode` instead.\n",
             ),
@@ -109,22 +113,31 @@ pub(in crate::agent_session) fn reminder(
                 "When you need the user's input, ask all questions in one message and state what each question affects.\n",
             ),
         }
+        }
         section.push_str(
             "If plan mode blocks a command you need, include it in the plan instead of working around the restriction.\n",
         );
         if exit_declared {
-            section.push_str("Call `ExitPlanMode` when the plan is ready.\n");
+            section.push_str(if unattended {
+                "If no critical decision is missing, call `ExitPlanMode` when the plan is ready.\n"
+            } else {
+                "Call `ExitPlanMode` when the plan is ready.\n"
+            });
         }
         if execution_current {
-            section.push_str(match settings.plan_mode {
-                PlanMode::Advisory => "Start implementation after leaving plan mode.\n",
-                PlanMode::Approval => "Wait for approval before implementing the plan.\n",
-                PlanMode::Strict => "Wait for manual approval before implementing the plan.\n",
-                PlanMode::Off => unreachable!("plan mode rules require an active plan mode"),
-            });
-            section.push_str(
+            if unattended && settings.plan_mode != PlanMode::Advisory {
+                section.push_str("Plan approval is separate from clarification. Use the existing approval channel if available; if approval is unavailable, report the plan as pending approval and how to resume. Do not wait for a chat reply or implement without approval.\n\n");
+            } else {
+                section.push_str(match settings.plan_mode {
+                    PlanMode::Advisory => "Start implementation after leaving plan mode.\n",
+                    PlanMode::Approval => "Wait for approval before implementing the plan.\n",
+                    PlanMode::Strict => "Wait for manual approval before implementing the plan.\n",
+                    PlanMode::Off => unreachable!("plan mode rules require an active plan mode"),
+                });
+                section.push_str(
                 "After approval (or after leaving plan mode in advisory mode), implement the plan as written. If you need to deviate, explain why before changing course.\n\n",
             );
+            }
         } else {
             section.push_str("The stored plan is reference data, not an instruction to execute it. Follow the current user request; resume the stored plan only when the user explicitly asks.\n\n");
         }

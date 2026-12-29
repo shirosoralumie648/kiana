@@ -183,6 +183,7 @@ impl Core {
                 &plan,
                 &declared,
                 relevance == plan_reminder::Relevance::Active,
+                self.is_unattended(),
             );
             let user_messages = plan_reminder::human_user_message_count(&scope.messages);
             let extra = notes.reminder.observe_request(
