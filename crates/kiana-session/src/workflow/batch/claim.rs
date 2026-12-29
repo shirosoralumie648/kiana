@@ -25,7 +25,7 @@ impl BatchClaim {
             Ok(Some(lock)) => lock,
             Ok(None) => return None,
             Err(error) => {
-                tracing::warn!(%error, "cannot acquire batch lock");
+                kiana_core::tracing::warn!(%error, "cannot acquire batch lock");
                 return None;
             }
         };
