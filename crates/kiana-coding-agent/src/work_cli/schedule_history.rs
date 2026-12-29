@@ -69,7 +69,30 @@ pub(super) async fn run(args: &[String], output: &Output) -> i32 {
             .iter()
             .filter(|e| e.job_id == id && e.slot >= start && e.slot < end)
         {
-            lines.push(format!("  {}：{}", record.slot, describe_execution(record)));
+            lines.push(format!(
+                "  {}：{}（执行 ID：{}）",
+                record.slot,
+                describe_execution(record),
+                record.id
+            ));
+            match &record.context_evidence {
+                Some(evidence) if evidence.version == 1 => {
+                    match serde_json::from_value::<crate::cron::ContextReport>(
+                        evidence.report.clone(),
+                    ) {
+                        Ok(report) => {
+                            lines.push(
+                                "  材料选择报告（已准备；执行失败或中断时不能确认模型收到）："
+                                    .to_string(),
+                            );
+                            lines.push(report.render());
+                        }
+                        Err(_) => lines.push("  材料证据无法读取。".to_string()),
+                    }
+                }
+                Some(_) => lines.push("  材料证据版本未知。".to_string()),
+                None => lines.push("  材料证据未知（旧记录或未进入模型回合）。".to_string()),
+            }
         }
         Ok::<_, String>(lines.join("\n"))
     })
@@ -139,6 +162,54 @@ mod tests {
         let store = FileCronStore::new(dir.path()).expect("store");
         let job = CronJob::new("daily", "work", ScheduleSpec::cron("0 9 * * 1-5"));
         store.save_job_at(&job, 1_699_833_599).expect("save");
+        let mut execution = crate::cron::CronExecution::claimed(
+            "run-1",
+            &job,
+            1_699_920_000,
+            crate::cron::ProcessFingerprint::current(),
+            1_699_920_000,
+        );
+        execution.original_schedule = Some(crate::cron::store::ScheduledOriginV1 {
+            version: 1,
+            slot: execution.slot,
+            catch_up: true,
+            reason: Some("需要整理".into()),
+        });
+        execution.context_evidence = Some(crate::cron::store::ContextEvidence {
+            version: 1,
+            report: serde_json::to_value(crate::cron::ContextReport {
+                sources: vec![crate::cron::ContextSourceReport {
+                    source: "session-b".into(),
+                    status: crate::cron::ContextSourceStatus::ReadFailed,
+                    total_records: 0,
+                    selected_first: None,
+                    selected_last: None,
+                    complete_records: 0,
+                    incomplete_records: 0,
+                    omitted_by_count: 0,
+                    omitted_by_bytes: 0,
+                    selected_bytes: 0,
+                    reason: Some("unreadable".into()),
+                }],
+                material_complete: false,
+                budget_bytes: 65536,
+                used_bytes: 0,
+            })
+            .unwrap(),
+        });
+        store.save_execution(&execution).expect("save execution");
+        let mut future = execution.clone();
+        future.id = "run-2".into();
+        future.context_evidence = Some(crate::cron::store::ContextEvidence {
+            version: 2,
+            report: serde_json::json!({"future": true}),
+        });
+        store.save_execution(&future).unwrap();
+        let mut legacy = execution.clone();
+        legacy.id = "run-3".into();
+        legacy.context_evidence = None;
+        store.save_execution(&legacy).unwrap();
+        let before_run = std::fs::read(dir.path().join("executions/run-1.json")).unwrap();
         let path = dir.path().join("jobs/daily.json");
         let before = std::fs::read(&path).expect("before");
         let args = vec![
@@ -162,6 +233,19 @@ mod tests {
         assert!(output.captured_stdout().contains("原定 5 次"));
         assert!(output.captured_stdout().contains("原因未知"));
         assert_eq!(std::fs::read(path).expect("after"), before);
-        assert!(store.list_executions().expect("executions").is_empty());
+        assert!(
+            output
+                .captured_stdout()
+                .contains("session-b status=read_failed")
+        );
+        assert!(output.captured_stdout().contains("material_incomplete"));
+        assert!(output.captured_stdout().contains("补跑理由 需要整理"));
+        assert!(output.captured_stdout().contains("材料证据版本未知"));
+        assert!(output.captured_stdout().contains("材料证据未知"));
+        assert_eq!(
+            std::fs::read(dir.path().join("executions/run-1.json")).unwrap(),
+            before_run
+        );
+        assert_eq!(store.list_executions().expect("executions").len(), 3);
     }
 }

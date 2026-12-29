@@ -86,6 +86,7 @@ pub mod store;
 pub mod time;
 mod turn;
 
+pub use context::{ContextReport, ContextSourceReport, ContextSourceStatus};
 pub use dry_run::{DryRunReport, DryRunSample, DryRunSampleResult};
 pub use runner::{
     ChannelTurnRunner, CronTurnEnvelope, CronTurnHost, CronTurnRequest, CronTurnRunner,

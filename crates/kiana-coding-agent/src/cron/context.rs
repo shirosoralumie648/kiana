@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use kiana_session_core::session_manager::{
     FileEntry, assert_valid_session_id, parse_session_entries,
 };
@@ -185,8 +187,9 @@ fn read_session(file: File, expected: Option<&str>) -> io::Result<Vec<FileEntry>
     Ok(entries)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ContextSourceStatus {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSourceStatus {
     Included,
     Empty,
     ReadFailed,
@@ -204,8 +207,9 @@ impl ContextSourceStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ContextSourceReport {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSourceReport {
     pub source: String,
     pub status: ContextSourceStatus,
     pub total_records: usize,
@@ -219,18 +223,18 @@ pub(super) struct ContextSourceReport {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ContextReport {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextReport {
     pub sources: Vec<ContextSourceReport>,
     pub material_complete: bool,
     pub budget_bytes: usize,
-    /// 报告与正文合计占用；供测试和后续运行详情使用。
-    #[allow(dead_code)]
+    /// 报告与正文合计占用。
     pub used_bytes: usize,
 }
 
 impl ContextReport {
-    pub(super) fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let status = if self.material_complete {
             "complete"
         } else {
@@ -275,8 +279,7 @@ impl ContextReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LoadedContext {
-    /// 结构化报告；供测试和后续运行详情使用。
-    #[allow(dead_code)]
+    /// 结构化报告。
     pub report: ContextReport,
     pub report_text: String,
     pub body: String,

@@ -43,6 +43,7 @@ use super::time::now_secs;
 mod catch_up;
 pub use catch_up::{CatchUpMode, CatchUpV1, ScheduledOriginV1};
 
+mod context_evidence;
 mod error;
 mod execution;
 mod file;
@@ -50,6 +51,7 @@ mod history;
 mod local;
 mod settlement;
 mod validation;
+pub use context_evidence::ContextEvidence;
 pub use error::CronError;
 pub use file::FileCronStore;
 pub use history::{
@@ -427,6 +429,9 @@ pub struct CronExecution {
     /// Versioned terminal settlement; absent on legacy or uncertain executions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<ExecutionSettlement>,
+    /// Context selection evidence; absent for older or undispatched runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_evidence: Option<ContextEvidence>,
     /// delivery 记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryRecord>,
