@@ -625,6 +625,54 @@ async fn cron_turn_has_separate_history_workdir_and_read_only_tool_permissions()
         .await;
 }
 
+#[tokio::test]
+async fn cron_turn_delivers_run_context_metadata_to_the_model() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir().unwrap();
+            let workdir = root.path().join("job");
+            std::fs::create_dir(&workdir).unwrap();
+            let (runtime, faux) = fixture_model().await;
+            let captured = Arc::new(Mutex::new(String::new()));
+            let capture = Arc::clone(&captured);
+            faux.set_responses(vec![FauxResponseStep::message_factory(move |input| {
+                *capture.lock().unwrap() = last_user_text(&input);
+                async { faux_assistant_message("Done", Default::default()) }
+            })]);
+            let host = CronSessionHost::new(
+                root.path().to_owned(),
+                runtime,
+                &Settings::default(),
+                serde_json::json!({"mode":"read-only","network":{"enabled":false}}),
+            );
+            let request = CronTurnRequest {
+                job_id: "daily".into(),
+                prompt: crate::cron::runner::cron_run_prompt(
+                    "review open PRs",
+                    1_735_689_600,
+                    1_735_693_200,
+                    "+08:00",
+                ),
+                skills: Vec::new(),
+                model: Some(format!("{}/faux-1", faux.provider())),
+                context_from: Vec::new(),
+                workdir,
+                script_output: None,
+                execution_id: "fixture".into(),
+                slot: 1_735_689_600,
+            };
+            execute_cron_turn(&host, &request).await.unwrap();
+            assert_eq!(faux.state().call_count(), 1);
+            let prompt = captured.lock().unwrap().clone();
+            assert!(prompt.contains("<cron-run-context>"), "{prompt}");
+            assert!(prompt.contains("scheduled_slot_epoch_seconds: 1735689600"));
+            assert!(prompt.contains("turn_started_at_epoch_seconds: 1735693200"));
+            assert!(prompt.contains("configured_job_timezone: +08:00"));
+            assert!(prompt.starts_with("review open PRs"));
+        })
+        .await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cron_turn_applies_managed_settings_and_runs_trusted_audit_hooks() {

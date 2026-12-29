@@ -1,8 +1,52 @@
 use std::path::Path;
 
+use super::super::script_protocol::{ScriptProtocol, parse_script_protocol};
+
+#[derive(Debug)]
+pub(super) struct ScriptOutput {
+    pub(super) status_success: bool,
+    pub(super) exit_code: Option<i32>,
+    pub(super) text: String,
+    pub(super) stdout: String,
+    pub(super) stdout_truncated: bool,
+    pub(super) stderr_truncated: bool,
+    pub(super) text_truncated: bool,
+}
+
+impl ScriptOutput {
+    pub(super) fn from_streams(
+        status_success: bool,
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stdout_truncated: bool,
+        stderr: Vec<u8>,
+        stderr_truncated: bool,
+        max_bytes: usize,
+    ) -> Self {
+        let stdout = String::from_utf8_lossy(&stdout).into_owned();
+        let (text, text_truncated) = merge_script_text(&stdout, &stderr, max_bytes);
+        Self {
+            status_success,
+            exit_code,
+            text,
+            stdout,
+            stdout_truncated,
+            stderr_truncated,
+            text_truncated,
+        }
+    }
+
+    pub(super) fn protocol(&self) -> Option<ScriptProtocol> {
+        (!self.stdout_truncated)
+            .then(|| parse_script_protocol(&self.stdout))
+            .flatten()
+    }
+}
+
 struct DrainFailure {
     error: std::io::Error,
     kept: Vec<u8>,
+    truncated: bool,
 }
 
 async fn drain_capped<R>(
@@ -27,7 +71,11 @@ where
             Err(error) => {
                 // Close a failed pipe so its writer cannot remain blocked while we wait.
                 reader.take();
-                return Err(DrainFailure { error, kept });
+                return Err(DrainFailure {
+                    error,
+                    kept,
+                    truncated,
+                });
             }
             Ok(read) => {
                 if kept.len() < max_bytes {
@@ -49,7 +97,7 @@ pub(super) async fn drain_script_streams<O, E>(
     stdout: &mut Option<O>,
     stderr: &mut Option<E>,
     max_bytes: usize,
-) -> Result<(Vec<u8>, bool, Vec<u8>, Option<std::io::Error>), std::io::Error>
+) -> Result<(Vec<u8>, bool, Vec<u8>, bool, Option<std::io::Error>), std::io::Error>
 where
     O: tokio::io::AsyncRead + Unpin,
     E: tokio::io::AsyncRead + Unpin,
@@ -59,19 +107,38 @@ where
         drain_capped(stderr, max_bytes),
     );
     let (out, out_truncated) = stdout_result.map_err(|failure| failure.error)?;
-    let (err, stderr_error) = match stderr_result {
-        Ok((bytes, truncated)) => {
-            if truncated {
-                kiana_core::tracing::warn!("managed script stderr exceeded the output limit");
-            }
-            (bytes, None)
-        }
+    let (err, err_truncated, stderr_error) = match stderr_result {
+        Ok((bytes, truncated)) => (bytes, truncated, None),
         Err(failure) => {
-            kiana_core::tracing::warn!(error = %failure.error, "cannot fully read managed script stderr");
-            (failure.kept, Some(failure.error))
+            kiana_core::tracing::warn!(
+                error = %failure.error,
+                "cannot fully read managed script stderr"
+            );
+            (failure.kept, failure.truncated, Some(failure.error))
         }
     };
-    Ok((out, out_truncated, err, stderr_error))
+    Ok((out, out_truncated, err, err_truncated, stderr_error))
+}
+
+fn merge_script_text(stdout: &str, stderr: &[u8], max_bytes: usize) -> (String, bool) {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut text = stdout.to_owned();
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str("\n[script output truncated]");
+    (text, true)
 }
 
 pub(super) fn stdout_read_error(script: &Path, error: std::io::Error) -> String {
