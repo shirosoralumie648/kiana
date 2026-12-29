@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
+use crate::session_writer_lease::SessionWriterLease;
 use indexmap::IndexMap;
 
 use super::super::discovery::{read_session_header, resolve_session_dir};
@@ -45,6 +46,7 @@ impl SessionManager {
             new_session_options,
             preloaded_file_entries,
             false,
+            None,
         )
     }
 
@@ -58,10 +60,13 @@ impl SessionManager {
         new_session_options: Option<NewSessionOptions>,
         preloaded_file_entries: Option<Vec<StoredFileEntry>>,
         read_only: bool,
+        writer_lease: Option<SessionWriterLease>,
     ) -> Result<Self, SessionManagerError> {
         let mut manager = SessionManager {
             session_id: String::new(),
-            session_file: None,
+            session_file: writer_lease
+                .as_ref()
+                .and_then(|_| session_file.map(resolve_path_default)),
             session_dir: kiana_core::paths::normalize_path(session_dir, &Default::default()),
             cwd: resolve_path_default(cwd),
             persist,
@@ -74,7 +79,7 @@ impl SessionManager {
             label_timestamps_by_id: IndexMap::new(),
             leaf_id: LeafPointer::Null,
             leaf_selected: false,
-            writer_lease: None,
+            writer_lease,
             file_identity: None,
             read_only,
             needs_migration: false,
@@ -139,7 +144,7 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
-        Self::open_with_access(path, session_dir, cwd_override, false)
+        Self::open_with_access(path, session_dir, cwd_override, false, None)
     }
 
     /// 只读跟随打开：不取 writer lease，不迁移/重写文件。
@@ -150,14 +155,15 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
-        Self::open_with_access(path, session_dir, cwd_override, true)
+        Self::open_with_access(path, session_dir, cwd_override, true, None)
     }
 
-    fn open_with_access(
+    pub(super) fn open_with_access(
         path: &str,
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
         read_only: bool,
+        writer_lease: Option<SessionWriterLease>,
     ) -> Result<Self, SessionManagerError> {
         let resolved_path = resolve_path_default(path);
         let mut header: Option<SessionHeader> = None;
@@ -198,6 +204,7 @@ impl SessionManager {
             None,
             preloaded_file_entries,
             read_only,
+            writer_lease,
         )
     }
 
@@ -211,6 +218,18 @@ impl SessionManager {
         let dir = resolve_session_dir(cwd, session_dir)?;
         let most_recent = find_most_recent_session(&dir, Some(cwd));
         Self::new(cwd, &dir, most_recent.as_deref(), true, None, None)
+    }
+
+    /// 继续最近会话，打开及迁移前独占写租约；无会话时照常新建。
+    pub fn continue_recent_exclusive(
+        cwd: &str,
+        session_dir: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        let dir = resolve_session_dir(cwd, session_dir)?;
+        match find_most_recent_session(&dir, Some(cwd)) {
+            Some(path) => Self::open_exclusive(&path, Some(&dir), Some(cwd)),
+            None => Self::new(cwd, &dir, None, true, None, None),
+        }
     }
 
     /// `SessionManager.inMemory(cwd?, options?, entries?)`。
@@ -359,7 +378,7 @@ impl SessionManager {
                         path: explicit_path,
                     });
                 }
-                self.new_session(None)?;
+                self.new_session_preserving_writer()?;
                 self.session_file = Some(explicit_path);
                 self.file_identity = Some(observed_identity);
                 self.rewrite_file()?;
@@ -374,11 +393,18 @@ impl SessionManager {
                     path: explicit_path,
                 });
             }
-            self.new_session(None)?;
+            self.new_session_preserving_writer()?;
             self.session_file = Some(explicit_path);
             self.file_identity = Some(SessionFileIdentity::Absent);
         }
         Ok(())
+    }
+
+    fn new_session_preserving_writer(&mut self) -> Result<Option<String>, SessionManagerError> {
+        let lease = self.writer_lease.take();
+        let result = self.new_session(None);
+        self.writer_lease = lease;
+        result
     }
 
     /// `newSession(options?)`。

@@ -6,11 +6,33 @@ use std::time::Duration;
 use crate::session_writer_lease::SessionWriterLease;
 
 use super::super::migration::{migrate_stored_to_current_version, stored_session_version};
-use super::super::{CURRENT_SESSION_VERSION, SessionManagerError};
+use super::super::paths::resolve_path_default;
+use super::super::{CURRENT_SESSION_VERSION, SessionManagerError, node_fs_error};
 use super::SessionManager;
 use super::persistence::lease_error_to_session_error;
 
 impl SessionManager {
+    /// 普通打开时先独占写租约，再加载和迁移；不会向现有写者发送接手请求。
+    pub fn open_exclusive(
+        session_file: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        let resolved = resolve_path_default(session_file);
+        if let Some(parent) = Path::new(&resolved).parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| node_fs_error(error, "mkdir", &parent.to_string_lossy()))?;
+        }
+        let lease = SessionWriterLease::try_acquire_fresh(Path::new(&resolved))
+            .map_err(lease_error_to_session_error)?;
+        let manager =
+            Self::open_with_access(&resolved, session_dir, cwd_override, false, Some(lease))?;
+        if let Some(lease) = &manager.writer_lease {
+            lease.enable_sharing();
+        }
+        Ok(manager)
+    }
+
     /// 当前是否以只读跟随方式打开。
     pub fn is_read_only(&self) -> bool {
         self.read_only

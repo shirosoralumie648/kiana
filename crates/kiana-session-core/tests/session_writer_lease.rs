@@ -38,6 +38,156 @@ fn new_session_path(dir: &str) -> (String, SessionManager) {
     (path, manager)
 }
 
+#[test]
+fn exclusive_open_never_migrates_a_session_owned_in_this_process() {
+    let (_temp, dir) = temp_path("kiana-exclusive-old-");
+    let path = Path::new(&dir).join("old.jsonl");
+    let original = format!(
+        "{{\"type\":\"session\",\"id\":\"old\",\"version\":1,\"timestamp\":\"2025-01-01T00:00:00.000Z\",\"cwd\":{}}}\n",
+        kiana_json::stringify(&serde_json::json!(dir))
+    );
+    std::fs::write(&path, &original).unwrap();
+    let fresh = SessionWriterLease::try_acquire_fresh(&path).unwrap();
+    assert!(
+        SessionManager::open(path.to_str().unwrap(), None, None)
+            .unwrap_err()
+            .is_session_busy()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    drop(fresh);
+    let holder = SessionWriterLease::acquire(&path).unwrap();
+    let path_str = path.to_str().unwrap();
+    let error = SessionManager::open_exclusive(path_str, None, None).unwrap_err();
+    assert!(error.is_session_busy());
+    assert!(
+        SessionManager::continue_recent_exclusive(&dir, Some(&dir))
+            .unwrap_err()
+            .is_session_busy()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    assert!(!takeover_requested(&path));
+    drop(holder);
+    let owner = SessionManager::open_exclusive(path_str, None, None).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), original.as_bytes());
+    assert!(
+        SessionManager::open_exclusive(path_str, None, None)
+            .unwrap_err()
+            .is_session_busy()
+    );
+    assert!(!takeover_requested(&path));
+    let mut cloned = owner.clone();
+    cloned.append_message(user_message("clone", 2)).unwrap();
+    drop(cloned);
+    drop(owner);
+    assert!(SessionManager::continue_recent_exclusive(&dir, Some(&dir)).is_ok());
+}
+
+#[test]
+fn fresh_initialization_blocks_normal_writer_until_guard_is_released() {
+    let (_temp, dir) = temp_path("kiana-exclusive-handoff-");
+    let (path, owner) = new_session_path(&dir);
+    drop(owner);
+    let before = std::fs::read(&path).unwrap();
+    let guard = SessionWriterLease::try_acquire_fresh(Path::new(&path)).unwrap();
+    let mut normal = SessionManager::open(&path, None, None).unwrap();
+    assert!(
+        normal
+            .append_message(user_message("blocked", 1))
+            .unwrap_err()
+            .is_session_busy()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!takeover_requested(Path::new(&path)));
+    drop(guard);
+    normal.append_message(user_message("allowed", 2)).unwrap();
+}
+
+#[test]
+fn exclusive_open_failure_releases_the_initialization_guard() {
+    let (_temp, dir) = temp_path("kiana-exclusive-invalid-");
+    let path = Path::new(&dir).join("invalid.jsonl");
+    std::fs::write(&path, b"not a session\n").unwrap();
+    assert!(SessionManager::open_exclusive(path.to_str().unwrap(), None, None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a session\n");
+    assert!(SessionWriterLease::try_acquire_fresh(&path).is_ok());
+    assert!(!takeover_requested(&path));
+}
+
+#[test]
+fn simultaneous_exclusive_opens_have_only_one_writer() {
+    let (_temp, dir) = temp_path("kiana-exclusive-race-");
+    let (path, owner) = new_session_path(&dir);
+    drop(owner);
+    let start = std::sync::Arc::new(Barrier::new(3));
+    let finish = std::sync::Arc::new(Barrier::new(3));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let path = path.clone();
+            let start = start.clone();
+            let finish = finish.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                let result = SessionManager::open_exclusive(&path, None, None);
+                let success = result.is_ok();
+                finish.wait();
+                if let Err(error) = &result {
+                    assert!(error.is_session_busy());
+                }
+                success
+            })
+        })
+        .collect();
+    start.wait();
+    finish.wait();
+    assert_eq!(
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|success| *success)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn exclusive_open_handles_new_nested_session_path() {
+    let (_temp, dir) = temp_path("kiana-exclusive-new-");
+    let path = Path::new(&dir).join("new/sub/session.jsonl");
+    let path_str = path.to_str().unwrap();
+    let mut manager = SessionManager::open_exclusive(path_str, None, None).unwrap();
+    manager.append_message(user_message("new", 1)).unwrap();
+    assert!(
+        SessionManager::open_exclusive(path_str, None, None)
+            .unwrap_err()
+            .is_session_busy()
+    );
+    assert!(!takeover_requested(&path));
+}
+
+#[cfg(unix)]
+#[test]
+fn exclusive_open_normalizes_relative_path_with_missing_parent() {
+    let (_temp, dir) = temp_path("kiana-exclusive-relative-");
+    let path = Path::new(&dir).join("missing/sub/session.jsonl");
+    let cwd = std::env::current_dir().unwrap();
+    let mut relative = PathBuf::new();
+    for _ in cwd
+        .components()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        relative.push("..");
+    }
+    relative.push(path.strip_prefix("/").unwrap());
+    let path_str = relative.to_str().unwrap();
+    let mut manager = SessionManager::open_exclusive(path_str, None, None).unwrap();
+    manager.append_message(user_message("relative", 1)).unwrap();
+    assert!(
+        SessionManager::open_exclusive(path.to_str().unwrap(), None, None)
+            .unwrap_err()
+            .is_session_busy()
+    );
+}
+
 fn wait_for_ready(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !path.exists() {

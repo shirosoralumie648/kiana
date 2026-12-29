@@ -185,7 +185,7 @@ Fork this session into current directory? [y/N]
 
 旧版 RPC 的 `switch_session` 成功进入只读跟随时返回 `success: true` 和 `data: {"cancelled": false, "readOnly": true}`。成功切到可写会话时仍返回 `data: {"cancelled": false}`，扩展取消时仍返回 `data: {"cancelled": true}`。旧服务端也可能省略 `readOnly`，客户端可把 `true` 用作只读提示，省略时无法从该字段确认写权。Rust 的旧版 RPC 客户端可用 `RpcClient::switch_session_with_access` 读取该字段。
 
-只读打开 v1/v2 旧会话时不会重写原文件，迁移只在内存中进行；真正接手并写入时才按上文备份原文件并迁移到 v3。终端和编辑器打开的是同一个会话文件时使用同一套写租约和只读跟随规则。
+只读打开 v1/v2 旧会话时不会重写原文件，迁移只在内存中进行；真正接手并写入时才按上文备份原文件并迁移到 v3。CLI 普通打开旧会话时先独占写租约，再迁移；已被其他写者占用时不会迁移。终端和编辑器打开的是同一个会话文件时使用同一套写租约和只读跟随规则。
 
 ## 会话树、分支与摘要
 

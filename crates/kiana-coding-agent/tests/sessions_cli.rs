@@ -621,3 +621,15 @@ fn second_window_gets_chinese_handoff_error_without_path_or_english_busy() {
         assert!(!stderr.contains(&cwd_arg), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn occupied_legacy_session_is_not_migrated_by_another_window() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-busy.jsonl");
+    let original = session_for_cwd(&path, "legacy-busy", DATE, 1, &w.cwd);
+    let _lease = SessionWriterLease::acquire(&path).unwrap();
+    let output = w.run(&["--session", path.to_str().unwrap()]);
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("正在另一个窗口使用"));
+    assert_eq!(fs::read(path).unwrap(), original);
+}

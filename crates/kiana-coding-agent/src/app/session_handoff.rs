@@ -142,14 +142,8 @@ pub(super) async fn open_path_with_handoff(
     settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
-    match SessionManager::open(path, session_dir, None) {
-        Ok(manager) => {
-            if is_busy_with_owner(Path::new(path)).is_some() {
-                open_busy_with_handoff(path, cwd, session_dir, settings_manager, output).await
-            } else {
-                Ok(manager)
-            }
-        }
+    match SessionManager::open_exclusive(path, session_dir, None) {
+        Ok(manager) => Ok(manager),
         Err(error) if error.is_session_busy() => {
             open_busy_with_handoff(path, cwd, session_dir, settings_manager, output).await
         }
@@ -180,17 +174,8 @@ pub(super) async fn continue_with_handoff(
         )
         .await;
     }
-    match SessionManager::continue_recent(cwd, session_dir) {
-        Ok(manager) => {
-            if let Some(path) = manager.get_session_file()
-                && is_busy_with_owner(Path::new(path)).is_some()
-            {
-                let path = path.to_string();
-                return open_busy_with_handoff(&path, cwd, session_dir, settings_manager, output)
-                    .await;
-            }
-            Ok(manager)
-        }
+    match SessionManager::continue_recent_exclusive(cwd, session_dir) {
+        Ok(manager) => Ok(manager),
         Err(error) if error.is_session_busy() => {
             if let Some(recent) = sessions.first() {
                 return choose_continue_session(
