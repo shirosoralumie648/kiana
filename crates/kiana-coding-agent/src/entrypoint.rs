@@ -1,6 +1,7 @@
 //! Shared process startup for the ordinary executable and the developer RPC
 //! target. The installer creates aliases of the first one in production.
 
+use std::future::Future;
 use std::process::ExitCode;
 
 use kiana_coding_agent::Output;
@@ -84,14 +85,21 @@ pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> 
         .build()
         .expect("failed to build tokio runtime");
     let local = tokio::task::LocalSet::new();
-    let code = local.block_on(&runtime, async move {
-        let code = kiana_coding_agent::main(args, None).await;
-        Output::process().flush().await;
-        code
-    });
+    let code = local.block_on(&runtime, application(args));
 
     drop(local);
     // A protocol client can leave stdin open after cancelling the session.
     runtime.shutdown_background();
     ExitCode::from(code as u8)
+}
+
+fn application(args: Vec<String>) -> impl Future<Output = i32> {
+    // Pin the application before it passes by value through LocalSet and
+    // Runtime::block_on. The latter only auto-boxes after receiving the future.
+    let main = Box::pin(kiana_coding_agent::main(args, None));
+    async move {
+        let code = main.await;
+        Output::process().flush().await;
+        code
+    }
 }

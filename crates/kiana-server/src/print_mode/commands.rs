@@ -47,7 +47,7 @@ impl PrintRun {
             return Some(self.try_doctor(session, args).await);
         }
         if metadata.name == "goal" {
-            return Some(self.goal_command(session, args, interrupt).await);
+            return Some(Box::pin(self.goal_command(session, args, interrupt)).await);
         }
         if self.mode == PrintOutputMode::Json {
             return None;
@@ -240,12 +240,17 @@ async fn run_panel_command(
     // 绑定到局部变量：直接写 &session.agent_session() 时，select! 展开的 future
     // 会借用语句结束就释放的临时值（E0716）。
     let agent_session = session.agent_session();
+    let command = Box::pin(panel_commands::execute_headless_with_cancel(
+        &agent_session,
+        text,
+        &cancel,
+    ));
     if is_flow_command_text(text) {
         // /flow 自己处理取消（等节点收尾、persist_failure）；外层 select 先赢会直接丢掉它。
-        return panel_commands::execute_headless_with_cancel(&agent_session, text, &cancel).await;
+        return command.await;
     }
     tokio::select! {
-        output = panel_commands::execute_headless_with_cancel(&agent_session, text, &cancel) => output,
+        output = command => output,
         () = cancel.cancelled() => Some(Err("已中断".to_string())),
     }
 }

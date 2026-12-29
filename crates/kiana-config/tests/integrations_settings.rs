@@ -12,6 +12,32 @@ use kiana_config::settings::{
 use kiana_json::{parse, stringify};
 
 #[test]
+fn web_search_settings_match_the_effective_typed_snapshot() {
+    use kiana_config::settings::SettingsScope;
+    use kiana_config::settings::storage::{InMemorySettingsStorage, SettingsStorage};
+    use std::sync::Arc;
+
+    for (text, max_uses) in [
+        (r#"{}"#, None),
+        (r#"{"web":false}"#, None),
+        (r#"{"web":{"search":null}}"#, None),
+        (r#"{"web":{"search":{"maxUses":3}}}"#, Some(3)),
+    ] {
+        let storage = Arc::new(InMemorySettingsStorage::new());
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| Ok(Some(text.into())))
+            .unwrap();
+        let manager = SettingsManager::from_storage(storage);
+        let search = manager.get_web_search_settings();
+        assert_eq!(search.as_ref().and_then(|search| search.max_uses), max_uses);
+        assert_eq!(
+            search,
+            manager.get_settings().web.and_then(|web| web.search)
+        );
+    }
+}
+
+#[test]
 fn wp20_settings_ide_git_review_defaults_merge_and_strict_validation() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");

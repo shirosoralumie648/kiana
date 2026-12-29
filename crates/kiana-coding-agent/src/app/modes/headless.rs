@@ -38,6 +38,7 @@ pub(super) async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult
                 !text.is_empty() && !text.starts_with(['/', ':', '!'])
             });
     let io = global_raw_stdout();
+    // The selected protocol owns its input and invocation state.
     let exit_code = if stream_input {
         let stdio_control =
             (parsed.permission_prompt_tool.as_deref() == Some("stdio")).then(|| {
@@ -47,7 +48,7 @@ pub(super) async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult
                     Ok(())
                 }))
             });
-        run_headless_stream_mode(
+        Box::pin(run_headless_stream_mode(
             runtime,
             HeadlessStreamOptions {
                 mode,
@@ -57,7 +58,7 @@ pub(super) async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult
             },
             tokio::io::stdin(),
             io,
-        )
+        ))
         .await
     } else {
         let doctor_policy = kiana_config::settings::load_policy::SettingsLoadPolicy {
@@ -75,7 +76,7 @@ pub(super) async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult
                 })
             })
         });
-        run_print_mode_with_last_message_and_doctor(
+        Box::pin(run_print_mode_with_last_message_and_doctor(
             runtime,
             PrintModeOptions {
                 mode,
@@ -87,7 +88,7 @@ pub(super) async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult
             io,
             last_message,
             doctor_hook,
-        )
+        ))
         .await
     };
     stop_theme_watcher();
