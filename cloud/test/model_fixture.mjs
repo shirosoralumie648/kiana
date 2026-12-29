@@ -123,8 +123,11 @@ export async function setup(t,limit=5,extras={},beforePlan) {
     {...common,id:'sky-responses',name:'Sky Responses',api:'openai-responses',endpoint:origin+'/v1/responses'},
     {...common,id:'sky-gemini',name:'Sky Gemini',api:'google-generative-ai',
       endpoint:origin+'/v1beta/models/actual-gemini:generateContent'}];
+  // Planner resolution needs the explicit trusted origin. Push fixture tests
+  // intentionally leave it unset to exercise their local-only HTTP endpoint.
   const f=await startCloud(t,{MODEL_KEY_TEST:'operator-key-do-not-copy',
-     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models), ...cloudExtras});
+     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models), ...cloudExtras},
+     undefined, false, undefined, !cloudExtras.LOCAL_PUSH_ORIGIN);
   return {...f,calls,tools,upstream:origin};
 }
 
