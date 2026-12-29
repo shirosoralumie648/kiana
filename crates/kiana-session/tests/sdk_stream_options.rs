@@ -624,7 +624,11 @@ async fn changes_search_stays_disabled_across_session_requests() {
             "supportsMidConvoSystemMessages": true,
             "supportsAdditionalTools": true
         }));
-        let settings_manager = SettingsManager::in_memory(settings(json!({"cacheWarming": "off"})));
+        // Isolate the two conversation requests from the asynchronous auto-title task.
+        let settings_manager = SettingsManager::in_memory(settings(json!({
+            "cacheWarming": "off",
+            "background": {"model": "off"}
+        })));
         let auth = AuthStorage::in_memory(auth_data_from_value(json!({
             "openai": {"type": "api_key", "key": "test-api-key"}
         })));
