@@ -1,7 +1,7 @@
 //! 手机接续的端到端加密：X25519 + ChaCha20-Poly1305。
 //!
 //! 与 `cloud/web/phone-e2ee.mjs` 同线格式：
-//!   key = SHA-256(shared || eph_pub || peer_static_pub || "kiana-phone-v1" || pair_id)
+//!   key = HKDF-SHA256(pairing_key, shared, "kiana-phone-v2" || direction || eph_pub || peer_static_pub || pair_id)
 //!   AAD = pair_id || ":" || seq
 //!
 //! `peer_static_pub` 是这一帧收件方的静态公钥：发送方传对端公钥，接收方传自己公钥。
@@ -10,14 +10,48 @@
 
 use ring::aead;
 use ring::agreement;
-use sha2::{Digest, Sha256};
+use ring::hkdf;
 use zeroize::Zeroizing;
 
 use super::PhoneError;
 
-pub const ALGORITHM: &str = "x25519-chacha20poly1305-v1";
+pub const ALGORITHM: &str = "x25519-chacha20poly1305-v2";
 /// 单帧密文（含 Poly1305 tag）的字节上限，和 `cloud/web/phone-e2ee.mjs` 的 `MAX_CIPHERTEXT_BYTES` 一致。
 pub const MAX_CIPHERTEXT_BYTES: usize = 48 * 1024;
+
+pub struct PairingKey(Zeroizing<[u8; 32]>);
+
+impl PairingKey {
+    pub(crate) fn generate() -> Result<Self, PhoneError> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        getrandom::fill(secret.as_mut()).map_err(|_| PhoneError::msg("随机数不可用"))?;
+        Ok(Self(secret))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Direction {
+    DesktopToPhone,
+    PhoneToDesktop,
+}
+
+impl Direction {
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::DesktopToPhone => b"desktop-to-phone",
+            Self::PhoneToDesktop => b"phone-to-desktop",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SecretKey([u8; 32]);
@@ -85,15 +119,23 @@ pub(crate) fn generate() -> Result<(SecretKey, PublicKey), PhoneError> {
 }
 
 pub fn seal(
-    _secret: &SecretKey,
+    pairing: &PairingKey,
     peer: &PublicKey,
+    direction: Direction,
     pair_id: &str,
     seq: u64,
     plaintext: &[u8],
 ) -> Result<Envelope, PhoneError> {
     let (ephemeral_secret, ephemeral_public) = generate()?;
     let shared = Zeroizing::new(x25519_shared(&ephemeral_secret.0, &peer.0)?);
-    let key = Zeroizing::new(derive_key(&shared, &ephemeral_public.0, &peer.0, pair_id));
+    let key = derive_key(
+        pairing,
+        &shared,
+        &ephemeral_public.0,
+        &peer.0,
+        direction,
+        pair_id,
+    )?;
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| PhoneError::msg("随机数不可用"))?;
     let aad = format!("{pair_id}:{seq}");
@@ -123,6 +165,8 @@ pub fn seal(
 pub fn open(
     secret: &SecretKey,
     own: &PublicKey,
+    pairing: &PairingKey,
+    direction: Direction,
     pair_id: &str,
     expected_seq: u64,
     envelope: &Envelope,
@@ -147,7 +191,7 @@ pub fn open(
         .filter(|bytes| bytes.len() >= 16 && bytes.len() <= MAX_CIPHERTEXT_BYTES)
         .ok_or_else(|| PhoneError::msg("密文无效"))?;
     let shared = Zeroizing::new(x25519_shared(&secret.0, &ephemeral_pub)?);
-    let key = Zeroizing::new(derive_key(&shared, &ephemeral_pub, &own.0, pair_id));
+    let key = derive_key(pairing, &shared, &ephemeral_pub, &own.0, direction, pair_id)?;
     let aad = format!("{pair_id}:{expected_seq}");
     let key = aead::LessSafeKey::new(
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key.as_slice())
@@ -164,18 +208,26 @@ pub fn open(
 }
 
 fn derive_key(
+    pairing: &PairingKey,
     shared: &[u8; 32],
     ephemeral: &[u8; 32],
     peer_static: &[u8; 32],
+    direction: Direction,
     pair_id: &str,
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(shared);
-    hasher.update(ephemeral);
-    hasher.update(peer_static);
-    hasher.update(b"kiana-phone-v1");
-    hasher.update(pair_id.as_bytes());
-    hasher.finalize().into()
+) -> Result<Zeroizing<[u8; 32]>, PhoneError> {
+    let info = [
+        b"kiana-phone-v2".as_slice(),
+        direction.label(),
+        ephemeral.as_slice(),
+        peer_static.as_slice(),
+        pair_id.as_bytes(),
+    ];
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, pairing.as_bytes()).extract(shared);
+    let mut key = Zeroizing::new([0; 32]);
+    prk.expand(&info, &aead::CHACHA20_POLY1305)
+        .and_then(|output| output.fill(key.as_mut()))
+        .map_err(|_| PhoneError::msg("无法建立手机连接密钥"))?;
+    Ok(key)
 }
 
 pub fn b64url_encode(bytes: &[u8]) -> String {
@@ -263,98 +315,4 @@ fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn from_hex(text: &str) -> [u8; 32] {
-        let bytes = hex::decode(text).unwrap();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
-        out
-    }
-
-    #[test]
-    fn rfc7748_vectors() {
-        assert_eq!(
-            x25519(
-                &from_hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
-                &from_hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"),
-            ),
-            from_hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
-        );
-        assert_eq!(
-            x25519(
-                &from_hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"),
-                &from_hex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"),
-            ),
-            from_hex("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
-        );
-    }
-
-    #[test]
-    fn seal_and_open_round_trip() {
-        let (alice_secret, alice_public) = generate().unwrap();
-        let (bob_secret, bob_public) = generate().unwrap();
-        let envelope = seal(&alice_secret, &bob_public, "pair-1", 7, b"hello").unwrap();
-        let plain = open(&bob_secret, &bob_public, "pair-1", 7, &envelope).unwrap();
-        assert_eq!(plain, b"hello");
-        assert!(open(&bob_secret, &bob_public, "pair-2", 7, &envelope).is_err());
-        assert!(open(&bob_secret, &bob_public, "pair-1", 8, &envelope).is_err());
-        assert!(open(&bob_secret, &bob_public, "pair-1", 7, &envelope).is_ok());
-        let mut tampered = envelope.clone();
-        tampered.ciphertext_b64 = b64url_encode(b"not-the-ciphertext");
-        assert!(open(&bob_secret, &bob_public, "pair-1", 7, &tampered).is_err());
-        let other = seal(&alice_secret, &alice_public, "pair-1", 7, b"hello").unwrap();
-        assert!(open(&bob_secret, &bob_public, "pair-1", 7, &other).is_err());
-    }
-
-    #[test]
-    fn b64url_round_trip() {
-        for length in [0usize, 1, 2, 3, 4, 5, 31, 32, 33] {
-            let bytes: Vec<u8> = (0..length).map(|i| (i * 37 + 5) as u8).collect();
-            let text = b64url_encode(&bytes);
-            assert!(!text.contains('='));
-            assert_eq!(b64url_decode(&text).unwrap(), bytes);
-        }
-    }
-
-    #[test]
-    fn b64url_decode_rejects_padding_and_non_canonical_bits() {
-        assert_eq!(b64url_decode("_w").unwrap(), vec![0xff]);
-        assert!(b64url_decode("_w=").is_none());
-        assert!(b64url_decode("_w==").is_none());
-        assert!(b64url_decode("_x").is_none());
-        assert!(b64url_decode("AA==").is_none());
-    }
-
-    #[test]
-    fn derive_key_matches_js_cross_vector() {
-        let key = derive_key(&[3u8; 32], &[4u8; 32], &[5u8; 32], "pair-xyz");
-        assert_eq!(
-            hex::encode(key),
-            "784d3e04e1f68a44133b3637fa1f816509b0ceb45539f8b8877fe96ee0de6a8a"
-        );
-    }
-
-    #[test]
-    fn aead_matches_js_cross_vector() {
-        let key: [u8; 32] =
-            hex::decode("93d49470a0aebfabbfd437c1d544ab9bb5a3ffe63b8ff34b7a5fb8077eea8d13")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let mut data = "你好，手机".as_bytes().to_vec();
-        let key =
-            aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).unwrap());
-        key.seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key([7u8; 12]),
-            aead::Aad::from(b"pair-1:3".as_slice()),
-            &mut data,
-        )
-        .unwrap();
-        assert_eq!(
-            hex::encode(&data),
-            "a2831cf7729d7db05c7a82e8482bdd9bb81cef614d3889683479b5143b8fa7"
-        );
-    }
-}
+mod tests;

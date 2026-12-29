@@ -13,6 +13,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 /// 云端 claim 后把会话有效期设成 8 小时（`cloud/src/service/relay/phone.rs` 的 SESSION_TTL_MS）。
 const SESSION_TTL_MS: u64 = 8 * 3600 * 1000;
@@ -28,7 +29,7 @@ pub(super) enum ToBridge {
 
 pub(super) enum BridgeEvent {
     Paired {
-        link: String,
+        qr: Zeroizing<Vec<String>>,
         pair_id: String,
         expires_at: u64,
     },
@@ -79,13 +80,8 @@ async fn sleep_or_cancel(cancel: &CancellationToken, ms: u64) -> bool {
     }
 }
 
-async fn sleep_until_expires(expires: Option<u64>) {
-    match expires {
-        Some(expires) => {
-            tokio::time::sleep(Duration::from_millis(expires.saturating_sub(now_ms()))).await;
-        }
-        None => std::future::pending::<()>().await,
-    }
+async fn sleep_until_expires(expires: u64) {
+    tokio::time::sleep(Duration::from_millis(expires.saturating_sub(now_ms()))).await;
 }
 
 async fn revoke_pair(device: &DeviceSession, pair_id: &str) -> Result<(), String> {
@@ -97,6 +93,7 @@ async fn revoke_pair(device: &DeviceSession, pair_id: &str) -> Result<(), String
 type Sink = SplitSink<relay::RelaySocket, Message>;
 
 struct Link {
+    pairing: e2ee::PairingKey,
     secret: e2ee::SecretKey,
     public: e2ee::PublicKey,
     pair_id: String,
@@ -109,6 +106,26 @@ struct Link {
 }
 
 impl Link {
+    fn new(
+        pairing: e2ee::PairingKey,
+        secret: e2ee::SecretKey,
+        public: e2ee::PublicKey,
+        pair_id: String,
+    ) -> Self {
+        Self {
+            pairing,
+            secret,
+            public,
+            pair_id,
+            seq: 0,
+            gate: CommandGate::new(),
+            replay: ReplayBuffer::new(),
+            phone_pub: None,
+            claimed: false,
+            session_expires: None,
+        }
+    }
+
     async fn send_event(
         &mut self,
         sink: &mut Sink,
@@ -119,8 +136,15 @@ impl Link {
             return Ok(());
         };
         let next = self.seq + 1;
-        let envelope = e2ee::seal(&self.secret, peer, &self.pair_id, next, payload.as_bytes())
-            .map_err(|error| format!("加密手机事件失败：{error}"))?;
+        let envelope = e2ee::seal(
+            &self.pairing,
+            peer,
+            e2ee::Direction::DesktopToPhone,
+            &self.pair_id,
+            next,
+            payload.as_bytes(),
+        )
+        .map_err(|error| format!("加密手机事件失败：{error}"))?;
         let frame = wire::event_frame(&self.pair_id, next, kind, &envelope);
         sink.send(Message::Text(frame.clone().into()))
             .await
@@ -137,6 +161,38 @@ impl Link {
             .map_err(|_| "手机中继连接已断开。".to_string())
     }
 
+    async fn dispatch_cmd(
+        &self,
+        seq: u64,
+        client_id: &str,
+        envelope: &e2ee::Envelope,
+        to_ui: &Sender<BridgeEvent>,
+    ) -> Result<bool, PhoneError> {
+        let plain = e2ee::open(
+            &self.secret,
+            &self.public,
+            &self.pairing,
+            e2ee::Direction::PhoneToDesktop,
+            &self.pair_id,
+            seq,
+            envelope,
+        )?;
+        let Some(command) = wire::parse_command(&plain) else {
+            return Ok(false);
+        };
+        if to_ui
+            .send(BridgeEvent::Command {
+                client_id: client_id.to_string(),
+                command,
+            })
+            .await
+            .is_err()
+        {
+            kiana_core::tracing::warn!("phone bridge: UI 通道已关闭，无法送出手机指令");
+        }
+        Ok(true)
+    }
+
     async fn process_cmd(
         &mut self,
         seq: u64,
@@ -146,30 +202,17 @@ impl Link {
         sink: &mut Sink,
         to_ui: &Sender<BridgeEvent>,
     ) -> Result<(), String> {
-        match e2ee::open(&self.secret, &self.public, &self.pair_id, seq, envelope) {
-            Ok(plain) => match wire::parse_command(&plain) {
-                Some(command) => {
-                    if to_ui
-                        .send(BridgeEvent::Command {
-                            client_id: client_id.to_string(),
-                            command,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        kiana_core::tracing::warn!("phone bridge: UI 通道已关闭，无法送出手机指令");
-                    }
-                }
-                None => {
-                    let payload = kiana_json::stringify_native(&json!({
-                        "type": "unsupported",
-                        "client_id": client_id,
-                        "kind": kind,
-                        "message": "电脑端不支持这项操作。",
-                    }));
-                    self.send_event(sink, "unsupported", &payload).await?;
-                }
-            },
+        match self.dispatch_cmd(seq, client_id, envelope, to_ui).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let payload = kiana_json::stringify_native(&json!({
+                    "type": "unsupported",
+                    "client_id": client_id,
+                    "kind": kind,
+                    "message": "电脑端不支持这项操作。",
+                }));
+                self.send_event(sink, "unsupported", &payload).await?;
+            }
             Err(error) => {
                 let payload = kiana_json::stringify_native(&json!({
                     "type": "error",
@@ -253,28 +296,35 @@ async fn bridge(
     mut from_ui: Receiver<ToBridge>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    let pairing_key = e2ee::PairingKey::generate().map_err(|error| error.to_string())?;
     let (secret, public) = e2ee::generate().map_err(|error| error.to_string())?;
     let start = pairing::start(&device, &e2ee::b64url_encode(public.as_bytes()), PAIR_TTL_S)
         .await
         .map_err(|error| error.to_string())?;
-    let pair_id = start.pair_id.clone();
-    let link_url = format!(
-        "{}/phone#t={}",
-        device.origin.trim_end_matches('/'),
-        start.token
-    );
+    let pair_id = start.pair_id;
+    let qr = pairing::render_qr(&device.origin, &start.token, &pairing_key);
+    drop(start.token);
+    let qr = match qr {
+        Ok(qr) => qr,
+        Err(error) => {
+            revoke_pair(&device, &pair_id).await?;
+            return Err(error.to_string());
+        }
+    };
+    let expires_at = start.expires_at;
     if to_ui
         .send(BridgeEvent::Paired {
-            link: link_url,
+            qr,
             pair_id: pair_id.clone(),
-            expires_at: start.expires_at,
+            expires_at,
         })
         .await
         .is_err()
     {
         kiana_core::tracing::warn!("phone bridge: UI 通道已关闭，无法显示二维码");
     }
-    let result = bridge_loop(&device, to_ui, &mut from_ui, cancel, start, secret, public).await;
+    let link = Link::new(pairing_key, secret, public, pair_id.clone());
+    let result = bridge_loop(&device, to_ui, &mut from_ui, cancel, expires_at, link).await;
     // 不管怎么退出（取消、Revoked、发送失败、过期），都在云端撤销这次配对。
     let revoked = revoke_pair(&device, &pair_id).await;
     match (result, revoked) {
@@ -289,27 +339,15 @@ async fn bridge_loop(
     to_ui: &Sender<BridgeEvent>,
     from_ui: &mut Receiver<ToBridge>,
     cancel: &CancellationToken,
-    start: pairing::PairStart,
-    secret: e2ee::SecretKey,
-    public: e2ee::PublicKey,
+    claim_deadline: u64,
+    mut link: Link,
 ) -> Result<(), String> {
-    let mut link = Link {
-        secret,
-        public,
-        pair_id: start.pair_id.clone(),
-        seq: 0,
-        gate: CommandGate::new(),
-        replay: ReplayBuffer::new(),
-        phone_pub: None,
-        claimed: false,
-        session_expires: None,
-    };
     let mut backoff = RECONNECT_MS;
     loop {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        if !link.claimed && now_ms() >= start.expires_at {
+        if !link.claimed && now_ms() >= claim_deadline {
             return Err("二维码已过期，请重新输入 /phone。".into());
         }
         if link
@@ -326,7 +364,7 @@ async fn bridge_loop(
                 return Err("手机配对已失效，请重新输入 /phone。".into());
             }
             Err(_) => {
-                if !link.claimed && now_ms() >= start.expires_at {
+                if !link.claimed && now_ms() >= claim_deadline {
                     return Err("二维码已过期，请重新输入 /phone。".into());
                 }
                 if sleep_or_cancel(cancel, backoff).await {
@@ -339,13 +377,15 @@ async fn bridge_loop(
         backoff = RECONNECT_MS;
         let (mut sink, mut stream) = socket.split();
         loop {
-            let deadline = link.session_expires;
+            let deadline = link.session_expires.unwrap_or(claim_deadline);
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 _ = sleep_until_expires(deadline) => {
-                    if link.session_expires.is_some_and(|expires| now_ms() >= expires) {
-                        return Err("手机连接已过期，请重新输入 /phone。".into());
-                    }
+                    return Err(if link.claimed {
+                        "手机连接已过期，请重新输入 /phone。"
+                    } else {
+                        "二维码已过期，请重新输入 /phone。"
+                    }.into());
                 }
                 incoming = stream.next() => {
                     match incoming {
@@ -383,6 +423,70 @@ async fn bridge_loop(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phone_remote::wire::PhoneApproval;
+
+    #[tokio::test]
+    async fn paired_commands_require_matching_pairing() {
+        let (secret, public) = e2ee::generate().unwrap();
+        let pairing = e2ee::PairingKey::for_test([6; 32]);
+        let other_pairing = e2ee::PairingKey::for_test([7; 32]);
+        let link = Link::new(pairing, secret, public, "pair-1".into());
+        let (to_ui, mut events) = channel(2);
+        let commands = [
+            (
+                r#"{"type":"send","text":"你好"}"#,
+                PhoneCommand::Send("你好".into()),
+            ),
+            (
+                r#"{"type":"approve","approval_id":"a1","decision":"allow_once"}"#,
+                PhoneCommand::Approve {
+                    approval_id: "a1".into(),
+                    choice: PhoneApproval::Once,
+                },
+            ),
+        ];
+
+        for (index, (payload, expected)) in commands.into_iter().enumerate() {
+            let seq = index as u64 + 1;
+            let send = |key| {
+                e2ee::seal(
+                    key,
+                    &public,
+                    e2ee::Direction::PhoneToDesktop,
+                    "pair-1",
+                    seq,
+                    payload.as_bytes(),
+                )
+                .unwrap()
+            };
+
+            assert!(
+                link.dispatch_cmd(seq, "client", &send(&other_pairing), &to_ui)
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+
+            assert!(
+                link.dispatch_cmd(seq, "client", &send(&link.pairing), &to_ui)
+                    .await
+                    .unwrap()
+            );
+            let BridgeEvent::Command { client_id, command } = events.try_recv().unwrap() else {
+                panic!("应收到手机指令");
+            };
+            assert_eq!(client_id, "client");
+            assert_eq!(command, expected);
         }
     }
 }
