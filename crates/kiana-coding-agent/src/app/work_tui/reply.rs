@@ -347,16 +347,19 @@ mod tests {
     async fn enter_saves_recalled_item_through_work_keys() {
         use kiana_config::settings::SettingsManager;
         use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
-        use kiana_session_core::session_manager::SessionManager;
+        use kiana_session::workspace_home::{self, WorkspaceHome};
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
+        let root = workspace_home::root(dir.path(), None);
+        let desk = kiana_session::personal_home::prepare_desk(&root).unwrap();
+        let home = WorkspaceHome::prepare(&root, &desk).unwrap();
+        let cwd = desk.to_string_lossy().into_owned();
         tokio::task::LocalSet::new()
             .run_until(async {
                 let session = create_agent_session(CreateAgentSessionOptions {
                     cwd: Some(cwd.clone()),
                     agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
                     settings_manager: Some(SettingsManager::in_memory(Default::default())),
-                    session_manager: Some(SessionManager::in_memory(&cwd, None, None).unwrap()),
+                    session_manager: Some(home.open(&cwd).unwrap()),
                     no_tools: Some(NoTools::All),
                     memory_enabled_override: Some(false),
                     skip_default_model_discovery: true,
@@ -365,6 +368,8 @@ mod tests {
                 .await
                 .unwrap()
                 .session;
+                session.work_engine().open_pm_home().unwrap();
+                assert!(session.on_pm_home());
                 let mut ui = Ui::new(session.clone(), projects::Local::new(None)).unwrap();
                 ui.queue.push(&session, "A").unwrap();
                 ui.queue.push(&session, "B").unwrap();
