@@ -23,8 +23,8 @@ kiana work pm time <派工号> none --confirm
 kiana work pm time <派工号> <最早 UTC 毫秒或 -> <截止 UTC 毫秒或 -> <时区> --confirm
 kiana work pm auto-read <on|off>
 kiana work pm history <project> [clear --confirm]
-kiana work pm approve <派工号> <请求号> [--ticket] --confirm
-kiana work pm deny <派工号> <请求号> [原因]
+kiana work pm approve <派工号> <请求号> <审批实例> [--ticket] --confirm
+kiana work pm deny <派工号> <请求号> <审批实例> <原因>
 kiana work pm accept <派工号>
 kiana work pm rework <派工号> <返工要求>
 kiana work pm cancel <派工号>
@@ -155,14 +155,14 @@ fn command(words: &[&str]) -> Result<Action, String> {
         ["auto-read", enabled @ ("on" | "off")] => {
             json!({"type":"auto_read","enabled":*enabled=="on"})
         }
-        ["approve", id, req, flags @ ..]
+        ["approve", id, req, instance, flags @ ..]
             if flags.contains(&"--confirm")
                 && flags.iter().all(|f| matches!(*f, "--ticket" | "--confirm")) =>
         {
-            json!({"type":"decide","taskId":id,"requestId":req,"decision":if flags.contains(&"--ticket"){"ticket"}else{"once"},"confirmed":true})
+            json!({"type":"decide","taskId":id,"requestId":req,"instanceId":instance,"decision":if flags.contains(&"--ticket"){"ticket"}else{"once"},"confirmed":true})
         }
-        ["deny", id, req, why @ ..] => {
-            json!({"type":"decide","taskId":id,"requestId":req,"decision":"deny","reason":(!why.is_empty()).then(||why.join(" "))})
+        ["deny", id, req, instance, why @ ..] if !why.is_empty() => {
+            json!({"type":"decide","taskId":id,"requestId":req,"instanceId":instance,"decision":"deny","reason":why.join(" ")})
         }
         ["accept", id] => json!({"type":"review","taskId":id,"decision":"accept","confirmed":true}),
         ["rework", id, why @ ..] if !why.is_empty() => {
@@ -406,8 +406,9 @@ fn lines(view: &Value) -> Vec<String> {
         }
         for card in array(item, "approvals") {
             out.push(clean(&format!(
-                "  需要审批  {}  {}  {}  {}",
+                "  需要审批  {}  实例 {}  {}  {}  {}",
                 val(card, "requestId"),
+                val(card, "instanceId"),
                 val(card, "tool"),
                 val(card, "summary"),
                 val(card, "reason")
@@ -488,6 +489,34 @@ mod tests {
             (Some(100), Some(200), "Asia/Shanghai")
         );
         assert!(command(&["time", "pm-1-0", "bad", "200", "UTC", "--confirm"]).is_err());
+    }
+
+    #[test]
+    fn approval_commands_require_the_displayed_instance_and_deny_reason() {
+        let Action::Decide {
+            instance_id,
+            decision,
+            ..
+        } = command(&["approve", "task", "request", "instance", "--confirm"]).unwrap()
+        else {
+            panic!("expected decision")
+        };
+        assert_eq!(instance_id.as_deref(), Some("instance"));
+        assert_eq!(
+            decision,
+            kiana_protocol::mesh_sync::relay::work::WorkDecision::Once
+        );
+        let Action::Decide {
+            instance_id,
+            reason,
+            ..
+        } = command(&["deny", "task", "request", "instance", "只留草稿"]).unwrap()
+        else {
+            panic!("expected decision")
+        };
+        assert_eq!(instance_id.as_deref(), Some("instance"));
+        assert_eq!(reason.as_deref(), Some("只留草稿"));
+        assert!(command(&["deny", "task", "request", "instance"]).is_err());
     }
 
     #[test]

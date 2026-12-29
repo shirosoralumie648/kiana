@@ -207,6 +207,7 @@ mod tests {
     fn approval(allow_once: bool, allow_ticket: bool) -> WorkApproval {
         WorkApproval {
             request_id: "req-work".into(),
+            instance_id: None,
             ticket_id: "ticket-1".into(),
             project: "项目".into(),
             work_id: 7,

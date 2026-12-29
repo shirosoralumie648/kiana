@@ -207,7 +207,7 @@ test('criteria drafts are discarded when dispatch no longer needs them or the se
 });
 
 const approvalCard=overrides=>({
-  requestId:'req-1',ticketId:'pm-r-0',project:'gallery',workId:7,runId:'run-1',
+  requestId:'req-1',instanceId:'instance-1',ticketId:'pm-r-0',project:'gallery',workId:7,runId:'run-1',
   tool:'write_file',summary:JSON.stringify({file_path:'notes.txt',content:'new line'}),
   reason:'写入 notes.txt',expiresAt:Date.UTC(2026,0,1,12,0),allowOnce:true,allowTicket:true,
   ...overrides,
@@ -224,15 +224,15 @@ const textOf=node=>[node.textContent,...node.children.map(textOf)].join(' ').tri
 
 test('deny decisions carry the typed reason; allow decisions never do',()=>{
   const {context}=sandbox(snapshot());
-  const deny=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1'},'deny','不需要这个权限');
-  assert.deepEqual(deny,{type:'decide',taskId:'t1',requestId:'r1',decision:'deny',confirmed:true,reason:'不需要这个权限'});
+  const deny=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1',instanceId:'instance-1'},'deny','不需要这个权限');
+  assert.deepEqual(deny,{type:'decide',taskId:'t1',requestId:'r1',instanceId:'instance-1',decision:'deny',confirmed:true,reason:'不需要这个权限'});
   for(const decision of ['once','ticket']){
-    const action=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1'},decision);
+    const action=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1',instanceId:'instance-1'},decision);
     assert.equal(action.decision,decision);
     assert.equal(action.confirmed,true);
     assert.equal(Object.hasOwn(action,'reason'),false,'allow decisions must not carry a reason');
   }
-  const empty=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1'},'deny','');
+  const empty=callJson(context,'decideAction',{taskId:'t1'},{requestId:'r1',instanceId:'instance-1'},'deny','');
   assert.equal(empty.reason,'');
 });
 
@@ -269,6 +269,8 @@ test('approval queue is ordered by expiry and stale cards leave the queue',()=>{
   assert.deepEqual(queue,[{task:'t2',request:'req-b'},{task:'t1',request:'req-a'}]);
   const now=Date.UTC(2026,0,1,9,30);
   assert.equal(call(context,'approvalState',early,view,now),'active');
+  assert.equal(call(context,'approvalState',{...early,instanceId:undefined},view,now),'gone');
+  assert.equal(call(context,'approvalState',{...early,instanceId:'old'},view,now),'gone');
   assert.equal(call(context,'approvalState',early,view,Date.UTC(2026,0,1,10,0)),'expired');
   assert.equal(call(context,'approvalState',approvalCard({requestId:'req-gone'}),view,now),'gone');
   const active=JSON.parse(vm.runInContext(`JSON.stringify(activeApproval(view,${now})?.card.requestId)`,context));
@@ -276,6 +278,24 @@ test('approval queue is ordered by expiry and stale cards leave the queue',()=>{
   const after=JSON.parse(vm.runInContext(
     `JSON.stringify(activeApproval(view,${Date.UTC(2026,0,1,10,30)})?.card.requestId)`,context));
   assert.equal(after,'req-a');
+});
+
+test('unconfirmed decisions stay visible and do not block a different card',()=>{
+  const first=approvalCard({requestId:'req-a'});
+  const second=approvalCard({requestId:'req-b'});
+  const view=approvalView(approvalTask({taskId:'t1',approvals:[first,second],
+    pendingApprovals:[{requestId:'req-a',decisionId:'d1',decision:'deny',submittedAt:1}]}));
+  const {context,briefs}=sandbox(view);
+  const now=Date.UTC(2026,0,1,10,0);
+  assert.equal(call(context,'approvalState',first,view,now),'pending');
+  assert.equal(call(context,'approvalState',second,view,now),'active');
+  assert.equal(callJson(context,'activeApproval',view,now).card.requestId,'req-b');
+  view.tickets[0].pendingApprovals=[];
+  view.tickets[0].uncertainApprovals=['req-a'];
+  assert.equal(call(context,'approvalState',first,view,now),'pending');
+  assert.equal(call(context,'approvalState',second,view,now),'active');
+  vm.runInContext('renderCards()',context);
+  assert.match(textOf(briefs),/状态未知/u);
 });
 
 test('risk levels follow the requested permission and hidden parameters',()=>{
@@ -319,8 +339,8 @@ test('retrying the same decision reuses its request id; a changed decision gets 
   const {context}=sandbox(snapshot());
   const out=JSON.parse(vm.runInContext(`
     (() => {
-      const a=decideAction({taskId:'t1'},{requestId:'r1'},'once');
-      const c=decideAction({taskId:'t1'},{requestId:'r1'},'deny','x');
+      const a=decideAction({taskId:'t1'},{requestId:'r1',instanceId:'instance-1'},'once');
+      const c=decideAction({taskId:'t1'},{requestId:'r1',instanceId:'instance-1'},'deny','x');
       let made=0; const make=()=>{made++;return 'id-'+made;};
       const prev={key:actionKey(a),id:'id-prev'};
       return JSON.stringify({same:nextRequestId(prev,a,make),changed:nextRequestId(prev,c,make),made});

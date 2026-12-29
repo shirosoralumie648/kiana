@@ -571,9 +571,11 @@ fn deny_requires_safe_reason_before_removing_either_card() {
         .await
         .unwrap();
         let task = desk.tickets[0].task_id.clone();
+        let mut first_report = None;
         for request in ["a", "b"] {
             let card = WorkApproval {
                 request_id: request.into(),
+                instance_id: None,
                 ticket_id: "local".into(),
                 project: "gallery".into(),
                 work_id: 1,
@@ -585,14 +587,11 @@ fn deny_requires_safe_reason_before_removing_either_card() {
                 allow_once: true,
                 allow_ticket: false,
             };
-            receive(
-                &store,
-                "runner",
-                &WorkMessage::ApprovalRequest(card).frame(&task).unwrap(),
-                2,
-            )
-            .await
-            .unwrap();
+            let frame = WorkMessage::ApprovalRequest(card).frame(&task).unwrap();
+            if request == "a" {
+                first_report = Some(frame.clone());
+            }
+            receive(&store, "runner", &frame, 2).await.unwrap();
         }
         for (i, reason) in [
             None,
@@ -610,6 +609,7 @@ fn deny_requires_safe_reason_before_removing_either_card() {
                 action: Action::Decide {
                     task_id: task.clone(),
                     request_id: "a".into(),
+                    instance_id: None,
                     decision: WorkDecision::Deny,
                     reason,
                     confirmed: true,
@@ -621,24 +621,185 @@ fn deny_requires_safe_reason_before_removing_either_card() {
             );
             assert_eq!(store.load().await.unwrap().tickets[0].approvals.len(), 2);
         }
+        let Frame::StreamChunk { content, .. } = first_report.as_ref().unwrap() else {
+            panic!("expected card")
+        };
+        let WorkMessage::ApprovalRequest(mut modern) = WorkMessage::parse(content).unwrap() else {
+            panic!("expected approval")
+        };
+        modern.instance_id = Some("instance-1".into());
+        let upgraded = receive(
+            &store,
+            "runner",
+            &WorkMessage::ApprovalRequest(modern.clone())
+                .frame(&task)
+                .unwrap(),
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            upgraded.tickets[0].approvals[0].instance_id.as_deref(),
+            Some("instance-1")
+        );
+        let stale = Request {
+            id: "stale-instance".into(),
+            action: Action::Decide {
+                task_id: task.clone(),
+                request_id: "a".into(),
+                instance_id: None,
+                decision: WorkDecision::Deny,
+                reason: Some("这次只留草稿".into()),
+                confirmed: true,
+            },
+        };
+        assert_eq!(
+            apply(&store, &devices, stale, 3).await.unwrap_err(),
+            Error::Conflict
+        );
+        assert!(
+            store.load().await.unwrap().tickets[0]
+                .pending_approvals
+                .is_empty()
+        );
+        let mut changed = modern;
+        changed.summary = "不同内容".into();
+        assert_eq!(
+            receive(
+                &store,
+                "runner",
+                &WorkMessage::ApprovalRequest(changed).frame(&task).unwrap(),
+                3
+            )
+            .await
+            .unwrap_err(),
+            Error::Conflict
+        );
         let reason = "这次只留草稿，检查 sk-test";
         let request = Request {
             id: "good".into(),
             action: Action::Decide {
                 task_id: task.clone(),
                 request_id: "a".into(),
+                instance_id: Some("instance-1".into()),
                 decision: WorkDecision::Deny,
                 reason: Some(reason.into()),
                 confirmed: true,
             },
         };
         let (desk, out) = apply(&store, &devices, request, 4).await.unwrap();
-        assert_eq!(desk.tickets[0].approvals.len(), 1);
+        assert_eq!(desk.tickets[0].approvals.len(), 2);
+        assert_eq!(desk.tickets[0].pending_approvals.len(), 1);
+        assert_eq!(desk.tickets[0].pending_approvals[0].decision_id, "good");
+        assert_eq!(
+            desk.tickets[0].pending_approvals[0].instance_id.as_deref(),
+            Some("instance-1")
+        );
+        assert!(
+            !kiana_json::stringify_native(&json!(desk.tickets[0].pending_approvals))
+                .contains(reason)
+        );
+        let conflicting = Request {
+            id: "opposite".into(),
+            action: Action::Decide {
+                task_id: task.clone(),
+                request_id: "a".into(),
+                instance_id: Some("instance-1".into()),
+                decision: WorkDecision::Once,
+                reason: None,
+                confirmed: true,
+            },
+        };
+        assert_eq!(
+            apply(&store, &devices, conflicting, 5).await.unwrap_err(),
+            Error::Conflict
+        );
+        assert_eq!(store.load().await.unwrap().tickets[0].approvals.len(), 2);
+        let closed = WorkMessage::ApprovalClosed {
+            request_id: "a".into(),
+        }
+        .frame(&task)
+        .unwrap();
+        let closed = receive(&store, "runner", &closed, 6).await.unwrap();
+        assert_eq!(closed.tickets[0].approvals.len(), 2);
+        assert_eq!(closed.tickets[0].pending_approvals.len(), 1);
+        assert_eq!(closed.tickets[0].uncertain_approvals, ["a"]);
+        let replay = receive(&store, "runner", &first_report.unwrap(), 7)
+            .await
+            .unwrap();
+        assert_eq!(replay.tickets[0].approvals.len(), 2);
+        assert_eq!(replay.tickets[0].uncertain_approvals, ["a"]);
         let Frame::StreamChunk { content, .. } = &out[0].frame else {
             panic!("expected decision")
         };
         assert!(
             matches!(WorkMessage::parse(content).unwrap(), WorkMessage::ApprovalDecision { reason: Some(text), .. } if text == reason)
         );
+        use kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome;
+        let receipt = |decision_id: &str, outcome| {
+            WorkMessage::ApprovalResultV2 {
+                request_id: "a".into(),
+                decision_id: decision_id.into(),
+                outcome,
+            }
+            .frame(&task)
+            .unwrap()
+        };
+        let wrong = receive(
+            &store,
+            "runner",
+            &receipt("wrong", WorkApprovalOutcome::Applied),
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrong.tickets[0].pending_approvals.len(), 1);
+        let unknown = receive(
+            &store,
+            "runner",
+            &receipt("good", WorkApprovalOutcome::Unknown),
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown.tickets[0].pending_approvals.len(), 1);
+        assert!(unknown.tickets[0].knows_approval_receipt(
+            "a",
+            "good",
+            WorkApprovalOutcome::Unknown
+        ));
+        let terminal = Frame::TaskResult {
+            task_id: task.clone(),
+            status: MeshTaskStatus::Failed,
+            output: None,
+            error_message: Some("fixture".into()),
+        };
+        let terminal = receive(&store, "runner", &terminal, 10).await.unwrap();
+        let state = terminal.tickets[0].state;
+        let applied = receive(
+            &store,
+            "runner",
+            &receipt("good", WorkApprovalOutcome::Applied),
+            11,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.tickets[0].state, state);
+        assert!(applied.tickets[0].pending_approvals.is_empty());
+        assert!(applied.tickets[0].knows_approval_receipt(
+            "a",
+            "good",
+            WorkApprovalOutcome::Applied
+        ));
+        assert!(applied.tickets[0].approvals.is_empty());
+        let duplicate = receive(
+            &store,
+            "runner",
+            &receipt("good", WorkApprovalOutcome::Applied),
+            12,
+        )
+        .await
+        .unwrap();
+        assert_eq!(duplicate.revision, applied.revision);
     });
 }

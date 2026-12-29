@@ -185,12 +185,17 @@ impl Desk {
             Action::Decide {
                 task_id,
                 request_id,
+                instance_id,
                 decision,
                 reason,
                 confirmed,
-            } => {
-                out.push(self.decide(&task_id, &request_id, decision, reason, confirmed, now)?);
-            }
+            } => out.push(self.decide(
+                (&task_id, &request_id, &request.id, instance_id.as_deref()),
+                decision,
+                reason,
+                confirmed,
+                now,
+            )?),
             Action::Review {
                 task_id,
                 decision,
@@ -539,6 +544,9 @@ impl Desk {
             manual_review: None,
             rework_of: None,
             answered: Vec::new(),
+            pending_approvals: Vec::new(),
+            uncertain_approvals: Vec::new(),
+            approval_receipts: Vec::new(),
         })
     }
 

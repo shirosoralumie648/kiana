@@ -180,6 +180,8 @@ pub enum Action {
     Decide {
         task_id: String,
         request_id: String,
+        #[serde(default)]
+        instance_id: Option<String>,
         decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
         #[serde(default)]
         reason: Option<String>,
@@ -338,6 +340,57 @@ pub struct Ticket {
     pub rework_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     answered: Vec<String>,
+    /// Decisions awaiting an authenticated device result. User text is not stored here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<PendingApproval>,
+    /// A card disappeared from an unverified device observation. Never infer a decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_approvals: Vec<String>,
+    /// Durable receipt identities for idempotent acknowledgement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_receipts: Vec<ApprovalReceipt>,
+}
+
+/// An approval decision remains uncertain until the assigned device confirms it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub decision_id: String,
+    pub instance_id: Option<String>,
+    pub decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
+    pub submitted_at: u64,
+}
+
+/// A device result already recorded for this decision identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalReceipt {
+    pub request_id: String,
+    pub decision_id: String,
+    pub outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+}
+
+impl Ticket {
+    /// Whether a matching result is already durable and can be acknowledged.
+    pub fn knows_approval_receipt(
+        &self,
+        request_id: &str,
+        decision_id: &str,
+        outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+    ) -> bool {
+        use kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome;
+        (outcome == WorkApprovalOutcome::Unknown
+            && self
+                .pending_approvals
+                .iter()
+                .any(|p| p.request_id == request_id && p.decision_id == decision_id))
+            || self.approval_receipts.iter().any(|receipt| {
+                receipt.request_id == request_id
+                    && receipt.decision_id == decision_id
+                    && receipt.outcome == outcome
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

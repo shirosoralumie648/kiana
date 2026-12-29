@@ -5,7 +5,7 @@ const fresh=()=>({access:'read',network:false,acceptanceCriteria:[]});
 let view=null, account='', deadline=0, sequence=0, timer, expiry, pending=null, busy=false;
 let tab='active', mobileTab='chat', options=fresh(), ready=false, retry=null;
 let socket, reconnect, reading=false, dirty=false, submissionAbort=null;
-let delivery=null, composing=false;
+let composing=false;
 let settingsRoute=false;
 function unwatch(){
   clearTimeout(reconnect);
@@ -42,9 +42,6 @@ function connection(text,ok=false){
   $('#connection').textContent=text;
   $('#connection').classList.toggle('ready',ok);
 }
-function handledCount(snapshot){
-  return (snapshot?.conversation||[]).filter(m=>typeof m.text==='string'&&m.text.includes('审批已由执行设备处理。')).length;
-}
 function showDelivery(text,opts={}){
   const el=$('#delivery');
   el.replaceChildren();
@@ -66,11 +63,11 @@ function showDelivery(text,opts={}){
 }
 function reportDecisionFailure(action,result){
   if(result.status===409&&result.error==='device_offline')
-    showDelivery(pmText("设备离线，审批未送达。可重试，或稍后在执行设备处理。","The device is offline. Not delivered. Retry, or handle it on the executor device."),{retry:action});
+    showDelivery(pmText("设备离线，提交结果未知，请在执行设备核对。","The device is offline; the result is unknown. Check the executor."),{refresh:true});
   else if(result.status===409)
-    showDelivery(pmText("这项审批已变化、过期或已在别处处理。","This approval changed, expired or was handled elsewhere."),{refresh:true});
+    showDelivery(pmText("这项审批已变化或暂不可操作，请核对状态。","This approval changed or is unavailable. Check its status."),{refresh:true});
   else if(!result.status)
-    showDelivery(pmText("未收到设备确认。原样重试会沿用本次请求编号，不会重复提交。","No confirmation from the device. Retrying as-is reuses the same request ID and will not submit twice."),{retry:action});
+    showDelivery(pmText("提交结果未知，请刷新并在执行设备核对。","Submission status unknown. Refresh and check the executor."),{refresh:true});
   else showDelivery(pmText("未能提交这项决定。请刷新后核对。","Could not submit this decision. Refresh and review."),{refresh:true});
 }
 function controls(){
@@ -96,7 +93,7 @@ function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
   unwatch();reading=false;dirty=false;composing=false;
   clearDecision();submissionAbort?.abort();
-  chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
+  chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
   input.value=$('#criteria').value='';clearTime(); options=fresh();draftReview=null;draftPending=false;draftReviewNotice();draftPendingNotice();scopeLabel();
@@ -147,10 +144,9 @@ function retain(next){
   window.pmPlannerHint?.sync(next,account);
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=false;
   connection(pmText("已同步","Connected"),true);
-  if(delivery&&handledCount(next)>delivery.seen){delivery=null;showDelivery(pmText("设备已处理。","The device handled it."));}
   if(pending?.approvalCard&&approvalState(pending.approvalCard,next,Date.now())!=='active'){
     clearDecision();
-    warn(pmText("这项审批已变化、过期或已在别处处理。","This approval changed, expired or was handled elsewhere."));
+    warn(pmText("这项审批已变化或暂不可操作，请核对状态。","This approval changed or is unavailable. Check its status."));
   }else if(pending?.task&&!currentTask()){
     clearDecision();
     warn(pmText("这项请求已更新，请重新核对。","This request changed. Review it again."));
@@ -252,8 +248,7 @@ async function send(action){
   }
   retry=null;
   if(action.type==='decide'){
-    delivery={seen:handledCount(view)};
-    showDelivery(pmText("已送达设备，等待执行设备回报。","Delivered to the device. Waiting for the executor to report."));
+    showDelivery(pmText("决定已提交，设备处理结果尚未确认。","Decision submitted; the executor result is not confirmed."));
   }
   if(action.type==='message'){
     input.value='';clearTime();saveDraft();options=fresh();scopeLabel();controls();
@@ -329,7 +324,7 @@ $('#confirm').onclick=async()=>{
   if(!pending||!usable()||busy)return;
   const p=pending;
   if(p.task&&!currentTask()){clearDecision();return warn(pmText("工单已更新，请重新核对。","The ticket changed. Review it again."));}
-  if(p.approvalCard&&approvalState(p.approvalCard,view,Date.now())!=='active'){clearDecision();return warn(pmText("这项审批已变化、过期或已在别处处理。","This approval changed, expired or was handled elsewhere."));}
+  if(p.approvalCard&&approvalState(p.approvalCard,view,Date.now())!=='active'){clearDecision();return warn(pmText("这项审批已变化或暂不可操作，请核对状态。","This approval changed or is unavailable. Check its status."));}
   if(p.deny){
     if(!reasonOk(p.action.reason||''))return;
     clearDecision();send(p.action);return;

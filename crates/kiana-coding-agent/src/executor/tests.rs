@@ -172,3 +172,114 @@ fn workspace_check_reports_missing_root_and_cleans_write_probe() {
         .count();
     assert_eq!(leftovers, 0);
 }
+
+#[test]
+fn approval_outbox_reopens_unknown_and_never_stores_reason() {
+    use super::journal::{ApprovalOutbox, ApprovalReceipt};
+    use kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path()).unwrap();
+    let mut outbox = ApprovalOutbox {
+        version: 1,
+        owner: "a".repeat(64),
+        watermark: 0,
+        receipts: vec![ApprovalReceipt {
+            task_id: "task".into(),
+            request_id: "request".into(),
+            decision_id: "decision".into(),
+            instance_id: "instance".into(),
+            outcome: WorkApprovalOutcome::Unknown,
+            decision: kiana_protocol::mesh_sync::relay::work::WorkDecision::Deny,
+            expires_at: now_ms() + 60_000,
+            acknowledged: false,
+        }],
+    };
+    files.save_approvals(&outbox).unwrap();
+    let reopened = files.load_approvals(&outbox.owner).unwrap();
+    assert_eq!(reopened.receipts[0].outcome, WorkApprovalOutcome::Unknown);
+    assert!(!reopened.receipts[0].acknowledged);
+    outbox.receipts[0].outcome = WorkApprovalOutcome::Applied;
+    files.save_approvals(&outbox).unwrap();
+    assert_eq!(
+        files.load_approvals(&outbox.owner).unwrap().receipts[0].outcome,
+        WorkApprovalOutcome::Applied
+    );
+    let raw = std::fs::read_to_string(dir.path().join(format!(
+        "executor/approval-receipts-v1-{}.json",
+        outbox.owner
+    )))
+    .unwrap();
+    assert!(!raw.contains("reason"));
+}
+
+#[test]
+fn approval_outbox_is_isolated_by_account_and_expiry() {
+    use super::journal::{ApprovalOutbox, ApprovalReceipt};
+    use kiana_protocol::mesh_sync::relay::work::{WorkApprovalOutcome, WorkDecision};
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path()).unwrap();
+    let owner = "a".repeat(64);
+    let other = "b".repeat(64);
+    let mut outbox = ApprovalOutbox {
+        version: 1,
+        owner: owner.clone(),
+        watermark: 0,
+        receipts: vec![ApprovalReceipt {
+            task_id: "task".into(),
+            request_id: "request".into(),
+            decision_id: "decision".into(),
+            instance_id: "instance".into(),
+            outcome: WorkApprovalOutcome::Unknown,
+            decision: WorkDecision::Deny,
+            expires_at: 100,
+            acknowledged: false,
+        }],
+    };
+    files.save_approvals(&outbox).unwrap();
+    assert!(files.load_approvals(&other).unwrap().receipts.is_empty());
+    use super::journal::Replay;
+    assert_eq!(
+        outbox.replay(
+            "task",
+            "request",
+            "decision",
+            "instance",
+            WorkDecision::Deny
+        ),
+        Replay::Repeat
+    );
+    assert_eq!(
+        outbox.replay(
+            "task",
+            "request",
+            "decision",
+            "instance",
+            WorkDecision::Once
+        ),
+        Replay::Conflict
+    );
+    assert_eq!(
+        outbox.replay("task", "request", "other", "instance", WorkDecision::Deny),
+        Replay::Conflict
+    );
+    assert_eq!(
+        outbox.replay("task", "other", "decision", "instance", WorkDecision::Deny),
+        Replay::New
+    );
+    assert_eq!(
+        outbox.replay(
+            "task",
+            "request",
+            "decision",
+            "different-instance",
+            WorkDecision::Deny
+        ),
+        Replay::Conflict
+    );
+    assert!(outbox.prune_expired(99));
+    assert!(!outbox.prune_expired(50));
+    assert_eq!(outbox.watermark, 99);
+    assert!(outbox.prune_expired(100));
+    assert!(outbox.receipts.is_empty());
+    assert_eq!(files.load_approvals(&owner).unwrap().receipts.len(), 1);
+}

@@ -17,13 +17,30 @@ fn read_snapshot(bytes: &[u8]) -> io::Result<Desk> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
     if value.get("version").is_some() {
         let snapshot: Snapshot = serde_json::from_value(value).map_err(io::Error::other)?;
-        if snapshot.version != 2 {
+        if !matches!(snapshot.version, 2 | 3) {
             return Err(io::Error::other("unsupported account PM snapshot version"));
+        }
+        if snapshot.version == 2 {
+            return old_snapshot(snapshot.desk);
         }
         Ok(snapshot.desk)
     } else {
-        serde_json::from_value(value).map_err(io::Error::other)
+        let desk = serde_json::from_value(value).map_err(io::Error::other)?;
+        old_snapshot(desk)
     }
+}
+
+fn old_snapshot(desk: Desk) -> io::Result<Desk> {
+    if desk.tickets.iter().any(|ticket| {
+        !ticket.pending_approvals.is_empty()
+            || !ticket.uncertain_approvals.is_empty()
+            || !ticket.approval_receipts.is_empty()
+    }) {
+        return Err(io::Error::other(
+            "approval state requires account PM snapshot v3",
+        ));
+    }
+    Ok(desk)
 }
 
 pub struct AccountDesk {
@@ -58,7 +75,7 @@ impl Store for AccountDesk {
         write_atomic(
             &self.path,
             &private_json(&Snapshot {
-                version: 2,
+                version: 3,
                 desk: state.clone(),
             })?,
             AtomicWriteMode::Private,
@@ -72,25 +89,32 @@ mod tests {
     use kiana_pm_core::{Action, Request, apply};
 
     #[tokio::test]
-    async fn legacy_snapshot_migrates_on_write_and_future_version_fails_closed() {
+    async fn old_and_v2_snapshots_migrate_to_v3_and_future_versions_fail_closed() {
         let root = tempfile::tempdir().unwrap();
         let desk = AccountDesk::open(root.path(), "https://accounts.example", "first").unwrap();
-        let legacy = private_json(&Desk::default()).unwrap();
-        write_atomic(&desk.path, &legacy, AtomicWriteMode::Private).unwrap();
-        let state = desk.load().await.unwrap();
-        desk.save(&state).await.unwrap();
-        let bytes = private_bytes(&desk.path, 2 * 1024 * 1024).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["version"], 2);
-        assert_eq!(desk.load().await.unwrap().revision, 0);
+        for bytes in [
+            private_json(&Desk::default()).unwrap(),
+            private_json(&Snapshot {
+                version: 2,
+                desk: Desk::default(),
+            })
+            .unwrap(),
+        ] {
+            write_atomic(&desk.path, &bytes, AtomicWriteMode::Private).unwrap();
+            let loaded = desk.load().await.unwrap();
+            desk.save(&loaded).await.unwrap();
+            let written = private_bytes(&desk.path, 2 * 1024 * 1024).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!(value["version"], 3);
+            assert!(serde_json::from_slice::<Desk>(&written).is_err());
+            assert_eq!(read_snapshot(&written).unwrap().revision, loaded.revision);
+        }
         let future = private_json(&Snapshot {
-            version: 3,
+            version: 4,
             desk: Desk::default(),
         })
         .unwrap();
         assert!(read_snapshot(&future).is_err());
-        // A legacy reader cannot treat the versioned envelope as a Desk.
-        assert!(serde_json::from_slice::<Desk>(&bytes).is_err());
     }
 
     #[tokio::test]

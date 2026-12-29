@@ -85,7 +85,12 @@ impl Route {
             Frame::StreamChunk { content, .. } if !self.encrypted => {
                 match WorkMessage::parse(content) {
                     Ok(WorkMessage::TaskAck {}) => false,
-                    Ok(WorkMessage::ApprovalDecision { .. }) => outbound && self.work,
+                    Ok(
+                        WorkMessage::ApprovalDecision { .. }
+                        | WorkMessage::ApprovalDecisionV2 { .. }
+                        | WorkMessage::ApprovalCapabilityProbeV2 {}
+                        | WorkMessage::ApprovalReceiptAckV2 { .. },
+                    ) => outbound && self.work,
                     Ok(_) => !outbound && self.work,
                     Err(_) => !outbound && !self.work,
                 }
@@ -160,6 +165,35 @@ mod tests {
         route.work = true;
         let ack = WorkMessage::TaskAck {}.frame("ticket1").unwrap();
         assert!(route.destination("pm", &ack).is_none());
+        assert!(route.destination(&route.to, &ack).is_none());
+    }
+
+    #[test]
+    fn approval_receipt_messages_are_direction_bound() {
+        use kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome;
+        let mut route = Route::start("pm", &task(), 1).unwrap();
+        route.work = true;
+        let probe = WorkMessage::ApprovalCapabilityProbeV2 {}
+            .frame("ticket1")
+            .unwrap();
+        let result = WorkMessage::ApprovalResultV2 {
+            request_id: "r".into(),
+            decision_id: "d".into(),
+            outcome: WorkApprovalOutcome::Unknown,
+        }
+        .frame("ticket1")
+        .unwrap();
+        let ack = WorkMessage::ApprovalReceiptAckV2 {
+            request_id: "r".into(),
+            decision_id: "d".into(),
+        }
+        .frame("ticket1")
+        .unwrap();
+        assert_eq!(route.destination("pm", &probe), Some(route.to.as_str()));
+        assert!(route.destination(&route.to, &probe).is_none());
+        assert_eq!(route.destination(&route.to, &result), Some("pm"));
+        assert!(route.destination("pm", &result).is_none());
+        assert_eq!(route.destination("pm", &ack), Some(route.to.as_str()));
         assert!(route.destination(&route.to, &ack).is_none());
     }
 

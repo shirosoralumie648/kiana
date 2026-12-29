@@ -25,15 +25,27 @@ impl Account {
     pub(super) async fn read_pm_snapshot(&self) -> Api<Desk> {
         let db = self.env.d1("DB")?;
         let desk = self.history_namespace();
-        for (table, version) in [("pm_console_snapshots_v2", 2), ("pm_console_snapshots", 1)] {
+        for (table, version) in [
+            ("pm_console_snapshots_v3", 3),
+            ("pm_console_snapshots_v2", 2),
+            ("pm_console_snapshots", 1),
+        ] {
             let sql = format!("SELECT payload,version FROM {table} WHERE desk=?");
             if let Some(row) = one::<Value>(&db, &sql, &[desk.as_str().into()]).await? {
                 if row["version"] != version {
                     return Err(Fault(503, "pm_history_version"));
                 }
-                return Ok(serde_json::from_str(
-                    row["payload"].as_str().ok_or(INVALID)?,
-                )?);
+                let desk: Desk = serde_json::from_str(row["payload"].as_str().ok_or(INVALID)?)?;
+                if version < 3
+                    && desk.tickets.iter().any(|t| {
+                        !t.pending_approvals.is_empty()
+                            || !t.uncertain_approvals.is_empty()
+                            || !t.approval_receipts.is_empty()
+                    })
+                {
+                    return Err(Fault(503, "pm_history_version"));
+                }
+                return Ok(desk);
             }
         }
         let value = self.state.storage().get::<String>(LEGACY).await?;
@@ -59,7 +71,7 @@ impl Account {
         }
         let initialized = one::<Value>(
             &db,
-            "SELECT 1 AS present FROM pm_console_snapshots_v2 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
+            "SELECT 1 AS present FROM pm_console_snapshots_v3 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
             &[desk.as_str().into()],
         )
         .await?
@@ -68,12 +80,13 @@ impl Account {
             &db,
             "INSERT INTO pm_console_snapshots SELECT ?1,1,?2,?3
              WHERE NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1)
+               AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1)
              ON CONFLICT(desk) DO NOTHING",
             &[desk.as_str().into(), ms(before.revision), json_text(&before).into()],
         )?, stmt(
             &db,
-            "INSERT INTO pm_console_snapshots_v2 VALUES (?,2,?,?,?)
-            ON CONFLICT(desk) DO UPDATE SET version=excluded.version,revision=excluded.revision,payload=excluded.payload",
+            "INSERT INTO pm_console_snapshots_v3 VALUES (?,3,?,?,?)
+            ON CONFLICT(desk) DO UPDATE SET version=excluded.version,revision=excluded.revision,payload=excluded.payload,legacy_revision=excluded.legacy_revision",
             &[
                 desk.as_str().into(),
                 ms(snapshot.revision),
@@ -109,7 +122,7 @@ impl Account {
         let visible = self.read_pm_snapshot().await?;
         if one::<Value>(
             &db,
-            "SELECT 1 AS present FROM pm_console_snapshots_v2 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
+            "SELECT 1 AS present FROM pm_console_snapshots_v3 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
             &[desk.as_str().into()],
         )
         .await?
@@ -137,13 +150,14 @@ impl Account {
             db.batch(vec![
                 stmt(&db,"INSERT INTO pm_console_snapshots SELECT ?1,1,?2,?3
                     WHERE NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1)
+               AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1)
                     ON CONFLICT(desk) DO NOTHING",
                     &[desk.as_str().into(),ms(previous_revision),json_text(&visible).into()])?,
                 stmt(&db,"DELETE FROM pm_console_messages WHERE desk=?",&[desk.as_str().into()])?,
                 stmt(&db,"UPDATE pm_console_plans SET status='stopped',updated=? WHERE desk=? AND status='planning'",
                     &[ms(now()),desk.as_str().into()])?,
-                stmt(&db,"INSERT INTO pm_console_snapshots_v2 VALUES (?,2,?,?,?)
-                    ON CONFLICT(desk) DO UPDATE SET version=excluded.version,revision=excluded.revision,payload=excluded.payload",
+                stmt(&db,"INSERT INTO pm_console_snapshots_v3 VALUES (?,3,?,?,?)
+                    ON CONFLICT(desk) DO UPDATE SET version=excluded.version,revision=excluded.revision,payload=excluded.payload,legacy_revision=excluded.legacy_revision",
                     &[desk.as_str().into(),ms(next.revision),json_text(&next).into(),ms(previous_revision)])?,
             ]).await?;
             self.changed();

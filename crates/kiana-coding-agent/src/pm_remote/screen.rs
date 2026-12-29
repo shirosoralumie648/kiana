@@ -10,6 +10,7 @@ use crate::terminal_ui::{
 use kiana_config::cloud::CloudError;
 use std::{rc::Rc, time::Instant};
 
+mod approval_rows;
 mod result;
 mod review;
 
@@ -142,25 +143,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
             });
             continue;
         }
-        for card in array(task, "approvals") {
-            let details = format!(
-                "{} · {} · {}\n{}",
-                title,
-                val(card, "tool"),
-                val(card, "reason"),
-                val(card, "summary")
-            );
-            for (label, decision, available) in [
-                ("允许一次", "once", card["allowOnce"] == true),
-                ("本次派工允许", "ticket", card["allowTicket"] == true),
-                ("拒绝", "deny", true),
-            ] {
-                if available {
-                    items.push(Row{title:format!("{label} · {}",val(card,"tool")),details:details.clone(),
-                        action:Some(json!({"type":"decide","taskId":id,"requestId":card["requestId"],"decision":decision,"confirmed":true})), criteria_for:None, review:None});
-                }
-            }
-        }
+        items.extend(approval_rows::rows(task, id, &title));
         if let Some(row) = time_gate(task, id, &title) {
             items.push(row);
             continue;
