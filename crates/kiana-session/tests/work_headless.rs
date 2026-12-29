@@ -10,7 +10,7 @@ use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
 use kiana_session::command_registry::HeadlessPolicy;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::panel_commands::{
-    HeadlessWorkError, execute_headless, execute_work_headless, work_headless_policy,
+    HeadlessWorkError, execute_headless, execute_work, execute_work_headless, work_headless_policy,
 };
 use kiana_session::subagent::WorkId;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
@@ -162,6 +162,7 @@ async fn read_text_write_unsupported_no_mutation() {
             "integration",
             "clear",
             "legacy",
+            "batch",
         ] {
             let args = format!("{subcommand} 1");
             assert_eq!(
@@ -411,6 +412,85 @@ async fn work_history_commands_resolve_owner_and_keep_read_views_read_only() {
                 .is_err()
         );
         assert_eq!(file_snapshot(harness.temp_dir.path()), snapshot);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn batch_entry_imports_and_displays_status_without_a_model() {
+    run(async {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manager = SessionManager::create(
+            root.to_str().unwrap(),
+            Some(root.join("sessions").to_str().unwrap()),
+            None,
+        )
+        .unwrap();
+        let settings = kiana_config::settings::SettingsManager::create(
+            root.to_str().unwrap(),
+            root.join("agent").to_str().unwrap(),
+        );
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(temp),
+            session_manager: Some(manager),
+            settings_manager: Some(settings),
+            ..Default::default()
+        })
+        .await;
+        let root = harness.temp_dir.path();
+        fs::write(root.join("a.txt"), "source a").unwrap();
+        let manifest = root.join("manifest.csv");
+        fs::write(&manifest, "id,source,task\na,a.txt,read a\n").unwrap();
+        let preview = execute_work(
+            &harness.session,
+            &format!("batch preview {} --concurrency 1", manifest.display()),
+        )
+        .await
+        .unwrap();
+        let batch_id = preview.split_whitespace().nth(1).unwrap();
+        assert!(batch_id.starts_with("batch-"));
+        assert!(preview.contains("a.txt"));
+        let status = execute_work(&harness.session, &format!("batch status {batch_id}"))
+            .await
+            .unwrap();
+        assert!(status.contains(batch_id));
+        let export = root.join("export.csv");
+        execute_work(
+            &harness.session,
+            &format!("batch export {batch_id} {}", export.display()),
+        )
+        .await
+        .unwrap();
+        let csv = fs::read_to_string(export).unwrap();
+        assert!(csv.contains("a.txt"));
+        harness
+            .session
+            .settings_manager()
+            .push_session_layer(serde_json::json!({"workbench": {"enabled": true}}));
+        let error = execute_headless(
+            &harness.session,
+            &format!("/work batch run {batch_id} --only-failed"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("/work batch is not available in non-interactive mode"));
+        for args in [
+            format!("batch preview {}", manifest.display()),
+            format!("batch run {batch_id} --only-failed"),
+            format!("batch status {batch_id}"),
+            format!("batch export {batch_id}"),
+        ] {
+            assert_eq!(
+                work_headless_policy(&args),
+                Some(HeadlessPolicy::Unsupported)
+            );
+            assert!(matches!(
+                execute_work_headless(&harness.session, &args).await,
+                Err(HeadlessWorkError::Unsupported { .. })
+            ));
+        }
     })
     .await;
 }

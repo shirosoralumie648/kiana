@@ -243,6 +243,8 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 | 项目记忆 | `/work memory`、`/work memory approve <id> confirm`、`/work memory discard <id>` |
 | 批量只读资料（#557） | `/work batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N]`、`/work batch run <batch-id> [--only-failed] [--role <role>]`、`/work batch status <batch-id>`、`/work batch export <batch-id> [path]`、`/work batch pause\|resume <batch-id>`、`/work batch recheck <batch-id> <manifest>` |
 
+严格 headless 明确拒绝 `/work batch` 并提示使用交互入口；交互入口支持清单导入、状态查看与失败项续跑。
+
 准确用法见[项目 Work 命令分派](../../crates/kiana-session/src/panel_commands/work.rs)。headless 行为取决于 `workbench.enabled`。启用 Workbench 后，文本模式只允许读操作，写操作会被拒绝。旧兼容路径下会调用交互 Work handler，仍支持部分写命令，但审批决定及直接接受或拒绝验收始终不可在 headless 完成。命令支持不代表有专用 TUI panel，`PANEL_COMMANDS` 当前将 Work 命令标为 `tui: false`。
 
 ### 当前界面与产品缺口

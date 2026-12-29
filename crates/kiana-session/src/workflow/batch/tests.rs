@@ -1781,3 +1781,121 @@ async fn preflight_cancellation_can_be_retried_after_reopen() {
         super::store::BatchNoDispatchSource::InitialCancellation
     );
 }
+
+#[test]
+fn stored_hundred_items_select_failed_and_hold_uncertain_without_models() {
+    use super::run::{BatchRunReport, dispatch_gate, recover_records, select_candidates};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for i in 1..=100 {
+        let source = format!("{i}.txt");
+        write_file(dir.path(), &source, &format!("source {i}"));
+        rows.push(row(&format!("doc-{i}"), &source, "read"));
+    }
+    let manifest = manifest_rows(dir.path(), "manifest.csv", &rows);
+    let path = dir.path().join("store");
+    let store = BatchStore::new(&path);
+    let limits = BatchLimits {
+        max_tokens: Some(99),
+        ..BatchLimits::default()
+    };
+    let spec = import_manifest(&store, &manifest, limits).unwrap();
+    let mut records = store.load_items(&spec).unwrap();
+    for record in &mut records {
+        record.attempts = 1;
+        if record.index == 51 {
+            record.status = BatchItemStatus::Failed;
+            record.error = Some("source unavailable".into());
+            record.receipt = Some(BatchReceipt {
+                id: "failed-51".into(),
+                cost_usd: 0.0,
+                tokens: 0,
+                external_write: false,
+            });
+        } else {
+            record.status = BatchItemStatus::Saved;
+            record.result = Some(json!(format!("result {}", record.index)));
+            record.tokens = 1;
+        }
+        store.save_item(&spec.batch_id, record).unwrap();
+    }
+    let batch_id = spec.batch_id.clone();
+    drop(store);
+    let store = BatchStore::new(&path);
+    let spec = store.load_spec(&batch_id).unwrap();
+    let mut records = store.load_items(&spec).unwrap();
+    assert_eq!(
+        select_candidates(&spec, &records, RunMode::FailedOnly),
+        vec![50]
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Saved)
+            .count(),
+        99
+    );
+    let csv = store.export_csv(&batch_id).unwrap();
+    let lines = parse_csv_records(&csv).unwrap();
+    assert_eq!(lines.len(), 101);
+    for (position, line) in lines.iter().enumerate().skip(1) {
+        assert_eq!(line[1], format!("doc-{position}"));
+    }
+    let control = BatchControl::new();
+    store.set_paused(&batch_id, true).unwrap();
+    assert_eq!(
+        dispatch_gate(&control, &store, &spec, &records).unwrap(),
+        Some(BatchStopReason::Paused)
+    );
+    store.set_paused(&batch_id, false).unwrap();
+    assert_eq!(
+        dispatch_gate(&control, &store, &spec, &records).unwrap(),
+        Some(BatchStopReason::BudgetExhausted)
+    );
+
+    records[0].status = BatchItemStatus::Running;
+    records[1].status = BatchItemStatus::Received;
+    records[1].receipt = None;
+    records[2].status = BatchItemStatus::Failed;
+    records[2].receipt = Some(BatchReceipt {
+        id: "external".into(),
+        cost_usd: 0.0,
+        tokens: 0,
+        external_write: true,
+    });
+    for record in &records[..3] {
+        store.save_item(&batch_id, record).unwrap();
+    }
+    drop(store);
+    let store = BatchStore::new(&path);
+    let mut records = store.load_items(&spec).unwrap();
+    let mut report = BatchRunReport::empty(&batch_id);
+    recover_records(&store, &spec, &mut records, &mut report).unwrap();
+    assert_eq!(report.recovered_reconciliation, 3);
+    assert_eq!(
+        dispatch_gate(&control, &store, &spec, &records).unwrap(),
+        Some(BatchStopReason::AccountingUncertain)
+    );
+    assert!(
+        records[..3]
+            .iter()
+            .all(|record| record.status == BatchItemStatus::NeedsReconciliation)
+    );
+    assert_eq!(
+        select_candidates(&spec, &records, RunMode::FailedOnly),
+        vec![50]
+    );
+    drop(store);
+    let store = BatchStore::new(&path);
+    let reopened = store.load_items(&spec).unwrap();
+    assert!(
+        reopened[..3]
+            .iter()
+            .all(|record| record.status == BatchItemStatus::NeedsReconciliation)
+    );
+    assert_eq!(
+        select_candidates(&spec, &reopened, RunMode::FailedOnly),
+        vec![50]
+    );
+}

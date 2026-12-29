@@ -105,7 +105,7 @@ pub struct BatchRunReport {
 }
 
 impl BatchRunReport {
-    fn empty(batch_id: &str) -> Self {
+    pub(super) fn empty(batch_id: &str) -> Self {
         Self {
             batch_id: batch_id.to_string(),
             dispatched: 0,
@@ -170,7 +170,7 @@ impl BatchRun {
         let batch_id = self.spec.batch_id.clone();
         let mut records = self.store.load_items(&self.spec)?;
         let mut report = BatchRunReport::empty(&batch_id);
-        self.recover(&mut records, &mut report)?;
+        recover_records(&self.store, &self.spec, &mut records, &mut report)?;
         self.mark_missing(&mut records)?;
         let positions = self
             .spec
@@ -179,26 +179,7 @@ impl BatchRun {
             .enumerate()
             .map(|(position, row)| (row.index, position))
             .collect::<BTreeMap<_, _>>();
-        let candidates = self
-            .spec
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(position, row)| {
-                if row.removed || row.missing || records[position].needs_review {
-                    return None;
-                }
-                let status = records[position].status;
-                let selected = match mode {
-                    RunMode::Pending => status == BatchItemStatus::Pending,
-                    RunMode::FailedOnly => status == BatchItemStatus::Failed,
-                    RunMode::FailedIndex(index) => {
-                        row.index == index && status == BatchItemStatus::Failed
-                    }
-                };
-                selected.then_some(position)
-            })
-            .collect::<Vec<_>>();
+        let candidates = select_candidates(&self.spec, &records, mode);
         let concurrency = self.spec.limits.concurrency.clamp(1, 32);
         let mut pending: FuturesUnordered<ItemFuture> = FuturesUnordered::new();
         let mut next = 0usize;
@@ -208,7 +189,9 @@ impl BatchRun {
                 if next >= candidates.len() {
                     break;
                 }
-                if let Some(reason) = self.gate(&records)? {
+                if let Some(reason) =
+                    dispatch_gate(&self.control, &self.store, &self.spec, &records)?
+                {
                     stop = Some(reason);
                     break;
                 }
@@ -250,23 +233,6 @@ impl BatchRun {
         report.stop = stop;
         report.fill_totals(&self.spec, &records);
         Ok(report)
-    }
-
-    fn gate(&self, records: &[BatchItemRecord]) -> Result<Option<BatchStopReason>, BatchError> {
-        if self.control.is_cancelled() {
-            return Ok(Some(BatchStopReason::Cancelled));
-        }
-        if self.control.is_paused() || self.store.is_paused(&self.spec.batch_id)? {
-            return Ok(Some(BatchStopReason::Paused));
-        }
-        if records.iter().any(|record| accounting_unsettled(record)) {
-            return Ok(Some(BatchStopReason::AccountingUncertain));
-        }
-        let (cost, tokens) = spent(records);
-        if budget_exhausted(&self.spec.limits, cost, tokens) {
-            return Ok(Some(BatchStopReason::BudgetExhausted));
-        }
-        Ok(None)
     }
 
     fn item(&self, position: usize) -> BatchItem {
@@ -348,53 +314,101 @@ impl BatchRun {
         }
         Ok(())
     }
+}
 
-    fn recover(
-        &self,
-        records: &mut [BatchItemRecord],
-        report: &mut BatchRunReport,
-    ) -> Result<(), BatchError> {
-        for record in records.iter_mut() {
-            match record.status {
-                BatchItemStatus::Running => {
-                    record.status = BatchItemStatus::NeedsReconciliation;
-                    record.error = Some(
-                        "dispatch outcome unknown after restart; reconcile before retrying".into(),
-                    );
-                    record.updated_at_ms = now_ms();
-                    self.store.save_item(&self.spec.batch_id, record)?;
-                    report.recovered_reconciliation += 1;
-                }
-                BatchItemStatus::Received => {
-                    match confirm_received(record) {
-                        Ok(()) => report.recovered_saved += 1,
-                        Err(error) => {
-                            record.status = BatchItemStatus::NeedsReconciliation;
-                            record.error = Some(format!("receipt check failed: {error}"));
-                            report.recovered_reconciliation += 1;
-                        }
-                    }
-                    record.updated_at_ms = now_ms();
-                    self.store.save_item(&self.spec.batch_id, record)?;
-                }
-                BatchItemStatus::Failed
-                    if record
-                        .receipt
-                        .as_ref()
-                        .is_some_and(|receipt| receipt.external_write) =>
-                {
-                    record.status = BatchItemStatus::NeedsReconciliation;
-                    record.error =
-                        Some("external write outcome unknown; reconcile before retrying".into());
-                    record.updated_at_ms = now_ms();
-                    self.store.save_item(&self.spec.batch_id, record)?;
-                    report.recovered_reconciliation += 1;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+pub(super) fn dispatch_gate(
+    control: &BatchControl,
+    store: &BatchStore,
+    spec: &BatchSpec,
+    records: &[BatchItemRecord],
+) -> Result<Option<BatchStopReason>, BatchError> {
+    if control.is_cancelled() {
+        return Ok(Some(BatchStopReason::Cancelled));
     }
+    if control.is_paused() || store.is_paused(&spec.batch_id)? {
+        return Ok(Some(BatchStopReason::Paused));
+    }
+    if records.iter().any(|record| accounting_unsettled(record)) {
+        return Ok(Some(BatchStopReason::AccountingUncertain));
+    }
+    let (cost, tokens) = spent(records);
+    if budget_exhausted(&spec.limits, cost, tokens) {
+        return Ok(Some(BatchStopReason::BudgetExhausted));
+    }
+    Ok(None)
+}
+
+pub(super) fn select_candidates(
+    spec: &BatchSpec,
+    records: &[BatchItemRecord],
+    mode: RunMode,
+) -> Vec<usize> {
+    spec.rows
+        .iter()
+        .enumerate()
+        .filter_map(|(position, row)| {
+            if row.removed || row.missing || records[position].needs_review {
+                return None;
+            }
+            let status = records[position].status;
+            let selected = match mode {
+                RunMode::Pending => status == BatchItemStatus::Pending,
+                RunMode::FailedOnly => status == BatchItemStatus::Failed,
+                RunMode::FailedIndex(index) => {
+                    row.index == index && status == BatchItemStatus::Failed
+                }
+            };
+            selected.then_some(position)
+        })
+        .collect()
+}
+
+pub(super) fn recover_records(
+    store: &BatchStore,
+    spec: &BatchSpec,
+    records: &mut [BatchItemRecord],
+    report: &mut BatchRunReport,
+) -> Result<(), BatchError> {
+    for record in records.iter_mut() {
+        match record.status {
+            BatchItemStatus::Running => {
+                record.status = BatchItemStatus::NeedsReconciliation;
+                record.error = Some(
+                    "dispatch outcome unknown after restart; reconcile before retrying".into(),
+                );
+                record.updated_at_ms = now_ms();
+                store.save_item(&spec.batch_id, record)?;
+                report.recovered_reconciliation += 1;
+            }
+            BatchItemStatus::Received => {
+                match confirm_received(record) {
+                    Ok(()) => report.recovered_saved += 1,
+                    Err(error) => {
+                        record.status = BatchItemStatus::NeedsReconciliation;
+                        record.error = Some(format!("receipt check failed: {error}"));
+                        report.recovered_reconciliation += 1;
+                    }
+                }
+                record.updated_at_ms = now_ms();
+                store.save_item(&spec.batch_id, record)?;
+            }
+            BatchItemStatus::Failed
+                if record
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.external_write) =>
+            {
+                record.status = BatchItemStatus::NeedsReconciliation;
+                record.error =
+                    Some("external write outcome unknown; reconcile before retrying".into());
+                record.updated_at_ms = now_ms();
+                store.save_item(&spec.batch_id, record)?;
+                report.recovered_reconciliation += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The preview and the recorded versions describe the source as it was at
