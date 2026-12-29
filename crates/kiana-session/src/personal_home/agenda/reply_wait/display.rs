@@ -12,7 +12,7 @@ fn wait_status_label(wait: &ReplyWait) -> &'static str {
     }
 }
 
-fn wait_line(wait: &ReplyWait) -> String {
+pub(super) fn wait_line(wait: &ReplyWait) -> String {
     format!(
         "#{}  [{}]  账号 {} · 线程 {} · 等 {} 的回复 · 截止 {}（{}） · {}",
         wait.id,
@@ -26,7 +26,7 @@ fn wait_line(wait: &ReplyWait) -> String {
     )
 }
 
-fn wait_detail(wait: &ReplyWait) -> String {
+pub(super) fn wait_detail(wait: &ReplyWait) -> String {
     let zone = zone_of(wait);
     let mut parts = vec![format!("来源 {}", wait.source)];
     if let Some(subject) = &wait.subject {
