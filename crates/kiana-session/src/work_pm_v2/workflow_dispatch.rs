@@ -176,39 +176,27 @@ impl WorkWorkflowHost {
     }
 
     async fn finish_member(&self, id: AgentId, member: AgentInvocation) -> Result<Value, String> {
-        let mut first = Some(id);
-        let mut remaining = member.retries;
-        loop {
-            let attempt = async {
-                let value = match first.take() {
-                    Some(id) => self.finish(id).await?,
-                    None => self.agent(member.clone()).await?,
-                };
-                output_schema(&member, value)
-            };
-            let result = match member.timeout_ms {
-                Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), attempt)
-                    .await
-                    .unwrap_or_else(|_| Err(format!("fleet node exceeded its {ms} ms timeout"))),
-                None => attempt.await,
-            };
-            if result.is_ok() || remaining == 0 {
-                return result;
-            }
-            if self
+        let attempt = async { output_schema(&member, self.finish(id).await?) };
+        let result = match member.timeout_ms {
+            Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), attempt)
+                .await
+                .unwrap_or_else(|_| Err(format!("fleet node exceeded its {ms} ms timeout"))),
+            None => attempt.await,
+        };
+        if result.is_err()
+            && self
                 .work
                 .fleet()
                 .inspect(id)
                 .is_ok_and(|agent| !agent.status.is_terminal())
-            {
-                self.work
-                    .fleet()
-                    .cancel(id, crate::fleet::CancelPolicy::Retain)
-                    .await
-                    .map_err(error_text)?;
-            }
-            remaining -= 1;
+        {
+            self.work
+                .fleet()
+                .cancel(id, crate::fleet::CancelPolicy::Retain)
+                .await
+                .map_err(error_text)?;
         }
+        result
     }
 
     async fn compare_hypotheses(
@@ -290,6 +278,36 @@ impl WorkflowHost for WorkWorkflowHost {
                 .map_err(|error| error.to_string())?;
             self.check_revision().map_err(error_text)
         }))
+    }
+
+    async fn recover_agent(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        operation_id: &str,
+    ) -> Result<crate::workflow::AgentRecovery, String> {
+        use crate::workflow::AgentRecovery;
+
+        let fleet = self.work.fleet();
+        let Some(id) = fleet.completed_workflow_agent(
+            run_id,
+            node_id,
+            operation_id,
+            Some(self.work.work_uid()),
+        ) else {
+            return Ok(AgentRecovery::Unknown);
+        };
+        let read = fleet.read(id).map_err(error_text)?;
+        if read
+            .output
+            .as_ref()
+            .is_some_and(|output| output.get("change_request").is_some())
+        {
+            // Collection may apply a Work change request. The Fleet result does
+            // not confirm whether the original collection already applied it.
+            return Ok(AgentRecovery::Unknown);
+        }
+        self.finish(id).await.map(AgentRecovery::Completed)
     }
 
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String> {

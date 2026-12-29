@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 mod format;
 use format::*;
 
-const USAGE: &str = "用法：/flow list | preview <name> | run <name> [key=value ...] | run --yes <name> [key=value ...] | status [run] | resume <run> | approve <run> | stop <run>";
+const USAGE: &str = "用法：/flow list | preview <name> | run <name> [key=value ...] | run --yes <name> [key=value ...] | status [run] | resume <run> [--retry] | approve <run> | stop <run>";
 
 /// 执行一条 `/flow` 子命令，返回要展示给用户的文本；`/flow run` 执行到一半时可以被取消令牌中断。
 pub(crate) async fn execute_with_cancel(
@@ -242,29 +242,40 @@ async fn resume(
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     let id = require_run_arg(rest, "resume")?;
+    let retry = match rest
+        .split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => false,
+        ["--retry"] => true,
+        _ => return Err(USAGE.into()),
+    };
     require_trusted(session)?;
     let fleet = engine.fleet().map_err(error_text)?;
     let run = engine
         .resume_workflow_checked(&fleet, id)
         .await
         .map_err(error_text)?;
-    let status = match run.status() {
-        WorkflowStatus::Failed { node_id, .. } => {
-            run.replay_node_async(&node_id).await.map_err(error_text)?;
-            engine
-                .advance_workflow_with_cancel(&run, cancel)
-                .await
-                .map_err(error_text)?
-        }
-        WorkflowStatus::Finished { .. } => {
-            return Err(format!("流程 {id} 已经结束，不能继续。"));
-        }
-        WorkflowStatus::AwaitingHuman(_) => run.status(),
-        _ => engine
+    let retry_target = match run.status() {
+        WorkflowStatus::Finished { .. } => return Err(format!("流程 {id} 已经结束，不能继续。")),
+        WorkflowStatus::Failed { node_id, .. } if retry => Some(node_id),
+        _ => None,
+    };
+    let mut status = engine
+        .advance_workflow_with_cancel(&run, cancel)
+        .await
+        .map_err(error_text)?;
+    if let WorkflowStatus::Failed { node_id, .. } = &status
+        && retry_target.as_ref() == Some(node_id)
+    {
+        run.replay_node_async(node_id).await.map_err(error_text)?;
+        status = engine
             .advance_workflow_with_cancel(&run, cancel)
             .await
-            .map_err(error_text)?,
-    };
+            .map_err(error_text)?;
+    }
     Ok(describe_run(id, &status))
 }
 

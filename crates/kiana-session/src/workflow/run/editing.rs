@@ -13,6 +13,21 @@ impl WorkflowRun {
         self.ensure_not_cancelled()?;
         let revision = {
             let mut state = self.0.state.borrow_mut();
+            let _journal = if state.active.is_none() {
+                let journal = self.0.store.lock_execution(self.id())?;
+                journal.check_replay(&state.replay_id)?;
+                self.check_graph_revision(state.revision)?;
+                if let Destination::Node(node) = &state.destination
+                    && self.checkpoint(node)?.is_some()
+                {
+                    return Err(state_error(
+                        "workflow advanced; reopen the run before editing",
+                    ));
+                }
+                Some(journal)
+            } else {
+                None
+            };
             let (candidate, revision, destination) = self.validate_patch(&state, edits)?;
             self.0
                 .store
@@ -88,6 +103,14 @@ impl WorkflowRun {
                     "approve",
                 ),
             };
+            let journal = self.0.store.lock_execution(self.id())?;
+            journal.check_replay(&state.replay_id)?;
+            self.check_graph_revision(state.revision)?;
+            if self.checkpoint(&gate.node_id)?.is_some() {
+                return Err(state_error(
+                    "workflow gate is already decided; reopen the run",
+                ));
+            }
             let node = find_node(&candidate.document.nodes, &gate.node_id)?;
             let output = check_schema(&node.output_schema, output.unwrap_or(gate.incoming))
                 .map_err(|message| state_error(format!("gate output: {message}")))?;
@@ -140,5 +163,67 @@ impl WorkflowRun {
             graph_revision: rev,
         });
         Ok(())
+    }
+
+    fn validate_patch(
+        &self,
+        state: &State,
+        edits: &[GraphEdit],
+    ) -> Result<(WorkflowDefinition, u64, Destination), WorkflowError> {
+        if self.0.pending.borrow().is_some() {
+            return Err(state_error(
+                "save the pending result before editing the graph",
+            ));
+        }
+        let mut protected = state
+            .trail
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        protected.extend(state.active.as_deref());
+        protected.extend(state.gate.as_ref().map(|gate| gate.node_id.as_str()));
+        let recovery = self.0.store.load_execution(self.id(), &state.replay_id)?;
+        let unresolved = recovery.as_ref().filter(|record| {
+            state.destination == Destination::Node(record.node_id.clone())
+                && !matches!(
+                    record.state,
+                    ExecutionState::Failed {
+                        dispatched: false,
+                        ..
+                    }
+                )
+        });
+        protected.extend(unresolved.map(|record| record.node_id.as_str()));
+        let candidate = patch::apply(&state.definition, edits, &self.0.allowed_scope, &protected)?;
+        if state
+            .trail
+            .first()
+            .is_some_and(|id| id != &candidate.document.entry)
+        {
+            return Err(state_error("patch changes the entry after it has run"));
+        }
+        for edge in state.trail.windows(2) {
+            let passed = find_node(&candidate.document.nodes, &edge[0])?;
+            if state.history[&edge[0]].choice.destination(passed)?
+                != Destination::Node(edge[1].clone())
+            {
+                return Err(state_error("patch reroutes an edge that has already run"));
+            }
+        }
+        let destination = state.successor(&candidate)?;
+        if let Some(active) = state
+            .active
+            .as_ref()
+            .or_else(|| state.gate.as_ref().map(|gate| &gate.node_id))
+            .or_else(|| unresolved.map(|record| &record.node_id))
+            && destination != Destination::Node(active.clone())
+        {
+            return Err(state_error("patch reroutes the running or waiting node"));
+        }
+        let revision = state
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| state_error("graph_revision overflow"))?;
+        Ok((candidate, revision, destination))
     }
 }

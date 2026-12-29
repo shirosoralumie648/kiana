@@ -17,8 +17,8 @@ use thiserror::Error;
 pub use definition::{Outcome, WorkflowDefinition};
 pub use fleet_host::FleetWorkflowHost;
 pub use host::{
-    AgentInvocation, CommandInvocation, CommandOutput, CommandStep, FleetReview, FleetStep,
-    WorkflowHost,
+    AgentInvocation, AgentRecovery, CommandInvocation, CommandOutput, CommandStep, FleetReview,
+    FleetStep, WorkflowHost, current_workflow_operation_id,
 };
 pub(crate) use host::{CommandProof, with_cancel};
 pub use patch::{GraphEdit, NodePatch};

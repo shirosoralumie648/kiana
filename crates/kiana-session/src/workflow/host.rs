@@ -11,6 +11,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::subagent::IsolationMode;
 
+tokio::task_local! {
+    static OPERATION_ID: String;
+}
+
+/// Identifies the top-level workflow attempt during a host callback. A host
+/// that supports idempotency can bind its own operations to this identity.
+pub fn current_workflow_operation_id() -> Option<String> {
+    OPERATION_ID.try_with(Clone::clone).ok()
+}
+
+pub(super) async fn with_operation_id<T>(id: &str, execute: impl Future<Output = T>) -> T {
+    OPERATION_ID.scope(id.to_owned(), execute).await
+}
+
 pub(super) const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 pub(super) const CANCELLED_MESSAGE: &str = "execution cancelled";
 
@@ -124,6 +138,16 @@ impl CommandInvocation {
     }
 }
 
+/// Result of inspecting the host's original attempt by operation ID.
+pub enum AgentRecovery {
+    Unknown,
+    Completed(Value),
+    /// The host verified that the request was never sent.
+    NotDispatched,
+    /// Repeating this operation cannot write externally or incur repeat charges.
+    ReadOnly,
+}
+
 /// All futures run on the caller's LocalSet. Implementations own enforcement for
 /// execution resources, tool dispatch and the immutable snapshots they expose.
 #[allow(clippy::double_must_use)] // async_trait adds must_use to the boxed future.
@@ -134,6 +158,21 @@ pub trait WorkflowHost {
     /// operation or dispatching the next node, including after a restart.
     fn authorization(&self) -> Option<futures::future::LocalBoxFuture<'_, Result<(), String>>> {
         None
+    }
+
+    /// Check an earlier agent attempt without issuing the original request.
+    async fn recover_agent(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        _operation_id: &str,
+    ) -> Result<AgentRecovery, String> {
+        Ok(AgentRecovery::Unknown)
+    }
+
+    /// Enables configured retries only for verified repeat-safe invocations.
+    fn can_retry_agent(&self, _invocation: &AgentInvocation) -> bool {
+        false
     }
 
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String>;
@@ -237,6 +276,11 @@ pub(super) async fn invoke_agent_with_cancel<H: WorkflowHost + ?Sized>(
     agent: AgentInvocation,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    let retries = if host.can_retry_agent(&agent) {
+        agent.retries
+    } else {
+        0
+    };
     let mut attempt = 0;
     loop {
         if cancel.is_cancelled() {
@@ -248,7 +292,7 @@ pub(super) async fn invoke_agent_with_cancel<H: WorkflowHost + ?Sized>(
         })
         .await
         .and_then(|value| check_schema(&agent.output_schema, value));
-        if result.is_ok() || cancel.is_cancelled() || attempt >= agent.retries {
+        if result.is_ok() || cancel.is_cancelled() || attempt >= retries {
             return result;
         }
         attempt += 1;
