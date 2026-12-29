@@ -22,7 +22,13 @@ const AGENT: &str = "/opt/kiana-agent";
 const CWD: &str = "/work/project";
 const PKG: &str = "/opt/pkg/kiana-tools";
 
-fn setup() {
+fn setup() -> kiana_test_support::env::EnvGuard {
+    let color_env = kiana_test_support::env::EnvGuard::set_many(&[
+        ("FORCE_COLOR", "3"),
+        ("COLORTERM", "truecolor"),
+        ("TERM", "xterm-256color"),
+        ("NO_COLOR", ""),
+    ]);
     static THEME_ONCE: Once = Once::new();
     THEME_ONCE.call_once(|| kiana_tui::theme::init_theme(Some("dark"), false));
     set_capabilities(TerminalCapabilities {
@@ -34,6 +40,7 @@ fn setup() {
         kiana_config::keybindings::keybindings().clone(),
         KeybindingsConfig::new(),
     ));
+    color_env
 }
 
 fn res(
@@ -282,7 +289,7 @@ fn json_extensions(value: Option<Vec<String>>) -> serde_json::Value {
 
 #[test]
 fn golden_global_component_matches_ts_reference() {
-    setup();
+    let _color_env = setup();
     let paths = scoped(probe_global_paths(), probe_project_paths());
     let mut component = make_component(
         &paths,
@@ -295,7 +302,7 @@ fn golden_global_component_matches_ts_reference() {
 
 #[test]
 fn golden_tall_global_component_shows_every_group() {
-    setup();
+    let _color_env = setup();
     let paths = scoped(probe_global_paths(), probe_project_paths());
     let mut component = ConfigSelectorComponent::new(
         &paths,
@@ -316,7 +323,7 @@ fn golden_tall_global_component_shows_every_group() {
 
 #[test]
 fn golden_project_component_matches_ts_reference() {
-    setup();
+    let _color_env = setup();
     let paths = scoped(probe_global_paths(), probe_project_paths());
     let mut component = make_component(
         &paths,
@@ -329,7 +336,7 @@ fn golden_project_component_matches_ts_reference() {
 
 #[test]
 fn golden_narrow_component_matches_ts_reference() {
-    setup();
+    let _color_env = setup();
     let paths = scoped(probe_global_paths(), probe_project_paths());
     let mut component = make_component(
         &paths,
@@ -344,7 +351,7 @@ fn golden_narrow_component_matches_ts_reference() {
 
 #[test]
 fn golden_filtered_global_list_matches_ts_reference() {
-    setup();
+    let _color_env = setup();
     let paths = scoped(probe_global_paths(), probe_project_paths());
     let component = make_component(
         &paths,
@@ -359,7 +366,7 @@ fn golden_filtered_global_list_matches_ts_reference() {
 
 #[test]
 fn golden_page_up_and_down_match_ts_reference() {
-    setup();
+    let _color_env = setup();
     let paths = scoped(probe_global_paths(), probe_project_paths());
     let component = make_component(
         &paths,

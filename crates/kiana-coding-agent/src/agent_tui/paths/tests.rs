@@ -62,7 +62,7 @@ fn bash_token_only_completes_path_arguments_at_end() {
     assert_eq!(bash_token(&Editor::new("git")), None);
     assert_eq!(bash_token(&Editor::new("./scr")), Some("./scr"));
     let mut moved = Editor::new("cat src/ma");
-    moved.key("left");
+    moved.key("\x1b[D");
     assert_eq!(bash_token(&moved), None);
 }
 
