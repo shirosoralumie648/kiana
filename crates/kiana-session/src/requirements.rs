@@ -25,6 +25,8 @@ pub const SCHEMA_VERSION: u64 = 1;
 /// `/requirements` 的用法错误文本。
 pub const REQUIREMENTS_COMMAND_USAGE: &str = "Usage: /requirements [--json | correct <id> <text>]";
 
+const OVERLAY_CLOSE: &str = "</kiana-requirements>";
+
 /// 要求条目的来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
