@@ -99,6 +99,7 @@ impl AgentSession {
         turn_entry_id: &str,
         mode: RewindMode,
     ) -> Result<RewindReport, RewindError> {
+        let _activity = self.core.follower_activity();
         self.check_rewind_ready()?;
         let (turn, is_leaf) = self.core.with_session(|manager| {
             let turn = manager.get_branch(None).into_iter().find_map(|entry| {
@@ -219,6 +220,7 @@ impl AgentSession {
         expected_leaf: Option<&str>,
         previous_leaf: Option<&str>,
     ) -> Result<(), RewindError> {
+        let _activity = self.core.follower_activity();
         self.check_rewind_ready()?;
         self.core.with_session_mut(|manager| {
             if manager.get_leaf_id() != expected_leaf {

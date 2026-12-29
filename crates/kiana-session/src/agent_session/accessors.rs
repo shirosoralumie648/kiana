@@ -246,6 +246,7 @@ impl AgentSession {
 
     /// `refreshContext()`。
     pub fn refresh_context(&self) {
+        let _activity = self.core.follower_activity();
         self.core.refresh_finalized_context();
     }
 
@@ -572,6 +573,7 @@ impl AgentSession {
     /// TS 的 `sessionManager` 是公开的可变字段（测试/嵌入方直接调用 `appendMessage` 等）。
     /// Rust 的变更方法需要 `&mut self`，因此用闭包暴露同一对象；快照视图在调用后刷新。
     pub fn with_session_manager_mut<R>(&self, f: impl FnOnce(&mut SessionManager) -> R) -> R {
+        let _activity = self.core.follower_activity();
         self.core.with_session_mut(f)
     }
 

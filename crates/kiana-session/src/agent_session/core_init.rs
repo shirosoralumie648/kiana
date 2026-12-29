@@ -396,8 +396,7 @@ impl Core {
         startup.phase("hooks");
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
-        startup.phase("session");
-        startup.finish();
+        startup.finish_session();
         let root_instructions = resource_loader.get_instructions();
         Ok(Core {
             provenance_sink: Mutex::default(),
@@ -496,6 +495,7 @@ impl Core {
             next_listener_id: AtomicU64::new(1),
             subscription: Mutex::new(None),
             is_agent_run_active: AtomicBool::new(false),
+            follower: follower::FollowerControl::new(),
             agent_run_abort_requested: AtomicBool::new(false),
             is_before_settle: AtomicBool::new(false),
             abort_during_before_settle: AtomicBool::new(false),

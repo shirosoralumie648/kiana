@@ -310,6 +310,8 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 
 不要把运行中的 session、线程级 trace context 或 provider 私有对象直接作为 durable 应用状态。产品 Work、运行和审批账本由 `kiana-session` 与其 work store 管理，与 JSONL 的 Agent 对话记录分开核对。
 
+只读跟随在运行完全结束后采纳外部会话更新，同步消息与上下文；运行中保留当前消息，稍后刷新。接手仍须取得独占租约。
+
 ### 跨会话记忆
 
 `kiana-memory` 按用户或项目 scope 保存索引、主题文件、审计记录、抽取状态和 tombstone。用户记忆默认位于 `~/.kiana/memory`。项目记忆按 repo key 存放在 `<metadata-root>/projects/<repo-key>/memory`。metadata root 依次尝试 `~/.kiana`、平台用户数据目录下的 `kiana` 和仓库上级目录中的 `.kiana`，目标必须位于 Git checkout 外部。具体路径由 `ScopePaths::project_at` 计算。`.kiana/memory` 是显式旧库迁移入口，不是当前默认项目库。写入要经过权限 gate、脱敏、审计和版本校验。记忆可被召回为上下文，召回内容被标记为参考资料，不能成为工具权限来源。

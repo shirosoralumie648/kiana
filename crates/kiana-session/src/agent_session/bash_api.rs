@@ -253,3 +253,34 @@ impl AgentSession {
         !lock(&self.core.pending_bash_messages).is_empty()
     }
 }
+
+impl Core {
+    /// `_runDefaultCompaction` 之外的 bash 记录。
+    pub(super) fn record_bash_result(
+        &self,
+        command: String,
+        result: &BashResult,
+        exclude_from_context: Option<bool>,
+    ) -> Result<(), AgentSessionError> {
+        let _activity = self.follower_activity();
+        let message = BashExecutionMessage {
+            role: kiana_session_core::messages::BashExecutionRole::BashExecution,
+            command,
+            output: result.output.clone(),
+            exit_code: result.exit_code.map(|code| code as f64),
+            cancelled: result.cancelled,
+            truncated: result.truncated,
+            full_output_path: result.full_output_path.clone(),
+            timestamp: now_ms() as f64,
+            exclude_from_context,
+        };
+        if self.is_agent_run_active.load(Ordering::SeqCst) {
+            lock(&self.pending_bash_messages).push(message);
+        } else {
+            self.with_session_mut(|manager| manager.append_message(message.to_agent_message()))
+                .map_err(|error| AgentSessionError::other(error.to_string()))?;
+            self.refresh_finalized_context();
+        }
+        Ok(())
+    }
+}

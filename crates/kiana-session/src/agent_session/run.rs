@@ -70,6 +70,7 @@ impl Core {
         replay_session_id: Option<String>,
         explicit_requirement_source: Option<RequirementSource>,
     ) -> Result<(), AgentSessionError> {
+        let _follower_activity = self.follower_activity();
         let original_text = text.clone();
         let req_source = explicit_requirement_source
             .unwrap_or_else(|| RequirementSource::from_input_source(options.source));
@@ -334,6 +335,7 @@ impl Core {
         trigger_turn: Option<bool>,
         deliver_as: Option<DeliverAs>,
     ) -> Result<(), AgentSessionError> {
+        let _follower_activity = self.follower_activity();
         // TS: `content: message.content ?? []`（未类型化扩展可能传 null/缺省）。
         if message.content.is_null() {
             message.content = JsonValue::Array(Vec::new());
@@ -590,6 +592,7 @@ impl Core {
         home_input: Option<String>,
         requirement: Option<(String, RequirementSource)>,
     ) -> Result<(), AgentSessionError> {
+        let _follower_activity = self.follower_activity();
         let _interruption = self.interruption_scope();
         self.bind_async_hook_dispatch();
         if self.with_session(SessionManager::is_read_only) {
@@ -940,7 +943,7 @@ impl Core {
     /// 扩展压缩 → 落盘 → 事件。区别是没有 `will_retry`，且失败消息带 `Compaction failed:`
     /// 前缀。`NothingToCompact`/`AlreadyCompacted` 的判定来自 `prepare_compaction`
     /// 失败时分支末尾条目的类型。
-    pub(super) async fn compact(
+    pub(super) async fn compact_inner(
         &self,
         custom_instructions: Option<String>,
         condensation_config: Option<CondensationConfig>,
@@ -1332,33 +1335,5 @@ impl Core {
         };
         self.rewake_ready.notify_one();
         result
-    }
-
-    /// `_runDefaultCompaction` 之外的 bash 记录。
-    pub(super) fn record_bash_result(
-        &self,
-        command: String,
-        result: &BashResult,
-        exclude_from_context: Option<bool>,
-    ) -> Result<(), AgentSessionError> {
-        let message = BashExecutionMessage {
-            role: kiana_session_core::messages::BashExecutionRole::BashExecution,
-            command,
-            output: result.output.clone(),
-            exit_code: result.exit_code.map(|code| code as f64),
-            cancelled: result.cancelled,
-            truncated: result.truncated,
-            full_output_path: result.full_output_path.clone(),
-            timestamp: now_ms() as f64,
-            exclude_from_context,
-        };
-        if self.is_agent_run_active.load(Ordering::SeqCst) {
-            lock(&self.pending_bash_messages).push(message);
-        } else {
-            self.with_session_mut(|manager| manager.append_message(message.to_agent_message()))
-                .map_err(|error| AgentSessionError::other(error.to_string()))?;
-            self.refresh_finalized_context();
-        }
-        Ok(())
     }
 }

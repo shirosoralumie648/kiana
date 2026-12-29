@@ -413,7 +413,7 @@ impl Ui {
         dirty |= self.poll_approval().await;
         dirty |= self.poll_flow().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
-        dirty |= self.poll_follower();
+        dirty |= self.poll_follower().await;
         dirty |= self.poll_catalog().await;
         dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;

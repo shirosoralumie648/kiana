@@ -105,7 +105,8 @@ impl StartupTimer {
         self.phases.push((name, end_ms - duration_ms, end_ms));
     }
 
-    pub(super) fn finish(self) {
+    pub(super) fn finish_session(mut self) {
+        self.phase("session");
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
