@@ -227,7 +227,14 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
             .unwrap();
         assert_eq!(child_view["reworkOf"], json!(ticket.task_id));
         assert_eq!(child_view["state"], "queued");
-        assert_eq!(snapshot["tickets"][0]["state"], "reworked");
+        let parent_view = snapshot["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["taskId"] == json!(ticket.task_id))
+            .unwrap();
+        assert_eq!(parent_view["state"], "reworked");
+        assert_eq!(parent_view["manualReview"]["reworkTaskId"], json!(child_id));
     });
 }
 
