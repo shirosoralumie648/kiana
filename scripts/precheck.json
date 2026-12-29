@@ -70,6 +70,8 @@
     {"name": "工作流文件检查", "tier": "快", "paths": [".github/workflows/*", ".github/zizmor.yml"],
      "run": ["python3", "-B", "scripts/check_workflows.py"]},
 
+    {"name": "工作树编译复用测试", "tier": "编译", "paths": ["scripts/lane.py", "scripts/devloop.py", "scripts/test_lane_compile.py", "scripts/precheck.json", ".github/workflows/gate-check.yml"],
+     "run": ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_lane_compile.py"]},
     {"name": "Clippy", "tier": "编译", "paths": ["crates/*/src/**/*.rs", "crates/*/Cargo.toml"],
      "run": ["cargo", "clippy", "--locked", "{crates}", "--lib", "--bins", "--no-deps", "--", "-D", "warnings"]},
     {"name": "测试能编译", "tier": "编译", "paths": ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs"],
