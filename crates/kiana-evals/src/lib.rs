@@ -83,6 +83,7 @@
 
 pub mod ci_redteam;
 pub mod cli;
+mod directory_builder;
 pub mod docker;
 pub mod harness;
 pub mod metrics;
