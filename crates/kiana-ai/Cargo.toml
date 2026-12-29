@@ -93,6 +93,7 @@ web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "Hea
 aws-lc-rs = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 kiana-test-support = { workspace = true }
 # `#[tokio::test(start_paused = true)]`（`auth/oauth/device-code.rs` 的假时钟测试）。
 tokio = { workspace = true, features = ["test-util"] }

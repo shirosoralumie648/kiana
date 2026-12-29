@@ -936,3 +936,31 @@ mod session_manager_list_directory_errors {
         );
     }
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 32, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
+    #[test]
+    fn persisted_messages_round_trip_and_bad_line_is_isolated(
+        messages in proptest::collection::vec("[a-zA-Z0-9 ]{1,30}", 2..5),
+        insertion in 1usize..5,
+    ) {
+        let (_temp, dir) = temp_path("session-property-");
+        let mut session = SessionManager::create(&dir, Some(&dir), None).unwrap();
+        for (i, message) in messages.iter().enumerate() {
+            session.append_message(user_message(message, i as i64)).unwrap();
+        }
+        let expected = session.get_entries_json();
+        let file = session.get_session_file().unwrap().to_owned();
+        drop(session);
+        let reopened = SessionManager::open(&file, Some(&dir), None).unwrap();
+        proptest::prop_assert_eq!(reopened.get_entries_json(), expected.clone());
+        drop(reopened);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        let index = insertion.min(lines.len());
+        lines.insert(index, "{broken");
+        std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+        let recovered = SessionManager::open(&file, Some(&dir), None).unwrap();
+        proptest::prop_assert_eq!(recovered.get_entries_json(), expected);
+    }
+}
