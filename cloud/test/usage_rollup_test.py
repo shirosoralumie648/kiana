@@ -14,7 +14,7 @@ def database(web_search=True):
     db = sqlite3.connect(":memory:")
     db.execute("PRAGMA foreign_keys = ON")
     for path in sorted((CLOUD / "migrations").glob("*.sql")):
-        if not web_search and path.name.startswith("0024"):
+        if not web_search and path.name.startswith(("0024", "0028")):
             continue
         if path.name.startswith("0009"):
             db.executemany("INSERT INTO accounts VALUES(?,?,0)", [("owner", "1"), ("other", "2")])
@@ -89,6 +89,7 @@ class UsageRollup(unittest.TestCase):
             ).fetchone(),
             (None, 0, 0, 0),
         )
+        db.executescript((CLOUD / "migrations/0028_search_fee_completeness.sql").read_text())
         rows = db.execute(usage_query(), ("owner", START, START+DAY, START, START+DAY)).fetchall()
         self.assertEqual(sum(row[12] for row in rows), 12345)
         self.assertEqual(sum(row[14] for row in rows), 0)
@@ -182,6 +183,63 @@ class UsageRollup(unittest.TestCase):
                          (1, 1, 8, 4, 0, 0, 0, 14700, 0, 1, 10000, 0))
         self.assertEqual(raw_by_key[""][5:17],
                          (1, 1, 1000, 1000, 0, 0, 0, 4700, 0, 0, 0, 0))
+
+    def test_search_fee_completeness_full_and_partial_days(self):
+        db = database()
+        db.execute("INSERT INTO accounts VALUES('fee-test','4',0)")
+        for name, model, device, uses, fee in [
+            ('timeout', 'unknown', 'laptop', None, None),
+            ('zero', 'zero', 'phone', 0, 0),
+            ('known', 'mixed', 'laptop', 1, 10000),
+            ('missing', 'mixed', 'laptop', None, None),
+            ('no-price', 'no-price', 'phone', 1, None),
+            ('free', 'free', 'phone', 1, 0),
+            ('interrupted', 'interrupted', 'laptop', 1, 10000),
+        ]:
+            db.execute("INSERT INTO model_requests (id,account_id,model,started_ms,device_id,search_requested) VALUES (?,'fee-test',?,?,?,1)",
+                       (name, model, START + 10, device))
+            db.execute("UPDATE model_requests SET finish='completed',search_uses=?,search_cost_micros=? WHERE id=?", (uses, fee, name))
+        query = usage_query()
+        full = db.execute(query, ('fee-test', START, START+DAY, START, START+DAY)).fetchall()
+        partial = db.execute(query, ('fee-test', START+1, START+20, START+DAY, START)).fetchall()
+        self.assertEqual(full, partial)
+        rows = {row[1]: row for row in full}
+        self.assertEqual(rows['unknown'][14:17], (0, 0, 1))
+        self.assertEqual(rows['unknown'][18:], (1, 0))
+        self.assertEqual(rows['zero'][14:17], (0, 0, 0))
+        self.assertEqual(rows['mixed'][14:17], (1, 10000, 1))
+        self.assertEqual(rows['mixed'][18:], (1, 0))
+        self.assertEqual(rows['no-price'][14:17], (1, 0, 0))
+        self.assertEqual(rows['no-price'][18:], (1, 0))
+        self.assertEqual(rows['free'][18:], (0, 0))
+        self.assertEqual(rows['interrupted'][13:17], (1, 1, 10000, 0))
+        self.assertEqual(rows['interrupted'][18:], (0, 0))
+
+    def test_fee_completeness_migration_does_not_infer_deleted_receipts(self):
+        db = database(web_search=False)
+        db.executescript((CLOUD / "migrations/0024_web_search.sql").read_text())
+        db.execute("INSERT INTO model_requests (id,account_id,model,started_ms) VALUES ('old2','owner','demo',?)", (START,))
+        db.execute("DELETE FROM model_requests WHERE account_id='owner'")
+        db.executescript((CLOUD / "migrations/0028_search_fee_completeness.sql").read_text())
+        rows = db.execute(usage_query(), ('owner', START, START+DAY, START, START+DAY)).fetchall()
+        self.assertEqual(rows[0][18:], (0, 2))
+        db.execute("INSERT INTO model_requests (id,account_id,model,started_ms,search_requested) VALUES ('new-free','owner','demo',?,1)", (START,))
+        db.execute("UPDATE model_requests SET finish='completed',search_uses=1,search_cost_micros=0 WHERE id='new-free'")
+        rows = db.execute(usage_query(), ('owner', START, START+DAY, START, START+DAY)).fetchall()
+        self.assertEqual(rows[0][5], 3)
+        self.assertEqual(rows[0][18:], (0, 2))
+
+    def test_partial_history_inflight_search_settles_after_migration(self):
+        db = database(web_search=False)
+        db.executescript((CLOUD / "migrations/0024_web_search.sql").read_text())
+        db.execute("INSERT INTO model_requests (id,account_id,model,started_ms,search_requested) VALUES ('inflight','owner','demo',?,1)", (START,))
+        db.execute("DELETE FROM model_requests WHERE id='old'")
+        db.executescript((CLOUD / "migrations/0028_search_fee_completeness.sql").read_text())
+        query = usage_query()
+        args = ('owner', START, START+DAY, START, START+DAY)
+        self.assertEqual(db.execute(query, args).fetchone()[18:], (1, 1))
+        db.execute("UPDATE model_requests SET finish='completed',search_uses=1,search_cost_micros=0 WHERE id='inflight'")
+        self.assertEqual(db.execute(query, args).fetchone()[18:], (0, 1))
 
     def test_partial_days_are_neither_doubled_nor_dropped(self):
         db = database()

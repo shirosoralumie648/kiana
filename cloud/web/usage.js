@@ -2,6 +2,7 @@ import {request} from './console-api.js';
 import {barChart, dataTable, dateRange, showState} from './console-components.js';
 import {count, dollars, failure, summary, time} from './console-data-page.js';
 import {showQuotas} from './usage-quota.js';
+import {searchValue} from './usage-search.js';
 
 const period = /** @type {HTMLSelectElement} */ (document.getElementById('period'));
 const timezone = /** @type {HTMLSelectElement} */ (document.getElementById('timezone'));
@@ -48,8 +49,8 @@ function groupRows(rows, field) {
   const groups = new Map();
   for (const row of rows) {
     const key = row[field] || '未归因';
-    const item = groups.get(key) ?? Object.fromEntries(fields.map(([name]) => [name,0]));
-    for (const [name] of fields) item[name] += row[name] ?? 0;
+    const item = groups.get(key) ?? Object.fromEntries([...fields.map(([name]) => name), 'unknownSearchCost', 'unverifiedSearchCost'].map(name => [name,0]));
+    for (const name of Object.keys(item)) item[name] += row[name] ?? 0;
     groups.set(key,item);
   }
   return [...groups.entries()];
@@ -71,7 +72,7 @@ function draw(data) {
   ]);
   const metrics = fields.map(([key,label]) => {
     const render = (n, total) => key === 'costMicros' ? dollars(total.requests && total.requests === total.unknownCost ? null : n)
-      : key === 'searchCostMicros' ? dollars(n) : count(n);
+      : key === 'searchCostMicros' || key === 'searchUses' ? searchValue(key,total) : count(n);
     return [label,render(current[key],current),render(previous[key],previous)];
   });
   comparison.replaceChildren(dataTable('与上一周期比较',['指标','本期','上一期'],metrics));
@@ -100,7 +101,7 @@ function draw(data) {
   const view = groupRows(data.rows,dimension.value).map(([key,row]) => [
     dimension.value === 'day' ? time(Number(key),utc) : String(key),
     ...fields.map(([name]) => name === 'costMicros' ? dollars(row.unknownCost === row.requests ? null : row[name])
-      : name === 'searchCostMicros' ? dollars(row[name]) : count(row[name]))
+      : name === 'searchCostMicros' || name === 'searchUses' ? searchValue(name,row) : count(row[name]))
   ]);
   table.replaceChildren();
   if (view.length) table.append(dataTable('用量分布',['分组', ...fields.map(([,label])=>label)],view));
