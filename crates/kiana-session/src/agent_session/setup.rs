@@ -540,7 +540,7 @@ pub(super) fn wrap_stream_with_session_policy(
             }
             let internal = fast_mode::INTERNAL_REQUEST.try_with(|()| ()).is_ok();
             if !internal && let Some(core) = core.upgrade() {
-                core.telemetry.record_request_sent();
+                core.record_request_sent_with_prompt(&context)?;
             }
             let stream = original(model, context, options).await?;
             if let Some(report) = report {

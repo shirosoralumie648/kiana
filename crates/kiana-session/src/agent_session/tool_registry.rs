@@ -7,7 +7,6 @@ use super::*;
 
 mod environment_prompt;
 mod prompt;
-mod prompt_note;
 pub(super) mod prompt_snapshot;
 
 impl Core {
