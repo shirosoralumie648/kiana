@@ -1350,14 +1350,14 @@ impl ToolDefinitionExecute for ReadExecute {
 
 /// `offset` 的 JS 语义：`Option<f64>` + 显式 null 区分。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum JsOptionalNumber {
+pub(crate) enum JsOptionalNumber {
     Undefined,
     Null,
     Number(f64),
 }
 
 impl JsOptionalNumber {
-    fn from_json(value: Option<&JsonValue>) -> Self {
+    pub(crate) fn from_json(value: Option<&JsonValue>) -> Self {
         match value {
             None => JsOptionalNumber::Undefined,
             Some(JsonValue::Null) => JsOptionalNumber::Null,
@@ -1373,12 +1373,12 @@ impl JsOptionalNumber {
     ///
     /// 因此显式 `"limit": null` 与缺省不同：它按 0 行处理，随后仍可能追加
     /// “more lines” 脚注；缺省 limit（或显式 limit 足够大覆盖到末尾）才会读到文件末尾。
-    fn is_defined(self) -> bool {
+    pub(crate) fn is_defined(self) -> bool {
         !matches!(self, JsOptionalNumber::Undefined)
     }
 
     /// 参与算术运算时的数值（null → 0）。
-    fn as_number(self) -> f64 {
+    pub(crate) fn as_number(self) -> f64 {
         match self {
             JsOptionalNumber::Undefined | JsOptionalNumber::Null => 0.0,
             JsOptionalNumber::Number(number) => number,
@@ -1992,17 +1992,17 @@ impl ReadExecute {
         {
             return Ok(self.read_directory(&absolute_path).await);
         }
-        let extension = absolute_path.extension();
-        let local_ranges =
-            remote.is_none() && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+        let ext = absolute_path.extension();
+        let local_ranges = remote.is_none() && ext.is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+        let remote_range = remote.is_some() && !crate::office::is_office(&absolute_path);
         let fragment::PreviewRequest {
             preview_version,
             byte_range,
-        } = match fragment::parse_preview_request(&raw_params, remote.is_some(), local_ranges) {
+        } = match fragment::parse_preview_request(&raw_params, remote_range, local_ranges) {
             Ok(request) => request,
             Err(error) => return Ok(read_failure(error)),
         };
-        let pdf = extension.is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let pdf = ext.is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let pages = match raw_params.get("pages") {
             None => None,
             Some(_) if !pdf => {
@@ -2054,12 +2054,13 @@ impl ReadExecute {
                 .await;
         }
 
-        if let Some(result) = crate::office::try_read(self, &absolute_path, &read_state).await {
+        let office = crate::office::try_read(self, &absolute_path, &read_state, &raw_params).await;
+        if let Some(result) = office {
             return Ok(result);
         }
 
         // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。
-        let notebook = extension.is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
+        let notebook = ext.is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
         let mime_type = if notebook {
             None
         } else {

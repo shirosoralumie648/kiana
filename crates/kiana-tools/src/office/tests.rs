@@ -3,7 +3,7 @@ use std::path::Path;
 use kiana_core::zip::{ZipEntry, create_zip_archive};
 
 use super::error::OfficeReadError;
-use super::{OfficeFormat, parse_office, truncate_office_text};
+use super::{OfficeFormat, page_office_text, parse_office};
 
 fn zip(files: &[(&str, &str)]) -> Vec<u8> {
     let entries: Vec<ZipEntry> = files
@@ -477,9 +477,69 @@ fn office_content_type_must_match_the_format() {
 }
 
 #[test]
-fn truncate_office_text_notes_the_original_size() {
-    let text = "第 1 段: ".to_string() + &"很长的一行".repeat(100);
-    let out = truncate_office_text(&text, 100);
-    assert!(out.contains("内容已截断"), "{out}");
-    assert!(out.len() < text.len(), "{}", out.len());
+fn office_fragments_advance_on_utf8_boundaries() {
+    use crate::read::JsOptionalNumber::{Number, Undefined};
+    let text = "汉".repeat(100);
+    let mut from = 0;
+    let mut recovered = String::new();
+    loop {
+        let range = (from > 0).then_some(from..text.len());
+        let page =
+            page_office_text(&text, 120, false, Number(1.0), Undefined, range).expect("page");
+        assert!(page.len() <= 120);
+        let (body, note) = page.split_once("\n\n[继续：").unwrap_or((&page, ""));
+        recovered.push_str(body);
+        if note.is_empty() {
+            break;
+        }
+        let next: usize = note
+            .split("byteStart=")
+            .nth(1)
+            .expect("byteStart")
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(next > from);
+        from = next;
+    }
+    assert_eq!(recovered, text);
+}
+
+#[test]
+fn office_pages_advance_through_utf8_lines() {
+    use crate::read::JsOptionalNumber::{Number, Undefined};
+    let text = (1..=20)
+        .map(|n| format!("第{n}段：{}", "汉".repeat(8)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut offset = 1;
+    let mut recovered = Vec::new();
+    loop {
+        let page = page_office_text(
+            &text,
+            120,
+            false,
+            Number(offset as f64),
+            Undefined,
+            None,
+            false,
+        )
+        .expect("page");
+        let (body, note) = page.split_once("\n\n[内容已截断").unwrap_or((&page, ""));
+        recovered.extend(body.lines().map(str::to_string));
+        if note.is_empty() {
+            break;
+        }
+        let number = note
+            .split("offset=")
+            .nth(1)
+            .expect("offset")
+            .trim_end_matches(']');
+        let next: usize = number.parse().expect("integer");
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(recovered.join("\n"), text);
 }
