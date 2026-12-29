@@ -2,7 +2,7 @@
 // reviews it. The host supplies the graph, allowed packages and live duties.
 'use strict';
 function workPmp(a) {
-  const {s,$,node,box,btn,glyph,label,input,select,heading,team,modal,close,warn,act,go,render}=a;
+  const {s,$,node,box,btn,glyph,label,input,select,heading,team,modal,close,warn,act,go,render,current,ticket}=a;
   const hint=text=>node('p',text,'note');
 
   function create(text='') {
@@ -83,13 +83,34 @@ function workPmp(a) {
       '可追问当前步骤的阻塞和下一个决定。只提供下方交接信息与本次问题，简报不能修改任务或批准交付。');
     const lines=[r.handoffs[i]];
     if (r.paused) lines.push('已暂停安排，正在执行的步骤可能继续。');
-    if (r.cancelled) lines.push('任务已停止。');
+    const accepted=[];
+    if (r.cancelled) {
+      lines.push('团队不再安排后续步骤。');
+      const prefix='你已停止团队后续工作。已接单的项目须在现场停止 · ';
+      const event=r.events.findLast(e=>e.note.startsWith(prefix));
+      if (event) {
+        const ids=event.note.slice(prefix.length).split('、');
+        lines.push('停止时已有 '+ids.length+' 张单被接走，请到项目现场核对。');
+        r.stages.forEach((stage,j)=>{
+          if (stage.ticket && ids.includes(stage.ticket)) accepted.push({id:stage.ticket,project:r.flow.steps[j].project});
+        });
+      }
+    }
     if (x.review) lines.push('本项需用户确认。');
     r.flow.steps.forEach((step,j)=>{
       if (x.after.includes(step.id)) lines.push('输入  '+r.handoffs[j]);
       if (step.after.includes(x.id)) lines.push('下游  '+r.handoffs[j]);
     });
-    el.querySelector('.messages').append(box('brief-step pmp-facts',node('strong','当前交接'),node('p',lines.join('\n'),'prose')));
+    const facts=box('brief-step pmp-facts',node('strong','当前交接'),node('p',lines.join('\n'),'prose'));
+    const labels={queued:'排队',running:'执行中',needs_review:'待复核',accepted:'已验收',accepted_manual:'人工验收',reworked:'已退回',cancelled:'已取消',failed:'失败'};
+    for (const item of accepted) {
+      const row=current()?.portfolio?.tickets?.find(t=>t.id===item.id && t.project===item.project && t.assignment?.run===r.id);
+      const status=row && labels[row.state] && row.updatedAtMs ?
+        '账本最后记录：'+labels[row.state]+' · '+new Date(row.updatedAtMs).toLocaleString('zh-CN')+'；尚未确认停止，请到项目核对现场状态。' : '尚未确认停止，请到项目现场核对。';
+      facts.append(node('p','项目 '+item.project+' · 工单 '+item.id+' · '+status,'prose'),
+        btn('打开项目工单',()=>ticket(item.id),'light','projects'));
+    }
+    el.querySelector('.messages').append(facts);
     return box('designer pmp-thread',el);
   }
 

@@ -204,11 +204,62 @@ fn a_project_reservation_is_idempotent_and_cancellation_reaches_the_queue() {
     assert!(!r.ready(1));
     assert!(r.review(root, "scope", true, "", "", None).is_err());
     r.cancel(root).unwrap();
+    let brief = r.checkpoint(&r.stages[0].id).unwrap();
+    assert!(brief.contains("团队不再安排后续步骤"));
+    assert!(!brief.contains("被接走"));
     assert_eq!(
         portfolio::inspect(root).unwrap()["tickets"][0]["state"],
         "cancelled"
     );
     assert!(replay.advance_project(root, 0).is_err());
+}
+
+#[test]
+fn stopped_claimed_handoff_survives_serialization() {
+    let tmp = home();
+    let root = tmp.path();
+    let checkout = tempdir().unwrap();
+    portfolio::link(root, checkout.path(), "demo").unwrap();
+    let other = tempdir().unwrap();
+    portfolio::link(root, other.path(), "other").unwrap();
+    let mut team = templates().remove(0);
+    team.projects.extend(["demo".into(), "other".into()]);
+    for role in &mut team.roles {
+        role.tools = vec!["read".into()];
+    }
+    let mut flow = team.flows[0].clone();
+    flow.steps[0].project = "demo".into();
+    flow.steps[0].checks = vec!["file:hello exists".into()];
+    flow.steps[1].project = "other".into();
+    flow.steps[1].checks = vec!["file:hello exists".into()];
+    flow.steps[1].after.clear();
+    let mut run = Run::create(root, &team, flow, "查看 hello", "测试".into()).unwrap();
+    run.start(0).unwrap();
+    run.advance_project(root, 0).unwrap();
+    run.start(1).unwrap();
+    run.advance_project(root, 1).unwrap();
+    let queued_id = run.stages[1].ticket.clone().unwrap();
+    let id = run.stages[0].ticket.clone().unwrap();
+    portfolio::replay::claim_for_team_test(root, &id).unwrap();
+    run.cancel(root).unwrap();
+    let ledger = portfolio::inspect(root).unwrap();
+    let rows = ledger["tickets"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().find(|t| t["id"] == id).unwrap()["state"],
+        "running"
+    );
+    assert_eq!(
+        rows.iter().find(|t| t["id"] == queued_id).unwrap()["state"],
+        "cancelled"
+    );
+    let bytes = private_json(&run).unwrap();
+    let reopened: Run = serde_json::from_slice(&bytes).unwrap();
+    let brief = reopened.checkpoint(&reopened.stages[0].id).unwrap();
+    assert!(brief.contains("停止时已有 1 张单被接走"));
+    assert!(brief.contains(&id));
+    assert!(brief.contains("项目 demo"));
+    assert!(brief.contains("尚未确认停止"));
+    assert!(!brief.contains(&queued_id));
 }
 
 #[test]
