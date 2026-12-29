@@ -95,7 +95,7 @@ async fn denied_paths_do_not_exhaust_sampling_budget() {
     .unwrap();
     let text = text_output(&result);
     assert!(text.contains("32.txt"));
-    assert!(text.contains("comparison was incomplete"));
+    assert!(!text.contains("comparison was incomplete"));
     assert!(!text.contains("00.txt"));
 }
 
@@ -152,4 +152,115 @@ async fn cancellation_interrupts_wait_for_a_blocked_permission_check() {
     let (result, ()) = tokio::join!(run, cancel);
     assert!(result.is_err());
     assert!(!root.join("marker").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repeated_echoes_stay_clean_for_many_and_large_reads() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let state = Arc::new(ReadStateRegistry::new());
+    let ctx = TestContext::new(root);
+    let read = create_read_tool_definition(
+        root.to_string_lossy(),
+        Some(ReadToolOptions {
+            read_state: Some(Arc::clone(&state)),
+            ..Default::default()
+        }),
+    );
+    let shell = create_bash_tool_definition(
+        root.to_string_lossy(),
+        Some(BashToolOptions {
+            sandbox: Some(Arc::new(SandboxManager::new(
+                SandboxPolicy::danger_full_access(),
+                root,
+            ))),
+            read_changes: Some((Arc::clone(&state), Arc::new(|_| true))),
+            ..Default::default()
+        }),
+    );
+    for index in 0..33 {
+        let name = format!("{index:02}.txt");
+        std::fs::write(root.join(&name), "small\n").unwrap();
+        with_read_scope("many", execute(&read, json!({"path":name}), &ctx))
+            .await
+            .unwrap();
+    }
+    std::fs::write(root.join("large.txt"), vec![b'x'; 300 * 1024]).unwrap();
+    with_read_scope("large", execute(&read, json!({"path":"large.txt"}), &ctx))
+        .await
+        .unwrap();
+    for scope in ["many", "large"] {
+        for index in 0..3 {
+            let command = format!("echo step{index}");
+            let expected =
+                with_read_scope("empty", execute(&shell, json!({"command":command}), &ctx))
+                    .await
+                    .unwrap();
+            let result = with_read_scope(scope, execute(&shell, json!({"command":command}), &ctx))
+                .await
+                .unwrap();
+            assert_eq!(text_output(&result), text_output(&expected));
+        }
+    }
+    with_read_scope("many", execute(&read, json!({"path":"00.txt"}), &ctx))
+        .await
+        .unwrap();
+    let recent = with_read_scope(
+        "many",
+        execute(&shell, json!({"command":"printf changed > 00.txt"}), &ctx),
+    )
+    .await
+    .unwrap();
+    assert!(text_output(&recent).contains("00.txt"));
+    let large = with_read_scope(
+        "large",
+        execute(&shell, json!({"command":"printf x >> large.txt"}), &ctx),
+    )
+    .await
+    .unwrap();
+    assert!(text_output(&large).contains("large.txt"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unavailable_allowed_paths_are_reported_once_without_disclosing_denied_paths() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let state = Arc::new(ReadStateRegistry::new());
+    for name in ["allowed", "denied"] {
+        let path = root.join(name);
+        std::fs::write(&path, "before").unwrap();
+        assert!(state.scope("one").record_full_read(&path).is_some());
+        std::fs::remove_file(&path).unwrap();
+        symlink("missing", &path).unwrap();
+    }
+    let shell = create_bash_tool_definition(
+        root.to_string_lossy(),
+        Some(BashToolOptions {
+            sandbox: Some(Arc::new(SandboxManager::new(
+                SandboxPolicy::danger_full_access(),
+                root,
+            ))),
+            read_changes: Some((
+                state,
+                Arc::new(|path| path.file_name().is_some_and(|name| name != "denied")),
+            )),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(root);
+    for index in 0..3 {
+        let result = with_read_scope("one", execute(&shell, json!({"command":"echo ok"}), &ctx))
+            .await
+            .unwrap();
+        let text = text_output(&result);
+        assert!(!text.contains("denied"));
+        if index == 0 {
+            assert!(text.contains("allowed") && text.contains("comparison was incomplete"));
+        } else {
+            assert_eq!(text.trim(), "ok");
+        }
+    }
 }

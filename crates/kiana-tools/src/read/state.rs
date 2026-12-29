@@ -77,6 +77,8 @@ struct ReadStateMap {
     by_identity: HashMap<FileIdentity, ReadStateEntry>,
     by_path: HashMap<PathBuf, FileIdentity>,
     remote: HashMap<PathBuf, ReadStateEntry>,
+    recency: Vec<PathBuf>,
+    comparison_warned: bool,
 }
 
 /// A single session's file baselines and the last selection delivered to its model.
@@ -438,6 +440,7 @@ impl ReadScope {
         let real_path = kiana_sandbox::resolve_real_path(absolute_path)
             .unwrap_or_else(|_| absolute_path.to_path_buf());
         let mut map = self.lock_state();
+        map.recency.retain(|path| path != &real_path);
         let mut identities: Vec<FileIdentity> = Vec::new();
         if let Some(identity) = map.by_path.remove(&real_path) {
             identities.push(identity);
@@ -459,6 +462,8 @@ impl ReadScope {
         map.by_identity.clear();
         map.by_path.clear();
         map.remote.clear();
+        map.recency.clear();
+        map.comparison_warned = false;
     }
 
     /// 当前记录数（诊断/测试）。
