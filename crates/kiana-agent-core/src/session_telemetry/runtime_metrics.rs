@@ -41,7 +41,7 @@ pub(crate) struct RuntimeMetricsState {
     latest_ms: Option<f64>,
     max_ms: Option<f64>,
     idle_cpu_percent: Option<f64>,
-    digest: WireDigestCache,
+    digest: WireDigestCaches,
 }
 
 impl RuntimeMetricsState {
@@ -175,23 +175,64 @@ impl SessionTelemetry {
     }
 }
 
+/// 两个有界槽分别保留交替出现的准备前和转换后上下文。
+#[derive(Debug, Default)]
+struct WireDigestCaches {
+    slots: [WireDigestCache; 2],
+    last_used: usize,
+}
+
+impl WireDigestCaches {
+    fn digest(&mut self, messages: &[Message]) -> String {
+        let common = self
+            .slots
+            .each_ref()
+            .map(|slot| slot.common_prefix(messages));
+        let exact = |i: usize| {
+            common[i] == messages.len() && self.slots[i].prefixes.len() == messages.len()
+        };
+        let index = if exact(0) {
+            0
+        } else if exact(1) {
+            1
+        } else if self.slots[0].prefixes.is_empty() {
+            0
+        } else if self.slots[1].prefixes.is_empty() {
+            1
+        } else if common[0] == 0 && common[1] == 0 {
+            1 - self.last_used
+        } else if common[0] >= common[1] {
+            0
+        } else {
+            1
+        };
+        self.last_used = index;
+        self.slots[index].digest(messages)
+    }
+}
+
 /// 缓存规范 JSON 中每个消息前缀的 SHA-256 状态，追加时只处理新消息。
 #[derive(Debug, Default)]
 struct WireDigestCache {
     prefixes: Vec<(Message, Sha256)>,
+    #[cfg(test)]
+    serializations: usize,
     tools: Vec<String>,
     tools_json: String,
     digest: Option<String>,
 }
 
 impl WireDigestCache {
-    fn digest(&mut self, messages: &[Message]) -> String {
-        let common = self
-            .prefixes
+    fn common_prefix(&self, messages: &[Message]) -> usize {
+        self.prefixes
             .iter()
             .zip(messages)
             .take_while(|((cached, _), current)| cached == *current)
-            .count();
+            .count()
+    }
+
+    fn digest(&mut self, messages: &[Message]) -> String {
+        let common = self.common_prefix(messages);
         if common != self.prefixes.len() || common != messages.len() {
             self.prefixes.truncate(common);
             self.digest = None;
@@ -205,6 +246,10 @@ impl WireDigestCache {
             }
         };
         for message in &messages[common..] {
+            #[cfg(test)]
+            {
+                self.serializations += 1;
+            }
             let value = serde_json::to_value(message).unwrap_or(Value::Null);
             let text = kiana_json::stringify(&kiana_json::normalize_numbers(value));
             if !self.prefixes.is_empty() {
