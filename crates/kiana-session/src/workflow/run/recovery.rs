@@ -193,7 +193,7 @@ impl WorkflowRun {
     ) -> Result<(), WorkflowError> {
         *self.0.pending.borrow_mut() = Some(record.clone());
         if let Err(error) = journal.save(record) {
-            tracing::warn!(%error, "could not persist workflow result before publishing");
+            kiana_core::tracing::warn!(%error, "could not persist workflow result before publishing");
         }
         let ExecutionState::Completed {
             graph_revision,
@@ -234,7 +234,7 @@ impl WorkflowRun {
                     record,
                 )?;
                 if let Err(journal_error) = journal.save(record) {
-                    tracing::warn!(%journal_error, "could not persist workflow publication error");
+                    kiana_core::tracing::warn!(%journal_error, "could not persist workflow publication error");
                 }
                 Err(error)
             }
