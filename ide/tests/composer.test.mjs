@@ -1207,6 +1207,8 @@ test('Git 状态入口展示分组和子模块范围并打开所选子模块', a
     };
     vscode.commands.executeCommand = async (...args) => calls.push(args);
     const host = {
+      ready: true,
+      syncVersion: 1,
       project: async (route) => {
         assert.equal(route, 'git/status?submodules=1');
         return {
@@ -1240,6 +1242,12 @@ test('Git 状态入口展示分组和子模块范围并打开所选子模块', a
     calls.length = 0;
     vscode.window.showQuickPick = async (items) => {
       project.panel.selectionRevision += 1;
+      return items[0];
+    };
+    await Project.prototype.gitStatus.call(project);
+    assert.equal(calls.length, 0);
+    vscode.window.showQuickPick = async (items) => {
+      host.syncVersion += 1;
       return items[0];
     };
     await Project.prototype.gitStatus.call(project);

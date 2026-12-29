@@ -117,6 +117,7 @@ const reason = (err: unknown) =>
   err instanceof HostError ? err.message : '操作未完成，请核对当前项目和 Host 状态。';
 
 export class Project {
+  private static readonly cursorWrites = new Map<string, Promise<void>>();
   readonly scope = randomBytes(12).toString('hex');
   readonly storageKey: string;
   private disposables: vscode.Disposable[] = [];
@@ -347,14 +348,23 @@ export class Project {
       this.cursor,
       async (view) => {
         const generation = this.sessionGeneration;
+        const version = host.syncVersion;
+        const current = () =>
+          this.host === host &&
+          host.readable &&
+          host.syncVersion === version &&
+          this.sessionGeneration === generation &&
+          !this.disposed;
         this.error = '';
-        this.status = '已连接';
-        this.settings = await host.settings();
-        this.active = await host.active().catch(() => undefined);
-        if (generation !== this.sessionGeneration) return;
+        this.status = '正在同步';
+        const settings = await host.settings();
+        if (!current()) return;
+        const active = await host.active().catch(() => undefined);
+        if (!current()) return;
+        this.settings = settings;
+        this.active = active;
         await this.refresh(view);
-        await this.restoreActive();
-        void this.refreshEnvironment();
+        if (!current()) return;
       },
       (frame, cursor) => this.event(frame, cursor),
       () => {
@@ -368,6 +378,20 @@ export class Project {
         this.environment = undefined;
         this.terminal?.refresh();
         this.render();
+      },
+      (checking, lastSync) => {
+        const initialized = this.status === '正在同步' && !checking;
+        this.status = `${checking ? '正在核对' : '已连接'}，最后同步于 ${new Date(lastSync).toLocaleTimeString()}`;
+        this.render();
+        if (initialized) {
+          const version = host.syncVersion;
+          void this.restoreActive().then(() => {
+            if (this.host !== host || !host.ready || host.syncVersion !== version || this.disposed) return;
+            void this.pollPlanning();
+            void this.refreshEnvironment();
+            if (!this.busy && !this.failure && !this.snapshot?.interruption) void this.advanceQueue();
+          });
+        }
       },
     );
   }
@@ -386,6 +410,27 @@ export class Project {
     this.active = undefined;
     this.render();
     await this.host.restart();
+  }
+
+  private async persistCursor(view: Snapshot, current: () => boolean): Promise<void> {
+    const previous = Project.cursorWrites.get(this.storageKey) ?? Promise.resolve();
+    const write = previous
+      .catch(() => {})
+      .then(() => {
+        if (!current()) return Promise.resolve();
+        return Promise.resolve(
+          this.context.workspaceState.update(this.storageKey, {
+            session: view.session_id,
+            seq: view.watermark_seq,
+          }),
+        );
+      });
+    Project.cursorWrites.set(this.storageKey, write);
+    try {
+      await write;
+    } finally {
+      if (Project.cursorWrites.get(this.storageKey) === write) Project.cursorWrites.delete(this.storageKey);
+    }
   }
 
   private persistStore(): Promise<void> {
@@ -1039,7 +1084,7 @@ export class Project {
 
   private refresh(initial?: Snapshot): Promise<void> {
     const host = this.host;
-    if (!host?.ready || this.disposed) return Promise.resolve();
+    if (!host?.readable || this.disposed) return Promise.resolve();
     if (this.refreshing) {
       this.requested = true;
       if (initial) this.pendingView = initial;
@@ -1075,20 +1120,24 @@ export class Project {
 
   private async refreshOnce(initial?: Snapshot) {
     const host = this.host;
-    if (!host?.ready || this.disposed) return;
+    if (!host?.readable || this.disposed) return;
+    const version = host.syncVersion;
+    const current = () =>
+      this.host === host && host.readable && host.syncVersion === version && !this.disposed;
     const view = initial ?? (await host.snapshot());
+    if (!current()) return;
     const previousSession = this.snapshot?.session_id;
     const keepActive = this.adoptSession(view);
     const switched = previousSession !== undefined && previousSession !== view.session_id;
     const cards = await host.approvals(view);
     const history = await host.history(view.session_id);
-    if (this.snapshot?.session_id !== view.session_id) {
+    if (!current() || this.snapshot?.session_id !== view.session_id) {
       this.requested = true;
       return;
     }
     const headers = await host.sessions().catch(() => []);
     const stats = await host.sessionStats();
-    if (this.snapshot?.session_id !== view.session_id) {
+    if (!current() || this.snapshot?.session_id !== view.session_id) {
       this.requested = true;
       return;
     }
@@ -1099,6 +1148,7 @@ export class Project {
     this.syncSessionModel();
     this.updateActiveFile();
     await this.pollPlanning();
+    if (!current()) return;
     this.checkQueueDestination();
     this.approvals = cards;
     this.terminal?.refresh();
@@ -1118,6 +1168,7 @@ export class Project {
         this.pending = undefined;
         if (start.session === view.session_id) {
           const result = await review.collect(start).catch(() => undefined);
+          if (!current()) return;
           if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
           if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
           if (result?.open) this.reviewPath = result.open;
@@ -1127,11 +1178,11 @@ export class Project {
     }
     this.updateActiveRecord(view, history, !keepActive);
     if (this.recordOpen) await this.loadRecord();
+    if (!current()) return;
     await this.persistStore();
-    await this.context.workspaceState.update(this.storageKey, {
-      session: view.session_id,
-      seq: view.watermark_seq,
-    });
+    if (!current()) return;
+    await this.persistCursor(view, current);
+    if (!current()) return;
     this.sessionUncertain = false;
     this.render();
     this.notifyInterruption(view);
@@ -1162,9 +1213,19 @@ export class Project {
     const host = this.host;
     const view = this.snapshot;
     if (!host?.ready || !view?.planning || this.disposed) return;
+    const version = host.syncVersion;
+    const generation = this.sessionGeneration;
     try {
       const dialogs = await host.planningDialogs(view.session_id);
-      if (this.snapshot !== view || !host.ready || this.disposed) return;
+      if (
+        this.host !== host ||
+        host.syncVersion !== version ||
+        this.sessionGeneration !== generation ||
+        this.snapshot !== view ||
+        !host.ready ||
+        this.disposed
+      )
+        return;
       if (JSON.stringify(dialogs) !== JSON.stringify(this.planningDialogs)) {
         this.planningDialogs = dialogs;
         this.terminal?.refresh();
@@ -1459,7 +1520,7 @@ export class Project {
   }
 
   private async advanceQueue(): Promise<void> {
-    if (this.queueAdvancing || this.disposed || this.mode !== 'agent') return;
+    if (this.queueAdvancing || this.disposed || this.mode !== 'agent' || !this.host?.ready) return;
     const key = this.queueKey();
     const list = this.queues.get(key);
     if (!list?.length || this.queuePaused.has(key)) return;
@@ -1639,9 +1700,15 @@ export class Project {
 
   async gitStatus() {
     const host = this.host;
-    if (!host || !this.selected) return;
+    if (!host?.ready || !this.selected) return;
     const selection = this.panel.selectionRevision;
-    const live = () => this.selected && this.host === host && this.panel.selectionRevision === selection;
+    const version = host.syncVersion;
+    const live = () =>
+      this.selected &&
+      this.host === host &&
+      host.ready &&
+      host.syncVersion === version &&
+      this.panel.selectionRevision === selection;
     const status = await host.project<{
       changelists: { label: string; files: { path: string; status: string }[] }[];
       submodules?: {
