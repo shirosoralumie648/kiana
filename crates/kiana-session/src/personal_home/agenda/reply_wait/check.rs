@@ -266,15 +266,6 @@ pub(super) fn trigger_candidates(
         }
     }
     if changed {
-        if data.waits.iter().any(|w| {
-            w.status == ReplyWaitStatus::Answered
-                && (w.last_reason.is_some()
-                    || w.evidence
-                        .as_ref()
-                        .is_some_and(|e| e.late != (e.sent_at_unix > w.deadline_at)))
-        }) {
-            data.schema_version = data.schema_version.max(2);
-        }
         data.version = data.next_version()?;
         save(root, &data)?;
     }
@@ -336,16 +327,6 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     }
     let notice = inspect_and_apply(wait, notify, now);
     let wait_clone = wait.clone();
-    if wait_clone.status == ReplyWaitStatus::Answered
-        && (wait_clone.last_reason.is_some()
-            || !wait_clone.prior_evidence.is_empty()
-            || wait_clone
-                .evidence
-                .as_ref()
-                .is_some_and(|e| e.late != (e.sent_at_unix > wait_clone.deadline_at)))
-    {
-        data.schema_version = data.schema_version.max(2);
-    }
     data.version = data.next_version()?;
     save(root, &data)?;
     Ok(CheckReport {
@@ -436,9 +417,6 @@ pub(super) fn add_at_mode(
         correction: None,
     };
     data.waits.push(wait.clone());
-    if mode == ReplyMode::Human {
-        data.schema_version = 3;
-    }
     data.version = next;
     save(root, &data)?;
     Ok(wait)

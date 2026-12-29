@@ -98,7 +98,6 @@ pub(super) fn add(root: &Path, id: u32, text: &str) -> Result<String, String> {
         events: Vec::new(),
     });
     data.version = next;
-    data.schema_version = 4;
     save(root, &data)?;
     Ok(format!(
         "已为回信等待 #{id} 登记事项 #{goal_id}：{text}。需要用户逐项确认，不会自动发送或启动任务。"
@@ -154,7 +153,6 @@ pub(super) fn set(
     }
     wait.revision = next;
     data.version = next;
-    data.schema_version = 4;
     save(root, &data)?;
     let action = if confirmed {
         "确认"

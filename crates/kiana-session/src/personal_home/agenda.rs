@@ -353,7 +353,13 @@ pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
                     reminder,
                 ));
             }
-            lines.push(reply_wait::list(root)?);
+            match reply_wait::list(root) {
+                Ok(list) => lines.push(list),
+                Err(error) => lines.push(format!(
+                    "回信等待暂不可用：{error} 文件：{}。普通待办仍可使用；请先保管该文件。",
+                    directory(root).join("personal-reply-waits.json").display()
+                )),
+            }
             lines.push("重新打开工作台时，已到期 5 分钟内补提醒，超过 5 分钟记为错过。改期待办、完成、删除或关闭提醒会撤销该提醒，重开待办后须重新设置。".into());
             lines.push(USAGE.into());
             return Ok(lines.join("\n"));

@@ -164,7 +164,6 @@ pub(super) fn confirm(root: &Path, id: u32, now: i64) -> Result<String, String> 
         });
     }
     data.version = next;
-    data.schema_version = 3;
     save(root, &data)?;
     Ok(format!(
         "已手动确认回信等待 #{id} 并结案；这不代表所等事项已完成。"
