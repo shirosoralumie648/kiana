@@ -273,7 +273,9 @@ impl<S: CronStore> CronScheduler<S> {
             let mut compiled = match job.compile() {
                 Ok(compiled) => compiled,
                 Err(error) => {
-                    report.skipped.push(format!("{}: {error}", job.id));
+                    let reason = format!("{}: {error}", job.id);
+                    report.warnings.push(reason.clone());
+                    report.skipped.push(reason);
                     continue;
                 }
             };
@@ -315,6 +317,7 @@ impl<S: CronStore> CronScheduler<S> {
                 }
                 let mut updated = job.clone();
                 updated.next_run_at = compiled.initial_next(now);
+                Self::warn_if_no_next(&updated, &mut report);
                 updated.local_schedule = updated.local_snapshot(&compiled);
                 if self
                     .compare_and_swap_job(updated)
@@ -575,7 +578,7 @@ impl<S: CronStore> CronScheduler<S> {
         if compiled.is_one_shot() {
             return None;
         }
-        let next = compiled.next_after(slot).unwrap_or(now);
+        let next = compiled.next_after(slot)?;
         if next > now {
             return Some(next);
         }

@@ -109,6 +109,14 @@ impl<S: CronStore> CronScheduler<S> {
         ))
     }
 
+    pub(super) fn warn_if_no_next(job: &CronJob, report: &mut TickReport) {
+        if job.next_run_at.is_none() {
+            report
+                .warnings
+                .push(format!("{}: no representable next schedule slot", job.id));
+        }
+    }
+
     fn local_review(job: &CronJob, report: &mut TickReport) {
         if let Some(warning) = Self::review_warning(job)
             && !report.warnings.contains(&warning)

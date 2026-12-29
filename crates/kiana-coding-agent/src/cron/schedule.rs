@@ -2,7 +2,7 @@
 //!
 //! 设计参照 `reference_project/ClaudeCode/src/utils/cron.ts` 的 5 字段展开与
 //! `computeNextCronRun`：wildcard、`*/n`、`a-b`、`a-b/n`、逗号列表；DOM 与 DOW 同时受限时
-//! 采用 vixie-cron 的“任一匹配”语义；向前最多搜索 366 天。
+//! 采用 vixie-cron 的“任一匹配”语义；按日期搜索，最多一个公历 400 年周期。
 //!
 //! 与参考实现的差异：Kiana 的 cron 是 **UTC 或固定偏移**（[`FixedOffset`]），不支持 IANA
 //! 时区名与 DST 规则（没有 tzdata 依赖）。`duration`/`every` 都是秒级间隔：
@@ -26,7 +26,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::time::{FixedOffset, TimeError, civil_from_days, parse_iso8601, weekday_from_days};
+use super::time::{FixedOffset, TimeError, parse_iso8601};
+
+mod calendar;
 
 /// 调度表达式错误。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -151,11 +153,9 @@ impl CompiledSchedule {
                 if trimmed.is_empty() {
                     return Err(ScheduleError::Invalid("schedule is empty".to_string()));
                 }
-                if trimmed.split_whitespace().count() == 5
-                    && let Ok(expression) = parse_cron(trimmed)
-                {
+                if trimmed.split_whitespace().count() == 5 {
                     return Ok(CompiledSchedule::Cron {
-                        expression,
+                        expression: parse_cron(trimmed)?,
                         timezone: parse_timezone(timezone)?,
                     });
                 }
@@ -354,44 +354,6 @@ pub struct CronExpression {
     dow_restricted: bool,
 }
 
-impl CronExpression {
-    /// 严格晚于 `from` 的下一个匹配时间（UTC 秒）；最多向前搜索 366 天。
-    pub fn next_after(&self, from: i64, timezone: FixedOffset) -> Option<i64> {
-        let offset = timezone.seconds();
-        let local = from + offset;
-        let mut candidate = local.div_euclid(60) * 60 + 60;
-        let limit = candidate + 366 * 86_400;
-        while candidate <= limit {
-            let days = candidate.div_euclid(86_400);
-            let seconds_of_day = candidate.rem_euclid(86_400);
-            let hour = (seconds_of_day / 3_600) as u32;
-            let minute = ((seconds_of_day % 3_600) / 60) as u32;
-            if self.hours.binary_search(&hour).is_ok()
-                && self.minutes.binary_search(&minute).is_ok()
-            {
-                let (_year, month, day) = civil_from_days(days);
-                let weekday = weekday_from_days(days);
-                let dom_match = self.days_of_month.binary_search(&day).is_ok();
-                let dow_match = self.days_of_week.binary_search(&weekday).is_ok();
-                let day_match = if self.dom_restricted && self.dow_restricted {
-                    dom_match || dow_match
-                } else if self.dom_restricted {
-                    dom_match
-                } else if self.dow_restricted {
-                    dow_match
-                } else {
-                    true
-                };
-                if self.months.binary_search(&month).is_ok() && day_match {
-                    return Some(candidate - offset);
-                }
-            }
-            candidate += 60;
-        }
-        None
-    }
-}
-
 /// 解析 5-field cron。
 pub fn parse_cron(expression: &str) -> Result<CronExpression, ScheduleError> {
     let parts: Vec<&str> = expression.split_whitespace().collect();
@@ -428,6 +390,13 @@ pub fn parse_cron(expression: &str) -> Result<CronExpression, ScheduleError> {
     // 否则 “DOM 或 DOW 任一满足” 的分支会在错误的日期触发。
     let dom_restricted = days_of_month.len() != 31;
     let dow_restricted = days_of_week.len() != 7;
+    calendar::validate_date_fields(
+        expression,
+        &months,
+        &days_of_month,
+        dom_restricted,
+        dow_restricted,
+    )?;
     Ok(CronExpression {
         expression: expression.to_string(),
         minutes,
@@ -530,16 +499,6 @@ mod tests {
             parse_interval(&format!("{MAX_INTERVAL_SECS}s")).expect("max"),
             MAX_INTERVAL_SECS
         );
-    }
-
-    #[test]
-    fn cron_next_run_respects_fields() {
-        let expression = parse_cron("*/15 * * * *").expect("cron");
-        let start = at("2026-11-07T10:07:30Z");
-        let next = expression
-            .next_after(start, FixedOffset::utc())
-            .expect("next");
-        assert_eq!(next, at("2026-11-07T10:15:00Z"));
     }
 
     #[test]
@@ -690,3 +649,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod sparse_tests;

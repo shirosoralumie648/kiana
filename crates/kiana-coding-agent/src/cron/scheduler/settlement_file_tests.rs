@@ -173,3 +173,59 @@ async fn actual_file_boundary_reopens_with_history_and_settles_once() {
     );
     assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn leap_day_terminal_snapshot_recovers_without_early_repeat() {
+    let slot = super::super::super::time::parse_iso8601("2028-02-29T09:00:00Z").expect("slot");
+    let next = super::super::super::time::parse_iso8601("2032-02-29T09:00:00Z").expect("next");
+    let original = Arc::new(SnapshotStore::default());
+    let mut job = CronJob::new("leap", "prompt", ScheduleSpec::cron("0 9 29 2 *"));
+    job.next_run_at = Some(slot);
+    job.grace_minutes = 5;
+    original.save_job(&job).expect("save");
+    let dispatcher = Arc::new(Dispatcher {
+        result: Ok(DispatchOutcome::default()),
+        calls: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(AtomicI64::new(slot));
+    let normal = runner(original.clone(), dispatcher.clone(), clock.clone());
+    normal.tick(slot).await.expect("normal tick");
+    let (pending, executions) = original
+        .snapshot
+        .lock()
+        .expect("snapshot")
+        .clone()
+        .expect("terminal snapshot");
+    let reopened = restored(&pending, &executions);
+    let recovery_dispatcher = Arc::new(Dispatcher {
+        result: Ok(DispatchOutcome::default()),
+        calls: AtomicUsize::new(0),
+    });
+    let recovery = runner(reopened.clone(), recovery_dispatcher.clone(), clock.clone());
+    recovery.tick(slot).await.expect("recover");
+    let normal_job = original.get_job("leap").expect("get").expect("job");
+    let recovered_job = reopened.get_job("leap").expect("get").expect("job");
+    assert_state(&normal_job, &recovered_job);
+    assert_eq!(recovered_job.next_run_at, Some(next));
+    for later in [slot + 120, slot + 86_400] {
+        clock.store(later, Ordering::SeqCst);
+        assert!(
+            normal
+                .tick(later)
+                .await
+                .expect("normal later")
+                .dispatched
+                .is_empty()
+        );
+        assert!(
+            recovery
+                .tick(later)
+                .await
+                .expect("recovery later")
+                .dispatched
+                .is_empty()
+        );
+    }
+    assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recovery_dispatcher.calls.load(Ordering::SeqCst), 0);
+}
