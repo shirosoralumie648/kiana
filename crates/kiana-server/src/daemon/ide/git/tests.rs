@@ -42,6 +42,12 @@ fn status_reports_submodule_pointer_and_inner_changes_without_writing() {
         &["submodule", "add", "-q", source.to_str().unwrap(), "sub"],
     );
     fixture_git(&parent, &["commit", "-qam", "parent"]);
+    // Space::open_with_trust supplies a canonical root to the Git endpoints.
+    let canonical_parent = parent.canonicalize().unwrap();
+    if parent != canonical_parent {
+        assert!(status(&parent, false).is_err());
+    }
+    let parent = canonical_parent;
     let sub = parent.join("sub");
     assert!(status(&parent, false).unwrap().get("submodules").is_none());
     let clean = status(&parent, true).unwrap();
@@ -136,7 +142,9 @@ fn status_reports_submodule_pointer_and_inner_changes_without_writing() {
 #[test]
 fn git_endpoints_read_a_branch_ignored_paths_and_untracked_hunks() {
     let directory = TempDir::new();
-    let root = directory.path();
+    // Match Space::open_with_trust rather than passing tempfile's raw path.
+    let canonical_root = directory.path().canonicalize().unwrap();
+    let root = canonical_root.as_path();
     fs::create_dir_all(root.join(".git/objects")).unwrap();
     fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/fixture\n").unwrap();
