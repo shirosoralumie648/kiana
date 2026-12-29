@@ -925,6 +925,10 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
     assert_eq!(sorted_selected(&reopened_public), sorted(&ids));
 
     // 互相引用的派生条目不会无限递归，并保守沿用来源范围。
+    // Use a separate store so unrelated, eligible weekly entries do not fill the selection.
+    let cycle_fixture = self::fixture(20);
+    let service = &cycle_fixture.service;
+    let store = service.store();
     let cycle_a = add_derived(
         service,
         "Cycle Alpha",
@@ -943,6 +947,9 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
     assert_eq!(cycle_b, "cycle-beta");
     apply_scope(service, &cycle_a, Some(audience_scope("internal")));
     let cycle_ids = [cycle_a.as_str(), cycle_b.as_str()];
+    // The earlier weekly entries remain eligible in their original store.
+    let original = recall_with(fixture.service.store(), PUBLIC_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&original), sorted(&ids));
     let internal_cycle = recall_with(store, INTERNAL_QUERY, &cycle_ids, 5, now).await;
     assert_eq!(sorted_selected(&internal_cycle), sorted(&cycle_ids));
     let public_cycle = recall_with(store, PUBLIC_QUERY, &cycle_ids, 5, now).await;
@@ -950,6 +957,60 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
     for id in cycle_ids {
         assert_eq!(
             dropped_reason(&public_cycle, id),
+            Some(DropReason::OutsideScope)
+        );
+    }
+
+    // In a shared store, selection also includes the three eligible weekly entries.
+    let original_service = &fixture.service;
+    let original_store = original_service.store();
+    let shared_a = add_derived(
+        original_service,
+        "Shared Alpha",
+        "cycle a",
+        "Shared alpha body.",
+        &["shared-beta"],
+    );
+    let shared_b = add_derived(
+        original_service,
+        "Shared Beta",
+        "cycle b",
+        "Shared beta body.",
+        &["shared-alpha"],
+    );
+    apply_scope(
+        original_service,
+        &shared_a,
+        Some(audience_scope("internal")),
+    );
+    let all_ids = [
+        pref.as_str(),
+        checklist.as_str(),
+        outline.as_str(),
+        shared_a.as_str(),
+        shared_b.as_str(),
+    ];
+    let shared_internal = recall_with(
+        original_store,
+        INTERNAL_QUERY,
+        &[shared_a.as_str(), shared_b.as_str()],
+        5,
+        now,
+    )
+    .await;
+    assert_eq!(sorted_selected(&shared_internal), sorted(&all_ids));
+    let shared_public = recall_with(
+        original_store,
+        PUBLIC_QUERY,
+        &[shared_a.as_str(), shared_b.as_str()],
+        5,
+        now,
+    )
+    .await;
+    assert_eq!(sorted_selected(&shared_public), sorted(&ids));
+    for id in [shared_a.as_str(), shared_b.as_str()] {
+        assert_eq!(
+            dropped_reason(&shared_public, id),
             Some(DropReason::OutsideScope)
         );
     }
@@ -1085,13 +1146,30 @@ async fn mixed_internal_and_public_sources_block_and_mark_needs_review() {
         late_store.entry_status_at(&late_entry, now, None),
         MemoryStatus::NeedsReview
     );
-    for query in [INTERNAL_QUERY, PUBLIC_QUERY] {
+    for (query, allowed, expected_body, forbidden_body) in [
+        (
+            INTERNAL_QUERY,
+            &late_internal,
+            "Late internal blue cover.",
+            "Late public white cover.",
+        ),
+        (
+            PUBLIC_QUERY,
+            &late_public,
+            "Late public white cover.",
+            "Late internal blue cover.",
+        ),
+    ] {
         let report = recall_with(late_store, query, &[late_mixed.as_str()], 5, now).await;
-        assert!(report.selected.is_empty());
+        assert_eq!(selected_ids(&report), vec![allowed.as_str()]);
         assert_eq!(
             dropped_reason(&report, &late_mixed),
             Some(DropReason::OutsideScope)
         );
+        let message = report.message.unwrap();
+        assert!(message.content.contains(expected_body));
+        assert!(!message.content.contains(forbidden_body));
+        assert!(!message.content.contains("Late mixed checklist."));
     }
 }
 
