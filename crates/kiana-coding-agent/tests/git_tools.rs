@@ -44,7 +44,7 @@ impl GitRunner for FakeGit {
                     .push(args.iter().map(|arg| (*arg).to_owned()).collect());
                 (0, " M src/main.rs\n?? notes.txt\n")
             }
-            ["-c", _, "diff", ..] => {
+            ["-c", _, "--literal-pathspecs", "diff", ..] => {
                 self.diffs.lock().unwrap().push((
                     args.iter().map(|arg| (*arg).to_owned()).collect(),
                     max_bytes,
@@ -236,8 +236,8 @@ async fn diff_forwards_scopes_literal_path_arguments_and_caps() {
         let calls = runner.diffs.lock().unwrap();
         let (args, cap) = calls.last().unwrap();
         assert_eq!(*cap, limit);
-        assert_eq!(args[7], "--relative");
-        assert_eq!(args[10..], tail);
+        assert_eq!(args[8], "--relative");
+        assert_eq!(args[11..], tail);
     }
 }
 

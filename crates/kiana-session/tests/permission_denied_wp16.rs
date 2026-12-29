@@ -312,14 +312,13 @@ async fn unattended_permission_denial_for_network_bash_explains_and_suggests_fla
             "{diagnostic}"
         );
         assert!(
-            diagnostic.contains("Suggested --allow rule: --allow \"command:curl\""),
+            !diagnostic.contains("--allow \"command:curl\""),
             "{diagnostic}"
         );
         assert!(
-            diagnostic.contains("does not allow this action on its own"),
+            diagnostic.contains("No effective `--allow` rule can be suggested"),
             "{diagnostic}"
         );
-        assert!(diagnostic.contains("`--yes`"), "{diagnostic}");
         assert!(
             !diagnostic.contains("Yes allows this action for the rest of this session."),
             "{diagnostic}"
@@ -344,7 +343,7 @@ async fn unattended_permission_denial_for_network_bash_explains_and_suggests_fla
 }
 
 /// #396：规则自带的 reason 仍保留在 `Reason:` 里；显式 Ask 规则不会被同一条
-/// `--allow` 建议放行，文案如实说明并指向 `--yes`。
+/// `--allow` 建议放行，文案不展示无效规则。
 #[tokio::test]
 async fn unattended_permission_denial_keeps_rule_reason_and_explains_rule_is_not_enough() {
     run(async {
@@ -368,14 +367,13 @@ async fn unattended_permission_denial_keeps_rule_reason_and_explains_rule_is_not
             "{diagnostic}"
         );
         assert!(
-            diagnostic.contains("Suggested --allow rule: --allow \"command:echo\""),
+            !diagnostic.contains("--allow \"command:echo\""),
             "{diagnostic}"
         );
         assert!(
-            diagnostic.contains("does not allow this action on its own"),
+            diagnostic.contains("No effective `--allow` rule can be suggested"),
             "{diagnostic}"
         );
-        assert!(diagnostic.contains("`--yes`"), "{diagnostic}");
         assert!(
             !diagnostic.contains("Yes allows this action for the rest of this session."),
             "{diagnostic}"
@@ -430,7 +428,7 @@ async fn unattended_permission_denial_suggests_command_prefix_that_would_allow_t
             "{diagnostic}"
         );
         assert!(
-            !diagnostic.contains("does not allow this action on its own"),
+            !diagnostic.contains("No effective `--allow` rule can be suggested"),
             "{diagnostic}"
         );
         assert!(
@@ -548,7 +546,7 @@ async fn unattended_permission_denial_suggests_domain_allow_for_web_fetch() {
             "{diagnostic}"
         );
         assert!(
-            !diagnostic.contains("does not allow this action on its own"),
+            !diagnostic.contains("No effective `--allow` rule can be suggested"),
             "{diagnostic}"
         );
         assert!(
