@@ -40,7 +40,11 @@ use super::job_state::{
 use super::schedule::{CompiledSchedule, ScheduleError, ScheduleSpec};
 use super::time::now_secs;
 
+mod catch_up;
+pub use catch_up::{CatchUpMode, CatchUpV1, ScheduledOriginV1};
+
 mod error;
+mod execution;
 mod file;
 mod history;
 mod local;
@@ -208,6 +212,9 @@ pub struct CronJob {
     /// 下一次计划时间（epoch 秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<i64>,
+    /// 显式启用的网格计划错过策略；旧记录缺失时保留原有行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<CatchUpV1>,
     /// Local cron 槽位的偏移快照；缺失表示旧记录需要人工复核。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_schedule: Option<LocalScheduleV1>,
@@ -263,6 +270,7 @@ impl CronJob {
             last_error: None,
             stop_notified: false,
             next_run_at: None,
+            catch_up: None,
             local_schedule: None,
             schedule_history: None,
             pending_slot: None,
@@ -394,6 +402,9 @@ pub struct CronExecution {
     pub job_id: String,
     /// 计划槽位（epoch 秒）。
     pub slot: i64,
+    /// Versioned trusted original schedule identity, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_schedule: Option<ScheduledOriginV1>,
     /// 状态。
     pub status: ExecutionStatus,
     /// 占有者指纹。
@@ -426,34 +437,6 @@ pub struct CronExecution {
     pub attempts: u32,
 }
 
-impl CronExecution {
-    /// 新建 claimed 记录。
-    pub fn claimed(
-        id: impl Into<String>,
-        job: &CronJob,
-        slot: i64,
-        owner: ProcessFingerprint,
-        now: i64,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            job_id: job.id.clone(),
-            slot,
-            status: ExecutionStatus::Claimed,
-            owner,
-            claimed_at: now,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            outcome: None,
-            reason: None,
-            delivery: None,
-            settlement: None,
-            attempts: 0,
-        }
-    }
-}
-
 fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Option<CronJob> {
     let mut saved = job.clone();
     if previous
@@ -474,6 +457,9 @@ fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Opt
         return None;
     }
     let newly_enabled = previous.map_or(saved.enabled, |old| !old.enabled && saved.enabled);
+    if (schedule_changed || newly_enabled) && catch_up::is_unknown(previous) {
+        return None;
+    }
     if newly_enabled && previous.is_some() {
         saved.pending_slot = None;
         saved.pending_owner = None;
@@ -486,6 +472,7 @@ fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Opt
                 .initial_next(now)
                 .filter(|slot| !schedule.is_one_shot() || *slot >= now);
             saved.local_schedule = saved.local_snapshot(&schedule);
+            catch_up::reanchor(&mut saved);
         } else {
             saved.next_run_at = None;
             saved.local_schedule = None;
@@ -539,6 +526,17 @@ pub trait CronStore: Send + Sync {
         expected_version: u64,
     ) -> Result<bool, CronError> {
         local::confirm_legacy_local(self, id, expected_version, now_secs())
+    }
+
+    /// Set a reviewed grid policy and establish a future anchor; never infer legacy slots.
+    fn configure_catch_up(
+        &self,
+        id: &str,
+        expected_version: u64,
+        mode: CatchUpMode,
+        reason: Option<String>,
+    ) -> Result<bool, CronError> {
+        catch_up::configure(self, id, expected_version, mode, reason, now_secs())
     }
 
     /// Whether execution creation can be fenced against the current job.

@@ -757,3 +757,128 @@ fn frequent_next_slots_are_bounded_and_reopen_reports_old_coverage_unknown() {
     assert_eq!(intervals.len(), 1);
     assert!(!intervals[0].reliable);
 }
+
+#[test]
+fn explicit_grid_policy_anchors_future_and_rejects_stale_pending_or_relative() {
+    let store = MemoryCronStore::new();
+    let old = parse_job(
+        r#"{"id":"old-grid","prompt":"p","schedule":{"cron":"0 9 * * *"},"nextRunAt":100}"#,
+    );
+    store.insert_legacy_job(&old);
+    let now = super::super::time::parse_iso8601("2026-11-03T10:00:00Z").unwrap();
+    assert!(
+        super::catch_up::configure(
+            &store,
+            "old-grid",
+            old.version,
+            CatchUpMode::Skip,
+            None,
+            now
+        )
+        .unwrap()
+    );
+    let configured = store.get_job("old-grid").unwrap().unwrap();
+    let expected = super::super::time::parse_iso8601("2026-11-04T09:00:00Z").unwrap();
+    assert_eq!(configured.next_run_at, Some(expected));
+    assert_eq!(
+        configured.catch_up.as_ref().unwrap().next_original,
+        Some(expected)
+    );
+    assert!(
+        !super::catch_up::configure(
+            &store,
+            "old-grid",
+            old.version,
+            CatchUpMode::Skip,
+            None,
+            now
+        )
+        .unwrap()
+    );
+    let mut pending = configured.clone();
+    pending.pending_slot = pending.next_run_at;
+    store.insert_legacy_job(&pending);
+    assert!(
+        super::catch_up::configure(
+            &store,
+            "old-grid",
+            pending.version,
+            CatchUpMode::Skip,
+            None,
+            now
+        )
+        .is_err()
+    );
+    let relative = job("relative");
+    store.insert_legacy_job(&relative);
+    assert!(
+        super::catch_up::configure(
+            &store,
+            "relative",
+            relative.version,
+            CatchUpMode::Skip,
+            None,
+            now
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn unknown_grid_format_is_not_rewritten_on_reschedule_or_reenable() {
+    let store = MemoryCronStore::new();
+    let mut task = job("future-policy");
+    task.schedule = ScheduleSpec::cron("0 9 * * *");
+    task.next_run_at = Some(123);
+    task.catch_up = Some(CatchUpV1 {
+        version: 2,
+        schedule: task.schedule.clone(),
+        timezone: task.timezone.clone(),
+        mode: CatchUpMode::Skip,
+        reason: None,
+        next_original: Some(123),
+        pending_original: None,
+        pending_catch_up: false,
+        extra: Default::default(),
+    });
+    store.insert_legacy_job(&task);
+    let mut changed = task.clone();
+    changed.schedule = ScheduleSpec::cron("0 10 * * *");
+    assert!(!store.compare_and_swap_job(task.version, &changed).unwrap());
+    assert_eq!(store.get_job(&task.id).unwrap().unwrap(), task);
+    let mut disabled = task.clone();
+    disabled.enabled = false;
+    assert!(store.compare_and_swap_job(task.version, &disabled).unwrap());
+    let disabled = store.get_job(&task.id).unwrap().unwrap();
+    let mut enabled = disabled.clone();
+    enabled.enabled = true;
+    assert!(
+        !store
+            .compare_and_swap_job(disabled.version, &enabled)
+            .unwrap()
+    );
+    assert_eq!(store.get_job(&task.id).unwrap().unwrap(), disabled);
+}
+
+#[test]
+fn disabling_unknown_grid_format_preserves_mode_and_extra_fields_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileCronStore::new(dir.path()).unwrap();
+    let path = dir.path().join("jobs/future.json");
+    std::fs::write(&path, r#"{"id":"future","prompt":"p","schedule":{"cron":"0 9 * * *"},"nextRunAt":123,"catchUp":{"version":2,"schedule":{"cron":"0 9 * * *"},"timezone":"UTC","mode":"future-mode","nextOriginal":123,"pendingOriginal":null,"futureField":{"value":42}}}"#).unwrap();
+    let mut task = store.get_job("future").unwrap().unwrap();
+    task.enabled = false;
+    assert!(store.compare_and_swap_job(task.version, &task).unwrap());
+    let value = kiana_json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(value["catchUp"]["mode"], "future-mode");
+    assert_eq!(value["catchUp"]["futureField"]["value"], 42);
+    let reopened = FileCronStore::new(dir.path())
+        .unwrap()
+        .get_job("future")
+        .unwrap()
+        .unwrap();
+    assert!(!reopened.enabled);
+    assert!(
+        matches!(reopened.catch_up.unwrap().mode, CatchUpMode::Unknown(ref name) if name == "future-mode")
+    );
+}

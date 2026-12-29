@@ -57,7 +57,7 @@ pub(super) async fn run(args: &[String], output: &Output) -> i32 {
                             lines.push(format!("  {slot}：没有执行记录，原因未知"));
                         } else {
                             for record in matched {
-                                lines.push(format!("  {slot}：{:?}", record.status));
+                                lines.push(format!("  {slot}：{}", describe_execution(&record)));
                             }
                         }
                     }
@@ -69,7 +69,7 @@ pub(super) async fn run(args: &[String], output: &Output) -> i32 {
             .iter()
             .filter(|e| e.job_id == id && e.slot >= start && e.slot < end)
         {
-            lines.push(format!("  {}：{:?}", record.slot, record.status));
+            lines.push(format!("  {}：{}", record.slot, describe_execution(record)));
         }
         Ok::<_, String>(lines.join("\n"))
     })
@@ -90,11 +90,48 @@ pub(super) async fn run(args: &[String], output: &Output) -> i32 {
     }
 }
 
+fn describe_execution(record: &crate::cron::store::CronExecution) -> String {
+    let mut text = format!("{:?}", record.status);
+    if let Some(origin) = &record.original_schedule
+        && origin.version == 1
+        && origin.slot == record.slot
+    {
+        text.push_str(&format!("；原定槽位 {}", origin.slot));
+        if origin.catch_up {
+            text.push_str(&format!(
+                "；补跑理由 {}",
+                origin.reason.as_deref().unwrap_or("未知")
+            ));
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cron::ScheduleSpec;
     use crate::cron::store::{CronJob, CronStore};
+
+    #[test]
+    fn history_labels_a_recorded_catch_up_without_inventing_unknown_origins() {
+        use crate::cron::store::{CronExecution, ProcessFingerprint, ScheduledOriginV1};
+        let job = CronJob::new("daily", "p", ScheduleSpec::cron("0 9 * * *"));
+        let mut execution =
+            CronExecution::claimed("run", &job, 123, ProcessFingerprint::current(), 456);
+        assert!(!describe_execution(&execution).contains("原定槽位"));
+        execution.original_schedule = Some(ScheduledOriginV1 {
+            version: 1,
+            slot: 123,
+            catch_up: true,
+            reason: Some("仍需整理".into()),
+        });
+        let text = describe_execution(&execution);
+        assert!(text.contains("原定槽位 123"));
+        assert!(text.contains("补跑理由 仍需整理"));
+        execution.original_schedule.as_mut().unwrap().slot = 122;
+        assert!(!describe_execution(&execution).contains("原定槽位"));
+    }
 
     #[tokio::test]
     async fn work_history_command_reads_without_dispatch_or_ledger_writes() {
