@@ -460,3 +460,77 @@ fn session_projection_cache_tracks_mutations_and_clone() {
     let shared = readonly.build_session_projection_shared();
     assert_eq!(*shared, readonly.build_session_projection());
 }
+
+#[test]
+fn prompt_note_keeps_model_message_and_is_not_a_user_entry() {
+    use kiana_session_core::session_manager::SessionManager;
+
+    let mut manager =
+        SessionManager::in_memory("/tmp/kiana-prompt-note", None, None).expect("in-memory session");
+    let original = user_message("Session context changed: user text", 123);
+    let content = serde_json::json!("Session context changed: user text");
+    manager.append_message(original.clone()).unwrap();
+    manager
+        .append_custom_message_entry(
+            "kiana.prompt.note.v1",
+            content,
+            false,
+            Some(serde_json::json!({"schemaVersion": 1, "message": original})),
+        )
+        .unwrap();
+    let branch = manager.get_branch(None);
+    assert!(matches!(&branch[0], SessionEntry::Message(_)));
+    assert!(matches!(&branch[1], SessionEntry::CustomMessage(entry) if !entry.display));
+    let projected = manager.build_session_context();
+    assert_eq!(projected.messages, vec![original.clone(), original]);
+}
+
+#[test]
+fn prompt_note_survives_file_reopen_without_changing_model_message() {
+    use kiana_session_core::session_manager::SessionManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut manager = SessionManager::create(path, Some(path), None).unwrap();
+    let original = user_message("changed context", 456);
+    manager
+        .append_message(user_message("real user", 123))
+        .unwrap();
+    manager
+        .append_custom_message_entry(
+            "kiana.prompt.note.v1",
+            serde_json::json!("changed context"),
+            false,
+            Some(serde_json::json!({"schemaVersion": 1, "message": original})),
+        )
+        .unwrap();
+    let file = manager.get_session_file().unwrap().to_owned();
+    drop(manager);
+    let reopened = SessionManager::open(&file, Some(path), None).unwrap();
+    assert_eq!(
+        reopened.build_session_context().messages,
+        vec![user_message("real user", 123), original]
+    );
+    assert!(
+        matches!(&reopened.get_branch(None)[1], SessionEntry::CustomMessage(note) if !note.display)
+    );
+}
+
+#[test]
+fn old_custom_message_conversion_keeps_prompt_note_text() {
+    use kiana_session_core::messages::{convert_to_llm, create_custom_message};
+
+    let note = create_custom_message(
+        "kiana.prompt.note.v1",
+        serde_json::json!([{"type": "text", "text": "changed context"}]),
+        false,
+        None,
+        "2026-12-29T00:00:00.000Z",
+    )
+    .to_agent_message();
+    let converted = convert_to_llm(&[note]);
+    assert!(
+        matches!(&converted[..], [Message::User(user)] if matches!(&user.content,
+        UserContent::Blocks(blocks) if matches!(&blocks[..], [kiana_ai::types::UserContentBlock::Text(text)] if text.text == "changed context")))
+    );
+}

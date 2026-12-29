@@ -47,6 +47,29 @@ class CacheTui(agent.Terminal):
             self.expect("描述任务")
         self.assertEqual(len(self.requests), number)
 
+    def test_permission_note_is_hidden_after_resume(self):
+        self.turn("恢复前用户消息", 1)
+        self.key("\x1b[Z", "已切到改文件不问")
+        self.turn("权限变化后的用户消息", 2)
+        before = self.requests[-1]["messages"]
+        self.assertIn("Session context changed", json.dumps(before))
+        self.quit()
+        files = list((self.root / "agent" / "sessions").rglob("*.jsonl"))
+        self.assertEqual(len(files), 1)
+        records = [json.loads(line) for line in files[0].read_text().splitlines()]
+        self.assertTrue(any(entry.get("type") == "custom_message"
+                            and entry.get("customType") == "kiana.prompt.note.v1"
+                            and entry.get("display") is False for entry in records))
+
+        self.args = ["--app", "agent", "-c"]
+        agent.Terminal.launch_agent(self)
+        self.assertNotIn(b"Session context changed", self.output)
+        self.turn("恢复后的用户消息", 3)
+        after = self.requests[-1]["messages"]
+        self.assertEqual(before, after[:len(before)])
+        self.assertNotIn(b"Session context changed", self.output)
+        self.quit()
+
     def test_five_turn_cache_usage_and_plan_mode_prefix(self):
         self.turn("缓存基线消息", 1)
         self.send("/plan", "计划模式已开启")

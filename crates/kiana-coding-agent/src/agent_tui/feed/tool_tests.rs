@@ -400,3 +400,35 @@ async fn load_replays_nested_script_calls_as_numbered_steps() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn load_hides_prompt_notes_but_shows_matching_user_text() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let session = history_session(dir.path()).await;
+            let message = AgentMessage::Standard(Message::User(kiana_ai::types::UserMessage {
+                role: kiana_ai::types::UserRole::User,
+                content: kiana_ai::types::UserContent::Text("same visible text".into()),
+                timestamp: 123,
+            }));
+            session.with_session_manager_mut(|manager| {
+                manager.append_message(message.clone()).unwrap();
+                manager
+                    .append_custom_message_entry(
+                        "kiana.prompt.note.v1",
+                        json!("same visible text"),
+                        false,
+                        Some(json!({"schemaVersion": 1, "message": message})),
+                    )
+                    .unwrap();
+            });
+            let rendered = view(&mut Feed::load(&session, false));
+            assert_eq!(
+                rendered.matches("same visible text").count(),
+                1,
+                "{rendered}"
+            );
+        })
+        .await;
+}
