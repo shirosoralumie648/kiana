@@ -186,7 +186,12 @@ test("a retained iterator releases its reader when explicitly closed", async (t)
   t.after(() => session[Symbol.asyncDispose]());
   const query = await session.query("hello");
   const iterator = query[Symbol.asyncIterator]();
-  assert.equal((await iterator.next()).value?.type, "text_delta");
+  const startup = await iterator.next();
+  assert.equal(startup.value?.type, "session");
+  assert.equal(startup.value?.id, "ts-fixture-session");
+  const delta = await iterator.next();
+  assert.equal(delta.value?.type, "text_delta");
+  assert.equal(delta.value?.delta, "Hello, ");
   await assert.rejects(query.result(), /active event reader/);
   await iterator.return?.();
   assert.equal((await query.result()).subtype, "success");
@@ -198,7 +203,12 @@ test("cancelling an active iterator releases it and drains before the next turn"
   const controller = new AbortController();
   const first = await session.query("first", { signal: controller.signal });
   const iterator = first[Symbol.asyncIterator]();
-  assert.equal((await iterator.next()).value?.type, "text_delta");
+  const startup = await iterator.next();
+  assert.equal(startup.value?.type, "session");
+  assert.equal(startup.value?.id, "ts-fixture-session");
+  const delta = await iterator.next();
+  assert.equal(delta.value?.type, "text_delta");
+  assert.equal(delta.value?.delta, "started");
   const pending = iterator.next();
   controller.abort();
   await assert.rejects(pending, KianaCancelledError);
