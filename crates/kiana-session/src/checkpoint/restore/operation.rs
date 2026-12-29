@@ -115,7 +115,7 @@ impl CheckpointManager {
             paths: &paths,
             workdir: &workdir,
         };
-        let (metadata, commit, changed) = self.prepare_restore(&git, commit)?;
+        let (metadata, changed, snapshot) = self.prepare_restore(&git, commit)?;
 
         // Dry runs must not publish a rollback checkpoint.
         let rollback_commit = if preview {
@@ -146,27 +146,44 @@ impl CheckpointManager {
             },
         };
 
+        let mut batch = None;
         let plan = match evidence {
-            RestoreEvidence::Latest(ledger) => {
-                classify(&git, &commit, &workdir, ledger, changed, &mut report)?
-            }
-            RestoreEvidence::Branch(history) => {
-                classify_history(&git, &commit, &workdir, &changed, history, &mut report)?
-            }
+            RestoreEvidence::Latest(ledger) => classify(
+                &git,
+                &snapshot
+                    .iter()
+                    .filter(|(_, entry)| entry.kind == "blob" && entry.mode != 0o120000)
+                    .map(|(path, entry)| (path.clone(), entry.oid.clone()))
+                    .collect(),
+                &workdir,
+                ledger,
+                changed,
+                &mut report,
+            )?,
+            RestoreEvidence::Branch(history) => classify_history(
+                &git,
+                &snapshot,
+                &mut batch,
+                &workdir,
+                &changed,
+                history,
+                &mut report,
+            )?,
         };
         if preview {
             report.restored = plan.to_restore;
             return Ok(report);
         }
 
-        apply_plan(&git, &commit, plan, report, sync_file)
+        apply_plan(&git, &snapshot, batch, plan, report, sync_file)
     }
 
     fn prepare_restore(
         &self,
         git: &GitRunner<'_>,
         commit: Option<&str>,
-    ) -> Result<(CheckpointMetadata, String, Vec<String>), CheckpointError> {
+    ) -> Result<(CheckpointMetadata, Vec<String>, BTreeMap<String, TreeEntry>), CheckpointError>
+    {
         let index_guard = self
             .operation_lock
             .lock()
@@ -213,20 +230,20 @@ impl CheckpointManager {
                 paths: current_nested,
             });
         }
-        Ok((metadata, commit, changed))
+        Ok((metadata, changed, snapshot_tree(&tree.stdout)?))
     }
 }
 
 fn apply_plan(
     git: &GitRunner<'_>,
-    commit: &str,
+    snapshot: &BTreeMap<String, TreeEntry>,
+    mut batch: Option<BatchReader>,
     mut plan: RestorePlan,
     mut report: RestoreReport,
     sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
 ) -> Result<RestoreReport, CheckpointError> {
     // Publish content before removing any path. For a move, a failed creation
     // must leave the other name intact regardless of their lexical order.
-    let snapshot = snapshot_blobs(git, commit)?;
     plan.to_restore.sort_by_key(|path| {
         let creates_content = plan
             .history_contents
@@ -254,11 +271,11 @@ fn apply_plan(
         report.transaction.backups.push(backup);
     }
     let to_restore = plan.to_restore;
-
     for relative in to_restore {
         if let Err(error) = restore_one_with_sync(
             git,
-            commit,
+            snapshot.get(&relative),
+            &mut batch,
             &relative,
             plan.history_contents.remove(&relative),
             plan.retain_in.get(&relative).map(PathBuf::as_path),

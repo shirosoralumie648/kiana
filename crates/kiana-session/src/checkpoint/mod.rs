@@ -1081,18 +1081,6 @@ impl GitRunner<'_> {
         }
         Some(format!(":(exclude,literal){relative}"))
     }
-
-    fn file_mode(&self, commit: &str, relative: &str) -> Result<Option<u32>, CheckpointError> {
-        let literal = format!(":(literal){relative}");
-        let output = self.run(&["ls-tree", "-z", commit, "--", &literal])?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let first = text.split('\u{0}').next().unwrap_or_default();
-        let Some((metadata, _path)) = first.split_once('\t') else {
-            return Ok(None);
-        };
-        let mode = metadata.split_whitespace().next().unwrap_or_default();
-        Ok(u32::from_str_radix(mode, 8).ok())
-    }
 }
 
 enum ScanOutcome {

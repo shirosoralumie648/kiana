@@ -6,9 +6,11 @@ use std::process::{Output, Stdio};
 
 use super::*;
 
+mod batch;
 mod history_plan;
 mod merge;
 mod operation;
+use batch::{BatchReader, TreeEntry, snapshot_tree};
 use history_plan::classify_history;
 
 /// One skipped file with a user-facing reason.
@@ -27,13 +29,12 @@ pub(super) struct RestorePlan {
 
 pub(super) fn classify(
     git: &GitRunner<'_>,
-    commit: &str,
+    snapshot: &BTreeMap<String, String>,
     workdir: &Path,
     ledger: &AgentWriteLedger,
     changed: Vec<String>,
     report: &mut RestoreReport,
 ) -> Result<RestorePlan, CheckpointError> {
-    let snapshot = snapshot_blobs(git, commit)?;
     let ignored = ignored_paths(
         git,
         &changed
@@ -49,7 +50,7 @@ pub(super) fn classify(
         retain_in: HashMap::new(),
     };
     let (present, missing) = classify_changed(git, workdir, ledger, &changed, &mut plan, report)?;
-    block_unproven_move_halves(&snapshot, &present, &missing, &mut plan, report);
+    block_unproven_move_halves(snapshot, &present, &missing, &mut plan, report);
     for relative in &present {
         if !plan.expected_disk_sha.contains_key(relative) {
             let reason = if ignored.contains(relative) {
@@ -70,9 +71,7 @@ pub(super) fn classify(
             );
         }
     }
-    report_unsnapshot_ledger(
-        workdir, ledger, &changed, &ignored, &snapshot, &plan, report,
-    );
+    report_unsnapshot_ledger(workdir, ledger, &changed, &ignored, snapshot, &plan, report);
     block_partial_moves(ledger, &mut plan, report);
 
     report.skipped_user_edits.sort();
@@ -288,27 +287,6 @@ fn skip(report: &mut RestoreReport, path: &str, category: &str, reason: &str) {
     }
 }
 
-fn snapshot_blobs(
-    git: &GitRunner<'_>,
-    commit: &str,
-) -> Result<BTreeMap<String, String>, CheckpointError> {
-    let out = git.run(&["ls-tree", "-r", "-z", commit])?;
-    let mut map = BTreeMap::new();
-    for field in split_nul(&out.stdout) {
-        let Some((meta, path)) = field.split_once('\t') else {
-            continue;
-        };
-        let mut parts = meta.split_whitespace();
-        let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        if kind == "blob" && mode != "120000" {
-            map.insert(path.to_string(), oid.to_string());
-        }
-    }
-    Ok(map)
-}
-
 pub(super) fn ignored_paths(
     git: &GitRunner<'_>,
     candidates: &[String],
@@ -379,7 +357,8 @@ pub(super) fn remove_empty_ancestors(workdir: &Path, mut dir: Option<&Path>) {
 
 fn restore_one_with_sync(
     git: &GitRunner<'_>,
-    commit: &str,
+    entry: Option<&TreeEntry>,
+    batch: &mut Option<BatchReader>,
     relative: &str,
     contents: Option<Option<Vec<u8>>>,
     retain_in: Option<&Path>,
@@ -389,15 +368,15 @@ fn restore_one_with_sync(
     let workdir = git.workdir;
     let bytes = match contents {
         Some(bytes) => bytes,
-        None => {
-            let spec = format!("{commit}:{relative}");
-            let exists = git.run_allow_status(&["cat-file", "-e", &spec], &[0, 1, 128])?;
-            if exists.status.success() {
-                Some(git.run(&["cat-file", "blob", &spec])?.stdout)
-            } else {
-                None
+        None => match entry {
+            Some(entry) => {
+                if batch.is_none() {
+                    *batch = Some(BatchReader::start(git)?);
+                }
+                Some(batch.as_mut().expect("batch initialized").read(entry)?)
             }
-        }
+            None => None,
+        },
     };
     let absolute = undo::undo_target(workdir, relative)?;
     let backup = report
@@ -411,7 +390,7 @@ fn restore_one_with_sync(
         size: previous.len() as u64,
         mode: backup.mode.map(|mode| mode & 0o7777),
     });
-    let mode = if git.file_mode(commit, relative)? == Some(0o100755) {
+    let mode = if entry.is_some_and(|entry| entry.mode == 0o100755) {
         0o755
     } else {
         0o644
