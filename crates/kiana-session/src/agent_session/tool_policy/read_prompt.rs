@@ -10,6 +10,28 @@ pub(super) const CANCELLED_TEXT: &str = "Permission check was cancelled before a
 /// 只出现在最终工具结果里，不进入事件、审计或 hook。
 pub(super) const STOP_TURN_MARKER: &str = "\0kiana-stop-turn\0";
 
+/// Private scheduler envelope; the enclosed model text is never changed.
+pub(super) fn mark_user_denial(
+    message: String,
+    step: Option<usize>,
+    reason: Option<&str>,
+    stop_turn: bool,
+    scheduled: bool,
+) -> String {
+    if !scheduled {
+        return message;
+    }
+    let reason = reason.unwrap_or("");
+    format!(
+        "\0kiana-user-denial-v1\0{}\0{}\0{}\0{}{}",
+        step.unwrap_or(0),
+        reason.len(),
+        u8::from(stop_turn),
+        reason,
+        message
+    )
+}
+
 pub(super) fn mark_stop_turn(message: String) -> String {
     format!("{STOP_TURN_MARKER}{message}")
 }

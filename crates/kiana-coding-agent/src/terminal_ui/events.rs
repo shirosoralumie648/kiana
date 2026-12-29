@@ -1,7 +1,9 @@
 //! One Kiana RPC run can contain many tool and model steps. Only
 //! agent_settled ends it. Both terminal clients share this projection,
 //! in particular its matching of request IDs to actual tool arguments.
+mod display;
 mod preview;
+pub(crate) use display::loop_stop_summary;
 mod requests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +39,7 @@ pub(crate) struct Events {
     /// for a late answer, so a turn boundary must not drop them.
     pending_question_dialogs: BTreeSet<String>,
     failure: Option<String>,
+    loop_failure_detail: Option<String>,
     interrupted: bool,
     last_assistant: Option<Value>,
     memory_context: bool,
@@ -298,7 +301,8 @@ impl Events {
         };
         let mut result = turn(&self.turn, status);
         if let Some(message) = self.failure.take().filter(|_| !self.interrupted) {
-            let error = json!({"message":message,"codexErrorInfo":null,"additionalDetails":null,"misalignment":null});
+            let error = json!({"message":message,"codexErrorInfo":null,"additionalDetails":null,"misalignment":null,
+                "kianaLoopStop": self.loop_failure_detail.take()});
             output.push(self.notification("error", json!({"error":error,"willRetry":false})));
             result["error"] = error;
         }
@@ -368,7 +372,7 @@ impl Events {
                         self.announced.insert(id.to_owned(), call.clone());
                     }
                 }
-                self.failure = assistant_failure(message);
+                self.set_message_failure(message);
                 self.interrupted = message["stopReason"] == "aborted";
             }
             // The scheduler can reject unknown or invalid tools before
@@ -389,12 +393,13 @@ impl Events {
                 }
             }
             "turn_end" if event["message"]["rawStopReason"] == "loopDetected" => {
-                self.failure = Some(
+                self.loop_failure_detail = Some(
                     event["message"]["errorMessage"]
                         .as_str()
-                        .unwrap_or("Stopped by the loop guard")
+                        .unwrap_or_default()
                         .to_owned(),
                 );
+                self.failure = Some(loop_stop_summary(&event["message"]));
             }
             "tool_execution_start" => self.start_tool(event, &mut output),
             "tool_execution_update" => self.update_tool(event, &mut output),
@@ -529,6 +534,7 @@ impl Events {
             self.memory_writes += 1;
         }
         let item = &mut tool.item;
+        display::summarize_tool(item, result, tool.declined);
         item["status"] = json!(if success {
             "completed"
         } else if tool.declined {

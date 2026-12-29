@@ -328,6 +328,12 @@ impl Feed {
             preview::append(item, t, w, lines);
             return;
         }
+        if !expanded && let Some(summary) = item["displaySummary"].as_str() {
+            for line in prose::code(t, summary, w.saturating_sub(3)) {
+                lines.push(format!("   {line}"));
+            }
+            return;
+        }
         if expanded
             || (matches!(text(&item["status"]), "failed" | "declined")
                 && item["type"] != "providerFailure")

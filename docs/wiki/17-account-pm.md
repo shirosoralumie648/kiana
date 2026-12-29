@@ -67,6 +67,8 @@ flowchart TD
 
 普通派工及审批摘要对账号服务可见。不要把机密放入委托、验收条件或审批理由。这里的明文调度协议与[加密备份](user/backup.md)使用不同的数据和授权。
 
+审批倒计时更新只修改剩余时间，保留卡片和操作按钮；审批到期后禁用该卡片的操作。
+
 ## 可复现检查
 
 运行 `cargo test --locked -p kiana-pm-core` 和 `python3 scripts/check_wasm_portability.py --strict-all --compile`。按[账号服务说明](../../cloud/README.md)完成 Worker 和 CLI 构建后，设置 `KIANA_TEST_BIN`、`KIANA_PLAYWRIGHT`，在 `cloud` 执行 `npm test`。未设置这两个变量时，涉及终端或浏览器的测试会跳过。

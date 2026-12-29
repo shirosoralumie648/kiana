@@ -690,5 +690,70 @@ class Classic(Terminal):
         self.quit()
 
 
+class StopProjectionModel(Model):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        messages = request["messages"]
+        users = json.dumps([m for m in messages if m.get("role") == "user"], ensure_ascii=False)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            if "FOLLOW_UP_890" in users:
+                self.chunk({"content": "已检查工具结果"}, "stop")
+            elif "LOOP_890" in users:
+                self.chunk({"tool_calls": [dict(index=0, id=f"repeat-{len(self.server.requests)}",
+                    type="function", function=dict(name="read", arguments=json.dumps({"path": "README.md"})))]}, "tool_calls")
+            else:
+                self.tool("bash", {"command": "rm --help"})
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class StopProjection(Terminal):
+    args = ["--app", "agent", "--permission-mode", "default", "--loop-guard-stop"]
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = StopProjectionModel
+        super().launch_agent()
+
+    def current_frame(self):
+        from test_image_input import TerminalScreen
+        screen = TerminalScreen(self.height, self.width)
+        screen.feed(self.output)
+        return screen.text()
+
+    def test_esc_denial_compacts_ui_and_preserves_model_result(self):
+        self.send("DENIAL_890", "请求运行命令")
+        view = self.key("\x1b", "本轮已停止")
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        compact = self.current_frame()
+        self.assertIn("已拒绝", compact)
+        self.assertNotIn("Do not try to accomplish", compact)
+        self.assertEqual(len(self.requests), 1, "拒绝后不得自行续写")
+        self.key("\x0f", "Do not try to accomplish")
+        self.send("FOLLOW_UP_890", "已检查工具结果")
+        tools = [m for m in self.requests[-1]["messages"] if m.get("role") == "tool"]
+        self.assertTrue(any("Do not try to accomplish the same thing" in json.dumps(m) for m in tools))
+        self.quit()
+
+    def test_loop_stop_compacts_ui_and_preserves_model_result(self):
+        view = self.send("LOOP_890", "本轮已停止")
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        compact = self.current_frame()
+        self.assertIn("相同参数连续调用", compact)
+        self.assertNotIn("The loop guard", compact)
+        self.assertNotIn("换一个模型", compact)
+        self.key("\x0f", "The loop guard")
+        self.send("FOLLOW_UP_890", "已检查工具结果")
+        tools = [m for m in self.requests[-1]["messages"] if m.get("role") == "tool"]
+        self.assertTrue(any("The loop guard" in json.dumps(m) for m in tools))
+        self.quit()
+
+
 if __name__ == "__main__":
     unittest.main()
