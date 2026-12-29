@@ -123,7 +123,7 @@ pub async fn decide(
             && params
                 .reason
                 .as_deref()
-                .is_none_or(|reason| reason.trim().is_empty()))
+                .is_none_or(|reason| !valid_deny_reason(reason)))
     {
         return Err("请填写拒绝说明，限 512 字节，请勿填写密钥或控制字符。".into());
     }

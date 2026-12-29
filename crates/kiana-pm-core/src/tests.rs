@@ -299,3 +299,90 @@ fn unready_device_is_not_offered_and_receipt_reason_is_classified() {
         );
     });
 }
+
+#[test]
+fn deny_requires_safe_reason_before_removing_either_card() {
+    use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let (desk, _) = apply(
+            &store,
+            &devices,
+            say("start", "@gallery 请检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        let task = desk.tickets[0].task_id.clone();
+        for request in ["a", "b"] {
+            let card = WorkApproval {
+                request_id: request.into(),
+                ticket_id: "local".into(),
+                project: "gallery".into(),
+                work_id: 1,
+                run_id: "run".into(),
+                tool: "shell".into(),
+                summary: "检查文件".into(),
+                reason: "执行者申请原因".into(),
+                expires_at: 1000,
+                allow_once: true,
+                allow_ticket: false,
+            };
+            receive(
+                &store,
+                "runner",
+                &WorkMessage::ApprovalRequest(card).frame(&task).unwrap(),
+                2,
+            )
+            .await
+            .unwrap();
+        }
+        for (i, reason) in [
+            None,
+            Some("  ".to_owned()),
+            Some("x".repeat(513)),
+            Some("有\n换行".into()),
+            Some("token=secret".into()),
+            Some("sk-123456789012".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = Request {
+                id: format!("bad{i}"),
+                action: Action::Decide {
+                    task_id: task.clone(),
+                    request_id: "a".into(),
+                    decision: WorkDecision::Deny,
+                    reason,
+                    confirmed: true,
+                },
+            };
+            assert_eq!(
+                apply(&store, &devices, request, 3).await.unwrap_err(),
+                Error::Invalid
+            );
+            assert_eq!(store.load().await.unwrap().tickets[0].approvals.len(), 2);
+        }
+        let reason = "这次只留草稿，检查 sk-test";
+        let request = Request {
+            id: "good".into(),
+            action: Action::Decide {
+                task_id: task.clone(),
+                request_id: "a".into(),
+                decision: WorkDecision::Deny,
+                reason: Some(reason.into()),
+                confirmed: true,
+            },
+        };
+        let (desk, out) = apply(&store, &devices, request, 4).await.unwrap();
+        assert_eq!(desk.tickets[0].approvals.len(), 1);
+        let Frame::StreamChunk { content, .. } = &out[0].frame else {
+            panic!("expected decision")
+        };
+        assert!(
+            matches!(WorkMessage::parse(content).unwrap(), WorkMessage::ApprovalDecision { reason: Some(text), .. } if text == reason)
+        );
+    });
+}

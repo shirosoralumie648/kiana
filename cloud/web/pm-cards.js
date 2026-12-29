@@ -118,7 +118,13 @@ function reasonOk(text) {
   const value = String(text ?? '');
   if (!value.trim()) return false;
   if (byteLength(value) > 512) return false;
-  return !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value);
+  if (/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)) return false;
+  if (/(^|[^a-z0-9_-])(authorization:|bearer |api_key[=:]|access_token=|refresh_token=|token[=:]|password[=:]|secret[=:]|ghp_|github_pat_|ksh:)/i.test(value)) return false;
+  for (const match of value.matchAll(/(^|[^a-z0-9_-])sk-/gi)) {
+    const tail = value.slice(match.index + match[0].length).replace(/^\p{White_Space}+/u, '');
+    if (/^["']/.test(tail) || byteLength(tail.split(/[\p{White_Space},;'"}\]]/u, 1)[0]) >= 12) return false;
+  }
+  return true;
 }
 function decideAction(task, card, decision, reason) {
   const action = {type: 'decide', taskId: task.taskId, requestId: card.requestId, decision, confirmed: true};

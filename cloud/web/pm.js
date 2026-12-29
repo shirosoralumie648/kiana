@@ -279,7 +279,7 @@ function buildDenyPanel(body, action){
     action.reason=area.value;
     const ok=reasonOk(area.value);
     $('#confirm').disabled=!ok;
-    hint.textContent=ok?'':pmText("请填写 1–512 字节的拒绝理由，不要包含控制字符。","Enter 1–512 bytes of reason; no control characters.");
+    hint.textContent=ok?'':pmText("请填写 1–512 字节的拒绝理由，不要包含控制字符或疑似凭据。","Enter 1–512 bytes without control characters or apparent credentials.");
   };
   for(const reason of denyReasons()){
     const chip=node('button',reason,'reason-chip');

@@ -88,6 +88,67 @@ pub enum WorkDecision {
     Deny,
 }
 
+/// Reject text the local approval endpoint cannot safely accept unchanged.
+/// Match the local endpoint’s credential redaction before sending the message.
+pub fn valid_deny_reason(reason: &str) -> bool {
+    if reason
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .is_empty()
+        || reason.len() > 512
+        || reason.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    let prefixes = [
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "api_key:",
+        "access_token=",
+        "refresh_token=",
+        "token=",
+        "token:",
+        "password=",
+        "password:",
+        "secret=",
+        "secret:",
+        "ghp_",
+        "github_pat_",
+        "ksh:",
+    ];
+    !lower.char_indices().any(|(i, _)| {
+        let boundary = i == 0
+            || !lower[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !boundary {
+            return false;
+        }
+        let tail = &lower[i..];
+        if prefixes.iter().any(|prefix| tail.starts_with(prefix)) {
+            return true;
+        }
+        tail.strip_prefix("sk-").is_some_and(|tail| {
+            let tail = tail.trim_start();
+            if matches!(tail.chars().next(), Some('\'' | '"')) {
+                return true;
+            }
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '\'' | '"' | '}' | ']')
+                })
+                .unwrap_or(tail.len());
+            end >= 12
+        })
+    })
+}
+
 /// Local and relayed views use the same redacted, action-bound projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

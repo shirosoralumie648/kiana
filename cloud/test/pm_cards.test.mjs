@@ -241,12 +241,18 @@ test('deny reason validation matches the server byte and control-character limit
   assert.equal(call(context,'reasonOk','不需要这个权限'),true);
   assert.equal(call(context,'reasonOk',''),false);
   assert.equal(call(context,'reasonOk','   '),false);
+  assert.equal(call(context,'reasonOk','\ufeff'),false);
   assert.equal(call(context,'reasonOk','a'.repeat(512)),true);
   assert.equal(call(context,'reasonOk','a'.repeat(513)),false);
   assert.equal(call(context,'reasonOk','中'.repeat(170)),true);
   assert.equal(call(context,'reasonOk','中'.repeat(171)),false);
   assert.equal(call(context,'reasonOk','第一行\n第二行'),false);
   assert.equal(call(context,'reasonOk','带\u202e方向'),false);
+  assert.equal(call(context,'reasonOk','token=example'),false);
+  assert.equal(call(context,'reasonOk','task-name'),true);
+  assert.equal(call(context,'reasonOk','请检查 sk-test'),true);
+  assert.equal(call(context,'reasonOk','请检查 sk-123456789012'),false);
+  assert.equal(call(context,'reasonOk','sk-\ufeff12345678901'),false);
   assert.equal(call(context,'byteLength','中'),3);
 });
 
