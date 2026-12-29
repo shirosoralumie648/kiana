@@ -63,9 +63,6 @@
 //! - **失败要带 run**：vitest-evals 的失败 run 语义由 `complete_harness_run` 统一实现，
 //!   新增失败路径时不要绕过它直接返回错误。
 
-#[path = "directory_builder.rs"]
-mod directory_builder;
-
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1096,7 +1093,7 @@ fn mkdtemp(parent: &Path, prefix: &str) -> Result<PathBuf, (std::io::Error, Path
         let suffix = random_suffix();
         let path = parent.join(format!("{prefix}{suffix}"));
         last_path = path.clone();
-        let builder = directory_builder::with_mode(0o700);
+        let builder = crate::directory_builder::with_mode(0o700);
         match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
