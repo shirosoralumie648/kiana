@@ -560,7 +560,7 @@ impl BackgroundTaskManager {
         let join = tokio::spawn(async move {
             let _live_guard = live_guard;
             manager
-                .run_task(&spawn_task_id, context, work, immediate, permits)
+                .run_task(&spawn_task_id, context, work, immediate, permits, false)
                 .await;
         });
         *slot
@@ -633,7 +633,7 @@ impl BackgroundTaskManager {
         let join = local.spawn_local(async move {
             let _live_guard = live_guard;
             manager
-                .run_task(&finish_task_id, context, work, immediate, permits)
+                .run_task(&finish_task_id, context, work, immediate, permits, false)
                 .await;
         });
         *slot
@@ -653,6 +653,7 @@ impl BackgroundTaskManager {
         work: F,
         immediate: Option<OwnedSemaphorePermit>,
         permits: Arc<Semaphore>,
+        cleanup_queued: bool,
     ) where
         F: FnOnce(BackgroundTaskContext) -> Fut,
         Fut: std::future::Future<Output = TaskOutcome>,
@@ -675,7 +676,7 @@ impl BackgroundTaskManager {
                 }
             },
         };
-        let outcome = if permit.is_some() {
+        let outcome = if permit.is_some() || cleanup_queued {
             kiana_tools::bash::with_background_task(work(context)).await
         } else {
             TaskOutcome::cancelled()
@@ -959,14 +960,6 @@ impl BackgroundTaskManager {
             terminal: Some(terminal),
             notification,
         })
-    }
-
-    /// 读取任务记录。
-    pub async fn task(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<BackgroundTaskRecord>, BackgroundTaskError> {
-        self.inner.options.journal.load(task_id).await
     }
 
     /// 按父会话列出全部任务记录（运行中与终态，按 `created_at_ms` 升序）。

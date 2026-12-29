@@ -371,7 +371,7 @@ pub(crate) fn status_text(record: &BackgroundTaskRecord) -> String {
     text.push_str(&format!("\nOutput file: {}", record.output_path));
     text.push_str(&format!("\nOutput bytes: {}", record.output_bytes));
     if record.output_truncated {
-        text.push_str(" (truncated)");
+        text.push_str(" (incomplete: some output may be missing)");
     }
     text
 }

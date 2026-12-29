@@ -91,8 +91,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-pub use crate::bash_timeout::with_managed_timeout;
-use crate::bash_timeout::{resolve_timeout_ms_clamped, timeout_is_managed};
+use crate::bash_timeout as bt;
+pub use crate::bash_timeout::{with_managed_timeout, with_raw_output};
 use crate::definition::wrap_tool_definition;
 use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
@@ -1829,7 +1829,7 @@ impl ToolDefinitionExecute for ShellExecute {
             let handle_data = {
                 let output = Arc::clone(&output);
                 let notify = Arc::clone(&notify);
-                let on_update = on_update.clone();
+                let (on_update, raw_output) = (on_update.clone(), bt::raw_output_callback());
                 move |data: &[u8]| {
                     // TS 的 `scheduleOutputUpdate`：`delay = 100 - (Date.now() - lastUpdateAt)`，
                     // 而 `lastUpdateAt` 初始为 0，所以第一个数据块在 `handleData` 内同步发出
@@ -1837,7 +1837,7 @@ impl ToolDefinitionExecute for ShellExecute {
                     // `drive_with_updates` 的 100ms 计时器合并。
                     let snapshot = {
                         let mut state = lock_output(&output);
-                        if !state.accepting {
+                        if !bt::capture_if_accepting(&raw_output, data, state.accepting) {
                             return;
                         }
                         if state.error.is_none() {
@@ -1893,9 +1893,9 @@ impl ToolDefinitionExecute for ShellExecute {
             let started_at = Instant::now();
             // 工具层在启动进程前补齐默认超时；显式值超过配置上限时按上限执行并说明。
             let (timeout_ms, notice) =
-                resolve_timeout_ms_clamped(input.timeout, &self.timeout_policy)
+                bt::resolve_timeout_ms_clamped(input.timeout, &self.timeout_policy)
                     .map_err(|error| tool_error(error.message))?;
-            let use_tool_timeout = !timeout_is_managed();
+            let use_tool_timeout = !bt::timeout_is_managed();
             let timeout = use_tool_timeout.then_some(timeout_ms / 1000.0);
             let timeout_notice = use_tool_timeout.then_some(notice).flatten();
             // 第 9 周：把当前（agent run/turn）trace context 注入子进程环境。
