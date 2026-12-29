@@ -3,7 +3,7 @@ use kiana_session::personal_home::progress as desk;
 use serde_json::Value;
 
 /// A hint is not authorization: the command still checks the Work owner.
-pub(super) fn feedback_target(t: &Value) -> Option<(&str, &str)> {
+pub(in crate::app::work_tui) fn feedback_target(t: &Value) -> Option<(&str, &str)> {
     fn token(value: &Value) -> Option<&str> {
         let value = value.as_str()?;
         (!value.is_empty()
@@ -47,12 +47,8 @@ pub(super) fn technical(t: &Value, extra: Option<&Extra>, open: bool) -> Vec<Str
     push_field(&mut lines, "Work", &receipt["workId"]);
     push_field(&mut lines, "Work UID", &receipt["workUid"]);
     push_field(&mut lines, "Run", &receipt["runId"]);
-    if let Some((uid, run)) = feedback_target(t) {
-        lines.push("实际使用遇到问题：请回到原 Work 的所属会话，先查看这次运行的反馈：".into());
-        lines.push(format!("  /work rework-brief {uid} usage {run}"));
-        lines.push(format!(r#"  /work run-annotate {uid} usage {{"runId":"{run}","kind":"delivery_defect","expected":"填写预期","actual":"填写实际","handling":"record_only"}}"#));
-        lines.push("将占位内容换成自己的描述；需求变化用 requirement_change，请求返工改用 request_rework。".into());
-        lines.push("所属会话会重新核对权限；版本标签未经认证。".into());
+    if feedback_target(t).is_some() {
+        lines.push("实际使用遇到问题：返回交付详情按 B 反馈；需在原 Work 所属会话中操作。".into());
     }
     let revision = if progress["revision"].is_null() {
         &receipt["revision"]

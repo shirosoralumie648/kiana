@@ -22,6 +22,7 @@ use crate::work_d0::WorkUid;
 pub(crate) use check_sample::{CheckSampleCandidate, CheckSampleDraft, CheckSampleSaveRequest};
 pub(crate) use usage_feedback::UsageFeedbackRequest;
 pub(crate) use usage_feedback::link::{FollowupConfirm, FollowupTarget};
+pub(crate) use usage_feedback::ui::{UiFeedbackConfirmation, UiFeedbackTarget};
 
 const PROMPT_ROWS: usize = 10;
 const EXCERPT_SCAN_LINES: usize = 20_000;

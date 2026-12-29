@@ -305,6 +305,214 @@ fn feedback_request(
 }
 
 #[test]
+fn usage_feedback_preserves_multiline_unicode_and_quotes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut header = header();
+    populate(
+        &mut header,
+        vec![test_leaf()],
+        vec![],
+        receipt_context(home.path()),
+    );
+    let mut file = UsageFeedbackFile::default();
+    let expected = "  第一行 \"列名\"\n第二行 🐱  ";
+    let actual = "实际\n顺序错了";
+    let plan = prepare_feedback_submission(
+        &header,
+        &file,
+        feedback_request(
+            RUN,
+            "v1",
+            UsageIssueKind::DeliveryDefect,
+            expected,
+            actual,
+            FeedbackHandling::RecordOnly,
+        ),
+        100,
+    )
+    .unwrap();
+    let record = commit_feedback_plan(&mut file, plan).unwrap();
+    assert_eq!(record.expected, expected);
+    assert_eq!(record.actual, actual);
+    let uid = WorkUid::new(WORK).unwrap();
+    persist_feedback_file(home.path(), OWNER, &uid, &file).unwrap();
+    let restored = load_feedback_file(home.path(), OWNER, &uid).unwrap();
+    assert_eq!(restored.feedback[0].expected, expected);
+    assert_eq!(restored.feedback[0].actual, actual);
+    // The old writer stripped line breaks and outer whitespace before hashing.
+    let retry = prepare_feedback_submission(
+        &header,
+        &restored,
+        feedback_request(
+            RUN,
+            "v1",
+            UsageIssueKind::DeliveryDefect,
+            "第一行 \"列名\"第二行 🐱",
+            "实际顺序错了",
+            FeedbackHandling::RecordOnly,
+        ),
+        101,
+    )
+    .unwrap();
+    assert!(retry.is_duplicate());
+}
+
+#[test]
+fn usage_feedback_legacy_key_and_length_boundary() {
+    let home = tempfile::tempdir().unwrap();
+    let mut header = header();
+    populate(
+        &mut header,
+        vec![test_leaf()],
+        vec![],
+        receipt_context(home.path()),
+    );
+    let mut file = UsageFeedbackFile::default();
+    // Recreate a legacy record: the old algorithm redacted before removing controls.
+    let raw = format!("sk-\u{1}{}", "a".repeat(16));
+    let normalized = super::safe_text(raw.trim(), 2048).trim().to_owned();
+    let plan = prepare_feedback_submission(
+        &header,
+        &file,
+        feedback_request(
+            RUN,
+            "v1",
+            UsageIssueKind::DeliveryDefect,
+            "placeholder",
+            "actual",
+            FeedbackHandling::RecordOnly,
+        ),
+        100,
+    )
+    .unwrap();
+    commit_feedback_plan(&mut file, plan).unwrap();
+    file.feedback[0].dedup_key = crate::subagent::result::sha256_json(&serde_json::json!([
+        header.work_uid,
+        RUN,
+        "v1",
+        "delivery_defect",
+        normalized,
+        "actual"
+    ]));
+    let retry = prepare_feedback_submission(
+        &header,
+        &file,
+        feedback_request(
+            RUN,
+            "v1",
+            UsageIssueKind::DeliveryDefect,
+            &raw,
+            "actual",
+            FeedbackHandling::RecordOnly,
+        ),
+        101,
+    )
+    .unwrap();
+    assert!(retry.is_duplicate());
+    let mut empty = UsageFeedbackFile::default();
+    let plan = prepare_feedback_submission(
+        &header,
+        &empty,
+        feedback_request(
+            RUN,
+            "v1",
+            UsageIssueKind::DeliveryDefect,
+            &raw,
+            "actual",
+            FeedbackHandling::RecordOnly,
+        ),
+        102,
+    )
+    .unwrap();
+    let saved = commit_feedback_plan(&mut empty, plan).unwrap();
+    assert_eq!(saved.expected, "[REDACTED:openai_key]");
+    let padded = format!(" {} ", "x".repeat(2048));
+    assert!(
+        prepare_feedback_submission(
+            &header,
+            &empty,
+            feedback_request(
+                RUN,
+                "v1",
+                UsageIssueKind::DeliveryDefect,
+                &padded,
+                "actual",
+                FeedbackHandling::RecordOnly
+            ),
+            103,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn feedback_ui_preview_changes_with_run_owner_and_revision() {
+    let home = tempfile::tempdir().unwrap();
+    let mut header = header();
+    populate(
+        &mut header,
+        vec![test_leaf()],
+        vec![],
+        receipt_context(home.path()),
+    );
+    header.runs.get_mut(RUN).unwrap().run_seq = 1;
+    let file = UsageFeedbackFile::default();
+    let digest = super::usage_feedback::ui::preview(&header, &file, RUN)
+        .unwrap()
+        .preview_digest;
+    header.revision += 1;
+    assert_ne!(
+        digest,
+        super::usage_feedback::ui::preview(&header, &file, RUN)
+            .unwrap()
+            .preview_digest
+    );
+    header.revision -= 1;
+    header.owner_epoch += 1;
+    assert_ne!(
+        digest,
+        super::usage_feedback::ui::preview(&header, &file, RUN)
+            .unwrap()
+            .preview_digest
+    );
+    header.owner_epoch -= 1;
+    add_terminal_run(&mut header, "run-new", 2);
+    assert_ne!(
+        digest,
+        super::usage_feedback::ui::preview(&header, &file, RUN)
+            .unwrap()
+            .preview_digest
+    );
+    let mut writable = file;
+    let request = feedback_request(
+        RUN,
+        "v1",
+        UsageIssueKind::DeliveryDefect,
+        "预期",
+        "实际",
+        FeedbackHandling::RecordOnly,
+    );
+    assert!(
+        super::usage_feedback::ui::prepare_confirmed(
+            &header,
+            &mut writable,
+            request.clone(),
+            &digest
+        )
+        .is_err()
+    );
+    assert!(writable.feedback.is_empty());
+    let fresh = super::usage_feedback::ui::preview(&header, &writable, RUN)
+        .unwrap()
+        .preview_digest;
+    let (_, duplicate) =
+        super::usage_feedback::ui::prepare_confirmed(&header, &mut writable, request, &fresh)
+            .unwrap();
+    assert!(!duplicate);
+    assert_eq!(writable.feedback.len(), 1);
+}
+
+#[test]
 fn feedback_baseline_includes_runs_already_started_before_rework() {
     let home = tempfile::tempdir().unwrap();
     let mut header = header();

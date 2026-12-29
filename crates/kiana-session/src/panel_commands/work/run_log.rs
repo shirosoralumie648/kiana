@@ -2,7 +2,7 @@ use crate::AgentSession;
 use crate::work_d0::WorkUid;
 use crate::work_engine::rework_handoff::{
     CheckSampleCandidate, CheckSampleDraft, CheckSampleSaveRequest, FollowupConfirm,
-    FollowupTarget, UsageFeedbackRequest,
+    FollowupTarget, UiFeedbackConfirmation, UiFeedbackTarget, UsageFeedbackRequest,
 };
 use crate::work_engine::{ComparisonRequest, HistoryLocation, HistoryNote, WorkEngine};
 use serde::Serialize;
@@ -149,6 +149,24 @@ pub(super) async fn with_json(
             output(
                 &engine
                     .confirm_feedback_followup(&uid(&engine, raw).await?, request)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "usage-ui-preview", ..] => {
+            let target: UiFeedbackTarget = serde_json::from_str(remainder(args, 3))
+                .map_err(|_| "Invalid feedback preview request.".to_owned())?;
+            output(
+                &engine
+                    .preview_ui_feedback(&uid(&engine, raw).await?, target)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "usage-ui-confirm", ..] => {
+            let confirmation: UiFeedbackConfirmation = serde_json::from_str(remainder(args, 3))
+                .map_err(|_| "Invalid feedback confirmation.".to_owned())?;
+            output(
+                &engine
+                    .confirm_ui_feedback(&uid(&engine, raw).await?, confirmation)
                     .await?,
             )
         }

@@ -7,6 +7,7 @@ pub(super) mod link;
 mod recovery;
 mod storage;
 mod submission;
+pub(super) mod ui;
 mod view;
 
 use std::time::Duration;
