@@ -65,7 +65,7 @@ impl SessionManager {
         info.verify_sample()?;
         // Read-only loading performs old-format migration only in memory.  If we own the
         // lease, publish that migration below under the same lock, without re-locking.
-        let mut manager = Self::open_with_access(&info.path, session_dir, None, true, true)?;
+        let mut manager = Self::open_with_access(&info.path, session_dir, None, true, true, None)?;
         info.verify_sample()?;
         if manager.session_id != info.id
             || !session_cwd_matches(Some(&manager.cwd), &resolve_path_default(&info.cwd))

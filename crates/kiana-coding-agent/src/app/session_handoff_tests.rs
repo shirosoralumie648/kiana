@@ -168,3 +168,84 @@ async fn startup_runtime_checks_model_before_requesting_release() {
         drop(writer);
     }).await;
 }
+
+#[tokio::test]
+async fn legacy_path_open_migrates_once_without_confusing_own_lease_for_another_window() {
+    use kiana_session_core::session_writer_lease::SessionWriterLease;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_str().unwrap();
+    let path = temp.path().join("legacy.jsonl");
+    let encoded_dir = kiana_json::stringify(&serde_json::json!(dir));
+    let original = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"legacy\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":{encoded_dir}}}\n{{\"type\":\"message\",\"id\":\"m\",\"message\":{{\"role\":\"user\",\"content\":\"retained\",\"timestamp\":1}}}}\n"
+    );
+    std::fs::write(&path, &original).unwrap();
+    let settings = SettingsManager::in_memory(Default::default());
+    let output = Output::capture();
+    let manager =
+        open_path_with_handoff(path.to_str().unwrap(), dir, Some(dir), &settings, &output)
+            .await
+            .unwrap();
+    assert!(output.captured_stderr().is_empty());
+    let migrated = std::fs::read_to_string(&path).unwrap();
+    assert!(migrated.contains("retained"));
+    assert!(migrated.contains("\"version\":4"));
+    let backup = std::fs::read_dir(temp.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("legacy.jsonl.bak-")
+        })
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(backup.path()).unwrap(), original);
+    let second = Output::capture();
+    assert!(
+        open_path_with_handoff(path.to_str().unwrap(), dir, Some(dir), &settings, &second)
+            .await
+            .is_err()
+    );
+    assert!(second.captured_stderr().contains("正在另一个窗口使用"));
+    drop(manager);
+    let lease = SessionWriterLease::acquire(&path).unwrap();
+    let third = Output::capture();
+    assert!(
+        open_path_with_handoff(path.to_str().unwrap(), dir, Some(dir), &settings, &third)
+            .await
+            .is_err()
+    );
+    assert!(third.captured_stderr().contains("正在另一个窗口使用"));
+    drop(lease);
+    let reopened = Output::capture();
+    assert!(
+        open_path_with_handoff(path.to_str().unwrap(), dir, Some(dir), &settings, &reopened)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn occupied_legacy_session_is_not_migrated_by_another_open_in_same_process() {
+    use kiana_session_core::session_writer_lease::SessionWriterLease;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_str().unwrap();
+    let path = temp.path().join("busy-legacy.jsonl");
+    let encoded_dir = kiana_json::stringify(&serde_json::json!(dir));
+    let original = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"legacy\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":{encoded_dir}}}\n"
+    );
+    std::fs::write(&path, &original).unwrap();
+    let lease = SessionWriterLease::acquire(&path).unwrap();
+    let settings = SettingsManager::in_memory(Default::default());
+    let output = Output::capture();
+    assert!(
+        open_path_with_handoff(path.to_str().unwrap(), dir, Some(dir), &settings, &output)
+            .await
+            .is_err()
+    );
+    assert!(output.captured_stderr().contains("正在另一个窗口使用"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    drop(lease);
+}

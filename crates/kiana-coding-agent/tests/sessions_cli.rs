@@ -615,3 +615,72 @@ fn second_window_gets_chinese_handoff_error_without_path_or_english_busy() {
         assert!(!stderr.contains(&cwd_arg), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn legacy_print_entry_migrates_and_preserves_backup_without_claiming_another_window() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-print.jsonl");
+    let original = session_for_cwd(&path, "legacy-print", DATE, 3, &w.cwd);
+    let output = w.run(&["--session", path.to_str().unwrap(), "-p", "/cost"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("正在另一个窗口使用"), "{stderr}");
+    let migrated = fs::read_to_string(&path).unwrap();
+    assert!(migrated.contains("\"version\":4"), "{migrated}");
+    assert!(migrated.contains("fixture"));
+    let backup = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("legacy-print.jsonl.bak-")
+        })
+        .unwrap();
+    assert_eq!(fs::read(backup.path()).unwrap(), original);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_terminal_entry_migrates_without_handoff_prompt() {
+    use std::process::Stdio;
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-terminal.jsonl");
+    let original = session_for_cwd(&path, "legacy-terminal", DATE, 3, &w.cwd);
+    let command = w.command();
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let mut pty = std::process::Command::new("script");
+    pty.args(["-q", "-e", "-c"])
+        .arg(format!(
+            "{} --session {} --trust-project",
+            quote(env!("CARGO_BIN_EXE_kiana")),
+            quote(path.to_str().unwrap())
+        ))
+        .arg("/dev/null")
+        .current_dir(&w.cwd)
+        .env_clear()
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .env("KIANA_STARTUP_BENCHMARK", "1")
+        .stdin(Stdio::null());
+    let output = ops_support::run(&mut pty);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(!shown.contains("正在另一个窗口使用"), "{shown}");
+    let migrated = fs::read_to_string(&path).unwrap();
+    assert!(migrated.contains("\"version\":4"));
+    assert!(migrated.contains("fixture"));
+    let backup = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("legacy-terminal.jsonl.bak-")
+        })
+        .unwrap();
+    assert_eq!(fs::read(backup.path()).unwrap(), original);
+}

@@ -172,14 +172,8 @@ pub(super) async fn open_path_with_handoff(
     settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
-    match SessionManager::open(path, session_dir, None) {
-        Ok(manager) => {
-            if is_busy_with_owner(Path::new(path)).is_some() {
-                open_busy_with_handoff(path, cwd, session_dir, settings_manager, output).await
-            } else {
-                Ok(manager)
-            }
-        }
+    match SessionManager::open_exclusive(path, session_dir, None) {
+        Ok(manager) => Ok(manager),
         Err(error) if error.is_session_busy() => {
             open_busy_with_handoff(path, cwd, session_dir, settings_manager, output).await
         }

@@ -867,3 +867,39 @@ fn branch_selection_refuses_windows_custom_acl() {
     assert_eq!(session.get_leaf_id(), Some(leaf.as_str()));
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
+
+#[test]
+fn simultaneous_exclusive_opens_allow_only_one_writer() {
+    let (_temp, dir) = temp_path("kiana-exclusive-race-");
+    let (path, owner) = new_session_path(&dir);
+    drop(owner);
+    let start = std::sync::Arc::new(Barrier::new(3));
+    let finish = std::sync::Arc::new(Barrier::new(3));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let path = path.clone();
+            let start = start.clone();
+            let finish = finish.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                let result = SessionManager::open_exclusive(&path, None, None);
+                let success = result.is_ok();
+                finish.wait();
+                if let Err(error) = result {
+                    assert!(error.is_session_busy());
+                }
+                success
+            })
+        })
+        .collect();
+    start.wait();
+    finish.wait();
+    assert_eq!(
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|success| *success)
+            .count(),
+        1
+    );
+}
