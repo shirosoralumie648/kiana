@@ -260,6 +260,9 @@ pub(super) async fn answer_pending_question(
     id: &str,
     answers: Vec<AskUserPromptAnswer>,
 ) -> Result<PendingQuestionOutcome, AgentSessionError> {
+    // Keep the record available until delivery can proceed, then validate its
+    // branch. The user can switch sessions while the previous run settles.
+    core.wait_for_custom_message_delivery().await;
     let Some(record) = take_pending_question(core, id) else {
         return Ok(PendingQuestionOutcome::NotFound);
     };
