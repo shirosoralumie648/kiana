@@ -369,6 +369,16 @@ pub(crate) fn details(session: &AgentSession, id: &str) -> Result<String, String
         capability(profile.tools, fields.tools),
         capability(model.reasoning, fields.reasoning)
     );
+    if fields.context_window == FieldSource::Unknown
+        && let Some(estimate) = profile
+            .gateway
+            .as_ref()
+            .and_then(|g| g.declared.as_ref())
+            .and_then(|d| d.estimated_context_window)
+    {
+        write!(text, "\n上下文参考   {estimate} · 估算，未确认，不用于预算")
+            .expect("writing to a String cannot fail");
+    }
     if kiana_config::cloud::is_hosted_model(&model) || fields.cost != FieldSource::Unknown {
         let cost = &model.cost;
         let _ = write!(

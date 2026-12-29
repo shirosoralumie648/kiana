@@ -292,6 +292,11 @@ impl Core {
         assistant_message: &AssistantMessage,
         skip_aborted_check: bool,
     ) -> Result<bool, AgentSessionError> {
+        if assistant_message.error_message.as_deref()
+            == Some(super::request::FIXED_CONTEXT_TOO_LARGE)
+        {
+            return Ok(false);
+        }
         let message_model = self.model_for_message(assistant_message);
         let fallback_model = self.current_model();
         let settings = self.compaction_settings(message_model.as_ref().or(fallback_model.as_ref()));

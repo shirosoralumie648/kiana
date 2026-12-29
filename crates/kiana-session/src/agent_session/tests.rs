@@ -167,7 +167,7 @@ fn fingerprint_is_stable_across_resolutions() {
     );
 }
 
-fn precheck_tool(name: &str) -> kiana_agent_core::types::AgentTool {
+pub(super) fn precheck_tool(name: &str) -> kiana_agent_core::types::AgentTool {
     struct UnusedExecute;
     impl kiana_agent_core::types::AgentToolExecute for UnusedExecute {
         fn execute<'a>(
