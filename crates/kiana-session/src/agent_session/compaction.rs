@@ -502,7 +502,7 @@ impl Core {
     // The router may have selected a different window for the next turn.
     // Its retention budget applies to preparation, even if the summary
     // itself will be routed separately by summarization_request_auth.
-    pub(super) async fn run_auto_compaction_for(
+    pub(super) async fn run_auto_compaction_for_inner(
         &self,
         reason: CompactionReason,
         will_retry: bool,

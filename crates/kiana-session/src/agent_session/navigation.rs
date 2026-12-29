@@ -24,7 +24,7 @@ impl AgentSession {
     /// `branch`/`resetLeaf` 落盘 → 重建上下文与工具 → 发 `session_tree`。摘要结果为空
     /// 字符串时按 TS 的 truthiness 处理（视为没有摘要）。所有 `SessionManager` 写入失败
     /// 都会作为错误返回（TS 同样没有 catch）。
-    pub async fn navigate_tree(
+    pub(super) async fn navigate_tree_inner(
         &self,
         target_id: String,
         options: NavigateTreeOptions,

@@ -19,7 +19,7 @@ impl Follower {
 
 impl Ui {
     /// 只读跟随刷新与写者协作降级轮询，最多每 250 毫秒检查一次。
-    pub(super) fn poll_follower(&mut self) -> bool {
+    pub(super) async fn poll_follower(&mut self) -> bool {
         let now = Instant::now();
         if self
             .follower
@@ -30,7 +30,11 @@ impl Ui {
         }
         self.follower.last_poll = Some(now);
         if self.session.is_read_only() {
-            match self.session.adopt_external_entries() {
+            match self
+                .session
+                .adopt_external_entries_on_session_thread()
+                .await
+            {
                 Ok(true) => {
                     self.follower.last_error = None;
                     self.reload_following();

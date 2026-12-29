@@ -1178,7 +1178,13 @@ async fn read_only_follow_adopts_external_entries_and_upgrades_to_writer() {
         drop(external);
 
         let before = session.messages().len();
-        assert!(session.adopt_external_entries().expect("adopt"));
+        let off_thread = session.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || off_thread.adopt_external_entries())
+                .await
+                .expect("join refresh")
+                .expect("adopt")
+        );
         assert_eq!(session.messages().len(), before + 1);
 
         session
@@ -1404,6 +1410,8 @@ async fn awaits_async_new_session_setup_before_refreshing_context() {
 /// 阻塞到 abort 的工具（TS 的 `block` 工具）。
 struct BlockingExecute {
     started: Arc<tokio::sync::Notify>,
+    release: Option<Arc<tokio::sync::Notify>>,
+    completed: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl kiana_ext_api::tool_types::ToolDefinitionExecute for BlockingExecute {
@@ -1422,10 +1430,17 @@ impl kiana_ext_api::tool_types::ToolDefinitionExecute for BlockingExecute {
         >,
     > {
         let started = Arc::clone(&self.started);
+        let release = self.release.clone();
+        let completed = self.completed.clone();
         Box::pin(async move {
             started.notify_one();
-            if let Some(signal) = signal {
+            if let Some(release) = release {
+                release.notified().await;
+            } else if let Some(signal) = signal {
                 signal.cancelled().await;
+            }
+            if let Some(completed) = completed {
+                completed.notify_one();
             }
             Ok(kiana_agent_core::types::AgentToolResult {
                 content: vec![kiana_ai::types::UserContentBlock::Text(
@@ -1446,6 +1461,228 @@ impl kiana_ext_api::tool_types::ToolDefinitionExecute for BlockingExecute {
 }
 
 #[tokio::test]
+async fn follower_defers_external_entries_until_active_run_finishes() {
+    run(async {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_for_tool = Arc::clone(&started);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_for_tool = Arc::clone(&release);
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let completed_for_tool = Arc::clone(&completed);
+        let factory: kiana_ext_api::types::ExtensionFactory = Arc::new(move |kiana| {
+            let mut tool = common::simple_tool_definition("block", "Blocks until aborted", None);
+            tool.execute = Arc::new(BlockingExecute {
+                started: Arc::clone(&started_for_tool),
+                release: Some(Arc::clone(&release_for_tool)),
+                completed: Some(Arc::clone(&completed_for_tool)),
+            });
+            kiana.register_tool(tool);
+            Box::pin(async {})
+        });
+        let host = runtime_host(RuntimeHostOptions {
+            extension_factory: Some(factory),
+            ..Default::default()
+        })
+        .await;
+        let session = host.runtime.session();
+        session.set_permission_mode(PermissionMode::BypassPermissions);
+        host.bind_extensions().await;
+        host.set_responses(vec![common::faux_tool_response(
+            kiana_ai::providers::faux::faux_tool_call("block", kiana_ai::types::JsonObject::new()),
+            kiana_ai::types::StopReason::ToolUse,
+        )]);
+        let task = tokio::task::spawn_local({
+            let session = session.clone();
+            async move {
+                session
+                    .prompt("start blocking tool".to_string(), PromptOptions::default())
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("operation started");
+        let path = session.session_file().expect("active session persisted");
+        session.downgrade_to_reader();
+        let before = session.messages();
+        let mut external = SessionManager::open(&path, None, None).expect("new writer");
+        external
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text(
+                        "external while running".to_string(),
+                    ),
+                    timestamp: 1,
+                },
+            )))
+            .expect("external append");
+        drop(external);
+        assert!(
+            !session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("deferred refresh")
+        );
+        assert_eq!(
+            session.messages(),
+            before,
+            "active context must remain untouched"
+        );
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), completed.notified())
+            .await
+            .expect("tool completed");
+        let _result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("prompt finished")
+            .expect("join prompt");
+        assert!(
+            session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("refresh after run")
+        );
+        assert!(
+            session
+                .messages()
+                .iter()
+                .any(|message| message_text(message) == "external while running")
+        );
+        host.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn follower_defers_refresh_during_navigation_and_keeps_selected_branch() {
+    run(async {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let factory: kiana_ext_api::types::ExtensionFactory = Arc::new({
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |kiana| {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                let _ = kiana.on(
+                    ExtensionEventKind::SessionBeforeTree,
+                    ExtensionHandler::Standard(Arc::new(move |_, _| {
+                        let started = Arc::clone(&started);
+                        let release = Arc::clone(&release);
+                        Box::pin(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok(None)
+                        })
+                    })),
+                );
+                Box::pin(async {})
+            }
+        });
+        let host = runtime_host(RuntimeHostOptions {
+            extension_factory: Some(factory),
+            ..Default::default()
+        })
+        .await;
+        host.bind_extensions().await;
+        host.set_responses(vec![
+            kiana_ai::providers::faux::FauxResponseStep::Message(
+                kiana_ai::providers::faux::faux_assistant_message(
+                    "first reply",
+                    Default::default(),
+                ),
+            ),
+            kiana_ai::providers::faux::FauxResponseStep::Message(
+                kiana_ai::providers::faux::faux_assistant_message(
+                    "second reply",
+                    Default::default(),
+                ),
+            ),
+        ]);
+        let session = host.runtime.session();
+        session
+            .prompt("first".to_string(), PromptOptions::default())
+            .await
+            .expect("first");
+        session
+            .prompt("second".to_string(), PromptOptions::default())
+            .await
+            .expect("second");
+        let target = session.with_session_manager_mut(|manager| {
+            manager
+                .get_entries()
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    SessionEntry::Message(message) if message.message.role() == "user" => {
+                        Some(message.id.clone())
+                    }
+                    _ => None,
+                })
+                .expect("second user")
+        });
+        let path = session.session_file().expect("session file");
+        session.downgrade_to_reader();
+        let navigation = tokio::task::spawn_local({
+            let session = session.clone();
+            async move { session.navigate_tree(target, Default::default()).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("operation started");
+        let mut external = SessionManager::open(&path, None, None).expect("new writer");
+        external
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text(
+                        "external after branch".to_string(),
+                    ),
+                    timestamp: 2,
+                },
+            )))
+            .expect("append");
+        drop(external);
+        assert!(
+            !session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("deferred")
+        );
+        release.notify_one();
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(10), navigation)
+                .await
+                .expect("navigation finished")
+                .expect("join")
+                .expect("navigate")
+                .cancelled
+        );
+        let selected =
+            session.with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned));
+        assert!(
+            session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("refresh")
+        );
+        assert_eq!(
+            session.with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned)),
+            selected
+        );
+        assert!(
+            !session
+                .messages()
+                .iter()
+                .any(|message| message_text(message) == "external after branch")
+        );
+        host.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn settles_the_active_response_before_session_replacement() {
     run(async {
         let started = Arc::new(tokio::sync::Notify::new());
@@ -1454,6 +1691,8 @@ async fn settles_the_active_response_before_session_replacement() {
             let mut tool = common::simple_tool_definition("block", "Blocks until aborted", None);
             tool.execute = Arc::new(BlockingExecute {
                 started: Arc::clone(&started_for_tool),
+                release: None,
+                completed: None,
             });
             kiana.register_tool(tool);
             Box::pin(async {})
