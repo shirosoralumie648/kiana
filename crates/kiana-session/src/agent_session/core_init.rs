@@ -820,7 +820,7 @@ impl Core {
         projection: &SessionProjection,
     ) -> Result<crate::work_context::ScopedProjection, crate::work_context::ContextScopeError> {
         let snapshot = lock(&self.work_scope).clone();
-        let branch = self.branch();
+        let branch = self.with_session(SessionManager::current_branch_shared);
         let (active, active_uid, legacy_enabled) =
             crate::work_context::scope_focus(branch.iter().rev());
         let focus_history = crate::work_context::has_focus_history(&branch);

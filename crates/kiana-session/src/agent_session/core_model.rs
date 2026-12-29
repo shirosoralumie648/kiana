@@ -369,7 +369,7 @@ impl Core {
             return None;
         }
         let projection = self.projection();
-        let branch = self.branch();
+        let branch = self.with_session(SessionManager::current_branch_shared);
         // A local estimate remains available to preflight. Until a fresh
         // usage sample arrives, the public stats must not present an old
         // provider reading (or its replacement estimate) as measured.

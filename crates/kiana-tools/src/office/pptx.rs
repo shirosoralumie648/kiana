@@ -6,6 +6,8 @@ use super::error::OfficeReadError;
 use super::rels;
 use super::xml::{self, Element};
 
+mod table;
+
 pub(crate) fn parse(entries: &HashMap<String, Vec<u8>>) -> Result<String, OfficeReadError> {
     let presentation_bytes = entries
         .get("ppt/presentation.xml")
@@ -68,7 +70,7 @@ fn parse_slide(
         }
     }
     if let Some(tree) = xml::find_descendant(&root, "spTree") {
-        render_shapes(entries, slide_part, &relationships, tree, out)?;
+        render_shapes(entries, slide_part, &relationships, tree, out, &mut 0)?;
     }
     if let Some(notes) = relationships
         .iter()
@@ -92,13 +94,16 @@ fn render_shapes(
     relationships: &[rels::Relationship],
     container: &Element,
     out: &mut String,
+    table_count: &mut usize,
 ) -> Result<(), OfficeReadError> {
     for child in container.children() {
         match xml::local_name(&child.name) {
             "sp" => render_shape(child, out),
             "pic" => render_picture(slide_part, relationships, child, out),
-            "graphicFrame" => render_graphic_frame(entries, slide_part, relationships, child, out)?,
-            "grpSp" => render_shapes(entries, slide_part, relationships, child, out)?,
+            "graphicFrame" => {
+                render_graphic_frame(entries, slide_part, relationships, child, out, table_count)?
+            }
+            "grpSp" => render_shapes(entries, slide_part, relationships, child, out, table_count)?,
             _ => {}
         }
     }
@@ -166,8 +171,18 @@ fn render_graphic_frame(
     relationships: &[rels::Relationship],
     frame: &Element,
     out: &mut String,
+    table_count: &mut usize,
 ) -> Result<(), OfficeReadError> {
-    let Some(chart) = xml::find_descendant(frame, "chart") else {
+    let data = frame
+        .first_named("graphic")
+        .and_then(|g| g.first_named("graphicData"));
+    if let Some(table) = data.and_then(|data| data.first_named("tbl")) {
+        *table_count += 1;
+        table::render(table, *table_count, out);
+        return Ok(());
+    }
+    let Some(chart) = data.and_then(|data| data.first_named("chart")) else {
+        out.push_str("[未读取的图形对象] 不支持的 graphicFrame\n");
         return Ok(());
     };
     let rel_id = chart.attr("id").unwrap_or("");
@@ -175,10 +190,12 @@ fn render_graphic_frame(
         .iter()
         .find(|relationship| relationship.id == rel_id)
     else {
+        out.push_str("[未读取的图表] 找不到图表关系\n");
         return Ok(());
     };
     let target = rels::resolve_target(slide_part, &relationship.target);
     let Some(bytes) = entries.get(&target) else {
+        out.push_str("[未读取的图表] 找不到图表文件\n");
         return Ok(());
     };
     let chart_root = xml::parse(bytes)?;
@@ -287,3 +304,6 @@ fn paragraph_text(paragraph: &Element) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;
