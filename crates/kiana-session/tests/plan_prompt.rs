@@ -82,6 +82,74 @@ async fn next_plan_request(harness: &Harness) -> (SystemMessage, String) {
 }
 
 #[tokio::test]
+async fn model_receives_described_plan_tool_schema() {
+    run(async {
+        for (tracking, name, list, label) in [
+            ("update_plan", "update_plan", "plan", "step"),
+            ("todo_write", "TodoWrite", "todos", "content"),
+        ] {
+            let harness = create_harness(HarnessOptions {
+                settings: Some(settings_from_json(
+                    json!({"planning": {"tracking": tracking}}),
+                )),
+                ..Default::default()
+            })
+            .await;
+            let system = next_system_message(&harness).await;
+            let tools = system.tools_added.expect("model receives tools");
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("plan tool declared");
+            let list_schema = &tool.parameters["properties"][list];
+            assert_eq!(list_schema["type"], "array");
+            let fields = &list_schema["items"]["properties"];
+            assert_eq!(fields[label]["type"], "string");
+            for field in [label, "status", "activeForm"] {
+                assert!(
+                    fields[field]["description"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                );
+            }
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_keeps_same_name_custom_plan_tool_schema() {
+    run(async {
+        let builtin = create_harness(HarnessOptions::default()).await;
+        let schema = builtin
+            .session
+            .get_tool_definition("update_plan")
+            .expect("built-in plan tool")
+            .parameters;
+        builtin.cleanup();
+        let mut custom = simple_tool_definition("update_plan", "custom plan tool", None);
+        custom.parameters = schema.clone();
+        custom.default_active = Some(true);
+        let harness = create_harness(HarnessOptions {
+            custom_tools: vec![custom],
+            ..Default::default()
+        })
+        .await;
+        assert!(!harness.session.is_builtin_plan_tool("update_plan"));
+        let system = next_system_message(&harness).await;
+        let tools = system.tools_added.expect("model receives tools");
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == "update_plan")
+            .expect("custom tool declared");
+        assert_eq!(tool.parameters, schema);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn permission_and_plan_changes_keep_the_cached_system_prompt_prefix() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;

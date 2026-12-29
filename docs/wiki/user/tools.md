@@ -465,6 +465,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | `wait` | `timeout_ms`（0–3600000，默认 60000），可选 `task_id`（等指定后台任务到终态） | 不轮询：同时等超时、取消、用户消息和后台变化。返回 `{reason: "timeout" \| "background_task" \| "user_message" \| "cancelled", elapsed_ms}`，有 `task_id` 时附任务状态与输出尾部。等待期间 0 次模型请求，超时不取消后台任务 |
 | `send_message_to_user` | `message`（trim 后非空，≤2000 字符），可选 `level: "info" \| "warning"` | 不结束 turn 的异步捎话：发 `HookNotification`（`hook_event: "agent_message"`），TUI 显示为普通通知。会话级限频 60 秒 5 条，超限返回工具错误。成功返回 `{"delivered": true}` |
 
+计划工具向模型声明参数结构，执行时保留原始参数并严格校验；无效输入不改计划。
+
 下表以默认基础工具集为起点。各行独立，未列出的设置沿用默认值。
 
 | 会话设置 | 对模型可见的规划与提问工具 |

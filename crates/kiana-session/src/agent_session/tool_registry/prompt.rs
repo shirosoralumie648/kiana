@@ -119,6 +119,9 @@ impl Core {
                         // validation and the persisted session entries.
                         for tool in added.iter_mut() {
                             self.apply_dynamic_tool_declaration(tool);
+                            if self.is_builtin_plan_tool(&tool.name) {
+                                crate::agent_session::plan_tools::describe_steps(tool);
+                            }
                         }
                         if let Some(description) = &structured_output_description {
                             for tool in added
