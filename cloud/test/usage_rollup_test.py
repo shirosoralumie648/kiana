@@ -317,11 +317,11 @@ class UsageRollup(unittest.TestCase):
         db.execute("INSERT INTO model_quota_push(session_digest,opted_at) VALUES('first',?)",(START,))
         query = (CLOUD / "src/service/push.rs").read_text()
         wake = re.search(r'stmt\(&db, "([^"]*UPDATE model_quota_push[^"]+)"', query, re.MULTILINE).group(1)
-        self.assertEqual(db.execute(wake,(START-1,"d","owner",START,START)).fetchall(),[])
-        self.assertEqual(db.execute(wake,(START,"d","other",START,START)).fetchall(),[])
-        self.assertEqual(db.execute(wake,(START,"d","owner",START,START)).fetchall(),
+        self.assertEqual(db.execute(wake,(START-1,"d","owner",START)).fetchall(),[])
+        self.assertEqual(db.execute(wake,(START,"d","other",START)).fetchall(),[])
+        self.assertEqual(db.execute(wake,(START,"d","owner",START)).fetchall(),
                          [("first","fixture-endpoint")])
-        self.assertEqual(db.execute(wake,(START+1,"d","owner",START,START)).fetchall(),[])
+        self.assertEqual(db.execute(wake,(START+1,"d","owner",START)).fetchall(),[])
         db.execute("UPDATE pm_push SET session_digest='second' WHERE session_digest='first'")
         self.assertEqual(db.execute("SELECT count(*) FROM model_quota_push").fetchone()[0],0)
 
