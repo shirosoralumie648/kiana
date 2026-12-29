@@ -4117,17 +4117,6 @@ pub(crate) fn handle_google_chunk_with_usage_state(
     Ok(())
 }
 
-/// `json_number`（TS 的 `|| 0`）。
-///
-/// 缺失、`null`、非数字、`NaN`、`Infinity` 都返回 0；负数原样保留（JS 里负数是真值），
-/// 后续转 `u64` 时按饱和转换变成 0。
-fn json_number(value: Option<&Value>) -> f64 {
-    match value.and_then(Value::as_f64) {
-        Some(number) if number.is_finite() => number,
-        _ => 0.0,
-    }
-}
-
 /// 结束当前块并 push 对应的 end 事件。
 ///
 /// `kind` 必须对应 `output.content` 的**最后一个**块（由调用方保证，见
