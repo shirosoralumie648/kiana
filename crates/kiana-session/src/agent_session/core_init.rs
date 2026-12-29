@@ -3,7 +3,7 @@
 
 mod startup_context;
 mod telemetry_init;
-use startup_context::{read_registry, startup_continuity};
+use startup_context::{read_registry, session_execution_refusal, startup_continuity};
 
 use super::memory_runtime::resolve_session_memory_resolution;
 use super::nested_instructions::NestedInstructionState;
@@ -141,18 +141,8 @@ impl Core {
             continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取 writer lease 再取 execution claim，被拒绝的进程不得写合成 tool result，Busy 路径零写入。
-        let writer_lease_refusal = session_manager
-            .acquire_existing_writer_lease()
-            .err()
-            .map(|error| error.to_string());
-        let execution_refusal = writer_lease_refusal.or_else(|| {
-            continuity.as_ref().and_then(|runtime| {
-                runtime
-                    .begin_session(session_manager.get_session_id())
-                    .err()
-            })
-        });
+        let execution_refusal =
+            session_execution_refusal(&mut session_manager, continuity.as_deref());
         // plan / plan-mode 状态从会话里的 `plan-mode` 自定义条目恢复（最新的生效）。
         let plan_state = plan_state_from_entries(&session_manager.get_branch(None));
         let snapshot = Arc::new(SessionSnapshot::new(&session_manager));
