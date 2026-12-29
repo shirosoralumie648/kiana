@@ -287,3 +287,146 @@ fn checkpoint_undo_validates_every_file_before_writing_and_restores_original_byt
 fn text_before(path: &str) -> Vec<u8> {
     format!("before rewind\0{path}").into_bytes()
 }
+
+#[test]
+fn scan_limit_does_not_report_an_unchecked_original_as_deleted() {
+    let w = Workspace::new();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(w.directory.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    for i in 0..19_999 {
+        w.put(&format!("m{i:05}.txt"), b"");
+    }
+    w.put("z-receipt.txt", b"same bytes\n");
+    let turn = w.start();
+    w.put("a-copy.txt", b"same bytes\n");
+    let outcome = w.post("finish", json!({"turn": turn})).unwrap();
+    assert_eq!(outcome["incomplete"], true);
+    let files = outcome["files"].as_array().unwrap();
+    assert!(files.iter().any(|item| item["path"] == "a-copy.txt"
+        && item["status"] == "added"
+        && item.get("paired_path").is_none()));
+    assert!(!files.iter().any(|item| item["path"] == "z-receipt.txt"));
+    assert!(
+        w.post("file", json!({"turn": turn, "path": "z-receipt.txt"}))
+            .is_err()
+    );
+    assert_eq!(w.bytes("z-receipt.txt"), b"same bytes\n");
+}
+
+#[test]
+fn incomplete_baseline_does_not_claim_an_unseen_old_file_was_added() {
+    let w = Workspace::new();
+    w.put("old.txt", b"old");
+    let turn = w.start();
+    let space = w.ide.space(w.ide.default_space_id()).unwrap();
+    {
+        let mut history = crate::lock_unpoisoned(&space.review_history);
+        let before = &mut history.turn_mut(&turn).unwrap().before;
+        before.files.remove("old.txt");
+        before.incomplete = true;
+    }
+    w.put("new.txt", b"new");
+    let outcome = w.post("finish", json!({"turn": turn})).unwrap();
+    assert_eq!(outcome["incomplete"], true);
+    assert!(outcome["files"].as_array().unwrap().is_empty());
+    assert!(
+        w.post("file", json!({"turn": turn, "path": "old.txt"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn read_budget_failure_does_not_report_or_preview_a_deletion() {
+    let w = Workspace::new();
+    w.put("large.txt", b"before");
+    let turn = w.start();
+    fs::File::create(w.directory.path().join("large.txt"))
+        .unwrap()
+        .set_len(512 * 1024 * 1024 + 1)
+        .unwrap();
+    let outcome = w.post("finish", json!({"turn": turn})).unwrap();
+    assert_eq!(outcome["incomplete"], true);
+    assert!(outcome["files"].as_array().unwrap().is_empty());
+    assert!(
+        w.post("file", json!({"turn": turn, "path": "large.txt"}))
+            .is_err()
+    );
+    assert!(
+        w.post(
+            "restore",
+            json!({"turn": turn, "path": "large.txt", "action": "revert"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn incomplete_non_git_scan_still_reports_verified_modification() {
+    let w = Workspace::new();
+    w.put("visible.txt", b"before");
+    let mut deep = w.directory.path().to_path_buf();
+    for _ in 0..65 {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("hidden.txt"), b"old").unwrap();
+    let turn = w.start();
+    w.put("visible.txt", b"after");
+    fs::write(deep.join("hidden.txt"), b"changed").unwrap();
+    let outcome = w.post("finish", json!({"turn": turn})).unwrap();
+    assert_eq!(outcome["incomplete"], true);
+    let files = outcome["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "visible.txt");
+    assert_eq!(files[0]["status"], "modified");
+    assert_eq!(files[0]["restorable"], false);
+    assert!(
+        w.post("file", json!({"turn": turn, "path": "visible.txt"}))
+            .is_ok()
+    );
+    assert!(
+        w.post(
+            "restore",
+            json!({"turn": turn, "path": "visible.txt", "action": "revert"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn verified_deletion_move_and_same_content_copy_are_distinct() {
+    let w = Workspace::new();
+    w.put("deleted", b"deleted");
+    w.put("old-name", b"moved");
+    w.put("original", b"copied");
+    let turn = w.start();
+    fs::remove_file(w.directory.path().join("deleted")).unwrap();
+    fs::rename(
+        w.directory.path().join("old-name"),
+        w.directory.path().join("new-name"),
+    )
+    .unwrap();
+    w.put("copy", b"copied");
+    let outcome = w.post("finish", json!({"turn": turn})).unwrap();
+    assert_eq!(outcome["incomplete"], false);
+    let files = outcome["files"].as_array().unwrap();
+    let item = |path: &str| files.iter().find(|v| v["path"] == path).unwrap();
+    assert_eq!(item("deleted")["status"], "deleted");
+    assert!(item("deleted").get("paired_path").is_none());
+    assert_eq!(item("old-name")["paired_path"], "new-name");
+    assert_eq!(item("new-name")["paired_path"], "old-name");
+    assert_eq!(item("copy")["status"], "added");
+    assert!(item("copy").get("paired_path").is_none());
+    w.post(
+        "restore",
+        json!({"turn": turn, "path": "deleted", "action": "revert"}),
+    )
+    .unwrap();
+    assert_eq!(w.bytes("deleted"), b"deleted");
+}
