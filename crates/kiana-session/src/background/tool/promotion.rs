@@ -10,7 +10,7 @@ use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
 use kiana_ai::types::JsonValue;
-use kiana_tools::bash::with_managed_timeout;
+use kiana_tools::bash::{with_managed_timeout, with_raw_output};
 use tokio_util::sync::CancellationToken;
 
 use super::super::closeout::{self, ChargeSource};
@@ -18,17 +18,19 @@ use super::super::journal::BackgroundTaskStatus;
 use super::super::{
     BackgroundTaskContext, BackgroundTaskManager, BackgroundTaskSpec, TaskOutcome, TaskUsage,
 };
-use super::stream::stream_snapshot;
 
 /// 前台命令转后台时返回给模型的已有输出上限（字节，保留尾部）。
 const PROMOTED_OUTPUT_TAIL_BYTES: usize = 4 * 1024;
 
-/// 前台命令的 promotion 共享状态：最新累积快照、已写入输出文件的上一份快照、
-/// 以及转后台后 attach 的输出句柄。
+/// 前台命令的共享状态：展示预览、转后台前的限额原始字节和输出句柄。
 #[derive(Default)]
 struct PromotionState {
     latest: String,
-    previous: String,
+    bytes: Vec<u8>,
+    limit: usize,
+    discarded: bool,
+    raw_available: bool,
+    write_error: Option<String>,
     output: Option<super::super::TaskOutputHandle>,
 }
 
@@ -47,6 +49,72 @@ fn foreground_deadline(
     }
     let millis = (seconds * 1000.0).min(policy.max_ms as f64);
     Some(Duration::from_millis(millis as u64))
+}
+
+fn capture_raw(state: &mut PromotionState, data: &[u8]) {
+    state.raw_available = true;
+    if state.write_error.is_some() {
+        return;
+    }
+    if let Some(output) = &state.output {
+        if let Err(error) = output.append_bytes(data) {
+            state.write_error = Some(error.to_string());
+            output.mark_truncated();
+        }
+    } else {
+        let take = data
+            .len()
+            .min(state.limit.saturating_sub(state.bytes.len()));
+        state.bytes.extend_from_slice(&data[..take]);
+        state.discarded |= take < data.len();
+    }
+}
+
+fn attach_output(state: &mut PromotionState, output: super::super::TaskOutputHandle) {
+    if state.output.is_some() {
+        return;
+    }
+    if let Err(error) = output.append_bytes(&state.bytes) {
+        state.write_error = Some(error.to_string());
+        output.mark_truncated();
+    }
+    state.bytes = Vec::new();
+    if state.discarded || (!state.raw_available && !state.latest.is_empty()) {
+        output.mark_truncated();
+    }
+    state.output = Some(output);
+}
+
+fn raw_callback(state: Arc<std::sync::Mutex<PromotionState>>) -> Arc<dyn Fn(&[u8]) + Send + Sync> {
+    Arc::new(move |data| capture_raw(&mut state.lock().unwrap_or_else(|p| p.into_inner()), data))
+}
+
+/// Without a raw stream, keep the best available preview and report it as incomplete.
+fn save_fallback(state: &mut PromotionState, final_text: Option<&str>) {
+    if state.raw_available {
+        return;
+    }
+    let text = final_text
+        .filter(|text| !text.is_empty())
+        .unwrap_or(&state.latest)
+        .to_owned();
+    if let Some(output) = &state.output {
+        if let Err(error) = output.append(&text) {
+            state.write_error = Some(error.to_string());
+        }
+        output.mark_truncated();
+    }
+}
+
+fn report_save_error(
+    mut outcome: TaskOutcome,
+    state: &std::sync::Mutex<PromotionState>,
+) -> TaskOutcome {
+    if let Some(error) = &state.lock().unwrap_or_else(|p| p.into_inner()).write_error {
+        let reason = outcome.reason.take().unwrap_or_default();
+        outcome.reason = Some(format!("{reason}; could not save command output: {error}"));
+    }
+    outcome
 }
 
 /// 前台执行；到达超时后把仍在运行的同一个 future 转给后台 manager 继续执行。
@@ -68,18 +136,25 @@ pub(super) async fn run_foreground_or_promote(
     host_on_update: Option<AgentToolUpdateCallback>,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
     let deadline = foreground_deadline(&params, timeout_policy);
-    let state = Arc::new(std::sync::Mutex::new(PromotionState::default()));
+    let state = Arc::new(std::sync::Mutex::new(PromotionState {
+        limit: usize::try_from(manager.inner.options.max_output_bytes).unwrap_or(usize::MAX),
+        ..PromotionState::default()
+    }));
+    let raw = raw_callback(Arc::clone(&state));
     let started = Arc::new(tokio::sync::Notify::new());
     let progress = promotion_progress(Arc::clone(&state), Arc::clone(&started), host_on_update);
     let inner_cancel = CancellationToken::new();
     let inner_signal = inner_cancel.clone();
     // Match any later sandbox approval to the arguments in the live tool call.
     let mut inner_future: BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>> =
-        Box::pin(with_managed_timeout(async move {
-            executor
-                .execute(&call_id, params, Some(&inner_signal), Some(progress))
-                .await
-        }));
+        Box::pin(with_raw_output(
+            raw,
+            with_managed_timeout(async move {
+                executor
+                    .execute(&call_id, params, Some(&inner_signal), Some(progress))
+                    .await
+            }),
+        ));
     // 计时从第一次 progress 开始：审批/权限等待发生在内层调用之前，不计入命令超时。
     let timeout_ready = async {
         started.notified().await;
@@ -140,9 +215,11 @@ fn promotion_progress(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.latest = text.clone();
-            let output = state.output.clone();
-            if let Some(output) = output {
-                stream_snapshot(&output, &mut state.previous, &text);
+            if !state.raw_available
+                && !text.is_empty()
+                && let Some(output) = &state.output
+            {
+                output.mark_truncated();
             }
         }
         started.notify_one();
@@ -183,7 +260,7 @@ async fn promote_after_timeout(
     let inner_slot = Arc::new(std::sync::Mutex::new(Some(inner_future)));
     let slot_for_task = Arc::clone(&inner_slot);
     let launch = manager
-        .start(spec, move |context| async move {
+        .start_promoted(spec, move |context| async move {
             let inner_future = slot_for_task
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -211,6 +288,20 @@ async fn promote_after_timeout(
             return Err(super::super::worker::launch_error(error));
         }
     };
+    // Bind before yielding the task id: a queued worker may not have been polled yet.
+    let slot = manager
+        .inner
+        .tasks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&handle.task_id)
+        .cloned();
+    if let Some(slot) = slot {
+        let output = super::super::TaskOutputHandle {
+            inner: Arc::clone(&slot.output),
+        };
+        attach_output(&mut state.lock().unwrap_or_else(|p| p.into_inner()), output);
+    }
     super::super::worker::track(worker, manager, &handle).await;
     let output_so_far = state
         .lock()
@@ -230,7 +321,7 @@ async fn promote_after_timeout(
     ))
 }
 
-/// promotion 后后台任务的执行体：先把已有快照补写进输出文件，再继续驱动同一个内层
+/// promotion 后后台任务的执行体：先把已有原始字节写进输出文件，再继续驱动同一个内层
 /// future；取消 token 触发时把取消传给内层。`TaskOutcome.output` 必须留空，因为流式
 /// 输出已经写进输出文件（`finish_task` 会把非空 `output` 再追加一次）。
 async fn run_promoted_bash(
@@ -244,9 +335,7 @@ async fn run_promoted_bash(
         let mut guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let latest = guard.latest.clone();
-        guard.output = Some(output.clone());
-        stream_snapshot(&output, &mut guard.previous, &latest);
+        attach_output(&mut guard, output.clone());
     }
     enum PromotedOutcome {
         Done(Result<AgentToolResult<JsonValue>, AgentToolError>),
@@ -269,18 +358,21 @@ async fn run_promoted_bash(
         &crate::acceptance::AcceptanceContext::new(&context.workdir, &[]),
     );
     let acceptance = Some(acceptance);
+    {
+        let text = result
+            .as_ref()
+            .ok()
+            .map(|result| crate::continuity::tool_result_text(&result.content));
+        save_fallback(
+            &mut state.lock().unwrap_or_else(|p| p.into_inner()),
+            text.as_deref(),
+        );
+    }
     if context.cancel.is_cancelled() || inner_cancel.is_cancelled() {
-        return TaskOutcome::cancelled().with_acceptance(acceptance);
+        return report_save_error(TaskOutcome::cancelled(), &state).with_acceptance(acceptance);
     }
     match result {
         Ok(result) => {
-            let text = crate::continuity::tool_result_text(&result.content);
-            {
-                let mut guard = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                stream_snapshot(&output, &mut guard.previous, &text);
-            }
             let usage = result.usage.as_ref().map(|usage| TaskUsage {
                 input_tokens: usage.input,
                 output_tokens: usage.output,
@@ -293,10 +385,13 @@ async fn run_promoted_bash(
                     .and_then(|value| value.get("exit_code"))
                     .and_then(JsonValue::as_i64)
                     .map(|code| code as i32);
-                let reason = match exit_code {
+                let mut reason = match exit_code {
                     Some(code) => format!("Command exited with code {code}"),
                     None => "background command failed".to_string(),
                 };
+                if let Some(error) = &state.lock().unwrap_or_else(|p| p.into_inner()).write_error {
+                    reason.push_str(&format!("; could not save command output: {error}"));
+                }
                 return TaskOutcome {
                     status: BackgroundTaskStatus::Failed,
                     reason: Some(reason),
@@ -307,11 +402,26 @@ async fn run_promoted_bash(
                     acceptance,
                 };
             }
-            TaskOutcome::completed(String::new())
+            let write_error = state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .write_error
+                .clone();
+            let outcome = if let Some(error) = write_error {
+                let mut outcome = TaskOutcome::failed(format!(
+                    "Command exited successfully, but could not save output: {error}"
+                ));
+                outcome.exit_code = Some(0);
+                outcome
+            } else {
+                TaskOutcome::completed(String::new())
+            };
+            outcome
                 .with_usage(usage.unwrap_or_default())
                 .with_acceptance(acceptance)
         }
-        Err(error) => TaskOutcome::failed(error.message).with_acceptance(acceptance),
+        Err(error) => report_save_error(TaskOutcome::failed(error.message), &state)
+            .with_acceptance(acceptance),
     }
 }
 
@@ -333,7 +443,7 @@ fn promoted_result(
         if truncated {
             text.push_str("\n(showing the last ");
             text.push_str(&PROMOTED_OUTPUT_TAIL_BYTES.to_string());
-            text.push_str(" bytes; full output is in the output file)");
+            text.push_str(" bytes; the output file is subject to its size limit)");
         }
     }
     if let Some(notice) = startup_notice.as_deref() {
@@ -379,7 +489,7 @@ fn tail_text(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[start..], true)
 }
 
-/// `background=true` 的后台任务执行体：把工具累积快照的增量写进输出文件，最终文本留空
+/// `background=true` 的后台任务执行体：把原始字节写进输出文件，最终文本留空
 /// 交给流式输出（`finish_task` 会把非空 `output` 再追加一次）。
 pub(super) async fn run_background_bash(
     executor: Arc<dyn AgentToolExecute>,
@@ -388,41 +498,28 @@ pub(super) async fn run_background_bash(
     context: BackgroundTaskContext,
     on_update: Option<AgentToolUpdateCallback>,
 ) -> TaskOutcome {
-    // 工具更新是**累积快照**（输出超过上限后是滚动保留的尾部），只把相对上一份快照
-    // 新增的尾巴写进输出文件，避免重复或错位。
-    let streamed = Arc::new(std::sync::Mutex::new(String::new()));
-    let output = context.output.clone();
-    let progress: AgentToolUpdateCallback = {
-        let streamed = Arc::clone(&streamed);
-        let output = output.clone();
-        Arc::new(move |result: AgentToolResult<JsonValue>| {
-            let text = crate::continuity::tool_result_text(&result.content);
-            let mut previous = streamed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            stream_snapshot(&output, &mut previous, &text);
-        })
-    };
-    // 把宿主的 on_update 也接上（如果存在），两者都收到同样的部分结果。
-    let combined: AgentToolUpdateCallback = {
-        let host = on_update;
-        let progress = Arc::clone(&progress);
-        Arc::new(move |result: AgentToolResult<JsonValue>| {
-            progress(result.clone());
-            if let Some(host) = &host {
-                host(result);
-            }
-        })
-    };
+    let state = Arc::new(std::sync::Mutex::new(PromotionState {
+        output: Some(context.output.clone()),
+        ..PromotionState::default()
+    }));
+    let raw = raw_callback(Arc::clone(&state));
+    let combined = promotion_progress(
+        state.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+        on_update,
+    );
     // 后台任务的生命周期只由显式取消驱动（父 turn 结束不取消），因此把 manager 的
     // cancel token 交给底层工具：`cancel_background_task` 才能真正终止子进程。
     let signal = context.cancel.clone();
     // 后台由任务管理器控制生命周期，底层继续校验 timeout 参数。
-    let result = with_managed_timeout(async {
-        executor
-            .execute(&tool_call_id, params, Some(&signal), Some(combined))
-            .await
-    })
+    let result = with_raw_output(
+        raw,
+        with_managed_timeout(async {
+            executor
+                .execute(&tool_call_id, params, Some(&signal), Some(combined))
+                .await
+        }),
+    )
     .await;
     // 后台任务没有逐工具执行记录（receipts 只有 hash）；文件类 criterion 仍可判定，
     // 依赖输出内容/tests_passed 的 criterion 会明确成为 `Unverified`，不会被静默通过。
@@ -431,27 +528,28 @@ pub(super) async fn run_background_bash(
         &crate::acceptance::AcceptanceContext::new(&context.workdir, &[]),
     );
     let acceptance = Some(acceptance);
+    {
+        let text = result
+            .as_ref()
+            .ok()
+            .map(|result| crate::continuity::tool_result_text(&result.content));
+        save_fallback(
+            &mut state.lock().unwrap_or_else(|p| p.into_inner()),
+            text.as_deref(),
+        );
+    }
     if context.cancel.is_cancelled() {
-        return TaskOutcome::cancelled().with_acceptance(acceptance);
+        return report_save_error(TaskOutcome::cancelled(), &state).with_acceptance(acceptance);
     }
     match result {
         Ok(result) => {
-            let text = crate::continuity::tool_result_text(&result.content);
             let usage = result.usage.as_ref().map(|usage| TaskUsage {
                 input_tokens: usage.input,
                 output_tokens: usage.output,
                 total_tokens: usage.total_tokens,
             });
-            // 流式更新已经把大部分文本写进输出文件；这里用同一套重叠逻辑补齐尚未流出
-            // 的尾部，避免同一段结果在文件里出现两次。
-            {
-                let mut previous = streamed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                stream_snapshot(&output, &mut previous, &text);
-            }
             if result.is_error == Some(true) {
-                // 非零退出时 `content` 是完整输出：不要再把它塞进 `terminal.reason`
+                // 非零退出时不要把展示文本塞进 `terminal.reason`
                 // （journal 只需要一句可读摘要）。退出码优先取 structuredContent。
                 let exit_code = result
                     .structured_content
@@ -459,10 +557,13 @@ pub(super) async fn run_background_bash(
                     .and_then(|value| value.get("exit_code"))
                     .and_then(JsonValue::as_i64)
                     .map(|code| code as i32);
-                let reason = match exit_code {
+                let mut reason = match exit_code {
                     Some(code) => format!("Command exited with code {code}"),
                     None => "background command failed".to_string(),
                 };
+                if let Some(error) = &state.lock().unwrap_or_else(|p| p.into_inner()).write_error {
+                    reason.push_str(&format!("; could not save command output: {error}"));
+                }
                 return TaskOutcome {
                     status: BackgroundTaskStatus::Failed,
                     reason: Some(reason),
@@ -473,10 +574,128 @@ pub(super) async fn run_background_bash(
                     acceptance,
                 };
             }
-            TaskOutcome::completed(String::new())
+            let write_error = state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .write_error
+                .clone();
+            let outcome = if let Some(error) = write_error {
+                let mut outcome = TaskOutcome::failed(format!(
+                    "Command exited successfully, but could not save output: {error}"
+                ));
+                outcome.exit_code = Some(0);
+                outcome
+            } else {
+                TaskOutcome::completed(String::new())
+            };
+            outcome
                 .with_usage(usage.unwrap_or_default())
                 .with_acceptance(acceptance)
         }
-        Err(error) => TaskOutcome::failed(error.message).with_acceptance(acceptance),
+        Err(error) => report_save_error(TaskOutcome::failed(error.message), &state)
+            .with_acceptance(acceptance),
+    }
+}
+
+#[cfg(test)]
+mod raw_capture_tests {
+    use super::*;
+    use crate::background::{BackgroundTaskOutput, TaskOutputHandle};
+
+    #[test]
+    fn raw_capture_preserves_duplicates_order_and_binary_across_promotion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("output");
+        let output =
+            TaskOutputHandle::from_output(BackgroundTaskOutput::open(&path, 100_000).unwrap());
+        let mut state = PromotionState {
+            limit: 100_000,
+            ..PromotionState::default()
+        };
+        capture_raw(&mut state, b"BEGIN\n");
+        attach_output(&mut state, output.clone());
+        let lines = b"tick\n".repeat(6000);
+        capture_raw(&mut state, &lines);
+        capture_raw(&mut state, b"\xffEND\n");
+        let mut expected = b"BEGIN\n".to_vec();
+        expected.extend_from_slice(&lines);
+        expected.extend_from_slice(b"\xffEND\n");
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+        assert!(!output.is_truncated());
+    }
+
+    #[test]
+    fn raw_capture_marks_pre_and_post_promotion_loss() {
+        for before in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("output");
+            let output =
+                TaskOutputHandle::from_output(BackgroundTaskOutput::open(&path, 4).unwrap());
+            let mut state = PromotionState {
+                limit: 4,
+                ..PromotionState::default()
+            };
+            if !before {
+                attach_output(&mut state, output.clone());
+            }
+            capture_raw(&mut state, b"abcdef");
+            if before {
+                attach_output(&mut state, output.clone());
+            }
+            assert_eq!(std::fs::read(path).unwrap(), b"abcd");
+            assert!(output.is_truncated());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_promotion_drives_existing_future_to_cleanup() {
+        use crate::background::BackgroundTaskOptions;
+        use crate::background::journal::{MemoryTaskJournal, RecordingNotifier};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BackgroundTaskManager::new(BackgroundTaskOptions::new(
+            dir.path(),
+            Arc::new(MemoryTaskJournal::new()),
+            Arc::new(RecordingNotifier::new()),
+        ));
+        let state = Arc::new(std::sync::Mutex::new(PromotionState {
+            limit: 1024,
+            ..PromotionState::default()
+        }));
+        capture_raw(&mut state.lock().unwrap(), b"BEGIN\n");
+        let cancel = CancellationToken::new();
+        let observed = Arc::new(AtomicBool::new(false));
+        let cancel_for_future = cancel.clone();
+        let observed_for_future = observed.clone();
+        let future: BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>> =
+            Box::pin(async move {
+                cancel_for_future.cancelled().await;
+                observed_for_future.store(true, Ordering::SeqCst);
+                Err(AgentToolError {
+                    message: "cancelled".to_string(),
+                    name: None,
+                    stack: None,
+                })
+            });
+        let permit = Arc::new(tokio::sync::Semaphore::new(0));
+        let handle = manager
+            .start_promoted_with_permits(
+                BackgroundTaskSpec::new("session", "turn", "bash"),
+                move |context| run_promoted_bash(future, cancel, context, state),
+                permit,
+            )
+            .await
+            .unwrap();
+        let record = manager.task(&handle.task_id).await.unwrap().unwrap();
+        assert_eq!(record.status, BackgroundTaskStatus::Queued);
+        assert!(manager.cancel(&handle.task_id).await.unwrap());
+        let task_id = handle.task_id;
+        let path = handle.output_path;
+        assert!(observed.load(Ordering::SeqCst));
+        let record = manager.task(&task_id).await.unwrap().unwrap();
+        assert_eq!(record.status, BackgroundTaskStatus::Cancelled);
+        assert_eq!(std::fs::read(path).unwrap(), b"BEGIN\n");
+        assert!(!record.output_truncated);
     }
 }
