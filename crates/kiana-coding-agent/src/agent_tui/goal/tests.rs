@@ -95,15 +95,22 @@ fn parse_goal_command_reads_subcommands() {
 
 #[test]
 fn goal_status_text_follows_status() {
-    let mut state = SessionGoalState::new("修好 5 个失败的测试", 100);
-    let active = goal_status_text(&state).expect("active text");
-    assert!(active.contains("第 1/12 轮"), "{active}");
-    assert!(active.contains("$0.00"), "{active}");
+    let mut state = SessionGoalState::new("修好测试", 100);
+    assert_eq!(
+        goal_status_text(&state).as_deref(),
+        Some("目标 修好测试 · 第 1/12 轮 · $0.00")
+    );
+
+    let long = SessionGoalState::new("修复所有错误并更新全部文档", 100);
+    assert_eq!(
+        goal_status_text(&long).as_deref(),
+        Some("目标 修复所有错误并… · 第 1/12 轮 · $0.00")
+    );
+
     state.status = GoalStatus::Paused;
-    assert!(
-        goal_status_text(&state)
-            .unwrap()
-            .contains("修好 5 个失败的测试")
+    assert_eq!(
+        goal_status_text(&state).as_deref(),
+        Some("目标 修好测试 · 已暂停 · 第 1/12 轮 · $0.00")
     );
     state.status = GoalStatus::AwaitingConfirmation;
     assert!(goal_status_text(&state).unwrap().contains("等待确认"));
