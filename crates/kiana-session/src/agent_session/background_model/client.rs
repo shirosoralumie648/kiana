@@ -195,8 +195,7 @@ impl BackgroundModelService {
                     &model,
                     &limited,
                     &tracker,
-                    system,
-                    user,
+                    (system, user),
                     max_tokens,
                     extra_cancel,
                 )
@@ -211,8 +210,7 @@ impl BackgroundModelService {
                     lock(&self.ledger).record_success(
                         &ledger::today(),
                         operation,
-                        &model.provider,
-                        &model.id,
+                        (&model.provider, &model.id),
                         &success.usage,
                         success.cost_usd,
                         duration_ms,
@@ -243,8 +241,7 @@ impl BackgroundModelService {
         model: &Model,
         limited: &SharedHttpClient,
         tracker: &Arc<RequestTracker>,
-        system: Option<&str>,
-        user: &str,
+        (system, user): (Option<&str>, &str),
         max_tokens: u64,
         extra_cancel: Option<&CancellationToken>,
     ) -> Result<AttemptSuccess, BackgroundModelError> {

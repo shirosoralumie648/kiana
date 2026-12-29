@@ -330,8 +330,8 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
     if state.profile != owner
         || state.version < 5
         || state.version > VERSION
-        || !activity::valid(&state)
-        || !ticket_watch::valid(&state)
+        || !activity::valid(state)
+        || !ticket_watch::valid(state)
         || state
             .consumed_offers
             .as_ref()

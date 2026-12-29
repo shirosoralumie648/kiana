@@ -431,10 +431,8 @@ pub(crate) async fn create_agent_session_with_env(
     let resource_loader: Arc<dyn ResourceLoader> = match resource_loader_option {
         Some(resource_loader) => resource_loader,
         None => {
-            // `ResourceLoader` 与 TS 一样在单线程上运行（trait 不带 Send/Sync）。
-            #[allow(clippy::arc_with_non_send_sync)]
-            let loader: Arc<dyn ResourceLoader> =
-                Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+            let loader: Box<dyn ResourceLoader> =
+                Box::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
                     cwd: cwd.clone(),
                     agent_dir: agent_dir.clone(),
                     settings_manager: Some(settings_manager.clone()),
@@ -449,7 +447,7 @@ pub(crate) async fn create_agent_session_with_env(
                 return Err(CreateAgentSessionError::Other(error.to_string()));
             }
             time("resourceLoader.reload", TimingLabel::Main);
-            loader
+            crate::share_resource_loader(loader)
         }
     };
     let continuity_setting = settings_manager.get_settings().raw("continuity");

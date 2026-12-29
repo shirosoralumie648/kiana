@@ -60,10 +60,10 @@ impl FollowUpInbox {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push_back((text, origin_len));
         let previous = self.queued.fetch_max(origin_len, Ordering::SeqCst);
-        if previous < origin_len {
-            if let Some(ack) = &self.ack {
-                ack(origin_len);
-            }
+        if previous < origin_len
+            && let Some(ack) = &self.ack
+        {
+            ack(origin_len);
         }
     }
 

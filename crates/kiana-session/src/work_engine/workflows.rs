@@ -137,8 +137,7 @@ impl WorkEngine {
             definition,
             run_id,
             inputs,
-            self.authority().rules.write_scope,
-            host,
+            (self.authority().rules.write_scope, host),
             None,
             owner,
         )
@@ -191,8 +190,7 @@ impl WorkEngine {
             request.definition,
             &request.run_id,
             request.inputs,
-            scope,
-            Rc::new(host),
+            (scope, Rc::new(host)),
             Some((
                 project,
                 SavedGovernance {
@@ -212,8 +210,7 @@ impl WorkEngine {
         definition: WorkflowDefinition,
         run_id: &str,
         inputs: Value,
-        scope: Vec<String>,
-        host: Rc<dyn WorkflowHost>,
+        (scope, host): (Vec<String>, Rc<dyn WorkflowHost>),
         governed: Option<(&WorkProject, SavedGovernance)>,
         owner: Option<String>,
     ) -> Result<WorkflowRun, WorkEngineError> {

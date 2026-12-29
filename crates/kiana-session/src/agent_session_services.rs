@@ -453,10 +453,8 @@ pub async fn create_agent_session_services(
     loader_options.cwd = cwd.clone();
     loader_options.agent_dir = agent_dir.clone();
     loader_options.settings_manager = Some(settings_manager.clone());
-    // `ResourceLoader` 与 TS 一样在单线程上运行（trait 不带 Send/Sync）。
-    #[allow(clippy::arc_with_non_send_sync)]
-    let resource_loader: Arc<dyn ResourceLoader> =
-        Arc::new(DefaultResourceLoader::new(loader_options));
+    let resource_loader: Box<dyn ResourceLoader> =
+        Box::new(DefaultResourceLoader::new(loader_options));
     let reload_result = resource_loader
         .reload(options.resource_loader_reload_options)
         .await;
@@ -471,6 +469,8 @@ pub async fn create_agent_session_services(
             error.to_string(),
         ));
     }
+
+    let resource_loader = crate::share_resource_loader(resource_loader);
 
     // Reload can resolve project trust and update the settings manager's visible layers.
     let effective_env = load_session_effective_env(&settings_manager, &cwd);
