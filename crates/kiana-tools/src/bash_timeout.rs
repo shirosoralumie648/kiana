@@ -5,6 +5,22 @@
 
 use crate::bash::{BashOperationError, TimeoutPolicy, js_number_text};
 
+tokio::task_local! {
+    static MANAGED_TIMEOUT: ();
+}
+
+/// Run a shell tool call whose execution lifetime is managed by the host.
+///
+/// Timeout arguments are still validated. Keep this scope out of tool arguments
+/// so approval checks can compare the exact arguments sent by the model.
+pub async fn with_managed_timeout<F: std::future::Future>(execution: F) -> F::Output {
+    MANAGED_TIMEOUT.scope((), execution).await
+}
+
+pub(crate) fn timeout_is_managed() -> bool {
+    MANAGED_TIMEOUT.try_with(|_| ()).is_ok()
+}
+
 /// 工具层实际使用的超时解析：超过策略上限时按上限执行，并返回给用户看的说明。
 ///
 /// 非有限值、非正数仍然报错；显式超限不再直接失败。

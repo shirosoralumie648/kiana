@@ -91,7 +91,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use crate::bash_timeout::resolve_timeout_ms_clamped;
+pub use crate::bash_timeout::with_managed_timeout;
+use crate::bash_timeout::{resolve_timeout_ms_clamped, timeout_is_managed};
 use crate::definition::wrap_tool_definition;
 use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
@@ -1891,14 +1892,13 @@ impl ToolDefinitionExecute for ShellExecute {
             }
 
             let started_at = Instant::now();
-            // 内部标记：后台/转后台由外层管理生命周期，跳过超时注入但仍校验非法 timeout。
-            let no_timeout = params.get("_kiana_no_timeout") == Some(&JsonValue::Bool(true));
             // 工具层在启动进程前补齐默认超时；显式值超过配置上限时按上限执行并说明。
             let (timeout_ms, notice) =
                 resolve_timeout_ms_clamped(input.timeout, &self.timeout_policy)
                     .map_err(|error| tool_error(error.message))?;
-            let timeout = (!no_timeout).then_some(timeout_ms / 1000.0);
-            let timeout_notice = (!no_timeout).then_some(notice).flatten();
+            let use_tool_timeout = !timeout_is_managed();
+            let timeout = use_tool_timeout.then_some(timeout_ms / 1000.0);
+            let timeout_notice = use_tool_timeout.then_some(notice).flatten();
             // 第 9 周：把当前（agent run/turn）trace context 注入子进程环境。
             // `TRACEPARENT`/`TRACESTATE` 在 env 替换之后仍是最终值，直接与 KIANA_* 同列。
             let mut exec_env = spawn_context.env.clone();

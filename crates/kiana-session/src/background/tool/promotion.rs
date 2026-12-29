@@ -10,6 +10,7 @@ use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
 use kiana_ai::types::JsonValue;
+use kiana_tools::bash::with_managed_timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::super::closeout::{self, ChargeSource};
@@ -67,22 +68,18 @@ pub(super) async fn run_foreground_or_promote(
     host_on_update: Option<AgentToolUpdateCallback>,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
     let deadline = foreground_deadline(&params, timeout_policy);
-    let mut inner_params = params;
-    if let Some(object) = inner_params.as_object_mut() {
-        object.remove("background");
-        object.insert("_kiana_no_timeout".to_string(), serde_json::json!(true));
-    }
     let state = Arc::new(std::sync::Mutex::new(PromotionState::default()));
     let started = Arc::new(tokio::sync::Notify::new());
     let progress = promotion_progress(Arc::clone(&state), Arc::clone(&started), host_on_update);
     let inner_cancel = CancellationToken::new();
     let inner_signal = inner_cancel.clone();
+    // Match any later sandbox approval to the arguments in the live tool call.
     let mut inner_future: BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>> =
-        Box::pin(async move {
+        Box::pin(with_managed_timeout(async move {
             executor
-                .execute(&call_id, inner_params, Some(&inner_signal), Some(progress))
+                .execute(&call_id, params, Some(&inner_signal), Some(progress))
                 .await
-        });
+        }));
     // 计时从第一次 progress 开始：审批/权限等待发生在内层调用之前，不计入命令超时。
     let timeout_ready = async {
         started.notified().await;
@@ -420,15 +417,13 @@ pub(super) async fn run_background_bash(
     // 后台任务的生命周期只由显式取消驱动（父 turn 结束不取消），因此把 manager 的
     // cancel token 交给底层工具：`cancel_background_task` 才能真正终止子进程。
     let signal = context.cancel.clone();
-    // 后台命令不受工具自身 timeout 限制；`_kiana_no_timeout` 是工具层的内部约定，
-    // 只跳过超时注入，非法 timeout 参数仍由底层校验并报错。
-    let mut params = params;
-    if let Some(object) = params.as_object_mut() {
-        object.insert("_kiana_no_timeout".to_string(), serde_json::json!(true));
-    }
-    let result = executor
-        .execute(&tool_call_id, params, Some(&signal), Some(combined))
-        .await;
+    // 后台由任务管理器控制生命周期，底层继续校验 timeout 参数。
+    let result = with_managed_timeout(async {
+        executor
+            .execute(&tool_call_id, params, Some(&signal), Some(combined))
+            .await
+    })
+    .await;
     // 后台任务没有逐工具执行记录（receipts 只有 hash）；文件类 criterion 仍可判定，
     // 依赖输出内容/tests_passed 的 criterion 会明确成为 `Unverified`，不会被静默通过。
     let acceptance = crate::acceptance::evaluate_acceptance(
