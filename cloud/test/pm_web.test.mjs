@@ -18,6 +18,19 @@ const fits=async page=>{
 const browserOptions=process.env.KIANA_CHROME
   ? {executablePath:process.env.KIANA_CHROME} : {channel:'chromium'};
 const options={skip:!process.env.KIANA_PLAYWRIGHT||!process.env.KIANA_TEST_BIN,timeout:180000};
+async function approvalSnapshot(server,owner,taskId){
+  let status=null;
+  try{
+    const response=await server.send('/api/pm',{cookie:owner.cookie,signal:AbortSignal.timeout(2000)});
+    status=response.status;
+    if(!response.ok)return {status};
+    const snapshot=await response.json();
+    const ticket=snapshot.tickets.find(ticket=>ticket.taskId===taskId);
+    return {status,state:ticket?.state??null,approvals:ticket?.approvals.length??0,
+      allowOnce:ticket?.approvals.some(card=>card.allowOnce)??false,
+      approvalExpired:ticket?.approvals.some(card=>Number(card.expiresAt)<=Date.now())??false};
+  }catch{return {status};}
+}
 test('phone and desktop share real terminal Work, confirm a write and receive browser push',options,async t=>{
   const server=await pushFixture(t);
   const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
@@ -44,10 +57,17 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   },{endpoint:server.endpoint,publicKey:server.publicKey});
   const p=await phone.newPage(),d=await browser.newPage({viewport:{width:1220,height:795},locale:'zh-CN'});
   const errors=[],signals=[];
-  let desktopRefreshes=0;
+  let desktopRefreshes=0,phoneRefreshes=0,phoneReadStatus=null;
+  const pmUrl=server.origin+'/api/pm';
+  p.on('response',response=>{
+    if(response.url()===pmUrl&&response.request().method()==='GET')phoneReadStatus=response.status();
+  });
   for(const page of [p,d])page.on('websocket',ws=>{
     if(ws.url().endsWith('/api/pm/watch'))ws.on('framereceived',frame=>{
-      if(page===d&&frame.payload==='refresh')desktopRefreshes++;
+      if(frame.payload==='refresh'){
+        if(page===d)desktopRefreshes++;
+        else phoneRefreshes++;
+      }
       signals.push(frame.payload);
     });
   });
@@ -85,6 +105,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   await p.locator('#close').tap();
   const objective='生成签收单 <b>保持纯文本</b>';
   const api=async (...args)=>JSON.parse(await site.call(['work','pm',...args,'--json']));
+  const phoneRefreshesBeforeSend=phoneRefreshes;
   const started=Date.now();
   const sent=await api('send',objective,'--project','gallery','--write','--accept','file:reviewed.md exists');
   await Promise.all([p,d].map(page=>page.getByText(objective,{exact:true}).first().waitFor()));
@@ -95,7 +116,21 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   assert.equal(await p.locator('#briefs .objective').first().textContent(),objective);
   const notifications=()=>p.evaluate(async()=> (await (await navigator.serviceWorker.ready).getNotifications()).map(n=>({title:n.title,body:n.body,tab:n.data?.tab})));
   await p.locator('nav [data-tab=needs]').tap();
-  await p.getByRole('button',{name:'允许一次',exact:true}).waitFor({timeout:30000});
+  try{
+    await p.getByRole('button',{name:'允许一次',exact:true}).waitFor({timeout:30000});
+  }catch(error){
+    const stages={workers:site.model.workers,pushRequests:server.messages.length,
+      phoneRefreshes:phoneRefreshes-phoneRefreshesBeforeSend,phoneReadStatus};
+    const [serverState,phoneState]=await Promise.all([
+      approvalSnapshot(server,owner,sent.tickets[0]?.taskId),
+      p.evaluate(()=>({hidden:document.hidden,
+        needsSelected:document.querySelector('nav [data-tab=needs]')?.getAttribute('aria-pressed')==='true',
+        queueVisible:!!document.querySelector('#approval-queue')?.getClientRects().length,
+      })).catch(()=>null),
+    ]);
+    t.diagnostic('PM approval appearance: '+JSON.stringify({...stages,serverState,phoneState}));
+    throw error;
+  }
   await waitFor(async()=> (await notifications()).some(n=>n.tab==='needs'));
   await shot(p,'approval');await fits(p);
   await p.getByRole('button',{name:'允许一次',exact:true}).tap();
@@ -110,7 +145,6 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   const beforeRefreshes=desktopRefreshes;
   let decisionPost='not-started';
   const desktopReads=[];
-  const pmUrl=server.origin+'/api/pm';
   const isDecisionPost=request=>request.url()===pmUrl&&request.method()==='POST';
   p.on('request',request=>{if(isDecisionPost(request))decisionPost='pending';});
   p.on('requestfailed',request=>{if(isDecisionPost(request))decisionPost='network-error';});
