@@ -76,10 +76,10 @@ pub fn run_with_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Exit
             ExitCode::SUCCESS
         }
         cli::Command::PrintSchema => report_io(schema::print()),
-        cli::Command::DualClientFixture(path) => {
+        cli::Command::DualClientFixture(_path) => {
             #[cfg(unix)]
             {
-                report_io(dual_client_fixture::run(&path))
+                report_io(dual_client_fixture::run(&_path))
             }
             #[cfg(not(unix))]
             {

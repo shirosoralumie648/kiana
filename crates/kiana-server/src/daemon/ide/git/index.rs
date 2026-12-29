@@ -38,7 +38,10 @@ impl IndexLock {
         lock_name.push(".lock");
         let lock = directory.path().join(lock_name);
         let scratch = parent.join(format!(".kiana-index-{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
         let mut builder = fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

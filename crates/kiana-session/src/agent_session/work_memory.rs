@@ -575,9 +575,8 @@ mod tests {
             ),
             (None, None)
         );
-        assert!(
-            super::test_commands_from_criteria(&["file:artifact.txt exists".into()]).is_empty()
-        );
+        let file_criterion = "file:artifact.txt exists".to_owned();
+        assert!(super::test_commands_from_criteria(&[file_criterion]).is_empty());
         let commands = ["cargo test".to_owned()];
         assert!(
             super::select_reviewed_checks(&[old.clone()], 10, &commands, WORKDIR, REVISION)
@@ -609,7 +608,8 @@ mod tests {
         assert!(rendered.contains("[\"pytest -q\",\"cargo test\"]"));
         assert!(rendered.contains("\"source_refs\":[\"s1\"]"));
         assert!(rendered.contains("Historical examples only."));
-        assert!(!rendered.contains("go test") && !rendered.contains("metadata"));
+        assert!(!rendered.contains("\"go test ./...\""));
+        assert!(!rendered.contains("\"s4\"") && !rendered.contains("metadata"));
         assert!(super::render_reviewed_checks(&[], true).is_none());
     }
     #[test]

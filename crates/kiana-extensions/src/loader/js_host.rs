@@ -2371,15 +2371,13 @@ mod fs {
         for _ in 0..10 {
             let mut random = [0u8; 6];
             let _ = getrandom::fill(&mut random);
-            let suffix: String = random
-                .iter()
-                .map(|byte| CHARS[*byte as usize % CHARS.len()] as char)
-                .collect();
-            let requested = format!("{prefix}{suffix}");
+            let suffix = String::from_iter(random.map(|b| CHARS[b as usize % CHARS.len()] as char));
             let candidate = access
-                .checked_path(&requested, super::Access::Write, false)
+                .checked_path(&format!("{prefix}{suffix}"), super::Access::Write, false)
                 .map_err(|failure| error::io_error("mkdtemp", prefix, &failure))?;
-            let mut builder = std::fs::DirBuilder::new();
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder = builder;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt as _;
@@ -3189,11 +3187,11 @@ mod child {
     }
 
     /// 被信号终止时返回 Unix 信号名，否则 `null`（Windows 与正常退出都走 `null`）。
-    fn status_signal(status: &std::process::ExitStatus) -> serde_json::Value {
+    fn status_signal(_status: &std::process::ExitStatus) -> serde_json::Value {
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
-            if let Some(signal) = status.signal() {
+            if let Some(signal) = _status.signal() {
                 return serde_json::Value::String(signal_name(signal).to_owned());
             }
         }

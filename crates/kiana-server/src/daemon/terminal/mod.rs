@@ -17,6 +17,7 @@ use crate::daemon::{ServerBody, body::read_rpc_body, control::json_status};
 
 use super::{Transport, ide::Ide, is_websocket_upgrade};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TERMINALS: usize = 16;
 
