@@ -326,7 +326,7 @@ fn lists_custom_tools_without_prompt_snippet() {
         ..options()
     })
     .expect("prompt");
-    assert!(prompt.contains("<tools>\n- read:"));
+    assert!(prompt.contains("<tools>\n- read\n"));
     assert!(prompt.contains("\n- dynamic_tool\n"));
     assert!(!prompt.contains("In addition to the tools above"));
 }
