@@ -366,12 +366,15 @@ pub(super) fn restore(
     )
     .map_err(|_| INVALID)?;
     let dest = folder.join(session);
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     builder.create(&dest).map_err(|_| INVALID)?;
     let mut published = Vec::new();
     let mut install = || -> Result<()> {
