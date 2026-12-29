@@ -1234,7 +1234,7 @@ mod golden {
     use crate::types::TranscriptContext;
     use serde_json::json;
 
-    // fixture 随仓库提交，`responses.params` 是 TS 参考实现的期望输出，不要手改。
+    // 除 #473 的工具声明顺序外，`responses.params` 保留 TS 参考实现的期望输出。
     const REQUEST_BODIES: &str =
         include_str!("../../tests/fixtures/api-openai/request_bodies.json");
 
