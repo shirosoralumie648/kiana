@@ -344,6 +344,123 @@ fn incomplete_move_record_keeps_both_ends_on_restore() {
     }
 }
 
+#[test]
+fn restore_and_redo_keep_unrecorded_renames_and_replay_recorded_changes() {
+    for recorded_move in [false, true] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join("draft.txt"), "draft\n").unwrap();
+        let initial = fx.tree();
+        let commit = fx.snapshot();
+        fs::write(fx.workdir.join("check.py"), "agent change\n").unwrap();
+        fs::rename(fx.workdir.join("draft.txt"), fx.workdir.join("notes.txt")).unwrap();
+        let mut ledger = fx.ledger();
+        observe(&mut ledger, &[(FileChangeKind::Modify, "check.py", None)]);
+        if recorded_move {
+            let sha = sha_of(&fx.workdir.join("notes.txt"));
+            observe(
+                &mut ledger,
+                &[
+                    (FileChangeKind::Delete, "draft.txt", Some(&sha)),
+                    (FileChangeKind::Create, "notes.txt", None),
+                ],
+            );
+        }
+        let before_restore = fx.tree();
+        let report = fx
+            .manager
+            .restore(&fx.workdir, Some(&commit), &ledger)
+            .unwrap();
+        assert!(report.restored.contains(&"check.py".to_string()));
+        if recorded_move {
+            assert_eq!(fx.tree(), initial);
+        } else {
+            assert!(!fx.workdir.join("draft.txt").exists());
+            assert_eq!(
+                fs::read_to_string(fx.workdir.join("notes.txt")).unwrap(),
+                "draft\n"
+            );
+            assert!(report.skipped_no_ledger.contains(&"draft.txt".to_string()));
+            assert!(report.skipped_no_ledger.contains(&"notes.txt".to_string()));
+        }
+        let mut undo_files = report.into_undo_files();
+        let undone = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+        assert!(undone.contains(&"check.py".to_string()));
+        assert!(undo_files.is_empty());
+        assert_eq!(fx.tree(), before_restore, "recorded_move={recorded_move}");
+    }
+}
+
+#[test]
+fn redo_failed_move_destination_write_keeps_source_and_can_retry() {
+    for (source, dest) in [("a.txt", "z.txt"), ("z.txt", "a.txt")] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join(source), "draft\n").unwrap();
+        let commit = fx.snapshot();
+        fs::rename(fx.workdir.join(source), fx.workdir.join(dest)).unwrap();
+        let mut ledger = fx.ledger();
+        let sha = sha_of(&fx.workdir.join(dest));
+        observe(
+            &mut ledger,
+            &[
+                (FileChangeKind::Delete, source, Some(&sha)),
+                (FileChangeKind::Create, dest, None),
+            ],
+        );
+        let report = fx
+            .manager
+            .restore(&fx.workdir, Some(&commit), &ledger)
+            .unwrap();
+        let mut undo_files = report.into_undo_files();
+        assert!(
+            apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
+                Err(std::io::Error::other("injected destination sync failure"))
+            })
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(fx.workdir.join(source)).unwrap(),
+            "draft\n"
+        );
+        assert!(!fx.workdir.join(dest).exists());
+        assert_eq!(undo_files.len(), 2);
+        apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+        assert!(!fx.workdir.join(source).exists());
+        assert_eq!(
+            fs::read_to_string(fx.workdir.join(dest)).unwrap(),
+            "draft\n"
+        );
+        assert!(undo_files.is_empty());
+    }
+}
+
+#[test]
+fn restore_failed_move_source_write_keeps_destination() {
+    for (source, dest) in [("a.txt", "z.txt"), ("z.txt", "a.txt")] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join(source), "draft\n").unwrap();
+        let commit = fx.snapshot();
+        fs::rename(fx.workdir.join(source), fx.workdir.join(dest)).unwrap();
+        let before = fx.tree();
+        let mut ledger = fx.ledger();
+        let sha = sha_of(&fx.workdir.join(dest));
+        observe(
+            &mut ledger,
+            &[
+                (FileChangeKind::Delete, source, Some(&sha)),
+                (FileChangeKind::Create, dest, None),
+            ],
+        );
+        assert!(
+            fx.manager
+                .restore_inner_with_sync(&fx.workdir, Some(&commit), &ledger, false, |_| {
+                    Err(std::io::Error::other("injected source sync failure"))
+                })
+                .is_err()
+        );
+        assert_eq!(fx.tree(), before, "source={source} dest={dest}");
+    }
+}
+
 fn sha_of(path: &Path) -> String {
     crate::subagent::result::sha256_hex(&fs::read(path).unwrap())
 }
