@@ -14,9 +14,23 @@ impl ReadScope {
         if self.remote {
             return Vec::new();
         }
-        let mut paths: Vec<_> = self.lock_state().by_path.keys().cloned().collect();
-        paths.sort();
-        paths
+        let state = self.lock_state();
+        state
+            .recency
+            .iter()
+            .rev()
+            .filter(|path| state.by_path.contains_key(*path))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn claim_comparison_warning(&self) -> bool {
+        let mut state = self.lock_state();
+        if state.comparison_warned {
+            return false;
+        }
+        state.comparison_warned = true;
+        true
     }
 
     pub(crate) fn check_remote_read(&self, path: &Path, contents: &[u8]) -> PriorReadStatus {
@@ -242,6 +256,8 @@ impl ReadScope {
         };
 
         evict_oldest_if_full(&mut map, identity);
+        map.recency.retain(|path| path != &real_path);
+        map.recency.push(real_path.clone());
         map.by_path.insert(real_path, identity);
         map.by_identity.insert(
             identity,
@@ -283,9 +299,15 @@ fn excerpt_range(
 fn evict_oldest_if_full(map: &mut ReadStateMap, identity: FileIdentity) {
     if map.by_identity.len() >= MAX_READ_RECORDS
         && !map.by_identity.contains_key(&identity)
-        && let Some(oldest) = map.by_identity.keys().next().copied()
+        && let Some(oldest) = map.recency.iter().find_map(|path| {
+            let identity = map.by_path.get(path)?;
+            let entry = map.by_identity.get(identity)?;
+            (entry.record.real_path == *path).then_some(*identity)
+        })
     {
         map.by_identity.remove(&oldest);
         map.by_path.retain(|_, identity| *identity != oldest);
+        let paths = &map.by_path;
+        map.recency.retain(|path| paths.contains_key(path));
     }
 }

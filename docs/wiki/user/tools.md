@@ -634,3 +634,6 @@ Linux 自动选择优先使用 bubblewrap，不可用时选择 `Backend::Landloc
 - [MCP 服务器](mcp.md)：MCP 工具、exposure 与 MCP 服务器的沙箱/环境变量规则。
 - [配置与设置](settings.md)：`settings.json` 位置、分层与 `defaultTools`。
 - [CLI 参考](cli.md)：`--tools` 等命令行选项的完整列表。
+
+
+本地命令优先比较最近读过的文件，未改变时不附加提示。大文件以大小和修改时间保守比较，大小和修改时间均未变化的内容改写可能漏报；真正无法比较的可披露路径每会话至多提醒一次，仍遵守原有读取策略和符号链接保护。
