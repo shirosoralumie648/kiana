@@ -10,6 +10,14 @@ pub struct MemoryCronStore {
 }
 
 impl MemoryCronStore {
+    #[cfg(test)]
+    pub(crate) fn insert_legacy_job(&self, job: &CronJob) {
+        self.jobs
+            .lock()
+            .expect("jobs")
+            .insert(job.id.clone(), job.clone());
+    }
+
     /// 空 store。
     pub fn new() -> Self {
         Self::default()
@@ -26,22 +34,53 @@ impl CronStore for MemoryCronStore {
     }
 
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
-        self.jobs
-            .lock()
-            .expect("jobs")
-            .insert(job.id.clone(), job.clone());
+        let mut jobs = self.jobs.lock().expect("jobs");
+        let saved = prepare_saved_job(job, jobs.get(&job.id), now_secs())
+            .ok_or_else(|| stale_job_error(&job.id))?;
+        jobs.insert(job.id.clone(), saved);
         Ok(())
     }
 
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
         let mut jobs = self.jobs.lock().expect("jobs");
-        let current = jobs.get(&job.id).map(|job| job.version).unwrap_or(0);
-        if current != expected {
+        let Some(previous) = jobs.get(&job.id) else {
+            return Ok(false);
+        };
+        let mut candidate = job.clone();
+        candidate.version = expected;
+        let Some(updated) = prepare_saved_job(&candidate, Some(previous), now_secs()) else {
+            return Ok(false);
+        };
+        jobs.insert(job.id.clone(), updated);
+        Ok(true)
+    }
+
+    fn supports_fenced_execution_start(&self) -> bool {
+        true
+    }
+
+    fn start_execution_if_current(
+        &self,
+        job: &CronJob,
+        execution: &CronExecution,
+    ) -> Result<bool, CronStoreError> {
+        let jobs = self.jobs.lock().expect("jobs");
+        let Some(current) = jobs.get(&job.id) else {
+            return Ok(false);
+        };
+        if execution.job_id != job.id
+            || !current.enabled
+            || current.version != job.version
+            || current.pending_slot != Some(execution.slot)
+            || current.pending_owner.as_ref() != Some(&execution.owner)
+        {
             return Ok(false);
         }
-        let mut updated = job.clone();
-        updated.version = expected + 1;
-        jobs.insert(job.id.clone(), updated);
+        let mut executions = self.executions.lock().expect("executions");
+        if executions.contains_key(&execution.id) {
+            return Ok(false);
+        }
+        executions.insert(execution.id.clone(), execution.clone());
         Ok(true)
     }
 

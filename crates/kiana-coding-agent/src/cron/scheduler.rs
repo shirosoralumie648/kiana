@@ -214,21 +214,23 @@ impl<S: CronStore> CronScheduler<S> {
 
     /// 执行一次 tick。
     pub async fn tick(&self, now: i64) -> Result<TickReport, CronError> {
-        if !self.store.supports_atomic_execution_updates() {
+        if !self.store.supports_atomic_execution_updates()
+            || !self.store.supports_fenced_execution_start()
+        {
             return Err(CronStoreError::Io {
                 path: std::path::PathBuf::from("executions"),
                 source: std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
-                    "atomic execution update is not implemented",
+                    "atomic execution update or fenced execution start is not implemented",
                 ),
             }
             .into());
         }
-        let (unknown, jobs) = self
+        let (unknown, jobs, executions) = self
             .store
             .run_async(move |store| {
                 let unknown = Self::recover_orphaned(store, now)?;
-                Ok((unknown, store.list_jobs()?))
+                Ok((unknown, store.list_jobs()?, store.list_executions()?))
             })
             .await?;
         let mut report = TickReport {
@@ -249,6 +251,14 @@ impl<S: CronStore> CronScheduler<S> {
                     continue;
                 }
             };
+            if job.pending_slot.is_none()
+                && executions
+                    .iter()
+                    .any(|execution| execution.job_id == job.id && execution.status.is_active())
+            {
+                report.skipped.push(job.id);
+                continue;
+            }
             if self.enforce_stop_conditions(&job, now, &mut report).await? {
                 continue;
             }
@@ -258,6 +268,13 @@ impl<S: CronStore> CronScheduler<S> {
                 continue;
             }
             let Some(due) = job.next_run_at else {
+                if compiled.is_one_shot()
+                    && compiled.initial_next(now).is_some_and(|slot| slot <= now)
+                {
+                    // An old record has no evidence that it was enabled at this slot.
+                    report.skipped.push(job.id);
+                    continue;
+                }
                 let mut updated = job.clone();
                 updated.next_run_at = compiled.initial_next(now);
                 if self.compare_and_swap_job(updated).await?.is_some() {
@@ -337,9 +354,39 @@ impl<S: CronStore> CronScheduler<S> {
         recovered: bool,
     ) -> Result<(), CronError> {
         let execution_id = self.execution_id(&job.id, slot, now);
-        let execution = self
+        let started = self
             .start_execution(job, slot, now, execution_id.clone())
-            .await?;
+            .await;
+        let execution = match started {
+            Ok(Some(execution)) => execution,
+            Ok(None) => {
+                self.release_pending_owner(&job.id, slot).await?;
+                report.skipped.push(job.id.clone());
+                return Ok(());
+            }
+            Err(error) => {
+                let id = execution_id.clone();
+                let owner = self.owner.clone();
+                let _marked = self
+                    .store
+                    .run_async(move |store| {
+                        store.update_execution(&id, |current| {
+                            if current.status.is_active() && current.owner == owner {
+                                current.status = ExecutionStatus::Unknown;
+                                current.finished_at = Some(now);
+                                current.error = Some("execution could not be started".to_string());
+                                if let Some(delivery) = current.delivery.as_mut() {
+                                    delivery.unknown = true;
+                                }
+                            }
+                            Some(())
+                        })
+                    })
+                    .await?;
+                self.release_pending_owner(&job.id, slot).await?;
+                return Err(error);
+            }
+        };
         if execution.status != ExecutionStatus::Running || execution.owner != self.owner {
             report.skipped.push(job.id.clone());
             return Ok(());
@@ -368,16 +415,42 @@ impl<S: CronStore> CronScheduler<S> {
         reason: MissedReason,
         report: &mut TickReport,
     ) -> Result<(), CronError> {
+        // Reserve this slot before writing its missed ledger entry. If writing or
+        // finalizing fails, pending recovery can finish it without dispatching.
+        let mut reserved = job.clone();
+        reserved.pending_slot = Some(slot);
+        reserved.pending_owner = Some(self.owner.clone());
+        let Some(reserved) = self.compare_and_swap_job(reserved).await? else {
+            report.skipped.push(job.id.clone());
+            return Ok(());
+        };
         let execution_id = self.execution_id(&job.id, slot, now);
         let mut execution =
-            CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
+            CronExecution::claimed(execution_id, &reserved, slot, self.owner.clone(), now);
         execution.status = ExecutionStatus::Missed;
         execution.finished_at = Some(now);
-        execution.error = Some(reason.message(job, slot, now));
-        self.save_execution(execution).await?;
+        execution.error = Some(reason.message(&reserved, slot, now));
+        let write_job = reserved.clone();
+        let written = self
+            .store
+            .run_async(move |store| store.start_execution_if_current(&write_job, &execution))
+            .await;
+        if !matches!(written, Ok(true)) {
+            // A failed write may still have reached disk. Leave the pending slot
+            // in place and release its owner so recovery checks the ledger first.
+            self.release_pending_owner(&reserved.id, slot).await?;
+            return match written {
+                Err(error) => Err(error.into()),
+                Ok(false) => {
+                    report.skipped.push(job.id.clone());
+                    Ok(())
+                }
+                Ok(true) => unreachable!(),
+            };
+        }
 
         let compiled = job.compile()?;
-        let mut updated = job.clone();
+        let mut updated = reserved;
         updated.pending_slot = None;
         updated.pending_owner = None;
         updated.next_run_at = self.advance(&compiled, slot, now);
@@ -395,6 +468,33 @@ impl<S: CronStore> CronScheduler<S> {
         Ok(())
     }
 
+    /// Release only our own pending slot; recovery always inspects the ledger first.
+    async fn release_pending_owner(&self, job_id: &str, slot: i64) -> Result<(), CronStoreError> {
+        for _ in 0..16 {
+            let id = job_id.to_owned();
+            let current = self
+                .store
+                .run_async(move |store| store.get_job(&id))
+                .await?;
+            let Some(mut current) = current else {
+                return Ok(());
+            };
+            if current.pending_slot != Some(slot)
+                || current.pending_owner.as_ref() != Some(&self.owner)
+            {
+                return Ok(());
+            }
+            current.pending_owner = None;
+            if self.compare_and_swap_job(current).await?.is_some() {
+                return Ok(());
+            }
+        }
+        Err(CronStoreError::Io {
+            path: std::path::PathBuf::from("jobs").join(job_id),
+            source: std::io::Error::other("pending owner could not be released after 16 conflicts"),
+        })
+    }
+
     async fn compare_and_swap_job(
         &self,
         mut job: CronJob,
@@ -408,12 +508,6 @@ impl<S: CronStore> CronScheduler<S> {
                     Ok(None)
                 }
             })
-            .await
-    }
-
-    async fn save_execution(&self, execution: CronExecution) -> Result<(), CronStoreError> {
-        self.store
-            .run_async(move |store| store.save_execution(&execution))
             .await
     }
 

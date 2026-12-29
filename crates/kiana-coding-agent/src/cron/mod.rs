@@ -59,7 +59,7 @@
 //!
 //! # 默认行为
 //!
-//! - 新 job 的 `next_run_at` 在第一次 tick 时初始化；
+//! - 新 job 保存时固定 `next_run_at`；旧记录缺少生效起点时保守初始化；
 //! - `grace_minutes` 表示「最晚允许启动」余量：超过 `next_run_at + grace_minutes` 才启动的槽位
 //!   记 `missed`（建议生产值 ≥ 5）。`grace_minutes = 0` 表示严格按槽位，晚一秒启动就记 `missed`。
 //!   宽限在扫描到期时和每次认领（写 `pending_slot` 或恢复 pending）前各判断一次，因此排在慢任务

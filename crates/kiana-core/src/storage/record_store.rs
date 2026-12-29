@@ -340,6 +340,50 @@ impl JsonRecordStore {
         })
     }
 
+    /// Insert a new record only when a guard record satisfies the predicate.
+    pub fn insert_if<G, T>(
+        &self,
+        guard: (&str, &str),
+        target: (&str, &str),
+        predicate: impl FnOnce(&G) -> bool,
+        value: &T,
+    ) -> Result<bool, JsonRecordStoreError>
+    where
+        G: DeserializeOwned,
+        T: Serialize,
+    {
+        self.with_lock(|| {
+            let Some(guard) = self.get_unlocked::<G>(guard.0, guard.1)? else {
+                return Ok(false);
+            };
+            if !predicate(&guard) || self.get_unlocked::<Value>(target.0, target.1)?.is_some() {
+                return Ok(false);
+            }
+            self.put_unlocked(target.0, target.1, value)?;
+            Ok(true)
+        })
+    }
+
+    /// Atomically compute and write a record from its current value (or absence).
+    pub fn upsert<T>(
+        &self,
+        collection: &str,
+        id: &str,
+        mutate: impl FnOnce(Option<T>) -> Option<T>,
+    ) -> Result<bool, JsonRecordStoreError>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        self.with_lock(|| {
+            let current = self.get_unlocked(collection, id)?;
+            let Some(updated) = mutate(current) else {
+                return Ok(false);
+            };
+            self.put_unlocked(collection, id, &updated)?;
+            Ok(true)
+        })
+    }
+
     /// 在锁内读改写一条记录；`mutate` 返回 `Some(value)` 时写回并返回该值，
     /// `None` 表示放弃写入（记录保持不变）。
     pub fn update<T, R>(

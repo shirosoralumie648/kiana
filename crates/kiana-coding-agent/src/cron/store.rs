@@ -252,7 +252,7 @@ fn default_timezone() -> String {
 }
 
 impl CronJob {
-    /// 新建 job（`next_run_at = None`，由 scheduler 初始化）。
+    /// 新建 job（保存时按生效时刻初始化 `next_run_at`）。
     pub fn new(id: impl Into<String>, prompt: impl Into<String>, schedule: ScheduleSpec) -> Self {
         Self {
             id: id.into(),
@@ -459,10 +459,43 @@ impl CronExecution {
     }
 }
 
+fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Option<CronJob> {
+    let mut saved = job.clone();
+    if previous.is_some_and(|old| old.version != job.version) {
+        return None;
+    }
+    let newly_enabled = previous.map_or(saved.enabled, |old| !old.enabled && saved.enabled);
+    if newly_enabled && previous.is_some() {
+        saved.pending_slot = None;
+        saved.pending_owner = None;
+    }
+    if newly_enabled && (previous.is_some() || saved.next_run_at.is_none()) {
+        saved.next_run_at = saved.compile().ok().and_then(|schedule| {
+            schedule
+                .initial_next(now)
+                .filter(|slot| !schedule.is_one_shot() || *slot >= now)
+        });
+    }
+    if let Some(old) = previous {
+        saved.version = old.version.checked_add(1)?;
+    }
+    Some(saved)
+}
+
+fn stale_job_error(id: &str) -> CronStoreError {
+    CronStoreError::Io {
+        path: PathBuf::from("jobs").join(id),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stale or exhausted job version",
+        ),
+    }
+}
+
 /// cron 持久化契约。
 ///
-/// `compare_and_swap_job` 是跨进程唯一的 job 写入口：只有 `job.version == expected`
-/// 时才写入并把版本 +1，否则返回 `false`。
+/// 已有 job 的保存与 CAS 都在锁内检查版本并递增；不匹配时拒绝写入。
+/// 新 job 首次保存时初始化计划，重新启用时以生效时刻重新计算。
 pub trait CronStore: Send + Sync {
     /// Run a store operation from async code. Disk-backed stores handle lock waiting off-thread.
     fn run_async<T, F>(&self, action: F) -> impl Future<Output = Result<T, CronStoreError>> + Send
@@ -478,10 +511,28 @@ pub trait CronStore: Send + Sync {
     fn list_jobs(&self) -> Result<Vec<CronJob>, CronStoreError>;
     /// 读取单个 job。
     fn get_job(&self, id: &str) -> Result<Option<CronJob>, CronStoreError>;
-    /// 管理员写入（覆盖）；不参与并发争用。
+    /// 保存新 job 或按版本更新现有 job；首次保存和重新启用时固定首个计划。
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError>;
     /// 乐观并发写；成功时把 `job.version` 设为 `expected + 1`。
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError>;
+    /// Whether execution creation can be fenced against the current job.
+    fn supports_fenced_execution_start(&self) -> bool {
+        false
+    }
+    /// Create an execution only while the job version, owner and slot still match.
+    fn start_execution_if_current(
+        &self,
+        _job: &CronJob,
+        _execution: &CronExecution,
+    ) -> Result<bool, CronStoreError> {
+        Err(CronStoreError::Io {
+            path: PathBuf::from("executions"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "fenced execution start is not implemented",
+            ),
+        })
+    }
     /// 写入 execution（覆盖）。
     fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError>;
     /// Whether atomic execution updates are supported.

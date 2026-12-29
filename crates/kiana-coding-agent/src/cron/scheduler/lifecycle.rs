@@ -16,13 +16,16 @@ impl<S: CronStore> CronScheduler<S> {
         slot: i64,
         now: i64,
         execution_id: String,
-    ) -> Result<CronExecution, CronError> {
+    ) -> Result<Option<CronExecution>, CronError> {
         let execution = CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
+        let job = job.clone();
         let start_time = self.now();
         let execution = self
             .store
             .run_async(move |store| {
-                store.save_execution(&execution)?;
+                if !store.start_execution_if_current(&job, &execution)? {
+                    return Ok(None);
+                }
                 let id = execution.id.clone();
                 store.update_execution(&id, |current| {
                     if current.status == ExecutionStatus::Claimed
@@ -36,7 +39,7 @@ impl<S: CronStore> CronScheduler<S> {
                 })
             })
             .await?;
-        execution.ok_or_else(|| CronError::ExecutionNotFound("started execution".to_string()))
+        Ok(execution)
     }
 
     /// 结算一次派发：写 execution，更新失败计数、状态原因和结束条件，再 CAS 回 job。
