@@ -79,6 +79,7 @@ async function announce(){
     return;
   }
   if(status.test===true||status.notice===true||status.quota===true)return;
+  if(status.wakeClaimed===false)return;
   // Older servers or upgraded pending batches only returned one category.
   const category=status.urgent||status.event;
   const delivered=status.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';

@@ -395,12 +395,45 @@ async fn status(
         WHERE session_digest=? AND desk=? AND expires_at>?",
         selection.table.name()
     );
-    let item: Option<StatusRow> = one(
-        db,
-        &sql,
-        &[selection.sid.as_str().into(), desk.into(), ms(at)],
-    )
-    .await?;
+    // Claim exactly the snapshot returned to this wake. If a producer or another
+    // wake wins the compare-and-swap, reread instead of returning stale items.
+    let mut claimed = false;
+    let mut item: Option<StatusRow>;
+    loop {
+        item = one(
+            db,
+            &sql,
+            &[selection.sid.as_str().into(), desk.into(), ms(at)],
+        )
+        .await?;
+        let Some(row) = &item else { break };
+        if !wake || (row.items == "[]" && row.event.is_none()) {
+            break;
+        }
+        let claim = format!(
+            "UPDATE {} SET items='[]',event=NULL WHERE session_digest=? AND desk=? AND expires_at>? AND revision=? AND items=? AND event IS ?",
+            selection.table.name()
+        );
+        let changed = run(
+            db,
+            &claim,
+            &[
+                selection.sid.as_str().into(),
+                desk.into(),
+                ms(at),
+                JsValue::from_f64(row.revision as f64),
+                row.items.as_str().into(),
+                row.event
+                    .as_deref()
+                    .map_or(JsValue::NULL, JsValue::from_str),
+            ],
+        )
+        .await?;
+        if changed == 1 {
+            claimed = true;
+            break;
+        }
+    }
     let mut test = false;
     if wake && item.as_ref().is_some_and(|row| row.test_pending != 0) {
         let sql = format!(
@@ -409,27 +442,6 @@ async fn status(
         );
         let changed = run(db, &sql, &[selection.sid.as_str().into(), desk.into()]).await?;
         test = changed == 1;
-    }
-    if wake
-        && let Some(row) = &item
-        && row.items != "[]"
-        && !row.items.is_empty()
-    {
-        // 只在内容未被下一次通知改写时清空，避免吞掉并发的新事件。
-        let sql = format!(
-            "UPDATE {} SET items='[]' WHERE session_digest=? AND desk=? AND items=?",
-            selection.table.name()
-        );
-        let _ = run(
-            db,
-            &sql,
-            &[
-                selection.sid.as_str().into(),
-                desk.into(),
-                row.items.as_str().into(),
-            ],
-        )
-        .await;
     }
     let alerts = if wake {
         device::take_alerts(db, selection).await?
@@ -463,6 +475,7 @@ async fn status(
         "failureCount": item.as_ref().map_or(0, |s| s.failure_count),
         "trusted": selection.table == Table::Device,
         "test": test,
+        "wakeClaimed": claimed,
         "quota": alerts.quota,
         "notice": alerts.notice,
     });
