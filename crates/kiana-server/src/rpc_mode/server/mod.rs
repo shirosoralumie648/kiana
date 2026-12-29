@@ -9,7 +9,7 @@ mod shutdown;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use kiana_session::agent_session::AgentSessionUnsubscribe;
@@ -110,6 +110,7 @@ pub struct RpcServer {
     checkpoint_undo: CheckpointUndoSlot,
     /// `/side` 旁路会话（只存在内存里；换会话/关停时关闭）。
     side: Mutex<Option<commands::SideState>>,
+    side_epoch: AtomicU64,
 }
 
 /// `get_state` 回显用的原始 settings 值。
@@ -181,6 +182,7 @@ impl RpcServer {
             raw_settings: RawSessionSettings::default(),
             checkpoint_undo: CheckpointUndoSlot::default(),
             side: Mutex::new(None),
+            side_epoch: AtomicU64::new(0),
         });
         // TS 在 `runRpcMode` 开头注册（早于第一次 `rebindSession()`）；放在 `new` 里
         // 让直接驱动 `rebind_session()` 的测试也拿到与生产一致的装配。
