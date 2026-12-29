@@ -69,6 +69,8 @@ flowchart TD
 
 审批倒计时更新只修改剩余时间，保留卡片和操作按钮；审批到期后禁用该卡片的操作。
 
+管家对话把 Markdown 代码围栏识别为同字符、闭合长度不少于开头且行尾只有空白的结束标记；支持反引号和波浪号围栏，并保留代码语言类名与块内原有换行。复制按钮只去掉最外层围栏后复制完整内容，未闭合围栏则整条回复按文本显示。剪贴板拒绝写入时提示手动选择代码并选中代码内容。HTML 仍作为文本处理。
+
 ## 可复现检查
 
 运行 `cargo test --locked -p kiana-pm-core` 和 `python3 scripts/check_wasm_portability.py --strict-all --compile`。按[账号服务说明](../../cloud/README.md)完成 Worker 和 CLI 构建后，设置 `KIANA_TEST_BIN`、`KIANA_PLAYWRIGHT`，在 `cloud` 执行 `npm test`。未设置这两个变量时，涉及终端或浏览器的测试会跳过。
