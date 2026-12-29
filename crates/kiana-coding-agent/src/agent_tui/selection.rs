@@ -42,6 +42,7 @@ impl Ui {
                 ("resume", "切换本项目会话  ·  Ctrl+G"),
                 ("new", "新建会话  ·  Ctrl+N"),
                 ("fork", "从之前的问题创建分支"),
+                ("side", "旁路提问：不打断当前任务"),
             ] {
                 items.push(Choice::new(name, &format!("/{name}"), hint));
             }

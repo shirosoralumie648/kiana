@@ -6,7 +6,9 @@ use std::path::Path;
 
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_resources::diagnostics::DiagnosticKind;
-use kiana_resources::loader::instructions::{InstructionOrigin, InstructionsResult};
+use kiana_resources::loader::instructions::{
+    InstructionOrigin, InstructionsResult, RuleOrigin, list_rules, validate_rule_pattern,
+};
 use resource_loader_support::{TestDirs, new_loader, write_file};
 use serde_json::json;
 
@@ -350,4 +352,164 @@ async fn excludes_and_disabled_instructions_skip_rules() {
             InstructionsResult::default()
         );
     }
+}
+
+fn rules_manager(dirs: &TestDirs, project_trusted: bool) -> SettingsManager {
+    SettingsManager::create_with_options(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        SettingsManagerCreateOptions {
+            project_trusted: Some(project_trusted),
+        },
+    )
+}
+
+#[test]
+fn list_rules_lists_eager_and_path_rules_with_origin_patterns_and_bytes() {
+    let dirs = TestDirs::new();
+    let agents = write_file(&dirs.cwd, "AGENTS.md", "project instructions");
+    let eager = write_file(&dirs.cwd, ".kiana/rules/eager.md", "always apply");
+    let migrations_text =
+        "---\npaths:\n  - \"migrations/**\"\n  - \"db/*.sql\"\n---\nuse reversible migrations";
+    let migrations = write_file(&dirs.cwd, ".kiana/rules/migrations.md", migrations_text);
+    let claude_text = "---\npaths: \"src/**/*.{ts,tsx}\"\n---\nfrontend rule";
+    let claude = write_file(&dirs.cwd, ".claude/rules/frontend.md", claude_text);
+    let global_text = "---\npaths: \"**/*.rs\"\n---\nglobal rust rule";
+    let global = write_file(&dirs.agent_dir, "rules/rust.md", global_text);
+
+    let manager = rules_manager(&dirs, true);
+    let (rules, diagnostics) = list_rules(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        &manager,
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics);
+    assert_eq!(rules.len(), 5);
+
+    let by_path = |path: &Path| {
+        rules
+            .iter()
+            .find(|rule| rule.path == raw_path(path))
+            .unwrap_or_else(|| panic!("missing rule for {}", raw_path(path)))
+    };
+    let agents_rule = by_path(&agents);
+    assert_eq!(agents_rule.origin, RuleOrigin::Project);
+    assert!(agents_rule.eager);
+    assert!(agents_rule.patterns.is_empty());
+    assert_eq!(agents_rule.bytes, "project instructions".len());
+
+    let eager_rule = by_path(&eager);
+    assert_eq!(eager_rule.origin, RuleOrigin::Project);
+    assert!(eager_rule.eager);
+    assert!(eager_rule.patterns.is_empty());
+    assert_eq!(eager_rule.bytes, "always apply".len());
+
+    let migrations_rule = by_path(&migrations);
+    assert_eq!(migrations_rule.origin, RuleOrigin::Project);
+    assert!(!migrations_rule.eager);
+    assert_eq!(migrations_rule.patterns, ["migrations/**", "db/*.sql"]);
+    assert_eq!(migrations_rule.bytes, migrations_text.len());
+
+    let claude_rule = by_path(&claude);
+    assert_eq!(claude_rule.origin, RuleOrigin::Claude);
+    assert!(!claude_rule.eager);
+    assert_eq!(claude_rule.patterns, ["src/**/*.{ts,tsx}"]);
+    assert_eq!(claude_rule.bytes, claude_text.len());
+
+    let global_rule = by_path(&global);
+    assert_eq!(global_rule.origin, RuleOrigin::Global);
+    assert!(!global_rule.eager);
+    assert_eq!(global_rule.patterns, ["**/*.rs"]);
+    assert_eq!(global_rule.bytes, global_text.len());
+}
+
+#[test]
+fn list_rules_untrusted_lists_only_global_rules_and_reports_skipped_projects() {
+    let dirs = TestDirs::new();
+    let global = write_file(
+        &dirs.agent_dir,
+        "rules/global.md",
+        "---\npaths: \"**/*.rs\"\n---\nglobal",
+    );
+    write_file(
+        &dirs.cwd,
+        ".kiana/rules/project.md",
+        "---\npaths: \"**/*.rs\"\n---\nproject",
+    );
+    write_file(&dirs.cwd, "AGENTS.md", "project instructions");
+
+    let manager = rules_manager(&dirs, false);
+    let (rules, diagnostics) = list_rules(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        &manager,
+    );
+    assert_eq!(rules.len(), 1, "{:?}", rules);
+    assert_eq!(rules[0].path, raw_path(&global));
+    assert_eq!(rules[0].origin, RuleOrigin::Global);
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic
+            .message
+            .starts_with("Project rules skipped because the project is not trusted: ")
+    }));
+}
+
+#[test]
+fn list_rules_reports_invalid_patterns_with_file_and_line_and_keeps_raw_patterns() {
+    let dirs = TestDirs::new();
+    let bad_pattern = write_file(
+        &dirs.cwd,
+        ".kiana/rules/bad-pattern.md",
+        "---\npaths:\n  - \"migrations/**\"\n  - \"[\"\n---\nstill loads for valid patterns",
+    );
+    let manager = rules_manager(&dirs, true);
+    let (rules, diagnostics) = list_rules(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        &manager,
+    );
+    let rule = rules
+        .iter()
+        .find(|rule| rule.path == raw_path(&bad_pattern))
+        .expect("rule with a valid pattern is still listed");
+    assert_eq!(rule.patterns, ["migrations/**", "["]);
+    assert!(!rule.eager);
+
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.message.starts_with(&format!(
+                "Invalid rule path pattern \"[\" in {}",
+                raw_path(&bad_pattern)
+            ))
+        })
+        .expect("invalid pattern diagnostic");
+    assert_eq!(diagnostic.kind, DiagnosticKind::Warning);
+    assert_eq!(
+        diagnostic.path.as_deref(),
+        Some(raw_path(&bad_pattern).as_str())
+    );
+    assert!(diagnostic.message.contains(" at line 4:"));
+}
+
+#[test]
+fn list_rules_is_empty_when_instructions_are_disabled() {
+    let dirs = TestDirs::new();
+    write_file(&dirs.cwd, ".kiana/rules/eager.md", "always apply");
+    settings(&dirs, json!({"enabled": false}));
+    let manager = rules_manager(&dirs, true);
+    let (rules, diagnostics) = list_rules(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        &manager,
+    );
+    assert!(rules.is_empty(), "{:?}", rules);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics);
+}
+
+#[test]
+fn validate_rule_pattern_accepts_globs_and_rejects_bad_patterns() {
+    assert_eq!(validate_rule_pattern("src/**/*.ts"), Ok(()));
+    assert!(validate_rule_pattern("[").is_err());
+    assert!(validate_rule_pattern("   ").is_err());
 }

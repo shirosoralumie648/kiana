@@ -77,14 +77,14 @@
 | [账号和登录会话](user/account-security.md)与[通知中心和邮件](user/notification-center.md) | 登录状态、数据处理和通知设置 | `cloud/web/`、账号服务 |
 | [Cloud 发布与运维](maintainer/cloud-operations.md) | 探针、日志、状态页、预览与恢复 | `cloud/`、发布运维维护者 |
 | [Fleet 交接中的代码定位](user/fleet-localization.md) | 源码定位清单和版本复核 | `crates/kiana-session/src/fleet/` |
-| [团队交付证据](user/team-evidence.md)与[团队步骤的必需输入](user/team-required-inputs.md) | 合稿证据、来源和步骤阻塞条件 | Work 团队维护者 |
+| [团队交付证据](user/team-evidence.md)、[团队文字步骤的资料写作](user/team-evidence.md#资料写作)与[团队步骤的必需输入](user/team-required-inputs.md) | 合稿证据、资料写作、来源和步骤阻塞条件 | Work 团队维护者 |
 | [Work 返工交接](user/work-rework-handoff.md)与[运行历史](user/work-run-history.md) | 失败证据回查与运行结果对照 | Work Engine 维护者 |
 
 ## 仓库现状快照
 
 跨设备派工请参阅[账号管家架构](17-account-pm.md)、[设计决定](decisions/ADR-020-ACCOUNT-PM.md)和[双机与手机操作](user/account-pm.md)。
 
-- 根 Cargo workspace 有 29 个 crate。开发入口是 `kiana-coding-agent`，它装配配置、模型运行时、会话、工具、资源和接口。
+- 根 Cargo workspace 有 30 个 crate。开发入口是 `kiana-coding-agent`，它装配配置、模型运行时、会话、工具、资源和接口。
 - 原生终端同时提供 Agent 和 Work 两个标签。两者共用模型和安全基础，各自维护对话与任务数据。
 - `kiana` 默认打开当前目录的 Agent 对话。`kiana work` 默认打开私人管家和团队工作台，`/web` 同时打开同一管家的本机网页。项目 Work 和 `kiana work --classic` 复用 Kiana 会话视图。
 - [Kiana IDE](user/kiana-ide.md) 提供独立的 Linux 编辑器，内置 Agent、Work、审批和 Git 差异审查。另有 [VS Code 集成终端扩展](user/ide.md)和[本机浏览器工作台](user/personal-desk-web.md)。

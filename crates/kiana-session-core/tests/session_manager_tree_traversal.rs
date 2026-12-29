@@ -694,7 +694,7 @@ mod create_branched_session {
     /// TS: "does not duplicate entries when forking from before the first user message"
     #[test]
     fn does_not_duplicate_entries_when_forking_from_before_the_first_user_message() {
-        let temp = temp_dir("session-fork-dedup-");
+        let temp = TempProject::with_prefix("session-fork-dedup-");
         let dir = temp.path().to_string_lossy().into_owned();
 
         // 创建带两轮对话的持久会话。
@@ -731,7 +731,7 @@ mod create_branched_session {
     /// TS: "preserves tool and summary usage across a file-backed reload"
     #[test]
     fn preserves_tool_and_summary_usage_across_a_file_backed_reload() {
-        let temp = temp_dir("session-usage-roundtrip-");
+        let temp = TempProject::with_prefix("session-usage-roundtrip-");
         let dir = temp.path().to_string_lossy().into_owned();
 
         let mut session = SessionManager::create(&dir, Some(&dir), None).unwrap();
@@ -812,7 +812,7 @@ mod create_branched_session {
     /// TS: "writes file immediately when forking at a user message"
     #[test]
     fn writes_file_immediately_when_forking_at_a_user_message() {
-        let temp = temp_dir("session-fork-with-user-");
+        let temp = TempProject::with_prefix("session-fork-with-user-");
         let dir = temp.path().to_string_lossy().into_owned();
 
         let mut session = SessionManager::create(&dir, Some(&dir), None).unwrap();

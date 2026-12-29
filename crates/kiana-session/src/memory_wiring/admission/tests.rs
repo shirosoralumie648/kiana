@@ -94,9 +94,11 @@ struct Rewrite;
 impl MemoryModelBridge for Rewrite {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         _: &'a str,
         prompt: &'a str,
         _: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             assert!(!prompt.contains("Paris"));
@@ -120,6 +122,7 @@ async fn phase_two_cannot_reintroduce_a_rejected_claim_via_title_body_or_summary
     let phase = ProviderPhase2Consolidator {
         bridge: Arc::new(Rewrite),
         decisions: decisions.clone(),
+        cancel: tokio_util::sync::CancellationToken::new(),
     };
     let plan = phase.consolidate(&[], &draft).await.unwrap();
     assert_eq!(plan.operations.len(), 1);

@@ -27,16 +27,20 @@ impl Feed {
         }
     }
 
+    fn focusable(&self, id: usize) -> bool {
+        self.visible(id) && !matches!(self.rows.get(id), Some(Entry::Summary(_)))
+    }
+
     pub(super) fn move_focus(&mut self, up: bool) {
         let len = self.rows.len();
         let next = if up {
             (0..self.focus.unwrap_or(len))
                 .rev()
-                .find(|&id| self.visible(id))
+                .find(|&id| self.focusable(id))
                 .or(self.focus)
         } else {
             let from = self.focus.map_or(0, |id| id + 1);
-            (from..len).find(|&id| self.visible(id))
+            (from..len).find(|&id| self.focusable(id))
         };
         self.focus = next;
         if let Some(id) = next {
@@ -72,11 +76,18 @@ impl Feed {
 
     pub(super) fn block_text(&self, id: usize) -> Option<String> {
         match self.rows.get(id)? {
-            Entry::User(s) | Entry::Message(_, s) | Entry::Notice(_, s) => Some(s.to_owned()),
+            Entry::User(s) | Entry::Steer(s) | Entry::Message(_, s) | Entry::Notice(_, s) => {
+                Some(s.to_owned())
+            }
             Entry::HookNotice { body, .. } => Some(body.to_owned()),
-            Entry::Tool(item) => Some(format!("{}\n{}", tool_title(item), tool_output(item))),
+            Entry::Summary(s) => Some(s.to_owned()),
+            Entry::Tool(item) => Some(format!(
+                "{}\n{}",
+                tool_title(item, self.locale),
+                tool_output(item)
+            )),
             Entry::Bash(entry) => Some(entry.text()),
-            Entry::Group(group) => Some(group.title()),
+            Entry::Group(group) => Some(group.title(self.locale)),
             Entry::Thinking(block) if block.visible() => Some(block.body.clone()),
             Entry::Thinking(_) => None,
         }

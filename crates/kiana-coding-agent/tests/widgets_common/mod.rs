@@ -24,6 +24,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -50,6 +51,7 @@ use kiana_resources::loader::{
 use kiana_session::agent_session::AgentSession;
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
+use kiana_test_support::terminal::TestTerminal as CaptureTerminal;
 use kiana_tui::alt_screen::TuiAltScreenOptions;
 use kiana_tui::terminal_colors::{ProgramStatus, Terminal, TerminalColors};
 use kiana_tui::tui::{
@@ -62,22 +64,14 @@ use serde_json::json;
 // 捕获型终端
 // ============================================================================
 
-type InputHandler = Box<dyn FnMut(&str)>;
-type ResizeHandler = Box<dyn FnMut()>;
-
 /// 捕获写入的测试终端（`virtual-terminal.ts` 的 Rust 等价物）。
+///
+/// 字节捕获与 ANSI 清洗在 `kiana-test-support` 的 `terminal` 模块；这里只保留
+/// `kiana_tui::terminal_colors::Terminal` 的薄壳，并加上本文件需要的排队输入与
+/// OSC 7501 上报记录。
 pub struct TestTerminal {
-    columns: usize,
-    rows: usize,
-    /// 累计写入的字节流。
-    pub output: Rc<RefCell<String>>,
+    inner: CaptureTerminal,
     pending_input: Rc<RefCell<Vec<String>>>,
-    input_handler: Option<InputHandler>,
-    resize_handler: Option<ResizeHandler>,
-    started: bool,
-    stopped: bool,
-    cursor_visible: Rc<Cell<bool>>,
-    restore_calls: Rc<RefCell<Vec<(String, String)>>>,
     program_status: Rc<RefCell<Vec<ProgramStatus>>>,
 }
 
@@ -90,38 +84,10 @@ impl TestTerminal {
     /// 指定尺寸。
     pub fn with_size(columns: usize, rows: usize) -> Self {
         TestTerminal {
-            columns,
-            rows,
-            output: Rc::new(RefCell::new(String::new())),
+            inner: CaptureTerminal::with_size(columns, rows),
             pending_input: Rc::new(RefCell::new(Vec::new())),
-            input_handler: None,
-            resize_handler: None,
-            started: false,
-            stopped: false,
-            cursor_visible: Rc::new(Cell::new(true)),
-            restore_calls: Rc::new(RefCell::new(Vec::new())),
             program_status: Rc::new(RefCell::new(Vec::new())),
         }
-    }
-
-    /// `restore_on_exit` 的调用记录（按调用顺序）。
-    pub fn restore_calls(&self) -> Vec<(String, String)> {
-        self.restore_calls.borrow().clone()
-    }
-
-    /// 共享的 `restore_on_exit` 记录。
-    pub fn restore_calls_handle(&self) -> Rc<RefCell<Vec<(String, String)>>> {
-        Rc::clone(&self.restore_calls)
-    }
-
-    /// 共享的光标可见性句柄。
-    pub fn cursor_visible_handle(&self) -> Rc<Cell<bool>> {
-        Rc::clone(&self.cursor_visible)
-    }
-
-    /// 共享输出缓冲。
-    pub fn output_handle(&self) -> Rc<RefCell<String>> {
-        Rc::clone(&self.output)
     }
 
     /// Queue input for delivery by the host's next terminal poll.
@@ -133,42 +99,6 @@ impl TestTerminal {
     pub fn program_status_handle(&self) -> Rc<RefCell<Vec<ProgramStatus>>> {
         Rc::clone(&self.program_status)
     }
-
-    /// 取出并清空累计输出。
-    pub fn take_output(&self) -> String {
-        std::mem::take(&mut *self.output.borrow_mut())
-    }
-
-    /// 当前累计输出（不清空）。
-    pub fn output(&self) -> String {
-        self.output.borrow().clone()
-    }
-
-    /// `sendInput(data)`：触发输入回调。
-    pub fn send_input(&mut self, data: &str) {
-        if let Some(handler) = self.input_handler.as_mut() {
-            handler(data);
-        }
-    }
-
-    /// `resize(columns, rows)`：改尺寸并触发 resize 回调。
-    pub fn resize(&mut self, columns: usize, rows: usize) {
-        self.columns = columns;
-        self.rows = rows;
-        if let Some(handler) = self.resize_handler.as_mut() {
-            handler();
-        }
-    }
-
-    /// 是否调用过 `start`。
-    pub fn is_started(&self) -> bool {
-        self.started
-    }
-
-    /// 是否调用过 `stop`。
-    pub fn is_stopped(&self) -> bool {
-        self.stopped
-    }
 }
 
 impl Default for TestTerminal {
@@ -177,33 +107,39 @@ impl Default for TestTerminal {
     }
 }
 
+impl Deref for TestTerminal {
+    type Target = CaptureTerminal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for TestTerminal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 impl Terminal for TestTerminal {
     fn restore_on_exit(&mut self, before: &str, after: &str) {
-        self.restore_calls
-            .borrow_mut()
-            .push((before.to_string(), after.to_string()));
+        self.inner.restore_on_exit(before, after);
     }
 
     fn start(&mut self, on_input: Box<dyn FnMut(&str)>, on_resize: Box<dyn FnMut()>) {
-        self.input_handler = Some(on_input);
-        self.resize_handler = Some(on_resize);
-        self.started = true;
-        self.write("\x1b[?2004h");
+        self.inner.start(on_input, on_resize);
     }
 
     fn stop(&mut self) {
-        self.write("\x1b[?2004l");
-        self.input_handler = None;
-        self.resize_handler = None;
-        self.stopped = true;
+        self.inner.stop();
     }
 
     fn drain_input(
         &mut self,
-        _max_ms: u64,
-        _idle_ms: u64,
+        max_ms: u64,
+        idle_ms: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + 'static>> {
-        Box::pin(async {})
+        self.inner.drain_input(max_ms, idle_ms)
     }
 
     fn poll_input(&mut self) -> bool {
@@ -216,56 +152,52 @@ impl Terminal for TestTerminal {
     }
 
     fn write(&mut self, data: &str) {
-        self.output.borrow_mut().push_str(data);
+        self.inner.write(data);
     }
 
     fn columns(&self) -> usize {
-        self.columns
+        self.inner.columns()
     }
 
     fn rows(&self) -> usize {
-        self.rows
+        self.inner.rows()
     }
 
     fn kitty_protocol_active(&self) -> bool {
-        true
+        self.inner.kitty_protocol_active()
     }
 
     fn move_by(&mut self, lines: isize) {
-        if lines > 0 {
-            self.write(&format!("\x1b[{lines}B"));
-        } else if lines < 0 {
-            self.write(&format!("\x1b[{}A", -lines));
-        }
+        self.inner.move_by(lines);
     }
 
     fn hide_cursor(&mut self) {
-        self.cursor_visible.set(false);
-        self.write("\x1b[?25l");
+        self.inner.hide_cursor();
     }
 
     fn show_cursor(&mut self) {
-        self.cursor_visible.set(true);
-        self.write("\x1b[?25h");
+        self.inner.show_cursor();
     }
 
     fn clear_line(&mut self) {
-        self.write("\x1b[K");
+        self.inner.clear_line();
     }
 
     fn clear_from_cursor(&mut self) {
-        self.write("\x1b[J");
+        self.inner.clear_from_cursor();
     }
 
     fn clear_screen(&mut self) {
-        self.write("\x1b[2J\x1b[H");
+        self.inner.clear_screen();
     }
 
     fn set_title(&mut self, title: &str) {
-        self.write(&format!("\x1b]0;{title}\x07"));
+        self.inner.set_title(title);
     }
 
-    fn set_progress(&mut self, _active: bool) {}
+    fn set_progress(&mut self, active: bool) {
+        self.inner.set_progress(active);
+    }
 
     fn set_program_status(&mut self, status: &ProgramStatus) {
         self.program_status.borrow_mut().push(status.clone());
@@ -273,12 +205,7 @@ impl Terminal for TestTerminal {
 }
 
 /// 把写入流里可见的文本行取出来（去掉 ANSI/OSC/APC 与 `\r`，按 `\n` 切分）。
-pub fn visible_output_lines(output: &str) -> Vec<String> {
-    kiana_tui::text::strip_terminal_sequences(output)
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r').to_string())
-        .collect()
-}
+pub use kiana_test_support::terminal::visible_output_lines;
 
 // ============================================================================
 // 极简 FakeTui

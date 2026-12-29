@@ -83,8 +83,7 @@ pub async fn compact(
         ..
     } = preparation;
 
-    let summary: String;
-    let summary_usage: Usage;
+    let (summary, summary_usage): (String, Usage);
 
     if *is_split_turn && !turn_prefix_messages.is_empty() {
         let mut history_text =
@@ -108,6 +107,7 @@ pub async fn compact(
                     retry: retry.clone(),
                     callbacks: callbacks.clone(),
                     session_id: session_id.clone(),
+                    prefix: None,
                 },
             )
             .await?;
@@ -132,7 +132,6 @@ pub async fn compact(
             },
         )
         .await?;
-
         summary = format!(
             "{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{}",
             turn_prefix_result.text
@@ -157,6 +156,7 @@ pub async fn compact(
                 retry,
                 callbacks,
                 session_id,
+                prefix: None,
             },
         )
         .await?;
@@ -220,7 +220,6 @@ async fn generate_turn_prefix_summary(
         session_id,
         custom_instructions,
     } = options;
-
     let instructions = custom_instructions
         .as_deref()
         .filter(|text| !text.is_empty())
@@ -255,6 +254,7 @@ async fn generate_turn_prefix_summary(
             }
             prompt
         },
+        |_| String::new(),
     )
     .await
 }

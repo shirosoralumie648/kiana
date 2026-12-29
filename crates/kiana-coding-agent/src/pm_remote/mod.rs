@@ -1,7 +1,9 @@
 //! Thin account desk. Resolve the user's PM before entering project startup
 //! so a remote conversation cannot implicitly open an execution workspace.
 use crate::cli::setup::Output;
+use crate::cloud_error;
 use crate::terminal_ui::clean;
+use kiana_config::cloud::CloudError;
 use kiana_config::cloud::pm::{PmClient, location};
 use kiana_json::js_object::stringify;
 use kiana_pm_core::{Action, Request, ReviewDecision};
@@ -9,6 +11,7 @@ use serde_json::{Value, json};
 use std::{io::IsTerminal, time::Duration};
 use uuid::Uuid;
 
+mod planner_hint;
 mod screen;
 
 const HELP: &str = "kiana work pm [status] [--json]
@@ -74,7 +77,10 @@ pub(crate) async fn dispatch(args: &[String], blocked: bool, output: &Output) ->
     Some(match result {
         Ok(()) => 0,
         Err(e) => {
-            output.write_line_stderr(&format!("Error: {e}"));
+            output.write_line_stderr(&format!(
+                "Error: {}",
+                cloud_error::describe(cloud_error::locale_from_env(), &e)
+            ));
             2
         }
     })
@@ -195,7 +201,16 @@ fn done(view: &Value, selector: &str) -> bool {
     })
 }
 
-async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> Result<(), String> {
+fn hint_eligible(words: &[&str], json_output: bool) -> bool {
+    !json_output && matches!(words.first(), Some(&"send" | &"-p" | &"--print"))
+}
+
+async fn run(
+    origin: &str,
+    args: &[String],
+    explicit: bool,
+    output: &Output,
+) -> Result<(), CloudError> {
     let words: Vec<_> = args
         .iter()
         .map(String::as_str)
@@ -231,6 +246,20 @@ async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> 
         }
         [] | ["status"] => client.request(None).await?,
         _ => {
+            if hint_eligible(&words, json_output) {
+                match client.request(None).await {
+                    Ok(before) => {
+                        if let Some(text) =
+                            planner_hint::first_time(&before, client.origin(), client.account_id())
+                        {
+                            output.write_line_stderr(&text);
+                        }
+                    }
+                    Err(error) => output.write_line_stderr(&format!(
+                        "没能先读取当前管家状态（{error}），继续执行本次动作。"
+                    )),
+                }
+            }
             let request = new_request(command(&words)?);
             let selector = match &request.action {
                 Action::Choose { task_id, .. }
@@ -459,5 +488,22 @@ mod tests {
         assert_eq!(reason.as_deref(), Some("请补充 测试"));
         assert!(confirmed);
         assert!(command(&["rework", "pm-1-0"]).is_err());
+    }
+
+    #[test]
+    fn planner_hint_runs_before_the_action_request() {
+        assert!(hint_eligible(&["send", "hello"], false));
+        assert!(hint_eligible(&["-p", "hello"], false));
+        assert!(hint_eligible(&["--print", "hello"], false));
+        assert!(!hint_eligible(&["send", "hello"], true));
+        assert!(!hint_eligible(&["status"], false));
+        let source = include_str!("mod.rs");
+        let hint = source.find("planner_hint::first_time").unwrap();
+        let action = source
+            .find("client.request(Some(&json!(request)))")
+            .unwrap();
+        assert!(hint < action);
+        let failure = source.find("没能先读取当前管家状态").unwrap();
+        assert!(failure < action);
     }
 }

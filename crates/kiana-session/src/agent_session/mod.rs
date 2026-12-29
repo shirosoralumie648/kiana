@@ -233,7 +233,7 @@ use tool_policy::{bridge_custom_tool_execute, wrap_registered_tools};
 
 use kiana_config::defaults::THINKING_LEVEL_OPTIONS;
 
-mod helpers;
+pub(crate) mod helpers;
 pub use helpers::{ExecuteBashOptions, stream_simple_stream_fn};
 use helpers::{
     ReplacementMessage, abort_scope_from_token, agent_message_text, apply_session_request_policy,
@@ -241,7 +241,8 @@ use helpers::{
     image_resize_options_from_model, js_thrown_value_is_error, message_key, models_equal,
     normalize_message_content, normalized_to_build_options, queue_mode_from_settings,
     session_event_from_agent_event, session_event_from_agent_event_with_message, spawn_local_event,
-    text_content, thinking_level_text, tool_call_event_from_json, tool_result_event_from_json,
+    text_content, thinking_level_text, throw_provider_error, tool_call_event_from_json,
+    tool_result_event_from_json,
 };
 
 mod provider_config;
@@ -393,11 +394,12 @@ pub(crate) struct Core {
     extension_runner_ref: Option<Arc<Mutex<Option<Arc<ExtensionRunner>>>>>,
     custom_tools: Vec<ToolDefinition>,
     connection_tools: Mutex<Vec<ToolDefinition>>,
-
     extension_runner: Mutex<Option<Arc<ExtensionRunner>>>,
     extension_ui_context: Mutex<Option<Arc<dyn ExtensionUiContext>>>,
     /// 权限引擎。`None` 表示未启用（默认；设置 `KIANA_PERMISSIONS` 后在构造时启用）。
     permissions: Mutex<Option<Arc<PermissionEngine>>>,
+    /// 用户明确拒绝过的稳定效果（会话级、仅内存，子代理共享）。
+    denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
     workspace_confinement: Mutex<Option<crate::workspace_confinement::WorkspaceConfinement>>,
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
@@ -491,7 +493,6 @@ pub(crate) struct Core {
     extension_shutdown_handler: Mutex<Option<ShutdownHandler>>,
     extension_error_listener: Mutex<Option<ExtensionErrorListener>>,
     extension_error_unsubscriber: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-
     event_listeners: SessionEventListeners,
     next_listener_id: AtomicU64,
     subscription: Mutex<Option<Subscription>>,
@@ -587,6 +588,8 @@ pub(crate) struct Core {
     /// 内含基础工具和适用的会话级工具。`edit` 槽的 `definition.name` 可能按模型路由为
     /// `apply_patch`（见 week 7）。需要模型可见名字时读 `definition.name`。
     base_tool_definitions: Mutex<IndexMap<String, ToolDefinition>>,
+    /// 计划工具的逻辑内建身份。重建只替换定义，不替换这个 token；同名自定义工具在 `ToolDefinitionEntry` 中不携带它。
+    builtin_plan_tool_identity: Arc<()>,
     /// 模型可见 `task` 工具的委派桥；`Core::new` 时为 `None`，由
     /// `AgentSession::new` 在构造出会话门面后安装。
     task_delegator: Mutex<Option<Arc<dyn crate::subagent::task_tool::TaskDelegator>>>,
@@ -720,22 +723,11 @@ pub(crate) struct Core {
     known_work_uids: Mutex<HashMap<(String, crate::subagent::WorkId), String>>,
     /// 调用方显式允许 Degraded 回退（用户确认后设置）。
     allow_degraded_scope: std::sync::atomic::AtomicBool,
-    /// 运行期会话持久化失败（TS 的 `SessionManager.append*` 直接抛出的 fs 异常）。
-    ///
-    /// TS 的 agent 监听器是 await 的，监听器抛错会 reject `prompt()`；Rust 的
-    /// [`AgentListener`] 没有错误通道（冻结契约），因此在监听器里记录、由 `_startRun`
-    /// 在 run 结束时 reject（见交付报告 deviations）。
+    /// 运行期会话持久化失败；在监听器里记录，由 `_startRun` 在 run 结束时 reject。
     persistence_error: Mutex<Option<String>>,
+    background_model: OnceLock<Arc<background_model::BackgroundModelService>>,
 }
 
-/// 扩展注册失败时按 TS 的同步抛出语义中断动作。
-///
-/// `kiana-ext-api` 的 provider 动作签名返回 `()`（冻结契约）；`kiana-extensions` 的 runner 把
-/// 注入的 Rust 闭包装进 `catch_item`，panic 的 payload 会经 `PROVIDER_ACTION_ERROR`
-/// 变成扩展调用点的同步 JS 异常（见 `runner/mod.rs#bind_core`）。
-fn throw_provider_error(error: impl std::fmt::Display) -> ! {
-    panic!("{error}");
-}
 mod setup;
 pub use setup::session_config_diagnostics;
 pub(crate) use setup::{
@@ -753,6 +745,10 @@ pub(crate) mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;
+mod pending_questions;
+pub use pending_questions::{PendingQuestion, PendingQuestionOutcome};
+mod notice_tool;
+mod wait_tool;
 pub use approval::AUTO_APPROVE_REASON;
 pub(crate) use approval::with_shell_command_prefix;
 use approval::{
@@ -760,6 +756,7 @@ use approval::{
     blocked_tool_result, build_permission_card_request, permission_card_choice_to_decision,
     with_apply_patch_permission_paths,
 };
+pub(crate) mod background_model;
 mod bash_api;
 mod boundary;
 mod builtin_tools;
@@ -778,6 +775,7 @@ mod hook_health;
 mod hook_runtime;
 mod model_switch_quote;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
+pub mod goal;
 mod hooks;
 mod lsp;
 mod mcp_sampling;
@@ -847,7 +845,6 @@ use work_lifecycle::{
     scoped_recovery_entries, work_finish_store_error,
 };
 mod work_stages;
-
 // ============================================================================
 // AgentSession
 // ============================================================================

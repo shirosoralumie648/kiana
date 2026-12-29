@@ -4,7 +4,7 @@
 mod preview;
 mod requests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -32,6 +32,10 @@ pub(crate) struct Events {
     tools: BTreeMap<String, Tool>,
     announced: BTreeMap<String, Value>,
     pending: BTreeMap<String, Dialog>,
+    pending_questions: Vec<PendingQuestion>,
+    /// IDs of `pending` entries opened from a pending question row: they wait
+    /// for a late answer, so a turn boundary must not drop them.
+    pending_question_dialogs: BTreeSet<String>,
     failure: Option<String>,
     interrupted: bool,
     last_assistant: Option<Value>,
@@ -54,6 +58,17 @@ enum Dialog {
     Input,
     Select(Vec<Value>),
     Confirm,
+}
+
+/// A question the session already answered with its default. It stays
+/// available for a late answer without blocking the current turn.
+pub(crate) struct PendingQuestion {
+    pub(crate) id: String,
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) packet: Value,
+    pub(crate) source: Value,
+    dialog: Dialog,
 }
 
 fn now_ms() -> u64 {
@@ -90,15 +105,27 @@ impl Events {
     }
 
     pub(crate) fn start(&mut self, thread: &str, turn: &str) {
-        // A Work broker request can outlive the PM turn that spawned it.
-        self.pending
-            .retain(|_, d| self.thread == thread && matches!(d, Dialog::WorkerCommand));
+        // A Work broker request can outlive the PM turn that spawned it. An
+        // opened pending question dialog is waiting for its late answer, so
+        // it outlives the turn too.
+        self.pending.retain(|id, d| {
+            self.thread == thread
+                && (matches!(d, Dialog::WorkerCommand)
+                    || self.pending_question_dialogs.contains(id))
+        });
+        self.pending_question_dialogs
+            .retain(|id| self.pending.contains_key(id));
+        // A pending question belongs to its session and survives the turn
+        // that asked it; switching sessions drops it.
+        self.pending_questions.retain(|_| self.thread == thread);
         *self = Self {
             thread: thread.to_owned(),
             turn: turn.to_owned(),
             active: true,
             cwd: std::mem::take(&mut self.cwd),
             pending: std::mem::take(&mut self.pending),
+            pending_questions: std::mem::take(&mut self.pending_questions),
+            pending_question_dialogs: std::mem::take(&mut self.pending_question_dialogs),
             ..Self::default()
         };
     }
@@ -113,6 +140,28 @@ impl Events {
 
     pub(crate) fn pending_ids(&self) -> Vec<String> {
         self.pending.keys().cloned().collect()
+    }
+
+    pub(crate) fn pending_questions(&self) -> &[PendingQuestion] {
+        &self.pending_questions
+    }
+
+    /// Move a pending question into the active dialog slot so the existing
+    /// answer path handles it. Returns its request packet and source event.
+    pub(crate) fn open_pending_question(&mut self, index: usize) -> Option<(Value, Value)> {
+        let record = self.pending_questions.get(index)?;
+        if self.pending.contains_key(&record.id) {
+            return None;
+        }
+        let record = self.pending_questions.remove(index);
+        self.pending_question_dialogs.insert(record.id.clone());
+        self.pending.insert(record.id.clone(), record.dialog);
+        Some((record.packet, record.source))
+    }
+
+    pub(crate) fn resolve_request(&mut self, id: &str) {
+        self.pending_questions.retain(|q| q.id != id);
+        self.pending_question_dialogs.remove(id);
     }
 
     pub(crate) fn local_result(&mut self, result: Result<String, String>) -> Vec<Value> {
@@ -208,7 +257,9 @@ impl Events {
         self.active = false;
         let _ = self.end_message("", output);
         self.pending.retain(|id, dialog| {
-            if matches!(dialog, Dialog::WorkerCommand) {
+            if matches!(dialog, Dialog::WorkerCommand)
+                || self.pending_question_dialogs.contains(id)
+            {
                 return true;
             }
             output.push(json!({"method":"serverRequest/resolved","params":{"threadId": self.thread,"requestId":id}}));
@@ -251,10 +302,12 @@ impl Events {
             return output;
         }
         if kind == "extension_ui_closed" {
-            if let Some(id) = event["id"].as_str()
-                && self.pending.remove(id).is_some()
-            {
-                output.push(json!({"method":"serverRequest/resolved","params":{"threadId":self.thread,"requestId":id}}));
+            if let Some(id) = event["id"].as_str() {
+                self.pending_questions.retain(|q| q.id != id);
+                self.pending_question_dialogs.remove(id);
+                if self.pending.remove(id).is_some() {
+                    output.push(json!({"method":"serverRequest/resolved","params":{"threadId":self.thread,"requestId":id}}));
+                }
             }
             return output;
         }

@@ -17,7 +17,7 @@ fn persist_session(session: &mut SessionManager, content: &str) {
 /// TS: "filters exact IDs by cwd in a custom session directory"
 #[test]
 fn filters_exact_ids_by_cwd_in_a_custom_session_directory() {
-    let temp = temp_dir("kiana-session-id-readonly-");
+    let temp = TempProject::with_prefix("kiana-session-id-readonly-");
     let root = temp.path().to_string_lossy().into_owned();
     let project_a = format!("{root}/project-a");
     let project_b = format!("{root}/project-b");
@@ -51,7 +51,7 @@ fn filters_exact_ids_by_cwd_in_a_custom_session_directory() {
 /// TS: "reopens an exact ID from a renamed session file"（`findById` 只读 header，不看文件名）。
 #[test]
 fn reopens_an_exact_id_from_a_renamed_session_file() {
-    let temp = temp_dir("kiana-session-id-renamed-");
+    let temp = TempProject::with_prefix("kiana-session-id-renamed-");
     let root = temp.path().to_string_lossy().into_owned();
     let project = format!("{root}/project");
     let session_dir = format!("{root}/sessions");

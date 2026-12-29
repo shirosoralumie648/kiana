@@ -148,6 +148,12 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
     if (path == "/api" || path.starts_with("/api/")) && !capabilities::authorized_path(&path) {
         return Err(NOT_FOUND);
     }
+    if method == Method::Post
+        && path == "/api/admin/models/probe"
+        && admin::doctor_authorized(req, env)?
+    {
+        return admin::probe(req, &db, env, &origin).await;
+    }
     if method == Method::Get
         && inference.is_none()
         && !path.starts_with("/api/")
@@ -236,6 +242,9 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
             return push::route(req, env, &user).await;
         }
         return relay::pm::public(req, env, &user, ctx, &origin).await;
+    }
+    if path == "/api/phone" || path.starts_with("/api/phone/") {
+        return relay::phone::public(req, env, &user, &origin).await;
     }
     if path == "/api/backups" || path.starts_with("/api/backups/") {
         return backups::route(req, env, &db, &user).await;

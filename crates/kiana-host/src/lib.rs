@@ -1,4 +1,5 @@
 #![deny(clippy::print_stdout)]
+#![deny(missing_docs)]
 
 //! 为桌面、IDE 与命令行客户端提供本地会话主机。
 //!
@@ -38,6 +39,7 @@ mod schema;
 mod sessions;
 mod sys;
 mod wp21;
+pub mod xlsx_form_guard;
 
 use std::fmt;
 use std::io::{self, Write as _};

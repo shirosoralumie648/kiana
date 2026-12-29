@@ -418,8 +418,7 @@ pub struct WorkResult {
     /// 隔离工作区。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<WorkIsolation>,
-    /// staged review 门禁汇总（ADR-009）；非 staged Work 或没有 review findings
-    /// 时为 `None`。旧账本没有该字段，反序列化为 `None`。
+    /// staged review 门禁汇总（ADR-009）；非 staged Work 或没有 review findings 时为 `None`。旧账本没有该字段，反序列化为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_gate: Option<ReviewGateSummary>,
     /// 开始时间（毫秒）。
@@ -715,8 +714,7 @@ struct MemoryWorkStoreState {
 /// 进程内 WorkStore（测试与宿主可选实现）。
 pub struct MemoryWorkStore {
     state: tokio::sync::Mutex<MemoryWorkStoreState>,
-    /// 与 `DurableWorkStore` 一致：`updatedAtMs` 使用注入时钟，测试里不会出现
-    /// 系统时钟跳变。
+    /// 与 `DurableWorkStore` 一致：`updatedAtMs` 使用注入时钟，测试里不会出现系统时钟跳变。
     clock: Arc<dyn WorkClock>,
 }
 
@@ -1027,6 +1025,7 @@ pub struct WorkOptions {
     pub store: Option<Arc<dyn WorkStore>>,
     /// 时间源。
     pub clock: Option<Arc<dyn WorkClock>>,
+    pub follow_up: Option<Arc<crate::subagent::follow_up::FollowUpInbox>>,
 }
 
 impl Default for WorkOptions {
@@ -1043,6 +1042,7 @@ impl Default for WorkOptions {
             event_sink: None,
             store: None,
             clock: None,
+            follow_up: None,
         }
     }
 }

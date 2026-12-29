@@ -52,6 +52,8 @@ kiana --no-builtin-tools
 | `task_resume` | 为可恢复的 Work 启动后续运行 | 同上 |
 | `apply_patch` | 用补丁修改一个或多个文件 | 当前模型命中配置时替换 `edit` |
 | `lsp` | 查询语言服务器的符号、位置和调用关系 | 否 |
+| `wait` | 等超时、用户消息或后台任务变化，等待期间不发模型请求 | 是 |
+| `send_message_to_user` | 边干边给用户发一条不结束 turn 的进度消息 | 是 |
 
 标准会话默认激活上表标为「是」的工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
 
@@ -183,7 +185,7 @@ kiana --tools +find,-bash
 
 ### read
 
-读取文本、图片、PDF 和 Jupyter Notebook。jpg、png、gif、webp、bmp 图片以附件形式返回。
+读取文本、图片、PDF、Jupyter Notebook 以及 Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）文档。jpg、png、gif、webp、bmp 图片以附件形式返回。
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
@@ -199,7 +201,7 @@ kiana --tools +find,-bash
 - 文本选区默认最多输出 2000 行或 50 KiB，先到者触发截断。一次读取始终从请求位置连续给出，不把首尾拼在一起；没读完时写明当前行范围、文件总行数和下一次 `offset`。源码大纲放不下时按语法层级收起，并保留省略行数标记，不静默丢掉中段。
 - `read` 的每次文本结果已经是按上述上限形成的一页，进入历史时不再被通用输出存档二次截成首尾预览；按 `artifact://` 引用读取存档时仍按行分页。
 - 普通文本选区按 UTF-8 字节数除以 4 并向上取整估算 token。上限优先取 `tools.read.maxOutputTokens`，其次取 `KIANA_FILE_READ_MAX_OUTPUT_TOKENS`，缺省为 25,000。超过上限时用 `offset` 和 `limit` 缩小选区。支持语法分析的源码还可按结构提供截断预览。
-- 默认 `auto` 编码逐个文件判断：先看 BOM，再按严格 UTF-8 解码，再尝试无 BOM 的 UTF-16 与 GBK/GB18030。`tools.read.encoding` 只作为当前文件的提示，不影响同一项目里的其他文件；提示猜不出来时会说明猜不准，不拿猜测结果去改文件。文本结果会告诉模型文件编码，例如 `GBK，按 UTF-8 显示`、`UTF-16LE，按 UTF-8 显示`。二进制内容仍报错；`.ipynb` 请用 `notebook_edit` 修改，`edit` 遇到 `.ipynb` 会直接提示改用 `notebook_edit`。
+- 默认 `auto` 编码逐个文件判断：先看 BOM，再按严格 UTF-8 解码，再尝试无 BOM 的 UTF-16 与 GBK/GB18030。`tools.read.encoding` 只作为当前文件的提示，不影响同一项目里的其他文件；提示猜不出来时会说明猜不准，不拿猜测结果去改文件。文本结果会告诉模型文件编码，例如 `GBK，按 UTF-8 显示`、`UTF-16LE，按 UTF-8 显示`。二进制内容仍报错（`.docx`/`.xlsx`/`.pptx` 除外，见下）；`.ipynb` 请用 `notebook_edit` 修改，`edit` 遇到 `.ipynb` 会直接提示改用 `notebook_edit`。
 - 会话内重复读取同一文件和选区时，若路径、文件标识、mtime、大小及内容指纹均匹配，文本或 Notebook 读会返回 `File unchanged since last read.` 开头的占位符。
 - 传 `byteStart` / `byteEnd` 时只读 `offset` 指定的那一行（必须同时设 `limit: 1`）在解码后 UTF-8 行正文里的字节区间，输出行号、命中附近约 200 字节的上下文和左右是否截断。偏移会夹到行长度并吸附到 UTF-8 字符边界。带上 `grep` 截断行提示里的 `previewVersion` 时会校验该行内容是否已变化，不带时读取当前片段。片段读取不算完整读过该行，不触发重复读取占位，也不能代替写前读取。
 - 传入的路径是目录时，直接列出目录内容：按名称排序，子目录带 `/` 后缀，最多 500 项并受 50 KiB 上限约束（先到者为准，超出时在末尾说明）；空目录返回 `(empty directory)`。被路径规则拦截的目录返回权限拒绝，被拦截的条目不会出现。
@@ -220,6 +222,8 @@ SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create
 PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先用 `pdftotext -layout` 提取文字，只对连续无文字/乱码页区间（含纯页码或短图注不足 20 个非空白字符的图表页）调用 `pdftoppm` 渲染 PNG 附件，并按页码交错排列文字块与图片；整份都没有可用文字时渲染全部选中页。文字与混排输出共用 120,000 字符预算（混排先为标题行留出 128 字符，纯文字的标题和截断提示另计）：预算耗尽或某页未写全时停止输出后续页，后续无字页也不再附加图片；纯文字标题为 `Read PDF pages 起-止 of 总页数 as text (已写入页数 pages).`，混排未截断时标题为 `Read PDF pages 起-止 of 总页数.`，截断时改为实际写入范围 `Read PDF pages 起-止 of 总页数 (已写入页数 pages).`；截断时另附提示「…(已截断，请用 pages 参数分段读取)」（纯文字附在末尾，混排紧跟标题）。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。`pdfinfo` 或 `pdftotext` 因密码失败时返回中文密码提示且不渲染图片；只缺 `pdftotext` 时回退整段渲染图片，只缺 `pdftoppm` 时纯文字 PDF 仍返回文字、遇到无字页才返回 Poppler 安装提示（Debian/Ubuntu 的 `poppler-utils`）。
 
 `.ipynb` 分支读取 UTF-8 Notebook JSON，返回带 ID 的单元格源码、保存的文本输出、错误输出和 PNG 附件。缺失 ID 的单元格显示为从 0 开始的 `cell-N`。过长的单元格输出以提示代替。
+
+`.docx`、`.xlsx`、`.pptx` 按 ZIP 结构只读解析为带位置标注的文本：Word 按 `第 N 段` 输出段落和标题层级，表格按 `Table T R行C列` 输出（含合并单元格标注），另有图片占位（文件名与替代文字）、批注和修订（插入/删除及作者、日期）；Excel 按 `Sheet!A1: 值` 输出每个非空单元格，公式写成 `=公式 => 缓存值`（共享公式按 `si` 展开时只平移公式中的 A1、整行和整列引用，字符串、工作表限定符（包括三维工作表范围）、定义名称和结构化引用（含嵌套及转义方括号）内容保持不变；无法可靠平移时保留主公式原文，找不到主公式时标注“共享公式无法还原”，箭头右侧仍是缓存值），并列出合并单元格、隐藏行和隐藏列，隐藏工作表标注 `hidden` / `veryHidden`；PowerPoint 按 `Slide N` 输出幻灯片顺序、占位符和文本框、布局名、备注、图表（类型、系列、分类、数值）和图片占位。只读，不改原文件，不依赖外部程序。整个压缩包和条目大小受 ZIP 上限约束（最多 4096 个条目、单条 32 MiB、总量 128 MiB），原始文件仍受 256 KiB 上限约束，输出受 2000 行 / 50 KiB 截断。旧版二进制格式（.doc/.xls/.ppt）或加密的 Office 文件会提示另存为 .docx/.xlsx/.pptx 或解密，其他非 ZIP 文件头报不是有效的 Office 文档。
 
 在持久化会话中读取 PDF 时，`read` 还会把本次页码、逐页状态和文字片段记录到会话旁边的资料记录文件 `<会话文件名>.pdf-reads.jsonl`（不写入会话 JSONL，也不修改原 PDF）。状态包括 `rendered`（已渲染）、`not_selected`（本次 `pages` 未覆盖）、`over_budget`（文字预算耗尽）和 `failed`（渲染或提取失败，附原因）。文字页按 `pdftotext -layout` 的行生成稳定片段编号 `p{页码}-{序号}`（例如 `p3-2`）；扫描页/图片页保留页码和原图，不提取文字。重复读取同一文件版本会合并已有记录，片段编号不变，未覆盖的页不会被当成已读。读取结果会附一段资料记录摘要：列出已渲染页的片段编号、未选页、截断页、超预算页和失败页，并说明「已渲染不代表已理解」；后续提问或新一轮对话可再用 `read(path, pages="页码")` 回到同一页同一段。若文件内容、大小或修改时间变化，旧版本记录会标记为 `stale` 并保留，摘要提示「文件已换版，旧引用失效，请重新读取」，不会把旧页内容套到新页。文字页若含颜色高亮，当前只保留页码和原文，不提取高亮颜色或坐标，请打开原页查看；高亮位置可在后续版本补充。资料记录只保存页内可回溯的最小行锚点，文件权限为 `0600`；可用 `kiana_tools::read::clear_pdf_records` 清除单个文件或整个会话的记录，清除只改资料记录文件，不碰原 PDF。
 
@@ -457,7 +461,9 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | `TodoWrite` | `todos` 数组，每项含非空 `content`、`activeForm` 和 `status` | 替换列表，全部完成或传 `[]` 时清空。支持 `pending`、`in_progress`、`completed`，成功返回确认文本 |
 | `EnterPlanMode` | `{}` | 进入计划模式并切换到只读权限，返回确认文本 |
 | `ExitPlanMode` | `{}` | 请求批准非空计划。批准后退出并写 Markdown 文件。继续规划时返回 `Plan rejected; still in plan mode` |
-| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other` | 交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`。取消、超时或无 UI 时返回工具错误。无人值守的 `-p` / `--mode json` 运行不提供此工具（从工具表、工具定义和 active 工具列表移除） |
+| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other`。可选顶层 `mode`：`blocking`（默认）或 `default`；`default` 模式每个问题要带合法 `default`（单选为选项 `label` 字符串，多选为 `label` 数组） | `blocking`：交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`；取消、超时或无 UI 时返回工具错误。`default`：立即返回 `{answers, cancelled: false, pending: true, usedDefaults: true, questionId}`，问题挂起在输入框上方，用户回答与默认不同时再让模型按回答修改；删数据、花钱、不可逆等危险操作必须用 `blocking`。无人值守的 `-p` / `--mode json` 运行不提供此工具（从工具表、工具定义和 active 工具列表移除） |
+| `wait` | `timeout_ms`（0–3600000，默认 60000），可选 `task_id`（等指定后台任务到终态） | 不轮询：同时等超时、取消、用户消息和后台变化。返回 `{reason: "timeout" \| "background_task" \| "user_message" \| "cancelled", elapsed_ms}`，有 `task_id` 时附任务状态与输出尾部。等待期间 0 次模型请求，超时不取消后台任务 |
+| `send_message_to_user` | `message`（trim 后非空，≤2000 字符），可选 `level: "info" \| "warning"` | 不结束 turn 的异步捎话：发 `HookNotification`（`hook_event: "agent_message"`），TUI 显示为普通通知。会话级限频 60 秒 5 条，超限返回工具错误。成功返回 `{"delivered": true}` |
 
 下表以默认基础工具集为起点。各行独立，未列出的设置沿用默认值。
 
@@ -471,11 +477,26 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | 子代理 | 按子代理工具范围继承 `AskUserQuestion` 及当前跟踪工具。计划模式开关仅供父会话模型调用 |
 | `--exclude-tools update_plan` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，仍可用 `/plan approve` 审批已有计划 |
 
-无人值守运行（`-p` / `--mode json`）不提供 `AskUserQuestion`，无论上表如何设置；系统提示会说明不要提问、信息不全时按最合理理解继续并把假设写进最终回复。有交互 UI、RPC 或 ACP 时照常提供。
+无人值守运行（`-p` / `--mode json`）不提供 `AskUserQuestion`，无论上表如何设置；系统提示会说明不要提问、信息不全时按最合理默认继续，并在最终回复末尾用 `我替你决定了什么` 小节逐条列出（决定/默认、影响、用户若不同意怎么改），删数据、花钱、不可逆等危险操作不得自行执行。有交互 UI、RPC 或 ACP 时照常提供。
 
 使用 Anthropic API 时，Kiana 按注册名发送工具，并保留返回的工具名称和大小写。自定义工具应使用与注册时一致的名称。
 
 `planning.readOnlyShell` 在只读权限模式下按字面 argv 前缀逐段检查内建 `bash`。每段须命中 allow，deny 优先。写重定向、动态展开和被识别为写入的子命令会被拒绝。详见[计划模式与只读命令](permissions.md#计划模式与只读命令)。
+
+### Excel 模板填写（`xlsx_form`）
+
+`xlsx_form` 是内置 `xlsx-form` 扩展注册的工具（默认不激活：用 `--tools xlsx_form`、settings 的 `defaultTools` 或 `setActiveTools()` 按需启用）。它把 Excel 模板按“标签 → 值”填成新副本：先 `preview` 看清每个值要写到哪一格，再 `fill`；写错用 `verify` 找差异、`repair` 只修疑似区域。
+
+| 动作 | 参数 | 做什么 |
+| --- | --- | --- |
+| `preview` | `template`、`items`（`label`、`value`，可选 `source`、`occurrence`、`cell`）、可选 `preserve`、`plan_path` | 只读扫描工作簿：工作表、区块、每个标签出现次数与候选格。自动定位只在标签唯一出现且只有一个候选格时成立；多候选、同名多次、同目标格不同值标 `ambiguous` / `conflict` 并列出候选项，保持待定不写。`plan_path` 给出时把计划（`version: 1`、`template_sha256`、`plan_sha256`）原子写到该文件 |
+| `fill` | `template`、`output`、`plan` 或 `plan_path` | 重算模板 sha256 与计划的 `template_sha256` 比对，不一致立即失败并要重新预览；拒绝 `output == template` 和已存在的输出，只写新副本。只写状态 `ready` 的项，待定项留空。写完立刻 `verify` 并更新计划的 `output_sha256` 与 `written` |
+| `verify` | `template`、`output`、`plan` 或 `plan_path` | 重新读磁盘：核对模板摘要（变了要重预览）和输出摘要（与计划记录不一致 → `manual_modification`），逐项核对目标格地址和值，并列 `unexpected_changes` 与疑似区域（sheet + range） |
+| `repair` | `template`、`output`、`plan`、`suspect_region`（`{sheet, range}`）、`apply`（默认 `false`） | 只在疑似区域从原模板恢复（单元格、合并、公式、样式按模板还原），再在已确认单元格内按计划重填；`apply=false` 只返回改动预览，`true` 原子写回输出并重新 `verify`。区域内有冲突/待定项或补丁会溢出区域时列 `pending`，不写文件 |
+
+`preview` 的可读输出逐项写一行，例如 `联系人姓名 ← 附件第 2 页 → 申请表!E16`。标签出现多次时用 `occurrence`（按工作表、区块、行序 1-based）或 `cell`（`Sheet!E16`）在下一轮指定。
+
+局限：`.csv` 等非 xlsx 直接拒绝；加密工作簿、ZIP64、旧版 OLE 工作簿和超过 ZIP 读取上限（4096 条目 / 单条目 32 MiB / 总量 128 MiB）的文件同样拒绝，并给出中文说明。`.xlsm` 的宏、外部链接、透视表、数据验证、条件格式、绘图、表格等写进 `limitations`；受保护工作表（`sheetProtection`）下 `preview` 仍给完整填写清单但 `deliver_plan_only=true`，`fill` 不写文件。只改目标 sheet XML 中目标单元格的 `<c>` 片段（字符串用 `inlineStr`），其他 ZIP 条目解压后的内容不变，但 ZIP 容器元数据（extra/comment/外部属性、时间戳）与压缩字节会归一化；写入不重算公式缓存、不更新 `dimension`、不复制相邻样式。`output` 不得是当前 Work 的受保护文件（宿主执行前会检查并拒绝）；`plan_path` 已存在且不是本计划的文件时不覆盖；`repair` 在输出摘要与计划记录不一致时拒绝并列 `pending`，区域内有冲突/待定项或补丁会溢出区域时也不写，仍不确定的项保持待定不写。
 
 ## BashExecutionStatus
 

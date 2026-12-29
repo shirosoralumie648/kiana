@@ -20,6 +20,7 @@ use crate::{
 
 mod capabilities;
 mod command;
+mod default;
 mod validate;
 
 pub use capabilities::CapabilitiesConfig;
@@ -46,9 +47,13 @@ pub enum SessionMode {
 /// 启动时请求的沙箱模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode {
+    /// 自动选择沙箱模式，按会话与权限设置解析。
     Auto,
+    /// 只读沙箱：文件系统只读。
     ReadOnly,
+    /// 工作区可写沙箱：允许写工作区。
     WorkspaceWrite,
+    /// 不设沙箱的完全访问。
     DangerFullAccess,
 }
 
@@ -66,10 +71,15 @@ impl SandboxMode {
 /// 启动时请求的工具权限模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
+    /// 只读模式：放行工作区读取、只读分类的内建 Bash、内建网页查询和计划工具；普通写入与 MCP 被拒绝。
     ReadOnly,
+    /// 工作区模式：放行工作区内可确认的读写与命令；越界、网络和 MCP 按规则询问。
     Workspace,
+    /// 默认模式：一般读取直接放行；写入、命令、网络和 MCP 先询问。
     Default,
+    /// 接受编辑模式：自动放行工作区内的普通编辑；命令、网络和区外写入先询问。
     AcceptEdits,
+    /// 绕过模式：大部分工具调用不再询问；显式拒绝和有效沙箱策略仍然适用。
     BypassPermissions,
 }
 
@@ -88,12 +98,19 @@ impl PermissionMode {
 /// 启动时请求的模型推理档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkingLevel {
+    /// 关闭推理。
     Off,
+    /// 最低的推理档位。
     Minimal,
+    /// 较低的推理档位。
     Low,
+    /// 中等的推理档位。
     Medium,
+    /// 较高的推理档位。
     High,
+    /// 很高的推理档位。
     Xhigh,
+    /// 最高的推理档位。
     Max,
 }
 
@@ -118,31 +135,49 @@ impl ThinkingLevel {
 /// [`Self::capabilities`] 或 [`Self::permission_mode`]。
 #[derive(Clone)]
 pub struct KianaOptions {
+    /// Kiana 可执行文件的路径或命令名；默认 `kiana`。
     pub executable: PathBuf,
+    /// Kiana 子进程的工作目录。
     pub cwd: Option<PathBuf>,
+    /// 追加到子进程环境的环境变量（键值对）。
     pub env: Vec<(String, String)>,
+    /// 会话使用的模型提供方。
     pub provider: Option<String>,
+    /// 会话使用的模型。
     pub model: Option<String>,
+    /// 结构化输出的默认 JSON Schema。
     pub json_schema: Option<Value>,
+    /// 追加在生成的 CLI 参数之后的额外参数。
     pub extra_args: Vec<String>,
+    /// 可跨会话共享的权限回调。
     pub permission_handler: Option<Arc<dyn PermissionHandler>>,
     /// 注册给会话的宿主自定义工具回调。
     pub custom_tools: Vec<RegisteredTool>,
+    /// 子进程打开或创建会话的方式。
     pub session: Option<SessionMode>,
     /// 精确会话 ID，可用于新会话或作为分叉后的新 ID。
     pub session_id: Option<String>,
+    /// 持久化会话数据的目录。
     pub session_dir: Option<PathBuf>,
+    /// 本轮运行的最大轮数。
     pub max_turns: Option<u64>,
+    /// 本轮运行的 token 预算。
     pub max_tokens: Option<u64>,
+    /// 本轮运行的成本上限（美元）。
     pub max_cost_usd: Option<f64>,
+    /// CLI 的墙钟预算（毫秒）；由 `max_wall_clock` 从 Duration 向上取整得到。
     pub max_wall_clock_ms: Option<u64>,
+    /// 子进程使用的沙箱模式。
     pub sandbox: Option<SandboxMode>,
     /// Original preset used for validation. Set via [Self::capabilities].
     pub requested_capabilities: Option<CapabilitiesConfig>,
     /// 工具权限模式。默认为安全只读基线 `Some(PermissionMode::ReadOnly)`。
     pub permission_mode: Option<PermissionMode>,
+    /// 允许匹配工具调用的权限规则列表。
     pub permission_allow: Vec<String>,
+    /// 拒绝匹配工具调用的权限规则列表。
     pub permission_deny: Vec<String>,
+    /// 对匹配工具调用要求审批的权限规则列表。
     pub permission_ask: Vec<String>,
     /// 无权限回调时自动批准无头模式的 `Ask` 决策，保留 `Deny` 规则和灾难性命令检查。
     pub auto_approve_ask: bool,
@@ -152,12 +187,19 @@ pub struct KianaOptions {
     pub add_dirs: Vec<PathBuf>,
     /// 工具名称和模式列表，按 CLI 的逗号分隔规则传递。
     pub tools: Option<Vec<String>>,
+    /// 要隐藏的内置工具列表。
     pub exclude_tools: Option<Vec<String>>,
+    /// 是否禁用内置工具。
     pub no_tools: bool,
+    /// 是否禁用 MCP。
     pub no_mcp: bool,
+    /// 是否禁用扩展。
     pub no_extensions: bool,
+    /// 替换默认系统提示词的文本。
     pub system_prompt: Option<String>,
+    /// 追加在生效系统提示词之后的文本。
     pub append_system_prompt: Vec<String>,
+    /// 请求的模型推理档位。
     pub thinking: Option<ThinkingLevel>,
     /// 禁用 CLI 启动期的网络操作。
     pub offline: bool,
@@ -171,52 +213,6 @@ pub struct KianaOptions {
     pub termination_timeout: Duration,
     /// 实时接收子进程 `stderr` 诊断行的回调（配合 64 KiB 尾部缓冲）。
     pub on_stderr_line: Option<StderrLineCallback>,
-}
-
-impl Default for KianaOptions {
-    fn default() -> Self {
-        Self {
-            executable: PathBuf::from("kiana"),
-            cwd: None,
-            env: Vec::new(),
-            provider: None,
-            model: None,
-            json_schema: None,
-            extra_args: Vec::new(),
-            permission_handler: None,
-            custom_tools: Vec::new(),
-            session: None,
-            session_id: None,
-            session_dir: None,
-            max_turns: None,
-            max_tokens: None,
-            max_cost_usd: None,
-            max_wall_clock_ms: None,
-            sandbox: None,
-            requested_capabilities: None,
-            permission_mode: Some(PermissionMode::ReadOnly),
-            permission_allow: Vec::new(),
-            permission_deny: Vec::new(),
-            permission_ask: Vec::new(),
-            auto_approve_ask: false,
-            trust_project: None,
-            add_dirs: Vec::new(),
-            tools: None,
-            exclude_tools: None,
-            no_tools: false,
-            no_mcp: false,
-            no_extensions: false,
-            system_prompt: None,
-            append_system_prompt: Vec::new(),
-            thinking: None,
-            offline: false,
-            initialize: None,
-            startup_timeout: Duration::from_secs(5),
-            graceful_shutdown_timeout: Duration::from_secs(5),
-            termination_timeout: Duration::from_secs(2),
-            on_stderr_line: None,
-        }
-    }
 }
 
 impl fmt::Debug for KianaOptions {

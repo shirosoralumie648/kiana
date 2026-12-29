@@ -369,6 +369,9 @@ pub enum ApprovalOutcome {
     Denied {
         /// 原因。
         reason: String,
+        /// 决定者（`user` / `policy` / `task_interrupt` 等）。取消/断连复用 Denied
+        /// 时也是 `user`，调用方还需结合 reason 区分是否为用户明确拒绝。
+        decided_by: Option<String>,
     },
     /// 过期。
     Expired,

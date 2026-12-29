@@ -4,7 +4,6 @@
 //! 假 npm/git（`tests/fixtures/package/fake-cli.sh`）记录 argv 并断言逐项一致。
 
 #![cfg(unix)]
-#![allow(clippy::await_holding_lock)] // TestEnv 在 await 期间持有环境锁以串行化进程环境。
 
 use crate::common;
 
@@ -60,7 +59,7 @@ fn fake_cli_appends_concurrent_invocations_without_interleaving() {
 
 #[tokio::test]
 async fn should_return_no_package_sourced_paths_when_no_sources_configured() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     let result = package_manager.resolve(None).await.expect("resolve");
@@ -78,7 +77,7 @@ async fn should_return_no_package_sourced_paths_when_no_sources_configured() {
 
 #[tokio::test]
 async fn should_resolve_local_extension_paths_from_settings() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extension_path = Path::new(&env.agent_dir)
         .join("extensions")
         .join("my-extension.ts");
@@ -98,7 +97,7 @@ async fn should_resolve_local_extension_paths_from_settings() {
 
 #[tokio::test]
 async fn should_resolve_builtin_extensions_with_user_exclusions_and_project_overrides() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager_with(
         &env.root(),
@@ -191,7 +190,7 @@ async fn should_resolve_builtin_extensions_with_user_exclusions_and_project_over
 
 #[tokio::test]
 async fn should_resolve_skill_paths_from_settings() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let skill_file = Path::new(&env.agent_dir)
         .join("skills")
         .join("my-skill")
@@ -215,7 +214,7 @@ async fn should_resolve_skill_paths_from_settings() {
 
 #[tokio::test]
 async fn should_auto_discover_root_markdown_skills_from_kiana_skill_dirs() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let skill_file = Path::new(&env.agent_dir)
         .join("skills")
         .join("single-file.md");
@@ -236,7 +235,7 @@ async fn should_auto_discover_root_markdown_skills_from_kiana_skill_dirs() {
 
 #[tokio::test]
 async fn should_resolve_project_paths_relative_to_kiana() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extension_path = Path::new(&env.root())
         .join(".kiana")
         .join("extensions")
@@ -259,7 +258,7 @@ async fn should_resolve_project_paths_relative_to_kiana() {
 
 #[tokio::test]
 async fn should_auto_discover_user_prompts_with_overrides() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let prompt_path = Path::new(&env.agent_dir).join("prompts").join("auto.md");
     env.write(&prompt_path, "Auto prompt");
     let settings_manager = env.settings_manager(Settings::default());
@@ -277,7 +276,7 @@ async fn should_auto_discover_user_prompts_with_overrides() {
 
 #[tokio::test]
 async fn should_resolve_symlinked_user_and_project_resources_once() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let root = env.root();
     env.set_env("HOME", &root);
     let shared = Path::new(&root).join("shared-resources");
@@ -356,7 +355,7 @@ async fn should_resolve_symlinked_user_and_project_resources_once() {
 #[tokio::test]
 async fn should_keep_the_alphabetically_first_path_when_symlinks_share_a_target() {
     // Node 的 readdirSync 按文件名排序；canonicalizePath 去重时保留先加入的那个字面量路径。
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let shared = Path::new(&env.agent_dir).join("shared").join("ext.ts");
     env.write(&shared, "export default function() {}");
     let extensions = Path::new(&env.agent_dir).join("extensions");
@@ -385,7 +384,7 @@ async fn should_keep_the_alphabetically_first_path_when_symlinks_share_a_target(
 
 #[tokio::test]
 async fn should_auto_discover_project_prompts_with_overrides() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let prompt_path = Path::new(&env.root())
         .join(".kiana")
         .join("prompts")
@@ -408,7 +407,7 @@ async fn should_auto_discover_project_prompts_with_overrides() {
 
 #[tokio::test]
 async fn should_resolve_directory_with_package_json_kiana_extensions_in_extensions_setting() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("my-extensions-pkg");
     env.write(
         package_dir.join("package.json"),
@@ -454,7 +453,7 @@ async fn should_resolve_directory_with_package_json_kiana_extensions_in_extensio
 
 #[tokio::test]
 async fn should_use_the_agent_dir_as_basedir_for_user_kiana_agent_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let skill_path = Path::new(&env.agent_dir).join("skills/user-kiana/SKILL.md");
     env.write(
         &skill_path,
@@ -481,7 +480,7 @@ async fn should_use_the_agent_dir_as_basedir_for_user_kiana_agent_skills() {
 
 #[tokio::test]
 async fn should_use_the_project_kiana_dir_as_basedir_for_project_kiana_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let project_base_dir = Path::new(&env.root()).join(".kiana");
     let skill_path = project_base_dir.join("skills/project-kiana/SKILL.md");
     env.write(
@@ -509,7 +508,7 @@ async fn should_use_the_project_kiana_dir_as_basedir_for_project_kiana_skills() 
 
 #[tokio::test]
 async fn should_use_agents_as_basedir_for_user_agents_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let root = env.root();
     env.set_env("HOME", &root);
     let agents_base_dir = Path::new(&root).join(".agents");
@@ -539,7 +538,7 @@ async fn should_use_agents_as_basedir_for_user_agents_skills() {
 
 #[tokio::test]
 async fn should_use_each_project_agents_dir_as_basedir_for_project_agents_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let repo_root = Path::new(&env.root()).join("repo");
     let nested_cwd = repo_root.join("packages/feature");
     std::fs::create_dir_all(&nested_cwd).expect("mkdir");
@@ -592,7 +591,7 @@ async fn should_use_each_project_agents_dir_as_basedir_for_project_agents_skills
 
 #[tokio::test]
 async fn should_scan_agents_skills_from_cwd_up_to_git_repo_root() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let repo_root = Path::new(&env.root()).join("repo");
     let nested_cwd = repo_root.join("packages/feature");
     std::fs::create_dir_all(&nested_cwd).expect("mkdir");
@@ -630,7 +629,7 @@ async fn should_scan_agents_skills_from_cwd_up_to_git_repo_root() {
 
 #[tokio::test]
 async fn should_scan_agents_skills_up_to_filesystem_root_when_not_in_a_git_repo() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let non_repo_root = Path::new(&env.root()).join("non-repo");
     let nested_cwd = non_repo_root.join("a/b");
     std::fs::create_dir_all(&nested_cwd).expect("mkdir");
@@ -652,7 +651,7 @@ async fn should_scan_agents_skills_up_to_filesystem_root_when_not_in_a_git_repo(
 
 #[tokio::test]
 async fn should_ignore_root_markdown_files_in_agents_skills_but_discover_nested_markdown_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let agents_skills_dir = Path::new(&env.root()).join(".agents/skills");
     let root_skill = agents_skills_dir.join("root-file.md");
     let nested_skill = agents_skills_dir.join("nested-skill/SKILL.md");
@@ -693,7 +692,7 @@ async fn should_ignore_root_markdown_files_in_agents_skills_but_discover_nested_
 #[tokio::test]
 async fn should_keep_home_agents_skills_user_scoped_when_cwd_is_under_home_in_a_non_git_directory()
 {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let root = env.root();
     env.set_env("HOME", &root);
     let cwd = Path::new(&root).join("scratch/nested");
@@ -732,7 +731,7 @@ async fn should_keep_home_agents_skills_user_scoped_when_cwd_is_under_home_in_a_
 
 #[tokio::test]
 async fn should_dedupe_user_skill_entries_when_kiana_agent_skills_is_a_symlink_to_agents_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let root = env.root();
     env.set_env("HOME", &root);
     let agent_skills_dir = Path::new(&env.agent_dir).join("skills");
@@ -762,7 +761,7 @@ async fn should_dedupe_user_skill_entries_when_kiana_agent_skills_is_a_symlink_t
 
 #[tokio::test]
 async fn should_respect_gitignore_in_skill_directories() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let skills_dir = Path::new(&env.agent_dir).join("skills");
     env.write(skills_dir.join(".gitignore"), "venv\n__pycache__\n");
     env.write(
@@ -783,7 +782,7 @@ async fn should_respect_gitignore_in_skill_directories() {
 
 #[tokio::test]
 async fn should_not_apply_parent_gitignore_to_kiana_auto_discovery() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.write(Path::new(&env.root()).join(".gitignore"), ".kiana\n");
     let skill_path = Path::new(&env.root()).join(".kiana/skills/auto-skill/SKILL.md");
     env.write(
@@ -807,7 +806,7 @@ async fn should_not_apply_parent_gitignore_to_kiana_auto_discovery() {
 
 #[tokio::test]
 async fn should_resolve_local_paths() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extension_path = Path::new(&env.root()).join("ext.ts");
     env.write(&extension_path, "export default function() {}");
     let settings_manager = env.settings_manager(Settings::default());
@@ -829,7 +828,7 @@ async fn should_resolve_local_paths() {
 
 #[tokio::test]
 async fn should_handle_directories_with_kiana_manifest_from_extension_sources() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("my-package");
     env.write(
         package_dir.join("package.json"),
@@ -868,7 +867,7 @@ async fn should_handle_directories_with_kiana_manifest_from_extension_sources() 
 
 #[tokio::test]
 async fn should_keep_kiana_manifest_entries_with_leading_tilde_package_relative() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("tilde-manifest-package");
     let direct_extension_path = package_dir.join("~extensions/main.ts");
     let slash_extension_path = package_dir.join("~/extensions/alt.ts");
@@ -917,7 +916,7 @@ async fn should_keep_kiana_manifest_entries_with_leading_tilde_package_relative(
 
 #[tokio::test]
 async fn should_handle_directories_with_auto_discovery_layout() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("auto-pkg");
     env.write(
         package_dir.join("extensions/main.ts"),
@@ -939,7 +938,7 @@ async fn should_handle_directories_with_auto_discovery_layout() {
 
 #[tokio::test]
 async fn should_stop_recursing_when_a_package_skill_directory_contains_skill_md() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("skill-root-pkg");
     let root_skill = package_dir.join("skills/root-skill/SKILL.md");
     let nested_skill = package_dir.join("skills/root-skill/nested-skill/SKILL.md");
@@ -980,7 +979,7 @@ async fn should_stop_recursing_when_a_package_skill_directory_contains_skill_md(
 
 #[tokio::test]
 async fn should_emit_progress_events() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extension_path = Path::new(&env.root()).join("ext.ts");
     env.write(&extension_path, "export default function() {}");
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1006,7 +1005,7 @@ async fn should_emit_progress_events() {
 
 #[tokio::test]
 async fn should_emit_progress_events_on_install_attempt() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_FAIL_MATCH", "nonexistent-package");
     env.set_env("KIANA_FAKE_FAIL_STDERR", "simulated npm install failure");
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1042,7 +1041,7 @@ async fn should_emit_progress_events_on_install_attempt() {
 
 #[tokio::test]
 async fn should_recognize_github_urls_without_git_prefix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
     let settings_manager = env.settings_manager(Settings::default());
@@ -1080,7 +1079,7 @@ fn settings_with_npm_command(command: Vec<&str>) -> Settings {
 
 #[tokio::test]
 async fn should_use_npm_command_argv_for_npm_installs() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(settings_with_npm_command(vec![
         "mise", "exec", "node@20", "--", "npm",
     ]));
@@ -1114,7 +1113,7 @@ async fn should_use_npm_command_argv_for_npm_installs() {
 
 #[tokio::test]
 async fn should_pass_legacy_peer_deps_when_uninstalling_npm_packages() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     std::fs::create_dir_all(Path::new(&env.agent_dir).join("npm")).expect("mkdir");
@@ -1141,7 +1140,7 @@ async fn should_pass_legacy_peer_deps_when_uninstalling_npm_packages() {
 
 #[tokio::test]
 async fn should_pass_the_real_path_as_prefix_when_the_agent_dir_is_a_symlink() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let real_agent_dir = Path::new(&env.root()).join("dotfiles/agent");
     std::fs::create_dir_all(&real_agent_dir).expect("mkdir");
     let linked_agent_dir = Path::new(&env.root()).join("linked-agent");
@@ -1196,7 +1195,7 @@ async fn should_pass_the_real_path_as_prefix_when_the_agent_dir_is_a_symlink() {
 
 #[tokio::test]
 async fn should_use_bun_cwd_for_npm_package_installs() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(settings_with_npm_command(vec![
         "mise", "exec", "bun@1", "--", "bun",
     ]));
@@ -1229,7 +1228,7 @@ async fn should_use_bun_cwd_for_npm_package_installs() {
 
 #[tokio::test]
 async fn should_install_git_package_dependencies_without_auto_installing_peers() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_GIT_CLONE_PACKAGE_JSON",
         "{\"name\":\"repo\",\"version\":\"1.0.0\"}",
@@ -1256,7 +1255,7 @@ async fn should_install_git_package_dependencies_without_auto_installing_peers()
 
 #[tokio::test]
 async fn should_remove_a_newly_created_checkout_when_git_clone_fails() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_CLONE_FAIL", "1");
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
@@ -1272,7 +1271,7 @@ async fn should_remove_a_newly_created_checkout_when_git_clone_fails() {
 
 #[tokio::test]
 async fn should_remove_a_newly_cloned_checkout_when_dependency_installation_fails() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_GIT_CLONE_PACKAGE_JSON",
         "{\"name\":\"repo\",\"version\":\"1.0.0\"}",
@@ -1292,7 +1291,7 @@ async fn should_remove_a_newly_cloned_checkout_when_dependency_installation_fail
 
 #[tokio::test]
 async fn should_reconcile_an_existing_git_checkout_to_a_pinned_ref_during_install() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_LOCAL_HEAD", "old-head");
     env.set_env("KIANA_FAKE_GIT_TARGET_HEAD", "new-head");
     let target_dir = Path::new(&env.agent_dir).join("git/github.com/user/repo");
@@ -1339,7 +1338,7 @@ async fn should_reconcile_an_existing_git_checkout_to_a_pinned_ref_during_instal
 #[tokio::test]
 async fn should_reconcile_an_existing_git_checkout_to_its_update_target_when_installing_without_a_ref()
  {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_LOCAL_HEAD", "old-head");
     env.set_env("KIANA_FAKE_GIT_UPSTREAM_HEAD", "remote-head");
     env.set_env("KIANA_FAKE_GIT_TARGET_HEAD", "new-head");
@@ -1374,7 +1373,7 @@ async fn should_reconcile_an_existing_git_checkout_to_its_update_target_when_ins
 
 #[tokio::test]
 async fn should_detect_pnpm_through_a_corepack_wrapper_without_a_separator() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_GIT_CLONE_PACKAGE_JSON",
         "{\"name\":\"repo\",\"version\":\"1.0.0\"}",
@@ -1404,7 +1403,7 @@ async fn should_detect_pnpm_through_a_corepack_wrapper_without_a_separator() {
 
 #[tokio::test]
 async fn should_disable_peer_installation_for_git_package_dependencies_with_bun() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_GIT_CLONE_PACKAGE_JSON",
         "{\"name\":\"repo\",\"version\":\"1.0.0\"}",
@@ -1429,7 +1428,7 @@ async fn should_disable_peer_installation_for_git_package_dependencies_with_bun(
 
 #[tokio::test]
 async fn should_update_git_package_dependencies_without_auto_installing_peers() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_LOCAL_HEAD", "local-head");
     env.set_env("KIANA_FAKE_GIT_UPSTREAM_HEAD", "remote-head");
     env.set_env("KIANA_FAKE_GIT_TARGET_HEAD", "remote-head");
@@ -1464,7 +1463,7 @@ async fn should_update_git_package_dependencies_without_auto_installing_peers() 
 
 #[tokio::test]
 async fn should_repair_missing_git_package_dependencies_when_the_checkout_is_already_current() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_LOCAL_HEAD", "current-head");
     env.set_env("KIANA_FAKE_GIT_UPSTREAM_HEAD", "current-head");
     env.set_env("KIANA_FAKE_GIT_TARGET_HEAD", "current-head");
@@ -1502,7 +1501,7 @@ async fn should_repair_missing_git_package_dependencies_when_the_checkout_is_alr
 
 #[tokio::test]
 async fn should_repair_deleted_git_package_dependencies_when_cleaning_fails() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_LOCAL_HEAD", "old-head");
     env.set_env("KIANA_FAKE_GIT_UPSTREAM_HEAD", "new-head");
     env.set_env("KIANA_FAKE_GIT_TARGET_HEAD", "new-head");
@@ -1536,7 +1535,7 @@ async fn should_repair_deleted_git_package_dependencies_when_cleaning_fails() {
 
 #[tokio::test]
 async fn should_disable_peer_installation_through_wrapped_pnpm_when_updating_git_dependencies() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_GIT_LOCAL_HEAD", "local-head");
     env.set_env("KIANA_FAKE_GIT_UPSTREAM_HEAD", "remote-head");
     env.set_env("KIANA_FAKE_GIT_TARGET_HEAD", "remote-head");
@@ -1579,7 +1578,7 @@ async fn should_disable_peer_installation_through_wrapped_pnpm_when_updating_git
 #[tokio::test]
 async fn should_use_npm_command_argv_for_npm_root_lookup_and_invalidate_cached_root_when_npm_command_changes()
  {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let root20 = Path::new(&env.root()).join("node20/lib/node_modules");
     let root22 = Path::new(&env.root()).join("node22/lib/node_modules");
     std::fs::create_dir_all(root20.join("@scope/pkg")).expect("mkdir");
@@ -1645,7 +1644,7 @@ async fn should_use_npm_command_argv_for_npm_root_lookup_and_invalidate_cached_r
 
 #[tokio::test]
 async fn should_install_user_npm_packages_into_the_kiana_managed_npm_root() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_INSTALL_PACKAGE_JSON",
         "{\"name\":\"pnpm-pkg\",\"version\":\"1.0.0\"}",
@@ -1700,7 +1699,7 @@ async fn should_install_user_npm_packages_into_the_kiana_managed_npm_root() {
 
 #[tokio::test]
 async fn should_load_legacy_pnpm_global_package_paths_from_pnpm_list_output() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let pnpm_root = Path::new(&env.root()).join("pnpm/global/v11");
     let package_path = pnpm_root.join("20-hash/node_modules/pnpm-pkg");
     env.write(
@@ -1744,7 +1743,7 @@ async fn should_load_legacy_pnpm_global_package_paths_from_pnpm_list_output() {
 
 #[tokio::test]
 async fn should_resolve_wrapped_pnpm_global_package_paths_from_pnpm_list_output() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let pnpm_root = Path::new(&env.root()).join("pnpm/global/v11");
     let package_path = pnpm_root.join("20-hash/node_modules/pnpm-pkg");
     std::fs::create_dir_all(&package_path).expect("mkdir");
@@ -1784,7 +1783,7 @@ async fn should_resolve_wrapped_pnpm_global_package_paths_from_pnpm_list_output(
 
 #[tokio::test]
 async fn should_ignore_malformed_legacy_pnpm_global_package_lists() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_PNPM_LIST", "not json");
     let settings_manager = env.settings_manager(settings_with_npm_command(vec!["pnpm"]));
     let package_manager = env.manager(&settings_manager);
@@ -1800,7 +1799,7 @@ async fn should_ignore_malformed_legacy_pnpm_global_package_lists() {
 
 #[tokio::test]
 async fn should_store_global_local_packages_relative_to_agent_settings_base() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("packages/local-global-pkg");
     env.write(
         package_dir.join("extensions/index.ts"),
@@ -1821,7 +1820,7 @@ async fn should_store_global_local_packages_relative_to_agent_settings_base() {
 
 #[tokio::test]
 async fn should_store_project_local_packages_relative_to_kiana_settings_base() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("project-local-pkg");
     env.write(
         package_dir.join("extensions/index.ts"),
@@ -1842,7 +1841,7 @@ async fn should_store_project_local_packages_relative_to_kiana_settings_base() {
 
 #[tokio::test]
 async fn should_remove_local_package_entries_using_equivalent_path_forms() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("remove-local-pkg");
     env.write(
         package_dir.join("extensions/index.ts"),
@@ -1870,7 +1869,7 @@ async fn should_remove_local_package_entries_using_equivalent_path_forms() {
 
 #[tokio::test]
 async fn should_return_false_when_adding_the_same_git_source_with_the_same_ref() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     assert!(
@@ -1892,7 +1891,7 @@ async fn should_return_false_when_adding_the_same_git_source_with_the_same_ref()
 
 #[tokio::test]
 async fn should_update_the_ref_when_adding_the_same_git_source_with_a_different_ref() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     assert!(
@@ -1914,7 +1913,7 @@ async fn should_update_the_ref_when_adding_the_same_git_source_with_a_different_
 
 #[tokio::test]
 async fn should_preserve_package_filters_when_replacing_a_package_source_ref() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager.set_packages(vec![PackageSource::Object(PackageSourceObject {
         source: Some("git:github.com/user/repo@v1".to_string()),
@@ -1952,7 +1951,7 @@ async fn should_preserve_package_filters_when_replacing_a_package_source_ref() {
 
 #[tokio::test]
 async fn should_expand_tilde_in_exclusion_and_exact_patterns() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let root = env.root();
     env.set_env("HOME", &root);
     let skills_dir = Path::new(&root).join("extra/skills");
@@ -1977,7 +1976,7 @@ async fn should_expand_tilde_in_exclusion_and_exact_patterns() {
 
 #[tokio::test]
 async fn should_exclude_extensions_with_bang_pattern() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extensions_dir = Path::new(&env.agent_dir).join("extensions");
     env.write(
         extensions_dir.join("keep.ts"),
@@ -1998,7 +1997,7 @@ async fn should_exclude_extensions_with_bang_pattern() {
 
 #[tokio::test]
 async fn should_filter_themes_with_glob_patterns() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let themes_dir = Path::new(&env.agent_dir).join("themes");
     for name in ["dark.json", "light.json", "funky.json"] {
         env.write(themes_dir.join(name), "{}");
@@ -2014,7 +2013,7 @@ async fn should_filter_themes_with_glob_patterns() {
 
 #[tokio::test]
 async fn should_filter_prompts_with_exclusion_pattern() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let prompts_dir = Path::new(&env.agent_dir).join("prompts");
     env.write(prompts_dir.join("review.md"), "Review code");
     env.write(prompts_dir.join("explain.md"), "Explain code");
@@ -2029,7 +2028,7 @@ async fn should_filter_prompts_with_exclusion_pattern() {
 
 #[tokio::test]
 async fn should_filter_skills_with_exclusion_pattern() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let skills_dir = Path::new(&env.agent_dir).join("skills");
     env.write(
         skills_dir.join("good-skill/SKILL.md"),
@@ -2049,7 +2048,7 @@ async fn should_filter_skills_with_exclusion_pattern() {
 
 #[tokio::test]
 async fn should_work_without_patterns_backward_compatible() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extension_path = Path::new(&env.agent_dir).join("extensions/my-ext.ts");
     env.write(&extension_path, "export default function() {}");
     let settings_manager = env.settings_manager(Settings::default());
@@ -2070,7 +2069,7 @@ async fn should_work_without_patterns_backward_compatible() {
 
 #[tokio::test]
 async fn should_support_glob_patterns_in_manifest_extensions() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("manifest-pkg");
     env.write(
         package_dir.join("extensions/local.ts"),
@@ -2109,7 +2108,7 @@ async fn should_support_glob_patterns_in_manifest_extensions() {
 
 #[tokio::test]
 async fn should_support_glob_patterns_in_manifest_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("skill-manifest-pkg");
     env.write(
         package_dir.join("skills/good-skill/SKILL.md"),
@@ -2143,7 +2142,7 @@ async fn should_support_glob_patterns_in_manifest_skills() {
 
 #[tokio::test]
 async fn should_expand_positive_glob_manifest_entries_before_collecting_skills() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("skill-manifest-glob-pkg");
     env.write(
         package_dir.join("plugins/pdf-to-markdown/skills/pdf-to-markdown/SKILL.md"),
@@ -2177,7 +2176,7 @@ async fn should_expand_positive_glob_manifest_entries_before_collecting_skills()
 async fn should_expand_trailing_globstar_manifest_entries_to_files() {
     // Node 的 fs.globSync("extensions/**") 返回目录本身与全部后代（含顶层文件）；
     // 旧实现只拿到子目录，顶层文件全部丢失。
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("trailing-globstar-pkg");
     for file in ["a.ts", "b.ts", "c.js", "keep.tmp", "sub/d.ts"] {
         env.write(
@@ -2239,7 +2238,7 @@ async fn should_expand_trailing_globstar_manifest_entries_to_files() {
 
 #[tokio::test]
 async fn should_expand_brace_glob_manifest_entries() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("brace-glob-pkg");
     for file in ["a.ts", "b.ts", "c.ts"] {
         env.write(
@@ -2294,7 +2293,7 @@ async fn should_expand_brace_glob_manifest_entries() {
 #[tokio::test]
 async fn should_sort_manifest_glob_matches_and_use_exact_entries_for_dot_paths_and_symlink_traversal()
  {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("manifest-glob-semantics-pkg");
     let extension_files_dir = package_dir.join("extension-files");
     let extension_group_dir = package_dir.join("extension-groups/group");
@@ -2394,7 +2393,7 @@ fn package_filter(
 
 #[tokio::test]
 async fn should_apply_user_filters_on_top_of_manifest_filters_not_replace() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("layered-pkg");
     env.write(
         package_dir.join("extensions/foo.ts"),
@@ -2434,7 +2433,7 @@ async fn should_apply_user_filters_on_top_of_manifest_filters_not_replace() {
 
 #[tokio::test]
 async fn should_exclude_extensions_from_package_with_bang_pattern() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("pattern-pkg");
     for name in ["foo.ts", "bar.ts", "baz.ts"] {
         env.write(
@@ -2459,7 +2458,7 @@ async fn should_exclude_extensions_from_package_with_bang_pattern() {
 
 #[tokio::test]
 async fn should_filter_themes_from_package() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("theme-pkg");
     env.write(package_dir.join("themes/nice.json"), "{}");
     env.write(package_dir.join("themes/ugly.json"), "{}");
@@ -2479,7 +2478,7 @@ async fn should_filter_themes_from_package() {
 
 #[tokio::test]
 async fn should_combine_include_and_exclude_patterns() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("combo-pkg");
     for name in ["alpha.ts", "beta.ts", "gamma.ts"] {
         env.write(
@@ -2504,7 +2503,7 @@ async fn should_combine_include_and_exclude_patterns() {
 
 #[tokio::test]
 async fn should_work_with_direct_paths_no_patterns() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("direct-pkg");
     env.write(
         package_dir.join("extensions/one.ts"),
@@ -2530,7 +2529,7 @@ async fn should_work_with_direct_paths_no_patterns() {
 
 #[tokio::test]
 async fn should_resolve_autoload_disabled_project_package_entries_as_deltas_over_global_packages() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.agent_dir).join("npm/node_modules/kiana-tools");
     env.write(
         package_dir.join("package.json"),
@@ -2585,7 +2584,7 @@ async fn should_resolve_autoload_disabled_project_package_entries_as_deltas_over
 #[tokio::test]
 async fn should_resolve_autoload_disabled_package_entries_as_positive_only_without_a_global_package()
  {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("positive-only-pkg");
     env.write(
         package_dir.join("extensions/foo.ts"),
@@ -2634,7 +2633,7 @@ async fn should_resolve_autoload_disabled_package_entries_as_positive_only_witho
 
 #[tokio::test]
 async fn should_force_include_extensions_with_plus_pattern_after_exclusion() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extensions_dir = Path::new(&env.agent_dir).join("extensions");
     for name in ["keep.ts", "excluded.ts", "force-back.ts"] {
         env.write(extensions_dir.join(name), "export default function() {}");
@@ -2654,7 +2653,7 @@ async fn should_force_include_extensions_with_plus_pattern_after_exclusion() {
 
 #[tokio::test]
 async fn should_force_include_overrides_exclude_in_package_filters() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("force-pkg");
     for name in ["alpha.ts", "beta.ts", "gamma.ts"] {
         env.write(
@@ -2679,7 +2678,7 @@ async fn should_force_include_overrides_exclude_in_package_filters() {
 
 #[tokio::test]
 async fn should_force_include_multiple_resources() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("multi-force-pkg");
     for (name, description) in [("skill-a", "A"), ("skill-b", "B"), ("skill-c", "C")] {
         env.write(
@@ -2704,7 +2703,7 @@ async fn should_force_include_multiple_resources() {
 
 #[tokio::test]
 async fn should_force_include_after_specific_exclusion() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extensions_dir = Path::new(&env.agent_dir).join("extensions");
     env.write(extensions_dir.join("a.ts"), "export default function() {}");
     env.write(extensions_dir.join("b.ts"), "export default function() {}");
@@ -2722,7 +2721,7 @@ async fn should_force_include_after_specific_exclusion() {
 
 #[tokio::test]
 async fn should_handle_force_include_in_manifest_patterns() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("manifest-force-pkg");
     for name in ["one.ts", "two.ts", "three.ts"] {
         env.write(
@@ -2750,7 +2749,7 @@ async fn should_handle_force_include_in_manifest_patterns() {
 
 #[tokio::test]
 async fn should_force_include_themes() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let themes_dir = Path::new(&env.agent_dir).join("themes");
     for name in ["dark.json", "light.json", "special.json"] {
         env.write(themes_dir.join(name), "{}");
@@ -2770,7 +2769,7 @@ async fn should_force_include_themes() {
 
 #[tokio::test]
 async fn should_force_include_prompts() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let prompts_dir = Path::new(&env.agent_dir).join("prompts");
     for name in ["review.md", "explain.md", "debug.md"] {
         env.write(prompts_dir.join(name), "x");
@@ -2794,7 +2793,7 @@ async fn should_force_include_prompts() {
 
 #[tokio::test]
 async fn should_force_exclude_top_level_resources() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let extensions_dir = Path::new(&env.agent_dir).join("extensions");
     env.write(
         extensions_dir.join("alpha.ts"),
@@ -2818,7 +2817,7 @@ async fn should_force_exclude_top_level_resources() {
 
 #[tokio::test]
 async fn should_force_exclude_in_package_filters() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("force-exclude-pkg");
     env.write(
         package_dir.join("extensions/alpha.ts"),
@@ -2852,7 +2851,7 @@ async fn should_force_exclude_in_package_filters() {
 
 #[tokio::test]
 async fn should_dedupe_same_local_package_in_global_and_project_project_wins() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("shared-pkg");
     env.write(
         package_dir.join("extensions/shared.ts"),
@@ -2880,7 +2879,7 @@ async fn should_dedupe_same_local_package_in_global_and_project_project_wins() {
 
 #[tokio::test]
 async fn should_keep_both_if_different_packages() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package1_dir = Path::new(&env.root()).join("pkg1");
     let package2_dir = Path::new(&env.root()).join("pkg2");
     env.write(
@@ -2918,7 +2917,7 @@ async fn should_keep_both_if_different_packages() {
 
 #[tokio::test]
 async fn should_only_load_index_ts_from_subdirectories_not_helper_modules() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("multifile-pkg");
     env.write(
         package_dir.join("extensions/subagent/index.ts"),
@@ -2953,7 +2952,7 @@ async fn should_only_load_index_ts_from_subdirectories_not_helper_modules() {
 
 #[tokio::test]
 async fn should_respect_package_json_kiana_extensions_manifest_in_subdirectories() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("manifest-subdir-pkg");
     env.write(
         package_dir.join("extensions/custom/package.json"),
@@ -2987,7 +2986,7 @@ async fn should_respect_package_json_kiana_extensions_manifest_in_subdirectories
 
 #[tokio::test]
 async fn should_handle_mixed_top_level_files_and_subdirectories() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("mixed-pkg");
     env.write(
         package_dir.join("extensions/simple.ts"),
@@ -3040,7 +3039,7 @@ async fn should_handle_mixed_top_level_files_and_subdirectories() {
 
 #[tokio::test]
 async fn should_skip_subdirectories_without_index_ts_or_manifest() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let package_dir = Path::new(&env.root()).join("no-entry-pkg");
     env.write(
         package_dir.join("extensions/broken/helper.ts"),
@@ -3080,7 +3079,7 @@ async fn should_skip_subdirectories_without_index_ts_or_manifest() {
 
 #[tokio::test]
 async fn should_skip_a_package_source_that_fails_to_install_and_report_it() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_FAIL_MATCH", "broken-package");
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager
@@ -3109,7 +3108,7 @@ async fn should_skip_a_package_source_that_fails_to_install_and_report_it() {
 
 #[tokio::test]
 async fn should_not_report_install_failures_for_sources_that_are_skipped() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager
         .set_project_packages(vec![text("npm:missing-package")])
@@ -3128,7 +3127,7 @@ async fn should_not_report_install_failures_for_sources_that_are_skipped() {
 
 #[tokio::test]
 async fn should_keep_a_missing_source_an_error_when_the_caller_asks_for_one() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager
         .set_project_packages(vec![text("npm:missing-package")])
@@ -3150,7 +3149,7 @@ async fn should_keep_a_missing_source_an_error_when_the_caller_asks_for_one() {
 
 #[tokio::test]
 async fn should_update_npm_range_packages_using_the_configured_spec() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3199,7 +3198,7 @@ async fn should_update_npm_range_packages_using_the_configured_spec() {
 
 #[tokio::test]
 async fn should_skip_project_npm_update_when_installed_version_matches_latest() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3225,7 +3224,7 @@ async fn should_skip_project_npm_update_when_installed_version_matches_latest() 
 
 #[tokio::test]
 async fn should_skip_npm_updates_when_the_installed_version_is_newer_than_the_registry_version() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3251,7 +3250,7 @@ async fn should_skip_npm_updates_when_the_installed_version_is_newer_than_the_re
 
 #[tokio::test]
 async fn should_migrate_legacy_user_npm_installs_into_the_managed_npm_root_during_update() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let legacy_root = Path::new(&env.root()).join("legacy-global/node_modules");
     let legacy_path = legacy_root.join("legacy-pkg");
     env.write(
@@ -3313,7 +3312,7 @@ async fn should_migrate_legacy_user_npm_installs_into_the_managed_npm_root_durin
 #[tokio::test]
 async fn should_batch_npm_updates_per_scope_and_run_git_updates_while_skipping_pinned_npm_and_current_packages()
  {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let user_old = Path::new(&env.agent_dir).join("npm/node_modules/user-old");
     let user_current = Path::new(&env.agent_dir).join("npm/node_modules/user-current");
     let user_unknown = Path::new(&env.agent_dir).join("npm/node_modules/user-unknown");
@@ -3424,7 +3423,7 @@ async fn should_batch_npm_updates_per_scope_and_run_git_updates_while_skipping_p
 
 #[tokio::test]
 async fn should_suggest_npm_source_prefixes_for_update_lookups() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager
         .set_project_packages(vec![text("npm:example")])
@@ -3442,7 +3441,7 @@ async fn should_suggest_npm_source_prefixes_for_update_lookups() {
 
 #[tokio::test]
 async fn should_suggest_git_source_prefixes_for_update_lookups() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager
         .set_project_packages(vec![text("git:github.com/example/repo")])
@@ -3460,7 +3459,7 @@ async fn should_suggest_git_source_prefixes_for_update_lookups() {
 
 #[tokio::test]
 async fn should_skip_installing_missing_package_sources_when_offline() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_offline(true);
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager
@@ -3507,7 +3506,7 @@ fn temporary_git_dir(agent_dir: &str, host: &str, path: &str, r#ref: Option<&str
 
 #[tokio::test]
 async fn should_skip_refreshing_temporary_git_sources_when_offline() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_offline(true);
     let git_source = "git:github.com/example/repo";
     let installed_path = temporary_git_dir(&env.agent_dir, "github.com", "example/repo", None);
@@ -3533,7 +3532,7 @@ async fn should_skip_refreshing_temporary_git_sources_when_offline() {
 
 #[tokio::test]
 async fn should_load_a_new_checkout_when_a_pinned_temporary_git_source_changes_ref() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let new_source = "git:github.com/example/repo@bbbbbbb";
     let old_path = temporary_git_dir(
         &env.agent_dir,
@@ -3570,7 +3569,7 @@ async fn should_load_a_new_checkout_when_a_pinned_temporary_git_source_changes_r
 
 #[tokio::test]
 async fn should_not_run_npm_view_during_resolve_for_installed_unpinned_packages() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_offline(true);
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
@@ -3593,7 +3592,7 @@ async fn should_not_run_npm_view_during_resolve_for_installed_unpinned_packages(
 
 #[tokio::test]
 async fn should_reinstall_pinned_npm_packages_when_installed_version_does_not_match() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3615,7 +3614,7 @@ async fn should_reinstall_pinned_npm_packages_when_installed_version_does_not_ma
 
 #[tokio::test]
 async fn should_not_check_package_updates_when_offline() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_offline(true);
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
@@ -3629,7 +3628,7 @@ async fn should_not_check_package_updates_when_offline() {
 
 #[tokio::test]
 async fn should_report_updates_for_installed_unpinned_npm_packages() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3658,7 +3657,7 @@ async fn should_report_updates_for_installed_unpinned_npm_packages() {
 #[tokio::test]
 async fn should_not_report_npm_updates_when_the_installed_version_is_newer_than_the_registry_version()
  {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3679,7 +3678,7 @@ async fn should_not_report_npm_updates_when_the_installed_version_is_newer_than_
 
 #[tokio::test]
 async fn should_skip_pinned_packages_when_checking_for_updates() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_npm = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_npm.join("package.json"),
@@ -3706,7 +3705,7 @@ async fn should_skip_pinned_packages_when_checking_for_updates() {
 
 #[tokio::test]
 async fn should_use_npm_command_argv_for_npm_update_checks() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let installed_path = Path::new(&env.root()).join(".kiana/npm/node_modules/example");
     env.write(
         installed_path.join("package.json"),
@@ -3748,7 +3747,7 @@ async fn should_use_npm_command_argv_for_npm_update_checks() {
 
 #[tokio::test]
 async fn should_install_and_persist_sources_in_settings() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_INSTALL_PACKAGE_JSON",
         "{\"name\":\"persist-pkg\",\"version\":\"1.0.0\"}",
@@ -3775,7 +3774,7 @@ async fn should_install_and_persist_sources_in_settings() {
 
 #[tokio::test]
 async fn should_remove_and_persist_sources_from_settings() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager.set_packages(vec![text("npm:removable")]);
     let package_manager = env.manager(&settings_manager);
@@ -3795,7 +3794,7 @@ async fn should_remove_and_persist_sources_from_settings() {
 
 #[tokio::test]
 async fn should_list_configured_packages_in_user_then_project_order() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let local_dir = Path::new(&env.root()).join("local-pkg");
     env.write(
         local_dir.join("extensions/index.ts"),
@@ -3847,7 +3846,7 @@ async fn install_and_clone(env: &TestEnv, source: &str) -> common::Invocation {
 
 #[tokio::test]
 async fn should_parse_https_github_urls_correctly() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "https://github.com/user/repo").await;
     assert_eq!(clone.args[0], "clone");
     assert_eq!(clone.args[2], "https://github.com/user/repo");
@@ -3863,7 +3862,7 @@ async fn should_parse_https_github_urls_correctly() {
 
 #[tokio::test]
 async fn should_parse_https_urls_with_git_prefix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "git:https://github.com/user/repo").await;
     assert_eq!(clone.args[2], "https://github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
@@ -3872,7 +3871,7 @@ async fn should_parse_https_urls_with_git_prefix() {
 
 #[tokio::test]
 async fn should_parse_https_urls_with_ref() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "https://github.com/user/repo@v1.2.3").await;
     assert_eq!(clone.args[2], "https://github.com/user/repo");
     let checkout = env
@@ -3892,7 +3891,7 @@ async fn should_parse_https_urls_with_ref() {
 
 #[tokio::test]
 async fn should_parse_host_path_shorthand_only_with_git_prefix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "git:github.com/user/repo").await;
     assert_eq!(clone.args[2], "https://github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
@@ -3901,7 +3900,7 @@ async fn should_parse_host_path_shorthand_only_with_git_prefix() {
 
 #[tokio::test]
 async fn should_treat_host_path_shorthand_as_local_without_git_prefix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     let error = package_manager
@@ -3918,7 +3917,7 @@ async fn should_treat_host_path_shorthand_as_local_without_git_prefix() {
 
 #[tokio::test]
 async fn should_parse_https_urls_with_git_suffix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "https://github.com/user/repo.git").await;
     assert_eq!(clone.args[2], "https://github.com/user/repo.git");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
@@ -3927,7 +3926,7 @@ async fn should_parse_https_urls_with_git_suffix() {
 
 #[tokio::test]
 async fn should_parse_gitlab_https_urls() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "https://gitlab.com/user/repo").await;
     assert_eq!(clone.args[2], "https://gitlab.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/gitlab.com/user/repo");
@@ -3936,7 +3935,7 @@ async fn should_parse_gitlab_https_urls() {
 
 #[tokio::test]
 async fn should_parse_bitbucket_https_urls() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "https://bitbucket.org/user/repo").await;
     assert_eq!(clone.args[2], "https://bitbucket.org/user/repo");
     let target = Path::new(&env.agent_dir).join("git/bitbucket.org/user/repo");
@@ -3945,7 +3944,7 @@ async fn should_parse_bitbucket_https_urls() {
 
 #[tokio::test]
 async fn should_parse_codeberg_https_urls() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let clone = install_and_clone(&env, "https://codeberg.org/user/repo").await;
     assert_eq!(clone.args[2], "https://codeberg.org/user/repo");
     let target = Path::new(&env.agent_dir).join("git/codeberg.org/user/repo");
@@ -3979,7 +3978,7 @@ async fn clone_targets_for(env: &TestEnv, packages: Vec<String>) -> Vec<String> 
 
 #[tokio::test]
 async fn should_generate_correct_package_identity_for_protocol_and_git_prefixed_urls() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         [
@@ -4004,7 +4003,7 @@ async fn should_generate_correct_package_identity_for_protocol_and_git_prefixed_
 
 #[tokio::test]
 async fn should_deduplicate_git_urls_with_different_supported_formats() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         [
@@ -4022,7 +4021,7 @@ async fn should_deduplicate_git_urls_with_different_supported_formats() {
 
 #[tokio::test]
 async fn should_handle_https_urls_with_refs_in_resolve() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     // `@main` 与 `@feature/branch` 都是固定 ref：安装时 checkout。
     let settings_manager = env.settings_manager(Settings {
         packages: Some(vec![
@@ -4057,7 +4056,7 @@ async fn should_handle_https_urls_with_refs_in_resolve() {
 
 #[tokio::test]
 async fn should_dedupe_ssh_and_https_urls_for_same_repo() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         vec![
@@ -4077,7 +4076,7 @@ async fn should_dedupe_ssh_and_https_urls_for_same_repo() {
 
 #[tokio::test]
 async fn should_dedupe_ssh_and_https_with_refs() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         vec![
@@ -4091,7 +4090,7 @@ async fn should_dedupe_ssh_and_https_with_refs() {
 
 #[tokio::test]
 async fn should_dedupe_ssh_url_with_ssh_protocol_and_git_at_format() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         vec![
@@ -4105,7 +4104,7 @@ async fn should_dedupe_ssh_url_with_ssh_protocol_and_git_at_format() {
 
 #[tokio::test]
 async fn should_dedupe_all_supported_url_formats_for_same_repo() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         SAME_REPO_URLS.iter().map(|url| url.to_string()).collect(),
@@ -4122,7 +4121,7 @@ async fn should_dedupe_all_supported_url_formats_for_same_repo() {
 
 #[tokio::test]
 async fn should_keep_different_repos_separate_https_vs_ssh() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let targets = clone_targets_for(
         &env,
         vec![
@@ -4150,7 +4149,7 @@ async fn should_keep_different_repos_separate_https_vs_ssh() {
 
 #[tokio::test]
 async fn should_prefer_the_package_manager_after_a_separator_over_the_outer_executable() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env(
         "KIANA_FAKE_GIT_CLONE_PACKAGE_JSON",
         "{\"name\":\"git-pkg\"}",
@@ -4192,7 +4191,7 @@ async fn should_prefer_the_package_manager_after_a_separator_over_the_outer_exec
 
 #[tokio::test]
 async fn should_use_npm_view_to_fetch_latest_version() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     env.set_env("KIANA_FAKE_VIEW_OUTPUT", "\"1.2.3\"");
     let installed = Path::new(&env.agent_dir).join("npm/node_modules/example");
     env.write(
@@ -4289,7 +4288,7 @@ fn should_expose_trust_errors_through_result_helpers() {
 
 #[tokio::test]
 async fn should_reject_package_objects_without_a_source() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     // TS: `pkg.source` 是 undefined，`parseSource(undefined)` 抛 TypeError；绝不能把
     // settings 基准目录当成包加载。
     env.write(

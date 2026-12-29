@@ -4,9 +4,8 @@
 //! 迁移后的 `models.json` 必须逐字保持不变；随后用 `ModelRuntime` 断言大写 env-var
 //! 字面量没有被展开。
 
-use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use kiana_ai::models::store::InMemoryModelsStore;
 use kiana_coding_agent::migrations::run_migrations;
@@ -14,49 +13,18 @@ use kiana_config::auth::storage::AuthStorage;
 use kiana_config::models::runtime::{
     CreateModelRuntimeOptions, ModelRuntime, ModelRuntimeAuthOverrides, ModelsPathOption,
 };
+use kiana_test_support::env::EnvGuard;
 use serde_json::Value;
 use tempfile::TempDir;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<OsString>)>,
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl EnvGuard {
-    fn set(agent_dir: &Path, keys: &[&'static str]) -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let saved: Vec<(&'static str, Option<OsString>)> = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect();
-        // SAFETY: ENV_LOCK 串行化本二进制内所有环境变量修改。
-        unsafe {
-            for key in keys {
-                std::env::set_var(key, format!("env-{key}"));
-            }
-            std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir);
-        }
-        Self { saved, _lock: lock }
+/// 把 `keys` 都设成 `env-<KEY>`，并把 `KIANA_CODING_AGENT_DIR` 指到 `agent_dir`。
+async fn env_guard(agent_dir: &Path, keys: &[&'static str]) -> EnvGuard {
+    let mut guard = EnvGuard::clear_async(keys).await;
+    for key in keys {
+        guard.set_value(key, format!("env-{key}"));
     }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: 仍持有 ENV_LOCK。
-        unsafe {
-            for (key, value) in &self.saved {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            std::env::remove_var("KIANA_CODING_AGENT_DIR");
-        }
-    }
+    guard.set_value("KIANA_CODING_AGENT_DIR", agent_dir);
+    guard
 }
 
 async fn create_registry(agent_dir: &Path, models_path: &Path) -> ModelRuntime {
@@ -100,7 +68,7 @@ async fn keeps_uppercase_header_strings_as_literals_during_startup_migrations() 
     // TS 在整个断言期间保持同名 env 变量存在——这正是 #5661 的回归点：即使 env 有值，
     // 配置里的 `CUSTOM_API_KEY` / `BEARER` 也必须是字面量。守卫必须活到注册表断言结束，
     // 提前 drop 会让“把字面量当 env 名展开”的实现也通过。
-    let _env = EnvGuard::set(agent_dir.path(), &["CUSTOM_API_KEY", "BEARER"]);
+    let _env = env_guard(agent_dir.path(), &["CUSTOM_API_KEY", "BEARER"]).await;
     run_migrations(agent_dir.path());
 
     let migrated: Value =

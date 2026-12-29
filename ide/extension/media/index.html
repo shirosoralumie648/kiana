@@ -8,6 +8,7 @@
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="stylesheet" href="$MEDIA/panel.css" />
+    <link rel="stylesheet" href="$MEDIA/record.css" />
     <title>Kiana</title>
   </head>
   <body>
@@ -18,6 +19,7 @@
       </nav>
       <button id="newConversation" class="ghost" title="新对话 (Ctrl+Alt+N)">新对话</button>
       <button id="history" class="ghost" aria-expanded="false" title="历史对话">历史</button>
+      <button id="record" class="ghost" aria-expanded="false" title="执行记录">记录</button>
       <button id="activity" class="ghost" title="显示底部面板">进行中</button>
       <button id="settings" class="ghost" aria-expanded="false" title="设置和权限">设置</button>
     </header>
@@ -143,6 +145,8 @@
         <button id="start" hidden></button>
       </section>
       <section id="planning-dialogs" aria-label="计划批准和问题" hidden></section>
+      <div id="claimNotice" role="alert" hidden></div>
+      <section id="recordPanel" aria-label="执行记录" hidden></section>
       <div class="row model-vision-buttons">
         <button id="visionModel" type="button" hidden>换一个能看图的模型</button>
         <button id="modelBack" type="button" hidden>切回原模型</button>
@@ -161,6 +165,8 @@
     <aside id="error" role="alert" hidden></aside>
     <footer>
       <div id="composer">
+        <div id="queue" aria-label="排队" hidden></div>
+        <div id="tags" aria-label="引用和附件"></div>
         <textarea
           id="prompt"
           maxlength="32000"
@@ -168,10 +174,17 @@
           placeholder="给 Agent 发消息"
           aria-label="消息"
         ></textarea>
+        <div id="candidates" role="listbox" aria-label="引用候选" hidden></div>
+        <div id="composerNotice" role="status" hidden></div>
         <div class="row">
-          <button id="mode" class="ghost" title="设置和权限"></button>
+          <span class="composer-tools">
+            <button id="mode" class="ghost" title="设置和权限"></button>
+            <select id="inlineModel" class="ghost" aria-label="本会话模型" title="本会话模型"></select>
+            <button id="stop" class="ghost" type="button" hidden>停止</button>
+          </span>
           <button id="send" class="positive" title="Enter 发送，Shift + Enter 换行" disabled>发送 ↑</button>
         </div>
+        <div id="estimate" hidden></div>
       </div>
       <div class="row bottom">
         <span id="connection">正在启动</span><button class="ghost" id="terminal">终端审批</button>
@@ -180,6 +193,7 @@
     <script nonce="$NONCE" src="$MEDIA/providers.js"></script>
     <script nonce="$NONCE" src="$MEDIA/conversation.js"></script>
     <script nonce="$NONCE" src="$MEDIA/planning.js"></script>
+    <script nonce="$NONCE" src="$MEDIA/record.js"></script>
     <script nonce="$NONCE" src="$MEDIA/panel.js"></script>
   </body>
 </html>

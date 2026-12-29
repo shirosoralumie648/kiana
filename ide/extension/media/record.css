@@ -1,0 +1,134 @@
+#claimNotice {
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-left: 3px solid #d9534f;
+  border-radius: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  background: var(--layer);
+}
+#claimNotice strong {
+  display: block;
+}
+.record-claim-text {
+  margin: 3px 0;
+  color: var(--soft);
+}
+.record-link {
+  color: var(--soft);
+  text-decoration: underline;
+}
+#recordPanel {
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px;
+}
+.record-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.record-meta {
+  color: var(--soft);
+  margin-right: auto;
+}
+.record-tabs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.record-tabs input[type='search'] {
+  flex: 1;
+  min-width: 90px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+.record-section-title {
+  font-weight: 600;
+  margin: 8px 0 4px;
+}
+.record-claim,
+.record-file {
+  margin: 3px 0;
+  color: var(--soft);
+}
+.record-claim.bad {
+  color: var(--fg);
+  border-left: 3px solid #d9534f;
+  padding-left: 6px;
+}
+.record-steps {
+  margin-top: 6px;
+}
+.record-step {
+  border-top: 1px solid var(--line);
+  padding: 3px 0;
+}
+.record-step-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 3px 0;
+}
+.record-index {
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+.record-cat {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+  color: var(--soft);
+}
+.record-title {
+  font-weight: 600;
+}
+.record-target {
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.record-status.ok {
+  color: var(--soft);
+}
+.record-status.failed,
+.record-status.denied {
+  color: #d9534f;
+}
+.record-duration,
+.record-lines {
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+.record-detail {
+  margin: 2px 0 6px 14px;
+}
+.record-label {
+  color: var(--soft);
+  margin-top: 4px;
+}
+.record-pre {
+  max-height: 50vh;
+}
+.record-raw {
+  border-left: 2px solid var(--mint);
+}
+.record-error {
+  color: #d9534f;
+  margin: 3px 0;
+}
+.record-empty {
+  color: var(--soft);
+  margin: 3px 0;
+}

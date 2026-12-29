@@ -157,7 +157,11 @@ async fn read_local<T: serde::de::DeserializeOwned>(
     mut command: tokio::process::Command,
     limit: usize,
 ) -> Option<T> {
-    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     let mut bytes = Vec::new();
     child
         .stdout
@@ -264,6 +268,8 @@ impl DeskExecutor for BrowserProjects {
         let Ok(mut child) = command
             .args(["--reply-stdin", key])
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
         else {
             return false;
@@ -304,6 +310,7 @@ impl DeskExecutor for BrowserProjects {
             self.no_config,
             false,
             true,
+            &self.root,
         )
         .await
         else {

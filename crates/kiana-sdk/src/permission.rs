@@ -18,7 +18,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 宿主处理权限请求时返回的错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct PermissionError(pub String);
+pub struct PermissionError(/** 错误文本。 */ pub String);
 
 impl PermissionError {
     /// Creates an error from the message returned by the host permission handler.
@@ -41,6 +41,7 @@ impl From<&str> for PermissionError {
 
 /// 由宿主决定是否允许 Kiana 调用工具。
 pub trait PermissionHandler: Send + Sync {
+    /// 对一次工具调用请求作出允许、拒绝或改写的裁决；取消令牌触发时应尽快结束。
     fn decide(
         &self,
         request: PermissionPromptRequest,

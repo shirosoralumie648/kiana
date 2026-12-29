@@ -28,14 +28,14 @@ use indexmap::IndexMap;
 use kiana_ai::utils::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
 
 use crate::settings::schema::{
-    AccessibilitySettings, BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings,
-    CodemodeMode, CodemodeSettings, CompactionSettings, DefaultProjectTrust, DiffSettings,
-    DoubleEscapeAction, FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines,
-    ImageSettings, MarkdownSettings, MermaidRenderingMode, NotificationsSettings, PasteSettings,
-    ProviderRetrySettings, QuietStartup, RetrySettings, SessionRetentionSettings,
-    SessionShareDestination, Settings, StatusLineSettings, StatusLineType, SteeringMode,
-    TerminalSettings, TerminalTitleSettings, TransportSetting, TreeFilterMode, TuiMode,
-    WarningSettings, WorkbenchSettings,
+    AccessibilitySettings, BranchSummarySettings, CacheRetentionMode, CacheWarmingMode,
+    CheckpointRetentionSettings, CodemodeMode, CodemodeSettings, CompactionSettings,
+    DefaultProjectTrust, DiffSettings, DoubleEscapeAction, FullscreenExitOutput,
+    FullscreenScrollbar, FullscreenWheelScrollLines, ImageSettings, MarkdownSettings,
+    MermaidRenderingMode, NotificationsSettings, PasteSettings, ProviderRetrySettings,
+    QuietStartup, RetrySettings, SessionRetentionSettings, SessionShareDestination, Settings,
+    StatusLineSettings, StatusLineType, SteeringMode, TerminalSettings, TerminalTitleSettings,
+    TransportSetting, TreeFilterMode, TuiMode, WarningSettings, WorkbenchSettings,
 };
 
 impl Default for PasteSettings {
@@ -242,6 +242,7 @@ pub struct SettingsDefaults {
     pub warnings: WarningsDefaults,
     pub codemode: CodemodeDefaults,
     pub cache_warming: CacheWarmingMode,
+    pub cache_retention: CacheRetentionMode,
     pub tui_mode: TuiMode,
     pub fullscreen_exit_output: FullscreenExitOutput,
     pub fullscreen_scrollbar: FullscreenScrollbar,
@@ -317,6 +318,7 @@ pub const SETTINGS_DEFAULTS: SettingsDefaults = SettingsDefaults {
         inline_budget: 3_000.0,
     },
     cache_warming: CacheWarmingMode::Off,
+    cache_retention: CacheRetentionMode::Auto,
     tui_mode: TuiMode::Regular,
     fullscreen_exit_output: FullscreenExitOutput::Transcript,
     fullscreen_scrollbar: FullscreenScrollbar::Auto,
@@ -451,6 +453,7 @@ impl SettingsDefaults {
                 extra: IndexMap::new(),
             }),
             cache_warming: Some(self.cache_warming),
+            cache_retention: Some(self.cache_retention),
             tui_mode: Some(self.tui_mode),
             fullscreen_exit_output: Some(self.fullscreen_exit_output),
             fullscreen_scrollbar: Some(self.fullscreen_scrollbar),

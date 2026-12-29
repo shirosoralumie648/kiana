@@ -288,6 +288,18 @@ fn path_key(path: &str) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
+impl AgentSession {
+    /// 列出当前会话生效的规则（含全局规则）及发现时的诊断。
+    pub fn list_project_rules(&self) -> crate::project_rules::ProjectRulesSnapshot {
+        let settings = self.settings_manager();
+        crate::project_rules::list_project_rules_with_settings(
+            &self.session_cwd(),
+            &settings.agent_dir().to_string_lossy(),
+            &settings,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

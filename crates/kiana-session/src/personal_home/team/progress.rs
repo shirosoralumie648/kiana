@@ -34,7 +34,7 @@ impl Run {
             .map(|p| Ok((p.clone(), portfolio::team_pin(root, p)?)))
             .collect::<Result<_>>()?;
         let started = now();
-        Ok(Self {
+        let mut run = Self {
             id: new_id("r"),
             team: t.id.clone(),
             team_name: t.name.clone(),
@@ -52,7 +52,10 @@ impl Run {
             paused: false,
             cancelled: false,
             agreement: Default::default(),
-        })
+            source_writing: Default::default(),
+        };
+        source_writing::prepare(&mut run);
+        Ok(run)
     }
 
     pub(super) fn start(&mut self, i: usize) -> Result<()> {
@@ -110,7 +113,7 @@ impl Run {
     pub(super) fn deliver_with_evidence(
         &mut self,
         i: usize,
-        answer: String,
+        mut answer: String,
         tokens: u64,
         decision: &str,
         evidence: Option<Evidence>,
@@ -120,11 +123,13 @@ impl Run {
             "交付内容为空、过长或含有控制字符。",
         )?;
         let author = self.role(i)?.name.clone();
-        let s = &mut self.stages[i];
         ensure(
-            matches!(s.phase, Phase::Working | Phase::Project),
+            matches!(self.stages[i].phase, Phase::Working | Phase::Project),
             "该次执行已结束。",
         )?;
+        source_writing::capture(self, i, &mut answer);
+        ensure(!answer.trim().is_empty(), "交付正文为空。")?;
+        let s = &mut self.stages[i];
         s.deliveries.push(Delivery {
             attempt: s.attempt,
             at: now(),
@@ -317,6 +322,10 @@ impl Run {
         s.phase = Phase::Queued;
         s.started = None;
         s.problem.clear();
+        if self.source_writing.step == step {
+            self.source_writing.tries = 0;
+            self.source_writing.extracting = false;
+        }
         self.log(i, "你已要求重试");
         Ok(())
     }

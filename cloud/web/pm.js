@@ -5,6 +5,7 @@ const fresh=()=>({access:'read',network:false,acceptanceCriteria:[]});
 let view=null, account='', deadline=0, sequence=0, timer, expiry, pending=null, busy=false;
 let tab='active', mobileTab='chat', options=fresh(), ready=false, retry=null;
 let socket, reconnect, reading=false, dirty=false, submissionAbort=null;
+let delivery=null;
 function unwatch(){
   clearTimeout(reconnect);
   if(socket){const current=socket;socket=null;current.close();}
@@ -40,25 +41,59 @@ function connection(text,ok=false){
   $('#connection').textContent=text;
   $('#connection').classList.toggle('ready',ok);
 }
+function handledCount(snapshot){
+  return (snapshot?.conversation||[]).filter(m=>typeof m.text==='string'&&m.text.includes('审批已由执行设备处理。')).length;
+}
+function showDelivery(text,opts={}){
+  const el=$('#delivery');
+  el.replaceChildren();
+  if(!text){el.hidden=true;return;}
+  el.hidden=false;
+  el.append(node('span',text));
+  if(opts.retry){
+    const retryButton=node('button',pmText('重试','Retry'),'action');
+    retryButton.type='button';
+    retryButton.onclick=()=>{el.hidden=true;send(opts.retry);};
+    el.append(retryButton);
+  }
+  if(opts.refresh){
+    const refreshButton=node('button',pmText('刷新','Refresh'),'action');
+    refreshButton.type='button';
+    refreshButton.onclick=()=>{el.hidden=true;refresh();};
+    el.append(refreshButton);
+  }
+}
+function reportDecisionFailure(action,result){
+  if(result.status===409&&result.error==='device_offline')
+    showDelivery(pmText("设备离线，审批未送达。可重试，或稍后在执行设备处理。","The device is offline. Not delivered. Retry, or handle it on the executor device."),{retry:action});
+  else if(result.status===409)
+    showDelivery(pmText("这项审批已变化、过期或已在别处处理。","This approval changed, expired or was handled elsewhere."),{refresh:true});
+  else if(!result.status)
+    showDelivery(pmText("未收到设备确认。原样重试会沿用本次请求编号，不会重复提交。","No confirmation from the device. Retrying as-is reuses the same request ID and will not submit twice."),{retry:action});
+  else showDelivery(pmText("未能提交这项决定。请刷新后核对。","Could not submit this decision. Refresh and review."),{refresh:true});
+}
 function controls(){
   $('#send').disabled=busy||!ready||!input.value.trim();
   $('#scope').disabled=busy;
   $('#auto-read').disabled=$('#planner').disabled=$('#project').disabled=busy;
   input.readOnly=busy;
-  $('#mode').textContent=busy?pmText("正在提交…","Submitting…"):view?.preferences.model?
-    pmText("管家 · ","Assistant · ")+view.preferences.model:pmText("任务由你授权的设备执行","Work runs on your authorized devices");
+  $('#mode').textContent=busy?pmText("正在提交…","Submitting…"):
+    window.pmPlannerHint?.modeText?window.pmPlannerHint.modeText(view,pmText):
+    view?.preferences.model?pmText("管家 · ","Assistant · ")+view.preferences.model:pmText("任务由你授权的设备执行","Work runs on your authorized devices");
 }
 function clearDecision(){
   pending=null;
   $('#decision').close();
   $('#review-body').replaceChildren();
   $('#confirm').disabled=true;
+  $('#verify-status').hidden=true;
+  $('#passkey-fallback').hidden=true;
 }
 function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
   unwatch();reading=false;dirty=false;
   clearDecision();submissionAbort?.abort();
-  clearConversationMemory();clearCriteriaDrafts();draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
+  clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
   input.value=$('#criteria').value=''; options=fresh();scopeLabel();
@@ -97,9 +132,14 @@ function retain(next){
   $('#pm-setup').hidden=next.devices.some(d=>d.online && d.ceiling.projects.length)
     || next.tickets.some(t=>t.state==='accepted'||t.state==='accepted_manual');
   $('#pm-setup a').textContent=pmText('配置第一台执行设备','Set up your first executor');
+  window.pmPlannerHint?.sync(next,account);
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=false;
   connection(pmText("已同步","Connected"),true);
-  if(pending?.task&&!currentTask()){
+  if(delivery&&handledCount(next)>delivery.seen){delivery=null;showDelivery(pmText("设备已处理。","The device handled it."));}
+  if(pending?.approvalCard&&approvalState(pending.approvalCard,next,Date.now())!=='active'){
+    clearDecision();
+    warn(pmText("这项审批已变化、过期或已在别处处理。","This approval changed, expired or was handled elsewhere."));
+  }else if(pending?.task&&!currentTask()){
     clearDecision();
     warn(pmText("这项请求已更新，请重新核对。","This request changed. Review it again."));
   }
@@ -123,15 +163,17 @@ async function refresh(request=null){
     const reply=await fetch('/api/pm',{method:request?'POST':'GET',headers:header,
       cache:'no-store',redirect:'error',signal:controller?.signal??timeout,
       body:request?JSON.stringify(request):undefined});
-    if(turn!==sequence)return false;
+    if(turn!==sequence)return {ok:false,status:0};
     if(reply.status===401||reply.status===403){
       leave(account?pmText("登录已失效，请重新登录。","Your session expired. Sign in again."):pmText("登录后继续你的对话，查看工单和审批。","Sign in to continue the conversation and review tickets or approvals."));
-      return false;
+      return {ok:false,status:reply.status};
     }
     if(!reply.ok){
+      let error='';
+      try{error=(await reply.json())?.error||'';}catch{}
       if(!request){ready=false;clearDecision();connection(pmText("正在重连","Reconnecting"));}
       if(!view)leave(pmText("暂时无法打开工作台。","Workspace unavailable."),false);
-      else if(reply.status===409)warn(pmText("请求已变化、处理完毕或设备已离线，请刷新后核对。","The request changed, is complete, or the device is offline. Refresh and review it again."));
+      else if(reply.status===409&&!(request?.action?.type==='decide'&&error))warn(pmText("请求已变化、处理完毕或设备已离线，请刷新后核对。","The request changed, is complete, or the device is offline. Refresh and review it again."));
       else if(reply.status===429){
         const window=reply.headers.get('X-Kiana-Quota-Notice');
         const raw=reply.headers.get('X-Kiana-Quota-Reset-At');
@@ -142,14 +184,14 @@ async function refresh(request=null){
       }
       else if(reply.status===400)warn(pmText("请检查项目、权限、字数和验收条件。","Check the project, permissions, length and acceptance criteria."));
       else warn(pmText("无法完成请求，请先查看清单和管家模型设置。","Request failed. Check the work list and planning model."));
-      return false;
+      return {ok:false,status:reply.status,error};
     }
     const next=await reply.json();
-    if(turn!==sequence)return false;
+    if(turn!==sequence)return {ok:false,status:0};
     const owner=reply.headers.get('X-Kiana-Account'), end=Number(reply.headers.get('X-Kiana-Expires'));
     if(!owner||(account&&owner!==account)||!Number.isFinite(end)||end<=Date.now()){
       leave('登录已超时或账号已变更，请重新登录。');
-      return false;
+      return {ok:false,status:reply.status};
     }
     if(deadline!==end){
       clearTimeout(expiry);deadline=end;
@@ -159,15 +201,15 @@ async function refresh(request=null){
     retain(next);
     const quota=reply.headers.get('X-Kiana-Quota-Notice')?.split(',')?.filter(code=>/^(five_hour|weekly|monthly)-(75|90)$/u.test(code));
     if(quota?.length)warn(pmText('托管模型额度接近上限，可在用量页查看。','Hosted quota is nearing its limit. See Usage.'));
-    return true;
+    return {ok:true,status:reply.status,snapshot:next};
   }catch{
-    if(turn!==sequence||controller?.signal.aborted&&!planning)return false;
+    if(turn!==sequence||controller?.signal.aborted&&!planning)return {ok:false,status:0};
     if(!view)leave(pmText("连接失败，请检查网络。","Connection failed. Check your network."),false);
     else{
       ready=false;clearDecision();connection(pmText("正在重连","Reconnecting"));
       if(request)warn('未收到确认。先查看工单，原样重试会沿用本次请求的编号。');
     }
-    return false;
+    return {ok:false,status:0};
   }finally{
     if(controller){timeout.removeEventListener('abort',aborted);if(submissionAbort===controller)submissionAbort=null;}
     if(turn===sequence){
@@ -184,9 +226,10 @@ async function send(action){
   const id=retry?.key===key?retry.id:crypto.randomUUID();
   retry={key,id};
   if(action.type==='message')startPlanning(id,action.text);
-  const ok=await refresh({id,action});
-  if(!ok){
+  const result=await refresh({id,action});
+  if(!result.ok){
     if(planning?.id===id)endPlanning(pmText('尚未确认提交。','Submission not confirmed.'));
+    if(action.type==='decide')reportDecisionFailure(action,result);
     return false;
   }
   if(action.type==='message'&&planning?.id===id){
@@ -195,6 +238,10 @@ async function send(action){
       created.length?pmText(`已建立 ${created.length} 项工单。`,`Created ${created.length} tasks.`):pmText('已收到回复。','Reply received.'));
   }
   retry=null;
+  if(action.type==='decide'){
+    delivery={seen:handledCount(view)};
+    showDelivery(pmText("已送达设备，等待执行设备回报。","Delivered to the device. Waiting for the executor to report."));
+  }
   if(action.type==='message'){
     input.value='';saveDraft();options=fresh();scopeLabel();controls();
     showTab('chat');
@@ -207,33 +254,92 @@ function currentTask(){
   return JSON.stringify(latest)===JSON.stringify(pending.task);
 }
 function reviewed(){
+  if(pending?.deny)return;
   const body=$('#review-body');
   if(body.scrollTop+body.clientHeight>=body.scrollHeight-2){
     $('#confirm').disabled=false;
     $('#scroll-tip').hidden=true;
   }
 }
-function review(task,action,label,details){
+function buildDenyPanel(body, action){
+  const wrap=node('div',undefined,'deny-panel');
+  wrap.append(node('strong',pmText("常用理由","Common reasons")));
+  const chips=node('div',undefined,'reason-chips');
+  const area=node('textarea');
+  area.rows=3; area.className='deny-reason';
+  area.placeholder=pmText("写一句拒绝理由（必填，最多 512 字节）","Write a reason (required, up to 512 bytes)");
+  area.setAttribute('aria-label',pmText("拒绝理由","Deny reason"));
+  const hint=node('p',undefined,'muted reason-hint');
+  const sync=()=>{
+    action.reason=area.value;
+    const ok=reasonOk(area.value);
+    $('#confirm').disabled=!ok;
+    hint.textContent=ok?'':pmText("请填写 1–512 字节的拒绝理由，不要包含控制字符。","Enter 1–512 bytes of reason; no control characters.");
+  };
+  for(const reason of denyReasons()){
+    const chip=node('button',reason,'reason-chip');
+    chip.type='button';
+    chip.onclick=()=>{area.value=reason;sync();area.focus();};
+    chips.append(chip);
+  }
+  area.oninput=sync;
+  wrap.append(chips,area,hint);
+  body.append(wrap);
+  action.reason=action.reason||'';
+  sync();
+}
+function review(task,action,label,details,opts={}){
   if(!usable()||busy||!ready)return;
-  pending={task,action};
-  $('#confirm').disabled=true;
-  $('#scroll-tip').hidden=false;
-  $('#review-title').textContent=pmText("核对操作","Review action");
-  $('#confirm').textContent=pmText("确认","Confirm ")+label;
+  pending={task,action,...opts};
+  $('#review-title').textContent=opts.deny?pmText("拒绝并说明","Deny with a reason"):pmText("核对操作","Review action");
+  $('#confirm').textContent=opts.deny?pmText("确认拒绝","Confirm deny"):pmText("确认","Confirm ")+label;
+  $('#verify-status').hidden=true;
+  $('#passkey-fallback').hidden=true;
   const body=$('#review-body');
   body.replaceChildren(...details);
+  if(opts.deny)buildDenyPanel(body,action);
+  if(opts.highRisk){
+    $('#confirm').disabled=true;
+    $('#scroll-tip').hidden=false;
+  }else{
+    $('#confirm').disabled=!!opts.deny;
+    $('#scroll-tip').hidden=true;
+  }
   $('#decision').showModal();
-  body.scrollTop=0;reviewed();
+  body.scrollTop=0;
+  if(opts.highRisk)reviewed();
 }
 $('#review-body').onscroll=reviewed;
 $('#back').onclick=clearDecision;
 $('#decision').oncancel=clearDecision;
-$('#confirm').onclick=()=>{
-  if(!pending||!usable())return;
-  const valid=!pending.task||currentTask(), action=pending.action;
+$('#confirm').onclick=async()=>{
+  if(!pending||!usable()||busy)return;
+  const p=pending;
+  if(p.task&&!currentTask()){clearDecision();return warn(pmText("工单已更新，请重新核对。","The ticket changed. Review it again."));}
+  if(p.approvalCard&&approvalState(p.approvalCard,view,Date.now())!=='active'){clearDecision();return warn(pmText("这项审批已变化、过期或已在别处处理。","This approval changed, expired or was handled elsewhere."));}
+  if(p.deny){
+    if(!reasonOk(p.action.reason||''))return;
+    clearDecision();send(p.action);return;
+  }
+  if(p.approve&&p.approvalCard&&needsBiometric(p.task,p.approvalCard)&&!withinGrace(account)){
+    $('#confirm').disabled=true;
+    const result=await verifyApproval(account);
+    if(pending!==p)return;
+    if(!result.ok){
+      if(result.reason==='cancelled'){
+        $('#verify-status').textContent=pmText("未完成验证，未发送。可重试或返回。","Verification not completed; nothing was sent. Try again or go back.");
+        $('#verify-status').hidden=false;
+        $('#confirm').disabled=false;
+      }else{
+        $('#verify-status').hidden=true;
+        $('#passkey-fallback').hidden=false;
+        $('#confirm').disabled=true;
+      }
+      return;
+    }
+  }
   clearDecision();
-  if(!valid)return warn(pmText("工单已更新，请重新核对。","The ticket changed. Review it again."));
-  send(action);
+  send(p.action);
 };
 $('#composer').onsubmit=e=>{
   e.preventDefault();
@@ -302,18 +408,29 @@ function preferenceList(el,labels,current,fallback){
   for(const [id,label] of items)el.add(new Option(label,id));
   el.value=current||'';
 }
+function plannerFallback(){
+  return !view?.preferences.model&&view?.plannerAvailable===true&&view.effectiveModel
+    ?pmText("部署默认 · ","Deployment default · ")+view.effectiveModel
+    :pmText("关闭模型规划","Disable planning model");
+}
 $('#settings').onclick=async()=>{
   if(!usable())return;
   const logged=account;
   const projects=view.devices.flatMap(d=>d.ceiling.projects.map(p=>[p,p]));
   preferenceList($('#project'),projects,view.preferences.project,pmText("根据消息选择","Choose from message"));
-  preferenceList($('#planner'),[],view.preferences.model,pmText("关闭模型规划","Disable planning model"));
+  preferenceList($('#planner'),[],view.preferences.model,plannerFallback());
   $('#auto-read').value=view.preferences.autoRead?'on':'off';
+  $('#approval-grace').value=String(graceMinutes());
+  passkeyAvailable().then(ok=>{
+    if(account===logged)$('#passkey-state').textContent=ok?
+      pmText("这台设备支持指纹、面容或设备密码确认。","This device supports fingerprint, face or device password confirmation."):
+      pmText("这台设备不支持通行密钥，请在支持的设备上重新登录后再批准，或回到执行设备处理。","This device does not support passkeys. Sign in again on a supported device to approve, or handle it on the executor device.");
+  });
   $('#preferences').showModal();
   pushSettings();
   try{
     const {models}=await (await fetch('/api/models/providers/kiana?types=chat')).json();
-    if(account===logged)preferenceList($('#planner'),models.filter(m=>m.structuredOutput===true).map(m=>[m.id,m.name]),view.preferences.model,pmText("关闭模型规划","Disable planning model"));
+    if(account===logged)preferenceList($('#planner'),models.filter(m=>m.structuredOutput===true).map(m=>[m.id,m.name]),view.preferences.model,plannerFallback());
   }catch{ /* Allow disabling a model even if discovery is unavailable. */ }
 };
 for(const [selector,field,type] of [['#project','project','preferences'],['#planner','model','model']]){
@@ -325,6 +442,10 @@ for(const [selector,field,type] of [['#project','project','preferences'],['#plan
     }
   };
 }
+$('#planner-off').onclick=async()=>{
+  if(view?.preferences.model===null&&view?.preferences.modelDisabled)return;
+  if(!await send({type:'model',model:null}))$('#preferences').close();
+};
 $('#auto-read').onchange=async()=>{
   const el=$('#auto-read'),before=view.preferences.autoRead;
   if(!await send({type:'auto_read',enabled:el.value==='on'})){
@@ -332,6 +453,7 @@ $('#auto-read').onchange=async()=>{
     $('#preferences').close();
   }
 };
+$('#approval-grace').onchange=()=>{setGraceMinutes(Number($('#approval-grace').value));};
 $('#close').onclick=()=>$('#preferences').close();
 $('#logout').onclick=async()=>{
   const was=account;
@@ -353,4 +475,14 @@ document.addEventListener('visibilitychange',()=>{
 });
 window.addEventListener('pagehide',()=>leave(pmText("请重新登录。","Sign in again.")));
 window.addEventListener('pageshow',e=>{if(e.persisted)refresh();});
+window.addEventListener('online',()=>{
+  if(!usable())return;
+  refresh();
+  if(retry){
+    let action=null;
+    try{action=JSON.parse(retry.key);}catch{}
+    if(action?.type==='decide')
+      showDelivery(pmText("网络已恢复。核对状态后再决定是否重试。","Network is back. Check the state before retrying."),{retry:action});
+  }
+});
 document.addEventListener('DOMContentLoaded',()=>{greet();void refresh();},{once:true});

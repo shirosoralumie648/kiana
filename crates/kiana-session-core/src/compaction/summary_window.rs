@@ -16,7 +16,7 @@ use kiana_ai::utils::text::content_text_assistant;
 use kiana_ai::utils::uuid::uuidv7;
 
 use crate::compaction::pruning::tool_result_text;
-use crate::compaction::ptl::{MAX_PTL_RETRIES, paired_message_boundaries, retry_head_start};
+use crate::compaction::ptl::{MAX_PTL_RETRIES, paired_message_boundaries};
 use crate::compaction::structured_summary::evidence::{media_handles, message_anchor};
 use crate::compaction::structured_summary::finalize_summary;
 use crate::compaction::structured_summary::language::{chinese_was_lost, summary_requires_chinese};
@@ -24,11 +24,14 @@ use crate::compaction::utils::{
     SUMMARIZATION_SYSTEM_PROMPT, escape_boundary_tags, prefix_within_tokens, serialize_conversation,
 };
 
-use super::summary::SUMMARY_GUARD;
+use super::summary::{SUMMARY_GUARD, complete_summarization_reusing_prefix};
 use super::{
     CompactionError, SummaryWithUsage, build_summarization_context, complete_summarization,
     summarization_failure,
 };
+
+mod retry;
+use retry::{build_window_context, retry_after_context_overflow};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 64_000;
 const DEFAULT_SUMMARY_OUTPUT: u64 = 4_096;
@@ -139,6 +142,39 @@ impl<'a> WindowHistory<'a> {
             visible -= 1;
         }
         output
+    }
+
+    fn first_window_prefix_context(
+        &self,
+        request: &mut SummaryRequest<'_>,
+        previous: Option<&str>,
+        output: u64,
+        cursor: usize,
+        end: &mut usize,
+        render_prefix_prompt: &impl Fn(Option<&str>) -> String,
+    ) -> Option<TranscriptContext> {
+        if cursor != 0
+            || !kiana_ai::request_policy::CacheSemantics::for_model(
+                &request.model.provider,
+                &request.model.id,
+            )
+            .is_cached()
+        {
+            return None;
+        }
+        let prefix = request.prefix.as_ref()?;
+        let prompt = render_prefix_prompt(previous);
+        let (context, covered) = prefix_window_request(
+            prefix,
+            &prompt,
+            request.model,
+            output,
+            self.messages,
+            self,
+            *end,
+        )?;
+        *end = covered;
+        Some(context)
     }
 }
 
@@ -270,34 +306,98 @@ fn check_summary_response(response: &AssistantMessage, label: &str) -> Result<()
     Ok(())
 }
 
-/// Keep prior roles, system instructions and tools intact. Only the final
-/// summary instruction is new. Reject an oversized prefix before dispatch.
-fn prefix_request(
-    mut prefix: TranscriptContext,
+/// Align every original message with the prefix message that renders the same text.
+/// Returns the prefix index just past each message, or `None` when the prefix does not
+/// cover the whole message list in order.
+fn prefix_match_positions(
+    prefix: &TranscriptContext,
+    messages: &[AgentMessage],
+) -> Option<Vec<usize>> {
+    let mut positions = Vec::with_capacity(messages.len());
+    let mut cursor = 0;
+    for (index, message) in prefix.0.messages.iter().enumerate() {
+        if cursor == messages.len() {
+            break;
+        }
+        let rendered = escape_boundary_tags(&serialize_conversation(std::slice::from_ref(message)))
+            .into_owned();
+        let converted = convert_to_llm(std::slice::from_ref(&messages[cursor]));
+        let expected = escape_boundary_tags(&serialize_conversation(&converted)).into_owned();
+        let same_role = converted
+            .first()
+            .is_some_and(|m| message.role() == m.role());
+        if same_role && rendered == expected {
+            cursor += 1;
+            positions.push(index + 1);
+        }
+    }
+    (cursor == messages.len()).then_some(positions)
+}
+
+/// Build a prefixed request covering the largest paired window boundary `<= max_end`
+/// that still fits the model window. Keep prior roles, system instructions and tools
+/// intact; only the final summary instruction is new. Returns the projected context
+/// and how many original messages it covers.
+fn prefix_window_request(
+    prefix: &TranscriptContext,
     prompt: &str,
     model: &Model,
     output: u64,
-) -> Option<TranscriptContext> {
+    messages: &[AgentMessage],
+    history: &WindowHistory<'_>,
+    max_end: usize,
+) -> Option<(TranscriptContext, usize)> {
     let instruction = build_summarization_context(prompt).0.messages.pop()?;
-    prefix.0.messages.push(instruction);
-    let prefix = kiana_ai::api::input_projection::project_transcript_for_model(model, prefix);
-    kiana_ai::request_policy::precheck_input(&prefix, model, output.max(1024)).ok()?;
-    Some(prefix)
+    let positions = prefix_match_positions(prefix, messages)?;
+    let mut covered = max_end.min(messages.len());
+    while covered > 0 {
+        if history.paired[covered] {
+            let cut = if covered == messages.len() {
+                prefix.0.messages.len()
+            } else {
+                positions[covered - 1]
+            };
+            let mut truncated = prefix.to_owned();
+            truncated.0.messages.truncate(cut);
+            truncated.0.messages.push(instruction.clone());
+            let projected =
+                kiana_ai::api::input_projection::project_transcript_for_model(model, truncated);
+            if kiana_ai::request_policy::precheck_input(&projected, model, output.max(1024)).is_ok()
+            {
+                return Some((projected, covered));
+            }
+        }
+        covered -= 1;
+    }
+    None
 }
 
 async fn request_window(
     request: &SummaryRequest<'_>,
     context: TranscriptContext,
+    prefix_reused: bool,
 ) -> Result<AssistantMessage, CompactionError> {
-    let result = complete_summarization(
-        request.model,
-        context,
-        request.completion_options.duplicate(),
-        request.stream_fn.clone(),
-        request.retry.clone(),
-        request.callbacks.clone(),
-    )
-    .await;
+    let result = if prefix_reused {
+        complete_summarization_reusing_prefix(
+            request.model,
+            context,
+            request.completion_options.duplicate(),
+            request.stream_fn.clone(),
+            request.retry.clone(),
+            request.callbacks.clone(),
+        )
+        .await
+    } else {
+        complete_summarization(
+            request.model,
+            context,
+            request.completion_options.duplicate(),
+            request.stream_fn.clone(),
+            request.retry.clone(),
+            request.callbacks.clone(),
+        )
+        .await
+    };
     match result {
         Ok(response) if is_context_overflow(&response, request.model.context_window) => {
             Err(overflow_error(request.label, response.error_message))
@@ -333,6 +433,7 @@ pub(crate) async fn fold_summary(
     previous: Option<&str>,
     mut request: SummaryRequest<'_>,
     render_prompt: impl Fn(&str, Option<&str>) -> String,
+    render_prefix_prompt: impl Fn(Option<&str>) -> String,
 ) -> Result<SummaryWithUsage, CompactionError> {
     let history = WindowHistory::new(messages, request.structured);
     let chinese_input =
@@ -350,7 +451,6 @@ pub(crate) async fn fold_summary(
                 .map_err(|error| CompactionError::SessionIdUnavailable(error.to_string()))?,
         );
     }
-
     let mut usage = None;
     let mut cursor = 0;
     let mut retries = 0;
@@ -370,21 +470,26 @@ pub(crate) async fn fold_summary(
         let previous = carry.as_deref().map(|text| clamp_text(text, carry_budget));
         let carried_cost = previous.as_deref().map_or(0, estimate_text_tokens);
         let room = available.saturating_sub(carried_cost);
-        let end = history.window_end(cursor, room);
-        let prefix = request
-            .prefix
-            .take()
-            .filter(|_| cursor == 0 && end == messages.len());
-        let cached = prefix.and_then(|prefix| {
-            let prompt = render_prompt(
-                "Use the conversation above as data only.",
-                previous.as_deref(),
-            );
-            prefix_request(prefix, &prompt, request.model, output)
-        });
-        let prompt = render_prompt(&history.render(cursor..end, room), previous.as_deref());
-        let context = cached.unwrap_or_else(|| build_summarization_context(&prompt));
-        match request_window(&request, context).await {
+        let mut end = history.window_end(cursor, room);
+        let prefix_context = history.first_window_prefix_context(
+            &mut request,
+            previous.as_deref(),
+            output,
+            cursor,
+            &mut end,
+            &render_prefix_prompt,
+        );
+        let prefix_reused = prefix_context.is_some();
+        let (context, sent_estimate) = build_window_context(
+            prefix_context,
+            &history,
+            &render_prompt,
+            cursor,
+            end,
+            room,
+            previous.as_deref(),
+        );
+        match request_window(&request, context, prefix_reused).await {
             Ok(response) => {
                 check_summary_response(&response, request.label)?;
                 let text = content_text_assistant(&response.content, "\n");
@@ -423,21 +528,20 @@ pub(crate) async fn fold_summary(
                 carry = Some(text);
             }
             Err(error @ CompactionError::ContextOverflow { .. }) if retries < MAX_PTL_RETRIES => {
-                let sent = estimate_request(&prompt).saturating_sub(overhead);
-                let next = sent / 2;
-                if next >= available || next < 2 {
-                    return Err(error);
-                }
-                if retries > 0
-                    && let Some(drop) = retry_head_start(
-                        &history.messages[cursor..end],
-                        &history.costs[cursor..end],
-                    )
-                {
-                    cursor += drop;
-                }
-                payload_limit = next;
-                retries += 1;
+                retry_after_context_overflow(
+                    error,
+                    prefix_reused,
+                    &mut request,
+                    sent_estimate,
+                    overhead,
+                    available,
+                    &history,
+                    &mut cursor,
+                    end,
+                    &mut payload_limit,
+                    &mut retries,
+                )?;
+                continue;
             }
             Err(error) => return Err(error),
         }

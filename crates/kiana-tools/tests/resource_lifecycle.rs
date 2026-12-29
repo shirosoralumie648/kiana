@@ -18,7 +18,7 @@ fn fixture(
     dir: &remote_common::TempDir,
     mut config: remote_common::FakeDaemonConfig,
 ) -> (Arc<Connection>, String) {
-    let log = dir.join("frames.log");
+    let log = dir.join_str("frames.log");
     config.log = Some(log.clone());
     let config = remote_common::write_fake_daemon_config(dir, &config);
     let connection = Arc::new(Connection::new(remote_common::fake_daemon_command(&config)));
@@ -93,7 +93,7 @@ fn open_watch(
 
 #[tokio::test]
 async fn dropped_readers_close_their_handles_once() {
-    let dir = remote_common::TempDir::new("kiana-env-resource-readers-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-readers-");
     let (connection, log) = fixture(&dir, remote_common::FakeDaemonConfig::default());
     let env = environment(Arc::clone(&connection));
     let context = remote_common::context();
@@ -128,8 +128,8 @@ async fn dropped_readers_close_their_handles_once() {
 #[tokio::test]
 async fn cancelled_open_closes_the_handle_from_the_late_reply() {
     const HANDLE: u64 = (1 << 53) + 1;
-    let dir = remote_common::TempDir::new("kiana-env-resource-abandoned-open-");
-    let gate = dir.join("reply-gate");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-abandoned-open-");
+    let gate = dir.join_str("reply-gate");
     let (connection, log) = fixture(
         &dir,
         remote_common::FakeDaemonConfig {
@@ -155,7 +155,7 @@ async fn cancelled_open_closes_the_handle_from_the_late_reply() {
 
 #[tokio::test]
 async fn dropping_terminal_cancels_only_its_pty() {
-    let dir = remote_common::TempDir::new("kiana-env-resource-terminal-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-terminal-");
     let (connection, log) = fixture(
         &dir,
         remote_common::FakeDaemonConfig {
@@ -173,7 +173,7 @@ async fn dropping_terminal_cancels_only_its_pty() {
 
 #[tokio::test]
 async fn dropping_terminal_open_cancels_before_started() {
-    let dir = remote_common::TempDir::new("kiana-env-resource-terminal-open-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-terminal-open-");
     let (connection, log) = fixture(
         &dir,
         remote_common::FakeDaemonConfig {
@@ -192,7 +192,7 @@ async fn dropping_terminal_open_cancels_before_started() {
 
 #[tokio::test]
 async fn dropping_watcher_cancels_only_its_watch() {
-    let dir = remote_common::TempDir::new("kiana-env-resource-watch-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-watch-");
     let (connection, log) = fixture(
         &dir,
         remote_common::FakeDaemonConfig {
@@ -207,7 +207,7 @@ async fn dropping_watcher_cancels_only_its_watch() {
 
 #[tokio::test]
 async fn dropping_watch_open_cancels_before_ready() {
-    let dir = remote_common::TempDir::new("kiana-env-resource-watch-open-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-watch-open-");
     let (connection, log) = fixture(
         &dir,
         remote_common::FakeDaemonConfig {
@@ -226,7 +226,7 @@ async fn dropping_watch_open_cancels_before_ready() {
 
 #[tokio::test]
 async fn dropping_watcher_during_backoff_does_not_reopen_it() {
-    let dir = remote_common::TempDir::new("kiana-env-resource-watch-backoff-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-resource-watch-backoff-");
     let (connection, log) = fixture(&dir, remote_common::FakeDaemonConfig::default());
     let watch = open_watch(Arc::clone(&connection)).await.unwrap();
     let pid = connection.info().await.unwrap().pid;

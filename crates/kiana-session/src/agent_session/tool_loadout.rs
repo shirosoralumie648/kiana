@@ -334,18 +334,15 @@ impl Core {
     }
 
     /// 第 10 周：把当前模型接进记忆 side query，并在 `auto_extract=true` 时启动后台抽取。
-    ///
-    /// 必须在 `Arc<Core>` 建立后调用（模型 getter 通过 `Weak<Core>` 读取会话当前模型）。
     pub(super) fn initialize_memory_runtime(self: &Arc<Self>) {
         let Some(memory) = self.active_memory() else {
             return;
         };
-        let weak = Arc::downgrade(self);
-        let model: Arc<dyn Fn() -> Option<kiana_ai::types::Model> + Send + Sync> =
-            Arc::new(move || weak.upgrade().map(|core| core.agent.model()));
-        let bridge: Arc<dyn MemoryModelBridge> =
-            Arc::new(ProviderMemoryModel::new(self.model_runtime.clone(), model));
-        memory.set_model_bridge(bridge);
+        if let Some(background) = self.background_model_service() {
+            let bridge: Arc<dyn MemoryModelBridge> =
+                Arc::new(ProviderMemoryModel::new(background, memory.stop_token()));
+            memory.set_model_bridge(bridge);
+        }
         let current_session_id = lock(&self.session_manager).get_session_id().to_string();
         memory.spawn_background_extraction(Some(current_session_id));
     }
@@ -409,7 +406,6 @@ impl Core {
         &self,
         tool_names: &[String],
     ) -> Option<NormalizedBuildSystemPromptOptions> {
-        self.invalidate_prompt_snapshot();
         self.flush_pending_tool_refresh();
         // TS `_rebuildSystemPrompt` 每次从 live `ResourceLoader` 读取技能/上下文/系统提示。
         self.refresh_command_sources_from_loader();
@@ -516,11 +512,15 @@ impl Core {
             }
         }
         let current = self.compile_main_system_prompt(&options)?;
-        if self.prompt_snapshot_frozen() {
+        let llm: Vec<Message> = convert_to_llm(messages);
+        if self.prompt_snapshot_frozen()
+            && llm
+                .iter()
+                .any(|message| matches!(message, Message::System(_)))
+        {
             self.apply_frozen_prompt_snapshot(&options, &current);
             return None;
         }
-        let llm: Vec<Message> = convert_to_llm(messages);
         let previous = get_current_system_message(&llm)
             .and_then(|message| message.sections)
             .unwrap_or_default();

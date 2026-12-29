@@ -15,47 +15,160 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::atomic_file::{AtomicWriteMode, write_atomic};
 
-const INVALID: &str = "设备凭据无效，请重新运行 kiana login --device-code";
-const MAX_BYTES: u64 = 8192;
-const URL_ERROR: &str =
-    "Device authorization requires an HTTPS Worker URL or a literal HTTP loopback URL";
+pub mod error;
 pub mod pm;
+
+pub use error::CloudError;
+
+const MAX_BYTES: u64 = 8192;
 
 pub const RELAY_ROUTE: &str = "/api/mesh/relay";
 pub const CLOUD_PROVIDER: &str = "kiana";
 
 /// Resolve the account service only when explicitly connecting. Unconfigured
 /// builds do not inherit an unverified public host as a credential recipient.
-pub fn cloud_origin() -> Result<Option<String>, &'static str> {
+pub fn cloud_origin() -> Result<Option<String>, CloudError> {
     resolve_origin(
         get_api_base_url().as_deref(),
+        load_saved_origin(),
         option_env!("KIANA_DEFAULT_CLOUD_ORIGIN"),
         option_env!("KIANA_CLOUD_ORIGIN"),
     )
 }
 
 // Explicit runtime configuration wins. An invalid destination must never
-// silently fall through to a different issuer. Retain the old build flag for
-// distributions that already package a self-hosted Kiana service.
+// silently fall through to a different issuer. The origin saved by
+// `kiana cloud deploy` sits between the runtime override and the build-time
+// defaults. Retain the old build flag for distributions that already package
+// a self-hosted Kiana service.
 fn resolve_origin(
     runtime: Option<&str>,
+    saved: Result<Option<String>, CloudError>,
     packaged: Option<&str>,
     legacy: Option<&str>,
-) -> Result<Option<String>, &'static str> {
-    runtime
-        .or_else(|| packaged.filter(|s| !s.is_empty()))
+) -> Result<Option<String>, CloudError> {
+    if let Some(runtime) = runtime {
+        return Ok(Some(validate_origin(runtime)?));
+    }
+    if let Some(saved) = saved? {
+        return Ok(Some(validate_origin(&saved)?));
+    }
+    packaged
+        .filter(|s| !s.is_empty())
         .or_else(|| legacy.filter(|s| !s.is_empty()))
         .map(validate_origin)
         .transpose()
 }
 
+fn saved_origin_path() -> PathBuf {
+    get_agent_dir().join("cloud-origin")
+}
+
+/// 保存自托管账号服务地址，供之后的 `kiana login` 和 `kiana devices` 使用。
+pub fn save_origin(origin: &str) -> Result<(), CloudError> {
+    save_origin_to(&saved_origin_path(), origin)
+}
+
+fn save_origin_to(path: &Path, origin: &str) -> Result<(), CloudError> {
+    let origin = validate_origin(origin)?;
+    let parent = path.parent().ok_or(CloudError::InvalidPath)?;
+    fs::create_dir_all(parent).map_err(|source| CloudError::Io {
+        context: "origin_create_dir",
+        path: parent.display().to_string(),
+        source,
+    })?;
+    write_atomic(
+        path,
+        format!("{origin}\n").as_bytes(),
+        AtomicWriteMode::Private,
+    )
+    .map_err(|source| CloudError::Io {
+        context: "origin_write",
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn load_saved_origin() -> Result<Option<String>, CloudError> {
+    load_saved_origin_from(&saved_origin_path())
+}
+
+// 文件不存在表示没有保存过地址；文件存在但读不了或内容不合法时必须报错，
+// 绝不能静默回落到编译期的默认地址。
+fn load_saved_origin_from(path: &Path) -> Result<Option<String>, CloudError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(CloudError::InvalidSavedOrigin { reason: "file" });
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(CloudError::Io {
+                context: "origin_read",
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|source| CloudError::Io {
+        context: "origin_read",
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(CloudError::InvalidSavedOrigin { reason: "file" });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return Err(CloudError::InvalidSavedOrigin {
+                reason: "permissions",
+            });
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| CloudError::Io {
+            context: "origin_read",
+            path: path.display().to_string(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(CloudError::InvalidSavedOrigin { reason: "file" });
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| CloudError::InvalidSavedOrigin { reason: "encoding" })?;
+    validate_origin(text.trim_end_matches(['\r', '\n']))
+        .map(Some)
+        .map_err(saved_origin_error)
+}
+
+// 保存的地址来自本机文件，不是 KIANA_API_BASE_URL；报错时点明来源，避免误导。
+fn saved_origin_error(error: CloudError) -> CloudError {
+    match error {
+        CloudError::InvalidOrigin => CloudError::InvalidSavedOrigin { reason: "content" },
+        CloudError::InvalidApiBaseUrl => CloudError::InvalidSavedOrigin { reason: "format" },
+        other => other,
+    }
+}
+
 /// Only origins are allowed. In particular, a persisted account cannot be
 /// redirected with a path prefix, URL credentials, or a new profile setting.
-pub fn validate_origin(raw: &str) -> Result<String, &'static str> {
+pub fn validate_origin(raw: &str) -> Result<String, CloudError> {
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) || raw.contains('\\') {
-        return Err(URL_ERROR);
+        return Err(CloudError::InvalidOrigin);
     }
-    let uri = Url::parse(raw).map_err(|_| "Invalid KIANA_API_BASE_URL")?;
+    let uri = Url::parse(raw).map_err(|_| CloudError::InvalidApiBaseUrl)?;
     let local = match uri.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
@@ -69,7 +182,7 @@ pub fn validate_origin(raw: &str) -> Result<String, &'static str> {
         || uri.query().is_some()
         || uri.fragment().is_some()
     {
-        return Err(URL_ERROR);
+        return Err(CloudError::InvalidOrigin);
     }
     Ok(uri.origin().ascii_serialization())
 }
@@ -103,7 +216,7 @@ impl DeviceSession {
         device_id: String,
         expires_at_ms: u64,
         token: String,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, CloudError> {
         let session = Self {
             origin: validate_origin(origin)?,
             account_id,
@@ -115,7 +228,7 @@ impl DeviceSession {
         Ok(session)
     }
 
-    fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), CloudError> {
         let prefix = format!("kds1.{}.", self.device_id);
         if self.origin != validate_origin(&self.origin)?
             || !valid_uuid(&self.account_id)
@@ -127,7 +240,7 @@ impl DeviceSession {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
         {
-            return Err(INVALID);
+            return Err(CloudError::InvalidCredential);
         }
         Ok(())
     }
@@ -144,17 +257,21 @@ impl DeviceSession {
         format!("{}/v1", self.origin)
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&self) -> Result<(), CloudError> {
         self.save_to(&session_path())
     }
 
-    fn save_to(&self, path: &Path) -> Result<(), String> {
+    fn save_to(&self, path: &Path) -> Result<(), CloudError> {
         self.validate()?;
         if self.expires_at_ms <= now_ms() {
-            return Err(INVALID.into());
+            return Err(CloudError::SessionExpired);
         }
-        let parent = path.parent().ok_or(INVALID)?;
-        fs::create_dir_all(parent).map_err(|_| "无法创建设备凭据目录")?;
+        let parent = path.parent().ok_or(CloudError::InvalidPath)?;
+        fs::create_dir_all(parent).map_err(|source| CloudError::Io {
+            context: "create_dir",
+            path: parent.display().to_string(),
+            source,
+        })?;
         let mut record = json!({
             "origin": self.origin,
             "deviceId": self.device_id,
@@ -166,25 +283,31 @@ impl DeviceSession {
         if let Value::String(token) = &mut record["token"] {
             token.zeroize();
         }
-        write_atomic(path, bytes.as_bytes(), AtomicWriteMode::Private)
-            .map_err(|_| "设备凭据写入失败，请检查用户目录权限".into())
+        write_atomic(path, bytes.as_bytes(), AtomicWriteMode::Private).map_err(|source| {
+            CloudError::Io {
+                context: "write",
+                path: path.display().to_string(),
+                source,
+            }
+        })
     }
 
     /// Bind every authenticated request to this enrollment. Callers supply a
     /// path, never a new hostname. Redirects are not followed even on 307.
-    pub fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, String> {
+    pub fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, CloudError> {
         if is_offline_mode_enabled() {
-            return Err("离线模式下已禁用云端连接".into());
+            return Err(CloudError::Offline);
         }
         if self.expires_at_ms <= now_ms() {
-            return Err(INVALID.into());
+            return Err(CloudError::SessionExpired);
         }
         if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '#']) {
-            return Err("无效的云端路径".into());
+            return Err(CloudError::InvalidPath);
         }
-        let url = Url::parse(&format!("{}{path}", self.origin)).map_err(|_| INVALID)?;
+        let url =
+            Url::parse(&format!("{}{path}", self.origin)).map_err(|_| CloudError::InvalidPath)?;
         if url.origin().ascii_serialization() != self.origin {
-            return Err(INVALID.into());
+            return Err(CloudError::InvalidOrigin);
         }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -192,7 +315,7 @@ impl DeviceSession {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
             .build()
-            .map_err(|_| "无法初始化云端连接")?;
+            .map_err(CloudError::ClientBuild)?;
         Ok(client.request(method, url).bearer_auth(&self.token))
     }
 
@@ -204,7 +327,7 @@ impl DeviceSession {
         allow_write: bool,
         allow_network: bool,
         not_ready: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CloudError> {
         let mut body = json!({ "projects": projects, "capabilities": capabilities,
             "allowWrite": allow_write, "allowNetwork": allow_network });
         if !descriptions.is_empty() {
@@ -223,13 +346,13 @@ impl DeviceSession {
         account_request(request).await.map(|_| ())
     }
 
-    pub async fn devices(&self) -> Result<Value, String> {
+    pub async fn devices(&self) -> Result<Value, CloudError> {
         account_request(self.request(Method::GET, "/api/devices")?).await
     }
 
-    pub async fn revoke(&self, id: &str) -> Result<(), String> {
+    pub async fn revoke(&self, id: &str) -> Result<(), CloudError> {
         if !valid_uuid(id) {
-            return Err("请提供有效的设备 ID".into());
+            return Err(CloudError::InvalidDeviceId);
         }
         account_request(self.request(Method::DELETE, &format!("/api/devices/{id}"))?).await?;
         if id == self.device_id
@@ -246,39 +369,45 @@ fn valid_uuid(value: &str) -> bool {
         .is_ok_and(|id| id.hyphenated().to_string() == value && !id.is_nil())
 }
 
-pub async fn account_request(request: RequestBuilder) -> Result<Value, String> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| "无法连接 Kiana 云端，请检查服务地址和网络")?;
+pub async fn account_request(request: RequestBuilder) -> Result<Value, CloudError> {
+    let mut response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            CloudError::Timeout(error)
+        } else {
+            CloudError::Network(error)
+        }
+    })?;
     let status = response.status().as_u16();
     match status {
         204 => return Ok(Value::Null),
         200..=299 => {}
-        401 => return Err("设备登录已过期或被吊销，请运行 kiana login --device-code".into()),
-        403 => {
-            return Err(
-                "当前设备没有操作权限。如需撤销其他设备，请在网页重新登录后打开设备页。".into(),
-            );
-        }
-        429 => return Err("请求过于频繁或云端额度已用完，请稍后重试或查看用量".into()),
-        _ => return Err(format!("云端请求失败（HTTP {status}）")),
+        401 => return Err(CloudError::SessionExpired),
+        403 => return Err(CloudError::Forbidden),
+        429 => return Err(CloudError::RateLimited),
+        500..=599 => return Err(CloudError::Server { status }),
+        _ => return Err(CloudError::HttpStatus { status }),
     }
     let mut body = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|_| "云端响应中断")? {
+    while let Some(part) = response
+        .chunk()
+        .await
+        .map_err(CloudError::ResponseInterrupted)?
+    {
         if body.len().saturating_add(part.len()) > 2 * 1024 * 1024 {
-            return Err("云端响应超过大小限制".into());
+            return Err(CloudError::ResponseTooLarge {
+                limit: 2 * 1024 * 1024,
+            });
         }
         body.extend_from_slice(&part);
     }
-    serde_json::from_slice(&body).map_err(|_| "无法读取云端响应".into())
+    serde_json::from_slice(&body).map_err(CloudError::InvalidResponse)
 }
 
 fn session_path() -> PathBuf {
     get_agent_dir().join("device-session.json")
 }
 
-pub fn load_device_session() -> Result<Option<DeviceSession>, String> {
+pub fn load_device_session() -> Result<Option<DeviceSession>, CloudError> {
     load_from(&session_path(), now_ms())
 }
 
@@ -294,15 +423,23 @@ pub fn is_hosted_model(model: &kiana_ai::Model) -> bool {
         })
 }
 
-pub fn forget_device_session() -> Result<(), String> {
+pub fn forget_device_session() -> Result<(), CloudError> {
     match fs::remove_file(session_path()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("无法移除本机设备凭据".into()),
+        Err(source) => Err(CloudError::Io {
+            context: "remove",
+            path: session_path().display().to_string(),
+            source,
+        }),
     }
 }
 
-fn load_from(path: &Path, now: u64) -> Result<Option<DeviceSession>, String> {
+fn load_from(path: &Path, now: u64) -> Result<Option<DeviceSession>, CloudError> {
+    let corrupt = |source: Option<serde_json::Error>| CloudError::CorruptCredentials {
+        path: path.display().to_string(),
+        source,
+    };
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -312,32 +449,46 @@ fn load_from(path: &Path, now: u64) -> Result<Option<DeviceSession>, String> {
     }
     #[cfg(not(unix))]
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
-        return Err(INVALID.into());
+        return Err(corrupt(None));
     }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(INVALID.into()),
+        Err(source) => {
+            return Err(CloudError::Io {
+                context: "read",
+                path: path.display().to_string(),
+                source,
+            });
+        }
     };
-    let meta = file.metadata().map_err(|_| INVALID)?;
+    let meta = file.metadata().map_err(|source| CloudError::Io {
+        context: "read",
+        path: path.display().to_string(),
+        source,
+    })?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
-        return Err(INVALID.into());
+        return Err(corrupt(None));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
-            return Err(INVALID.into());
+            return Err(corrupt(None));
         }
     }
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| INVALID)?;
+        .map_err(|source| CloudError::Io {
+            context: "read",
+            path: path.display().to_string(),
+            source,
+        })?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(INVALID.into());
+        return Err(corrupt(None));
     }
-    let session: DeviceSession = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    let session: DeviceSession = serde_json::from_slice(&bytes).map_err(|e| corrupt(Some(e)))?;
     session.validate()?;
     Ok((session.expires_at_ms > now).then_some(session))
 }

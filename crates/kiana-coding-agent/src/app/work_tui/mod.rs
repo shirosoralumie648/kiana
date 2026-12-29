@@ -5,6 +5,7 @@ mod browser;
 mod compare;
 mod composer;
 mod controls;
+mod exit_prompt;
 mod reminders;
 mod reply;
 mod transcript;
@@ -24,6 +25,7 @@ mod handoff;
 mod progress;
 mod projects;
 mod render;
+mod source;
 use crate::terminal_ui::wait::Wakes;
 use crate::terminal_ui::{Editor, Screen, style::Theme};
 use crate::terminal_ui::{matches_key, model_catalog};
@@ -185,6 +187,7 @@ struct Ui {
     shortcut: Option<&'static str>,
     find: Option<(Editor, String)>,
     handoff: handoff::Desk,
+    exit_prompt: Option<exit_prompt::Prompt>,
     quit: bool,
     quit_confirmation: Option<Instant>,
     busy_since: Option<Instant>,
@@ -255,6 +258,7 @@ impl Ui {
             shortcut: None,
             find: None,
             handoff: Default::default(),
+            exit_prompt: None,
             quit: false,
             quit_confirmation: None,
             busy_since: None,
@@ -434,6 +438,26 @@ async fn handle_work_inputs(
     mut draw: bool,
 ) -> bool {
     for input in batch {
+        if ui.exit_prompt.is_some() {
+            if let Input::Key(k) = &input {
+                ui.exit_prompt_key(k).await;
+            }
+            draw = true;
+            if ui.quit {
+                break;
+            }
+            continue;
+        }
+        if let Input::Key(k) = &input
+            && matches_key(k, "ctrl+d")
+        {
+            ui.request_exit();
+            draw = true;
+            if ui.quit {
+                break;
+            }
+            continue;
+        }
         if ui.approvals.active() {
             ui.approvals
                 .input(input, stale || draw, &mut ui.message)

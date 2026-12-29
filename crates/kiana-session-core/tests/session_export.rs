@@ -121,7 +121,7 @@ fn serialize_session_branch_appends_trailing_entries() {
 /// 自定义输出路径：目录递归创建，内容与序列化结果一致。
 #[test]
 fn export_session_to_jsonl_writes_the_serialized_branch() {
-    let temp = temp_dir("kiana-session-export-");
+    let temp = TempProject::with_prefix("kiana-session-export-");
     let dir = temp.path().to_string_lossy().into_owned();
     let output_path = format!("{dir}/nested/dir/session.jsonl");
 
@@ -169,7 +169,7 @@ fn json_line_serializes_like_json_stringify() {
 /// 期望字节由 TS 参考实现生成（`serializeSessionBranch` / `createBranchedSession`）。
 #[test]
 fn export_and_branched_session_preserve_raw_entries() {
-    let temp = temp_dir("kiana-session-export-raw-");
+    let temp = TempProject::with_prefix("kiana-session-export-raw-");
     let source = temp.path().join("raw.jsonl");
     std::fs::write(
         &source,

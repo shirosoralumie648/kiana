@@ -29,7 +29,7 @@ pub(super) use files::{
     InstructionExcludes, absolute_lexical_path, is_sensitive_path, read_canonical_file, read_file,
 };
 pub(super) use rules::PathRuleSet;
-
+pub use rules::{RuleInfo, RuleOrigin, list_rules, validate_rule_pattern};
 /// 系统提示视图采用的转义方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]

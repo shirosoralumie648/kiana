@@ -445,6 +445,7 @@ impl Sessions {
                     id: id.clone(),
                     connection,
                     history: Default::default(),
+                    cwd: cwd.clone(),
                 });
                 agent.set_external_permission_handler(Some(publisher.clone()));
                 self.sessions.insert(

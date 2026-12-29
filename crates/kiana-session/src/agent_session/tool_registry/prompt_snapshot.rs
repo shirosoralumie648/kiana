@@ -7,11 +7,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use kiana_resources::system_prompt::LayeredSystemPrompt;
-use kiana_session_core::session_manager::SessionEntry;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::*;
+
+mod scope;
 
 pub(crate) const PROMPT_SNAPSHOT_ENTRY: &str = "kiana.prompt.snapshot";
 const SCHEMA_VERSION: u32 = 1;
@@ -52,23 +52,6 @@ pub(crate) struct PromptSection {
 pub(crate) struct PromptInstruction {
     pub(crate) path: String,
     pub(crate) content: String,
-}
-
-fn decode_snapshot(data: Option<&Value>) -> Result<PromptSnapshot, String> {
-    let invalid = || "invalid prompt snapshot data".to_string();
-    let data = data.filter(|data| data.is_object()).ok_or_else(invalid)?;
-    let version = data
-        .get("schemaVersion")
-        .and_then(Value::as_u64)
-        .ok_or_else(invalid)?;
-    if version != u64::from(SCHEMA_VERSION) {
-        return Err(format!("unsupported schemaVersion {version}"));
-    }
-    let snapshot = PromptSnapshot::deserialize(data).map_err(|_| invalid())?;
-    if snapshot.revision == 0 || snapshot.revision > MAX_PROMPT_REVISION {
-        return Err(invalid());
-    }
-    Ok(snapshot)
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -337,31 +320,7 @@ impl Core {
         if lock(&self.prompt_snapshot).loaded {
             return;
         }
-        let entries = self.branch();
-        let mut best: Option<PromptSnapshot> = None;
-        for entry in entries {
-            let SessionEntry::Custom(custom) = entry else {
-                continue;
-            };
-            if custom.custom_type != PROMPT_SNAPSHOT_ENTRY {
-                continue;
-            }
-            match decode_snapshot(custom.data.as_ref()) {
-                Ok(snapshot)
-                    if best
-                        .as_ref()
-                        .is_none_or(|current| snapshot.revision >= current.revision) =>
-                {
-                    best = Some(snapshot);
-                }
-                Ok(_) => {}
-                Err(reason) => kiana_core::tracing::warn!(
-                    target: "kiana::prompt_snapshot",
-                    "{}: {reason}",
-                    PROMPT_SNAPSHOT_ENTRY
-                ),
-            }
-        }
+        let best = scope::select_snapshot(&self.branch());
         let mut state = lock(&self.prompt_snapshot);
         if state.loaded {
             return;
@@ -374,14 +333,21 @@ impl Core {
         }
     }
 
+    pub(crate) fn invalidate_prompt_snapshot(&self) {
+        *lock(&self.prompt_snapshot) = PromptSnapshotState::default();
+    }
+
     pub(crate) fn prompt_snapshot_frozen(&self) -> bool {
         let state = lock(&self.prompt_snapshot);
         state.loaded && state.frozen && state.snapshot.is_some()
     }
 
-    pub(crate) fn invalidate_prompt_snapshot(&self) {
+    /// Start a new prompt prefix after compaction has replaced the visible
+    /// history. Runtime permission and tool changes intentionally leave the
+    /// existing prefix frozen and are handled by append-only notes.
+    pub(crate) fn reset_prompt_snapshot(&self) {
         let mut state = lock(&self.prompt_snapshot);
-        if state.loaded && state.frozen {
+        if state.loaded && state.snapshot.is_some() {
             state.frozen = false;
         }
     }

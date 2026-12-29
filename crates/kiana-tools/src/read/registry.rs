@@ -99,6 +99,23 @@ impl ReadStateRegistry {
         )
     }
 
+    /// Access the baseline scope for an explicit session id without an execution context.
+    pub fn session_scope(&self, session_id: &str) -> Arc<ReadScope> {
+        if normalize(session_id) == DEFAULT_SCOPE {
+            return Arc::clone(&self.default);
+        }
+        let mut scopes = self.lock();
+        if !std::ptr::eq(self, GLOBAL_READ_STATE.as_ref()) {
+            scopes.session = Some(session_id.to_owned());
+        }
+        Arc::clone(
+            scopes
+                .named
+                .entry(session_id.to_owned())
+                .or_insert_with(|| Arc::new(ReadScope::new(self.remote))),
+        )
+    }
+
     /// Copy a parent's read records into a detached child baseline.
     pub fn fork_scope(&self, parent: &str, child: &str) {
         let parent = normalize(parent);

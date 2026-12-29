@@ -245,7 +245,7 @@ impl MemorySettingsParser<'_> {
         for key in ["model", "consolidationModel"] {
             if memory.contains_key(key) {
                 self.diagnostics.push(format!(
-                    "memory.{key}: not supported in this version; using the current session model"
+                    "memory.{key}: not supported in this version; use background.model to configure the background model"
                 ));
             }
         }
@@ -683,8 +683,8 @@ mod tests {
             "memory.writes.requireApproval: expected boolean, got string; using default",
             "memory.writes.autoApproveSources: unsupported source \"session\"",
             "memory.writes.autoApproveSources: expected string source, got number; using default",
-            "memory.model: not supported in this version; using the current session model",
-            "memory.consolidationModel: not supported in this version; using the current session model",
+            "memory.model: not supported in this version; use background.model to configure the background model",
+            "memory.consolidationModel: not supported in this version; use background.model to configure the background model",
             "memory.unknownKey: unknown setting ignored",
         ] {
             assert!(

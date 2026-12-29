@@ -77,6 +77,15 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::RawStdout;
+use crate::json_event::{serialize_event_line, serialize_wire_line};
+use crate::last_message::LastMessageWriter;
+use crate::legacy_output::{NullishReceiver, property_access_error};
+use crate::logging::stderr_line;
+use crate::v3_control::{
+    live_adapter::LiveAdapter,
+    traits::{ForegroundSource, ReadData},
+};
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
 use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
@@ -96,6 +105,7 @@ use kiana_ext_api::types::{
 use kiana_protocol::control::InitializeResponse;
 use kiana_protocol::result::{PermissionDenial, ProtocolStopReason, ResultSubtype};
 use kiana_session::agent_session::external_permission::ExternalPermissionHandler;
+use kiana_session::agent_session::goal::SessionGoalState;
 use kiana_session::agent_session::{
     AgentSessionError, AgentSessionEventListener, AgentSessionUnsubscribe, ExtensionBindings,
     NavigateTreeOptions as SessionNavigateTreeOptions, PromptOptions, STRUCTURED_OUTPUT_REMINDER,
@@ -118,30 +128,16 @@ use kiana_session_core::work_protocol::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-
-use crate::RawStdout;
-use crate::json_event::{serialize_event_line, serialize_wire_line};
-use crate::last_message::LastMessageWriter;
-use crate::legacy_output::{NullishReceiver, property_access_error};
-use crate::logging::stderr_line;
-use crate::v3_control::{
-    live_adapter::LiveAdapter,
-    traits::{ForegroundSource, ReadData},
-};
-
 mod commands;
 mod guidance;
 mod result;
-
+use self::result::{
+    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
+};
 pub use guidance::{
     MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,
     terminal_prompt_error_for_runtime,
 };
-
-use self::result::{
-    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
-};
-
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrintOutputMode {
@@ -153,7 +149,6 @@ pub enum PrintOutputMode {
     /// 每次调用只输出一行 JSON 结果。
     JsonResult,
 }
-
 /// print 模式的选项。
 ///
 /// TS: `print-mode.ts#PrintModeOptions`。`messages` 默认空；`initial_message` 为空字符串时跳过
@@ -171,7 +166,6 @@ pub struct PrintModeOptions {
     /// `--yes`：把无 UI 的 `Ask` 当作 `Allow once`（只影响 Ask 回退，不是 bypass）。
     pub auto_approve_ask: bool,
 }
-
 /// print/json 模式绑定的会话面。
 ///
 /// TS `runPrintMode` 直接持有 `AgentSession`；Rust 侧用这个 trait 把会话与宿主解耦，便于
@@ -185,12 +179,18 @@ pub struct PrintModeOptions {
 pub trait PrintSession: Send + Sync {
     /// 底层 `AgentSession`（生产适配器返回克隆）。
     fn agent_session(&self) -> AgentSession;
-
+    /// 当前会话的 `/goal` 状态；没有 goal 时为 `None`。
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        None
+    }
+    /// 保存 `/goal` 状态；测试替身默认原样返回。
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        Ok(state)
+    }
     /// `session.messages`。
     fn messages(&self) -> Vec<AgentMessage> {
         self.agent_session().messages()
     }
-
     /// `session.sessionManager.getHeader()`。
     ///
     /// 这是 typed 视图（供需要结构体的调用方使用）；JSON 模式实际写出的是
@@ -198,7 +198,6 @@ pub trait PrintSession: Send + Sync {
     fn header(&self) -> Option<SessionHeader> {
         self.agent_session().session_manager().get_header().cloned()
     }
-
     /// `session.sessionManager.getHeader()` 的**原始 JSON 对象**（无 header 时为 `null`）。
     ///
     /// TS 的 `getHeader()` 返回 `JSON.parse` 得到的普通对象，`JSON.stringify` 因而保留
@@ -208,12 +207,10 @@ pub trait PrintSession: Send + Sync {
         self.agent_session()
             .with_session_manager_mut(|manager| manager.get_header_json())
     }
-
     /// `session.subscribe(listener)`。
     fn subscribe(&self, listener: AgentSessionEventListener) -> AgentSessionUnsubscribe {
         self.agent_session().subscribe(listener)
     }
-
     /// `session.agent`（TS 的公开字段）。
     ///
     /// JSON 模式用它建立 stdout 背压订阅（每个 agent 事件后等写链清空）。只有生产适配器
@@ -221,12 +218,10 @@ pub trait PrintSession: Send + Sync {
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         None
     }
-
     /// Returns the session identifier used in protocol records.
     fn session_id(&self) -> String {
         String::new()
     }
-
     /// Returns session counters used to construct the invocation result.
     fn session_stats(&self) -> SessionStats {
         SessionStats {
@@ -242,12 +237,10 @@ pub trait PrintSession: Send + Sync {
             context_usage: None,
         }
     }
-
     /// Returns the current budget state when the session tracks it.
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         None
     }
-
     /// Returns the most recent assistant text for text output or export.
     fn last_assistant_text(&self) -> Option<String> {
         let messages = self.messages();
@@ -269,7 +262,6 @@ pub trait PrintSession: Send + Sync {
         let trimmed = kiana_json::js_trim(&text);
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
-
     /// Returns the reason the most recent assistant turn stopped.
     fn last_stop_reason(&self) -> Option<StopReason> {
         self.messages()
@@ -286,7 +278,6 @@ pub trait PrintSession: Send + Sync {
                 _ => None,
             })
     }
-
     /// Returns denied tool operations for the current invocation.
     fn permission_denials(&self) -> Vec<PermissionDenial> {
         Vec::new()
@@ -636,6 +627,15 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.clone()
     }
 
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        let state = self.0.goal_state();
+        state.has_goal().then_some(state)
+    }
+
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        self.0.save_goal_state(state).map_err(|e| e.to_string())
+    }
+
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         Some(self.0.agent())
     }
@@ -836,10 +836,8 @@ struct SharedState {
     /// `disposed`：dispose 只执行一次（信号 + finally 竞争）。
     disposed: AtomicBool,
     external_permission_handler: Option<Arc<dyn ExternalPermissionHandler>>,
-    /// 信号路径已开始（finally 不再 flush）。
+    /// 信号路径已开始，首个信号的退出码已写入（finally 不再 flush）。
     signal_triggered: AtomicBool,
-    /// 信号路径的退出码（143/129/130）：`request_abort` 让主流程提前结束时，
-    /// `finish` 必须返回它而不是主流程算出的 1/0（与信号任务里的 `process::exit` 一致）。
     signal_exit_code: AtomicI32,
     /// `session.subscribe` 的退订句柄。
     unsubscribe: Mutex<Option<AgentSessionUnsubscribe>>,
@@ -1352,29 +1350,28 @@ impl PrintRun {
     }
 
     pub(crate) async fn finish(self, exit: Result<i32, String>) -> i32 {
-        // 信号处理器已经接管退出：`request_abort` 会让主流程提前结束，退出码必须和
-        // 信号处理器一致（143/129/130），不能返回主流程算出的 1/0；也不写错误行、不 flush。
-        let signal_exit = self
-            .shared
-            .signal_triggered
-            .load(Ordering::SeqCst)
-            .then(|| self.shared.signal_exit_code.load(Ordering::SeqCst));
-        let exit_code = match signal_exit {
-            Some(code) => code,
-            None => exit.unwrap_or_else(|message| {
+        let recorded_signal = self.shared.signal_exit_code.load(Ordering::SeqCst);
+        let exit_code = match recorded_signal {
+            0 => exit.unwrap_or_else(|message| {
                 self.errors.write_line(&message);
                 1
             }),
+            signal_exit_code => signal_exit_code,
         };
         // 移除信号处理器后释放会话。信号路径不刷新 stdout。
         for cleanup in self.signal_cleanups {
             cleanup();
         }
         dispose_runtime(&self.host, &self.shared).await;
-        if signal_exit.is_none() {
-            self.io.flush().await;
+        let signal_exit_code = self.shared.signal_exit_code.load(Ordering::SeqCst);
+        if signal_exit_code != 0 {
+            return signal_exit_code;
         }
-        exit_code
+        self.io.flush().await;
+        match self.shared.signal_exit_code.load(Ordering::SeqCst) {
+            0 => exit_code,
+            signal_exit_code => signal_exit_code,
+        }
     }
 
     pub(crate) fn session(&self) -> Arc<dyn PrintSession> {
@@ -2129,28 +2126,12 @@ fn make_command_context_actions(
 // 信号
 // ============================================================================
 
-/// 注册 SIGTERM（始终）与 SIGHUP（非 win32）。
+/// 注册 SIGTERM、SIGHUP 与 SIGINT。
 ///
-/// # 实现机制（Unix）
-///
-/// 对每个信号：
-/// 1. `crate::signal::register` 用 `sigaction` 装一个只做单字节 `write` 的 libc 处理器
-///    （async-signal-safe），并把注册前的 disposition 保存到 `Registration::previous`；
-/// 2. 管道读端包进 [`tokio::io::unix::AsyncFd`]，`spawn_local` 的任务 select 等待
-///    “读到信号字节”与“收到取消”两个分支；
-/// 3. 清理闭包（finally 阶段执行）还原 `previous` 并向 watch 通道发取消。
-///
-/// # 失败路径
-///
-/// `register` 返回 `None` 或 `AsyncFd` 注册失败时跳过该信号：该信号恢复默认处置语义
-/// （没有自定义处理器），另一个信号不受影响。
-///
-/// 用 `sigaction` + self-pipe 而不是 `tokio::signal::unix`：tokio 的 libc 信号处理器
-/// **永不注销**（其文档明说），无法复刻 TS `process.off` 的两个语义（review findings 1/2）：
-/// 已触发的处理器不可被清理取消；移除监听器后恢复信号默认处置。
-///
-/// 清理闭包只做两件事：还原注册前的 `sigaction`、唤醒等待任务让它退出；如果信号分支
-/// 已经胜出（处理器正在 dispose），清理不会影响它——与 `process.off` 相同。
+/// Unix 使用 `sigaction` + self-pipe。异步信号处理器只写一个字节，任务负责读取管道并
+/// 执行 shutdown。每个注册保存旧的 disposition，清理时恢复它并唤醒等待任务。
+/// 清理只取消等待信号的分支，已经读到信号的处理器继续执行 dispose -> exit，符合
+/// `process.off` 语义。注册或 `AsyncFd` 失败只跳过当前信号。
 #[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
@@ -2243,8 +2224,11 @@ async fn run_signal_shutdown(
     shared: Arc<SharedState>,
     signal: PrintSignal,
 ) -> i32 {
-    let exit_code = print_signal_exit_code(signal);
-    shared.signal_exit_code.store(exit_code, Ordering::SeqCst);
+    let signal_exit_code = print_signal_exit_code(signal);
+    let exit_code = shared
+        .signal_exit_code
+        .compare_exchange(0, signal_exit_code, Ordering::SeqCst, Ordering::SeqCst)
+        .map_or_else(|recorded| recorded, |_| signal_exit_code);
     shared.signal_triggered.store(true, Ordering::SeqCst);
     let session = host.session();
     session.request_abort();

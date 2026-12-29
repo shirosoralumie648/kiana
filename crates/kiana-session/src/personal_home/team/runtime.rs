@@ -20,6 +20,7 @@ pub struct Office {
 #[derive(Clone, Debug, PartialOrd, Ord, PartialEq, Eq)]
 pub(super) enum Job {
     Stage(String, usize, u32),
+    Source(String, usize, u32),
     Talk(String),
 }
 type Completion = (Job, Result<model::Answer>);
@@ -33,6 +34,13 @@ impl Job {
                 .ok()
                 .and_then(|r| r.stages.get(*i))
                 .is_some_and(|s| s.attempt == *attempt && s.phase == Phase::Working),
+            Job::Source(id, i, attempt) => b.run(id).ok().is_some_and(|r| {
+                r.stages.get(*i).is_some_and(|s| {
+                    s.attempt == *attempt
+                        && s.phase == Phase::Queued
+                        && r.source_writing.step == s.id
+                }) && r.source_writing.extracting
+            }),
             Job::Talk(id) => b
                 .turns
                 .iter()
@@ -51,6 +59,17 @@ impl Job {
                     r.deliver_with_evidence(*i, a.text, a.tokens, &a.decision, a.evidence)
                 }) {
                     r.failed(*i, &e);
+                }
+            }
+            Job::Source(id, i, _) => {
+                let r = b.run_mut(id)?;
+                match result {
+                    Ok(a) => {
+                        if let Err(e) = r.source_extracted(*i, &a.text) {
+                            r.source_failed(*i, &e);
+                        }
+                    }
+                    Err(e) => r.source_failed(*i, &e),
                 }
             }
             Job::Talk(id) => {
@@ -92,6 +111,19 @@ impl Job {
     }
 }
 
+pub(super) fn interrupt_message(job: &Job, b: &Board) -> &'static str {
+    match job {
+        Job::Source(id, ..)
+            if b.run(id)
+                .is_ok_and(|r| r.source_writing.tries >= source_writing::MAX_TRIES) =>
+        {
+            "工作台已中断，资料要点提取已中止且次数已用完，请手动重试。"
+        }
+        Job::Source(..) => "工作台已中断，资料要点提取已中止，下次会自动重试。",
+        _ => "工作台已中断，未自动重跑。请检查后决定是否重试。",
+    }
+}
+
 impl Board {
     fn in_flight(&self) -> Vec<Job> {
         let mut jobs = vec![];
@@ -99,6 +131,12 @@ impl Board {
             for (i, s) in r.stages.iter().enumerate() {
                 if s.phase == Phase::Working {
                     jobs.push(Job::Stage(r.id.clone(), i, s.attempt));
+                }
+                if r.source_writing.extracting
+                    && s.id == r.source_writing.step
+                    && s.phase == Phase::Queued
+                {
+                    jobs.push(Job::Source(r.id.clone(), i, s.attempt));
                 }
             }
         }
@@ -117,6 +155,7 @@ impl Board {
                     && r.stages.iter().enumerate().any(|(i, s)| {
                         (r.ready(i) && (slots > 0 || !r.flow.steps[i].project.is_empty()))
                             || (s.phase == Phase::Project && r.project_changed(root, i))
+                            || (slots > 0 && r.source_extract_needed(i))
                     })
             })
     }
@@ -155,6 +194,20 @@ impl Board {
                     continue;
                 }
                 let text_only = r.flow.steps[i].project.is_empty();
+                if r.source_extract_needed(i) {
+                    if claimed.len() == slots {
+                        continue;
+                    }
+                    match r.source_begin(i) {
+                        Ok(()) => match r.source_request(i) {
+                            Ok(req) => claimed
+                                .push((Job::Source(r.id.clone(), i, r.stages[i].attempt), req)),
+                            Err(e) => r.source_failed(i, &e),
+                        },
+                        Err(e) => r.source_failed(i, &e),
+                    }
+                    continue;
+                }
                 if !r.ready(i) {
                     r.note_agreement_block(i);
                     continue;
@@ -285,10 +338,8 @@ impl Office {
         if !Board::read(&self.root)?.in_flight().is_empty() {
             Board::update(&self.root, None, |b| {
                 for job in b.in_flight() {
-                    job.finish(
-                        b,
-                        Err("工作台已中断，未自动重跑。请检查后决定是否重试。".into()),
-                    )?;
+                    let message = interrupt_message(&job, b);
+                    job.finish(b, Err(message.into()))?;
                 }
                 Ok(())
             })?;

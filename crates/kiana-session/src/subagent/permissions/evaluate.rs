@@ -79,17 +79,36 @@ impl SubagentPermissionContext {
             Some(engine) => engine.enforce_prompt_policy(decision),
             None => decision,
         };
-        let result = match decision {
-            PermissionDecision::Allow { reason } => SubagentPermissionDecision::Allow { reason },
-            PermissionDecision::Deny { reason } => SubagentPermissionDecision::Deny { reason },
-            PermissionDecision::Ask { prompt, reason } => match self.approval {
-                SubagentApprovalMode::Headless => SubagentPermissionDecision::Deny {
-                    reason: format!("headless subagent cannot request approval: {reason}"),
+        let denied_effect = self.denied_effect_match(request);
+        let result = if let Some(matched) = denied_effect
+            && !matches!(&decision, PermissionDecision::Deny { .. })
+        {
+            let text = matched.describe();
+            match self.approval {
+                SubagentApprovalMode::Headless => SubagentPermissionDecision::Deny { reason: text },
+                SubagentApprovalMode::Interactive => SubagentPermissionDecision::NeedsApproval {
+                    prompt: text.clone(),
+                    reason: text,
                 },
-                SubagentApprovalMode::Interactive => {
-                    SubagentPermissionDecision::NeedsApproval { prompt, reason }
+            }
+        } else {
+            match decision {
+                PermissionDecision::Allow { reason } => {
+                    SubagentPermissionDecision::Allow { reason }
                 }
-            },
+                PermissionDecision::Deny { reason } => SubagentPermissionDecision::Deny { reason },
+                PermissionDecision::Ask { prompt, reason } => match self.approval {
+                    SubagentApprovalMode::Headless => SubagentPermissionDecision::Deny {
+                        reason: format!(
+                            "headless subagent cannot request approval: {reason}\n{}",
+                            request.approval_summary()
+                        ),
+                    },
+                    SubagentApprovalMode::Interactive => {
+                        SubagentPermissionDecision::NeedsApproval { prompt, reason }
+                    }
+                },
+            }
         };
         if !result.is_deny() {
             private_content::lock_state(&self.private_content).record_all(entries);

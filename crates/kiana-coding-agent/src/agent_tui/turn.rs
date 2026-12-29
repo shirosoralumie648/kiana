@@ -7,7 +7,26 @@ pub(super) struct Retry {
     pub(super) ready: bool,
 }
 
+fn attachment_notice(missing: &[String], skipped: &[String]) -> Option<String> {
+    let mut notes = Vec::new();
+    if !missing.is_empty() {
+        notes.push(format!("没找到 {}，已按原文发送。", missing.join("、")));
+    }
+    if !skipped.is_empty() {
+        notes.push(format!("没附上 {}。", skipped.join("、")));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 impl Ui {
+    fn background_notice_seen(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "hook_notification" || packet["hookEvent"] != "background_model" {
+            return true;
+        }
+        self.session.acknowledge_background_model_notice();
+        !std::mem::replace(&mut self.background_notice_shown, true)
+    }
+
     fn note_unfinished_plan(&mut self, status: &Value) {
         if status == "completed"
             && let Some(notice) = super::plan::remaining_notice(&self.session.plan_state())
@@ -148,12 +167,27 @@ impl Ui {
         // A turn can settle between the last painted delta and dispatch.
         // Let the host start a normal prompt if it is already idle when it
         // receives the request. An unconditional steer would wait forever.
-        let images: &[Value] = if extension { &[] } else { &self.images };
-        let message = if extension || self.references.is_empty() {
-            text.to_owned()
+        let attached = if extension {
+            files::Attached::text_only(text.to_owned())
         } else {
             self.expand_references(text).await?
         };
+        files::check_images(
+            extension,
+            self.images.len(),
+            attached.images.len(),
+            files::accepts_images(&self.session),
+        )?;
+        let images: Vec<Value> = if extension {
+            Vec::new()
+        } else {
+            self.images
+                .iter()
+                .cloned()
+                .chain(attached.images.iter().cloned())
+                .collect()
+        };
+        let message = attached.text;
         let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
             request["streamingBehavior"] = json!("steer");
@@ -177,13 +211,20 @@ impl Ui {
         if !extension {
             self.interruption = None;
             self.references.retain(|r| !r.included(text));
+            if let Some(notice) = attachment_notice(&attached.missing, &attached.skipped) {
+                self.notice = notice;
+            }
         }
         let mut label = text.to_owned();
         if !images.is_empty() {
             label.push_str(&format!("   [图片 × {}]", images.len()));
             self.images.clear();
         }
-        self.feed.user(label);
+        if busy {
+            self.feed.steer(label);
+        } else {
+            self.feed.user(label);
+        }
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_owned());
         }
@@ -191,20 +232,23 @@ impl Ui {
     }
 
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: Value) -> io::Result<()> {
-        if self.bash_update(&packet) {
+        if self.side.receive(rpc, &packet).await || self.bash_update(&packet) {
             return Ok(());
         }
         self.compaction_event(&packet);
         if self.feed.extension_update(&packet) {
             return Ok(());
         }
-        let _ = self.feed.hook_notification(&packet);
+        if self.background_notice_seen(&packet) {
+            let _ = self.feed.hook_notification(&packet);
+        }
         let _ = self.feed.fallback_switched(&packet);
         if self.events.active() && packet["type"] != "response" {
             self.idle.touch(Instant::now());
         }
         if packet["type"] == "response" {
             if self.compact_reply(&packet) {
+                self.after_compact_reply(rpc, &packet).await;
                 return Ok(());
             }
             if self.bash_response(rpc, &packet).await {
@@ -255,9 +299,12 @@ impl Ui {
                 }
             } else if method == "serverRequest/resolved" {
                 self.pause_auto_resume(true);
+                self.events
+                    .resolve_request(msg["params"]["requestId"].as_str().unwrap_or_default());
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {
+                    self.goal.note_turn(&msg["params"]["turn"]);
                     self.notifier.finish(
                         &self.session,
                         msg["params"]["turn"]["status"] != "completed",
@@ -267,6 +314,7 @@ impl Ui {
                     }
                     if self.stopped_by_reject {
                         self.stopped_by_reject = false;
+                        self.goal.rejected = true;
                         // 用户直接拒绝后本轮正常结束，不自动接着发排队的消息。
                         self.queue.pause();
                         if msg["params"]["turn"]["status"] != "interrupted" {
@@ -277,20 +325,12 @@ impl Ui {
                     if self.notice == "正在停止…" {
                         self.notice.clear();
                     }
+                    self.note_cache_miss();
                     self.context_percent.take();
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
-                    self.note_unfinished_plan(&msg["params"]["turn"]["status"]);
-                    let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
-                    self.retry.ready = self.retry.request.is_some()
-                        && (msg["params"]["turn"]["status"] == "failed" || keep_for_retry);
-                    if self.retry.ready {
-                        self.feed
-                            .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-                    } else if !keep_for_retry {
-                        self.retry.request = None;
-                    }
+                    self.finish_turn(&msg["params"]["turn"]["status"]);
                 }
                 if method == "turn/completed"
                     && msg["params"]["turn"]["status"] == "failed"
@@ -307,6 +347,35 @@ impl Ui {
             self.finish_after_settled(rpc).await;
         }
         Ok(())
+    }
+
+    fn finish_turn(&mut self, status: &Value) {
+        self.note_unfinished_plan(status);
+        let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
+        self.retry.ready =
+            self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
+        if self.retry.ready {
+            self.feed
+                .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
+        } else if !keep_for_retry {
+            self.retry.request = None;
+        }
+    }
+
+    async fn after_compact_reply(&mut self, rpc: &mut Rpc, packet: &Value) {
+        if packet["success"] == true {
+            self.resend_after_compaction(rpc).await;
+        } else {
+            self.restore_stale_cache_draft();
+        }
+    }
+
+    fn note_cache_miss(&mut self) {
+        if self.notice.is_empty()
+            && let Some(notice) = self.cache_miss_notice()
+        {
+            self.notice = notice;
+        }
     }
 
     fn steering_response(&mut self, id: &str, packet: &Value) -> bool {
@@ -338,5 +407,9 @@ impl Ui {
                 self.feed.note(true, error);
             }
         }
+        self.advance_goal(rpc).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

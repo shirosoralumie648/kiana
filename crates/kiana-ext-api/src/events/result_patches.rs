@@ -30,6 +30,7 @@ pub struct ToolCallEventResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallEventResultWithPatch {
+    /// 被包裹的 `tool_call` 结果；`#[serde(flatten)]` 让 block/reason/terminate 与 `updated_input` 同层。
     #[serde(flatten)]
     pub result: ToolCallEventResult,
     /// `Some` 替换整个工具入参对象，`None` 保留原入参。
@@ -68,6 +69,7 @@ pub struct BeforeAgentStartEventResult {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeforeAgentStartEventResultWithPatch {
+    /// 被包裹的 `before_agent_start` 结果；`#[serde(flatten)]` 让原有字段与 `system_prompt_options` 同层。
     #[serde(flatten)]
     pub result: BeforeAgentStartEventResult,
     /// `Some` 替换归一化的提示选项，`None` 保留当前选项。

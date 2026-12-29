@@ -10,7 +10,7 @@
 | R02 | 改存盘格式要有带版本的迁移，旧数据要能读 | `crates/kiana-session/**` `crates/kiana-session-core/**` `crates/kiana-memory/**` `crates/kiana-config/src/settings/**` | 靠人看；迁移测试只覆盖已有格式 | 评审 |
 | R03 | 保持 `LocalSet` 和 `!Send` 边界，能取消的调用一路传 `CancellationToken` | `crates/*/src/**/*.rs` | 靠人看 | 评审 |
 | R04 | 依赖只能按架构规定的方向走 | `**/Cargo.toml` `crates/*/src/**/*.rs` | `scripts/check_architecture.py --check-dag` | 推送前、CI |
-| R05 | 文件和函数不能越长越大，超了先拆 | `crates/*/src/**/*.rs` | `scripts/check_architecture.py --check-ratchet` | 推送前、CI |
+| R05 | 文件和函数不能越长越大，超了先拆；上限不能比实际松 10% 且 100 行，清单里的文件不存在会红，收紧跑 `python3 scripts/check_architecture.py --update-ratchet` 并与代码同一个提交 | `crates/*/src/**/*.rs` | `scripts/check_architecture.py --check-ratchet` | 推送前、CI |
 | R06 | 上游版本 `third_party/codex/REVISION` 只在有意升级时改 | `third_party/codex/**` | 靠人看 | 评审 |
 | R07 | Agent 和 Work 是两个独立入口，只共用底层 | `crates/kiana-coding-agent/src/agent_tui/**` `crates/kiana-coding-agent/src/app/**` | 靠人看 | 评审 |
 | R08 | 改协议时，格式文件、三个 SDK 和说明一起改，旧客户端还要能用 | `protocol/**` `sdks/**` `crates/kiana-protocol/**` | `scripts/check_work_command_map.py` `scripts/check_work_structured_errors.py` | 推送前、CI |
@@ -36,6 +36,8 @@
 | R28 | 依赖版本固定，不随意升级依赖或改动 `Cargo.lock` | `Cargo.lock` `**/Cargo.toml` | 靠人看 | 评审 |
 | R29 | 日常改动提 PR 到 `next`，编过就合；攒够一批再进 `dev`，跑全部检查；`master` 只接全绿的 `dev`；`release/v…` 只修问题且先合回 `dev`；任务分支合完删掉 | `.github/**` `scripts/devloop.py` `scripts/release.py` `scripts/land_next.py` | `scripts/test_check_land_next.py`；其余靠人看 | 推送前、CI |
 | R30 | 工作流第三方动作固定到提交号，`needs` 指向存在的任务，不新增 `pull_request_target`；`cloud-preview` 只认同仓库 PR 并保留可信基线检查 | `.github/workflows/*` | `scripts/check_workflows.py` `scripts/test_check_workflows.py` | 推送前、CI |
+| R31 | 提交标题写用户能看到的变化，纯内部改动写“内部整理，用户看不到变化”；超过 300 行或碰到权限、沙箱、数据格式、计费的提交，由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，提交说明写 `审过：<提交号>`，改过要重看 | `**` | `scripts/commit_record.py`；标题部分靠人看 | 推送前 |
+| R32 | 测试文件不超过 2000 行，已超的旧文件列在 `.config/test-length-ratchet.json` 里只许变短 | `crates/*/tests/**/*.rs` `crates/*/src/**/tests.rs` | `scripts/check_architecture.py --check-test-length` | 推送前、CI |
 
 ## 规则怎么来，怎么走
 

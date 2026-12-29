@@ -8,6 +8,36 @@ impl Events {
             return;
         };
         let method = event["method"].as_str().unwrap_or_default();
+        if event["pending"].as_bool() == Some(true) {
+            if method != "ask_user"
+                || self.pending.contains_key(id)
+                || self.pending_questions.iter().any(|q| q.id == id)
+            {
+                output.push(unavailable(id));
+                return;
+            }
+            let Some((mut packet, dialog)) = self.question(id, method, event) else {
+                output.push(unavailable(id));
+                return;
+            };
+            let first = event["questions"].as_array().and_then(|q| q.first());
+            packet["id"] = json!(id);
+            self.pending_questions.push(PendingQuestion {
+                id: id.to_owned(),
+                header: first
+                    .and_then(|q| q["header"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                question: first
+                    .and_then(|q| q["question"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                packet,
+                source: event.clone(),
+                dialog,
+            });
+            return;
+        }
         if matches!(
             method,
             "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text"
@@ -198,6 +228,8 @@ impl Events {
     pub(crate) fn answer(&mut self, response: &Value) -> Option<Value> {
         let id = response["id"].as_str()?;
         let dialog = self.pending.remove(id)?;
+        self.pending_question_dialogs.remove(id);
+        self.pending_questions.retain(|q| q.id != id);
         let result = &response["result"];
         let answers = &result["answers"];
         let first = &answers["0"]["answers"][0];

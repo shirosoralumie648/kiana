@@ -14,6 +14,7 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::{AssistantContentBlock, Message, StopReason, SystemMessage, UserContent};
 use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
+use kiana_policy::PermissionMode;
 use kiana_resources::system_prompt::build_system_prompt_sections;
 use kiana_session::agent_session::{
     AgentSessionEvent, PlanStep, PlanStepStatus, PromptOptions, SessionPlanState,
@@ -78,6 +79,37 @@ async fn next_plan_request(harness: &Harness) -> (SystemMessage, String) {
         .unwrap()
         .take()
         .expect("expected a system message")
+}
+
+#[tokio::test]
+async fn permission_and_plan_changes_keep_the_cached_system_prompt_prefix() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let first = next_system_message(&harness).await;
+
+        harness.session.set_permission_mode(PermissionMode::ReadOnly);
+        let after_permission_change = next_system_message(&harness).await;
+        assert_eq!(
+            first.sections, after_permission_change.sections,
+            "changing permission mode must append context instead of rewriting the cached system prompt"
+        );
+
+        harness.session.set_permission_mode(PermissionMode::Default);
+        harness.session.enter_plan_mode().expect("enter plan mode");
+        let after_plan_change = next_system_message(&harness).await;
+        assert_eq!(
+            first.sections, after_plan_change.sections,
+            "entering plan mode must preserve the cached system prompt prefix"
+        );
+        assert!(harness
+            .session
+            .messages()
+            .iter()
+            .any(|message| common::get_message_text(message)
+                .contains("Session context changed")));
+        harness.cleanup();
+    })
+    .await;
 }
 
 fn planning_text(message: &SystemMessage) -> Option<&str> {
@@ -285,7 +317,7 @@ async fn planning_prompt_mentions_only_the_declared_tracking_tool() {
 }
 
 #[tokio::test]
-async fn planning_prompt_is_byte_stable_and_clears_removed_tools() {
+async fn planning_prompt_is_byte_stable_and_reports_removed_tools() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
         harness.session.set_plan_state(plan(true));
@@ -309,8 +341,13 @@ async fn planning_prompt_is_byte_stable_and_clears_removed_tools() {
                 .collect(),
         );
         let message = next_system_message(&harness).await;
-        assert!(planning_text(&message).is_none());
-        assert!(!get_system_message_text(&message).contains("<planning>"));
+        assert!(planning_text(&message).is_some());
+        assert!(get_system_message_text(&message).contains("<planning>"));
+        assert!(
+            harness.session.messages().iter().any(
+                |message| common::get_message_text(message).contains("Session context changed")
+            )
+        );
         harness.cleanup();
     })
     .await;

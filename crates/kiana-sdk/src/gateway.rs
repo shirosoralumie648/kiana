@@ -14,9 +14,12 @@ use crate::MAX_SAFE_JSON_INTEGER;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpstreamGatewayKind {
+    /// New API 协议；配额查询走 `/api/usage/token/`。
     NewApi,
+    /// Sub2Api 协议；配额查询走 `/v1/usage`。
     #[serde(rename = "sub2api")]
     Sub2Api,
+    /// OpenAI 兼容协议；没有统一的配额查询端点。
     OpenAiCompatible,
 }
 
@@ -34,12 +37,15 @@ impl UpstreamGatewayKind {
 /// Upstream routing, timeout, and credential-reference configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamGatewayConfig {
+    /// 上游网关协议类型，决定配额查询路径。
     pub kind: UpstreamGatewayKind,
+    /// 首选上游的基址；进入冷却期后按 `fallback_endpoints` 的顺序回退。
     pub base_url: String,
     /// 调用方交给凭据解析器的引用。
     pub api_key_ref: String,
     /// 用于选择对应组的凭据。上游通过已解析的 key 识别组。
     pub channel_group: Option<String>,
+    /// 单次上游请求的超时毫秒数；为 0 时构造路由器返回 `ZeroDuration`。
     pub timeout_ms: u64,
     /// 按优先级列出的受信任备用基址，沿用同一种上游协议。
     #[serde(default)]
@@ -114,10 +120,16 @@ impl fmt::Debug for GatewayRequestHeaders {
 /// Invalid route, credential, or query payload for an upstream request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayRequestError {
+    /// `base_url` 或 `fallback_endpoints[index]` 不是合法的 http(s) 基址。
     #[error("invalid upstream base URL at route index {index}")]
-    InvalidBaseUrl { index: usize },
+    InvalidBaseUrl {
+        /// 出错端点在路由表中的序号：0 是首选 base_url，之后依次是 fallback_endpoints。
+        index: usize,
+    },
+    /// 解析出的 API key 为空，或含 Bearer 令牌不允许的字符。
     #[error("invalid upstream Bearer API key")]
     InvalidApiKey,
+    /// 传给 `build_query_payload` 的载荷不是 JSON 对象。
     #[error("upstream query payload must be a JSON object")]
     ExpectedQueryObject,
 }
@@ -125,10 +137,15 @@ pub enum GatewayRequestError {
 /// Quota and rate-limit measurements captured at a specific time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaSnapshot {
+    /// 剩余额度数量；必须有限，否则 `to_json` 失败。
     pub remaining_quota: f64,
+    /// 已用额度数量；必须有限，否则 `to_json` 失败。
     pub used_quota: f64,
+    /// 额度数值的货币单位。
     pub currency_unit: String,
+    /// 每分钟请求数上限；上游未提供时为 `None`。
     pub rate_limit_rpm: Option<u32>,
+    /// 快照采集的毫秒时间戳；超过 `MAX_SAFE_JSON_INTEGER` 时 `to_json` 失败。
     pub checked_at_ms: u64,
 }
 
@@ -154,22 +171,44 @@ pub struct InvalidQuotaSnapshot;
 /// The chosen endpoint or the time when an endpoint becomes eligible again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayRouteDecision {
-    Primary { base_url: String },
-    Fallback { base_url: String },
-    Unavailable { retry_at_ms: u64 },
+    /// 使用首选上游 `base_url`。
+    Primary {
+        /// 当前选中的首选上游基址。
+        base_url: String,
+    },
+    /// 首选处于冷却期，改用这个备用 `base_url`。
+    Fallback {
+        /// 冷却期内选中的备用上游基址。
+        base_url: String,
+    },
+    /// 所有端点都在冷却期；`retry_at_ms` 是最早可重试的毫秒时刻，超出时钟范围时为 `u64::MAX`。
+    Unavailable {
+        /// 最早可重试的毫秒时刻；时钟值溢出时为 `u64::MAX`。
+        retry_at_ms: u64,
+    },
 }
 
 /// Invalid static gateway options detected before routing begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayConfigError {
+    /// 上游 API key 引用为空白。
     #[error("upstream API key reference is empty")]
     EmptyApiKeyRef,
+    /// `timeout_ms` 或冷却时长为 0。
     #[error("upstream timeout and cooldown must be positive")]
     ZeroDuration,
+    /// 第 `index` 个端点（0 起算，含首选和备用）的基址不合法。
     #[error("invalid upstream base URL at route index {index}")]
-    InvalidBaseUrl { index: usize },
+    InvalidBaseUrl {
+        /// 第几个端点（0 起算，含首选和备用）的基址不合法。
+        index: usize,
+    },
+    /// 第 `index` 个端点的基址与前面的重复。
     #[error("duplicate upstream base URL at route index {index}")]
-    DuplicateBaseUrl { index: usize },
+    DuplicateBaseUrl {
+        /// 与前面端点重复的那个端点的序号（0 起算）。
+        index: usize,
+    },
 }
 
 /// 固定优先级的熔断路由。失败端点在冷却窗口中不参与选择，到期后自动恢复。

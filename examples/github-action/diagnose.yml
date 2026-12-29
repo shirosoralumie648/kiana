@@ -1,0 +1,37 @@
+# CI 失败日志分析：workflow_run 失败时自动跑，或在 PR/issue 评论里 /kiana diagnose 点名。
+# 这份工作流不检出 PR 的代码，只把失败 job 的日志当资料交给 Kiana。
+name: Kiana CI diagnose
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  diagnose:
+    if: |
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'failure' &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
+      (github.event_name == 'issue_comment' &&
+       contains(github.event.comment.body, '/kiana diagnose'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: shirosoralumie648/kiana@v0.1.1
+        with:
+          task: diagnose
+          version: v0.1.1
+          max-cost-usd: "1"
+          max-turns: "20"
+          max-wall-clock-ms: "600000"
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

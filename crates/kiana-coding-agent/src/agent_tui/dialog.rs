@@ -490,7 +490,12 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
-        let rows = self.card_rows(rows);
+        // 有草稿横幅时给横幅留位置，其余情况按卡片内容分配行数。
+        let rows = if self.guard.banner {
+            rows.min(12)
+        } else {
+            self.card_rows(rows)
+        };
         let top = total_rows - rows;
         self.visible = cols >= 24 && rows >= 9;
         if self.visible && self.action.is_some() {

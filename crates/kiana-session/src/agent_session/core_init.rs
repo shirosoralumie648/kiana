@@ -140,9 +140,7 @@ impl Core {
             continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取 writer lease，再取 execution claim，最后才允许 canonical 恢复修复。
-        // 顺序不可交换：被拒绝的进程绝不能写合成 tool result；Busy 路径必须零写入。
-        // `acquire_existing_writer_lease` 只对已存在的会话文件取锁，新会话首次 append 再取。
+        // I-02：先取 writer lease 再取 execution claim，被拒绝的进程不得写合成 tool result，Busy 路径零写入。
         let writer_lease_refusal = session_manager
             .acquire_existing_writer_lease()
             .err()
@@ -179,8 +177,7 @@ impl Core {
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
         // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
-        let subagent_stream_is_builtin =
-            Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
+        let subagent_stream_is_builtin = Arc::new(AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
         let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> = Arc::default();
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
@@ -445,6 +442,7 @@ impl Core {
             extension_runner: Mutex::new(None),
             extension_ui_context: Mutex::new(None),
             permissions: Mutex::new(permissions),
+            denied_effects: Arc::new(Mutex::new(Default::default())),
             workspace_confinement: Mutex::new(None),
             permissions_disabled,
             auto_approve_ask: AtomicBool::new(false),
@@ -532,6 +530,7 @@ impl Core {
             last_activity_outcome: Mutex::new(AgentActivityOutcome::Completed),
             deferred_settled_actions: Mutex::new(Vec::new()),
             base_tool_definitions: Mutex::new(IndexMap::new()),
+            builtin_plan_tool_identity: Arc::new(()),
             task_delegator: Mutex::new(None),
             edit_tool_name: Mutex::new("edit".to_string()),
             tool_registry: Mutex::new(IndexMap::new()),
@@ -600,6 +599,7 @@ impl Core {
             known_work_uids: Mutex::new(HashMap::new()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
+            background_model: OnceLock::new(),
         })
     }
 

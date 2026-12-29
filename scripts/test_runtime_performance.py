@@ -167,6 +167,7 @@ class RuntimePerformance(unittest.TestCase):
             KIANA_OFFLINE="1",
             KIANA_TELEMETRY="0",
             OTEL_SDK_DISABLED="true",
+            KIANA_KEEP_ALIVE="0",
         )
         self.master, slave = pty.openpty()
         self.addCleanup(os.close, self.master)

@@ -62,6 +62,10 @@
 
 扩展只在受信任的工作区启用命令，不支持虚拟工作区。工作区应使用本地或 VS Code Remote 文件系统，并且 Kiana 必须能从终端访问对应目录。安装和调用扩展不会自动启用后文的 MCP 集成服务。
 
+### 项目规则
+
+保存项目规则时，适用路径可用逗号或换行分隔；glob 花括号里的逗号保留在同一条路径中，例如 `src/**/*.{ts,tsx}`。留空仍按开场加载处理，路径是否合法由保存接口校验。
+
 ## 二、外部 IDE 集成（MCP 锁文件协议）
 
 在外部编辑器中使用终端 `kiana` 时，Kiana 通过锁文件发现本机 IDE，并用 MCP Streamable HTTP 连接编辑器插件。
@@ -164,9 +168,14 @@ kiana --offline
 | `ide.diagnostics.enabled` | 布尔值 | `true` | 允许宿主在 IDE 已连接时注册诊断工具；未连接时不注册。 |
 | `ide.diagnostics.maxSummaryChars` | 正整数 | `4000` | 文本摘要的字符上限，运行时最高取 4000。 |
 
+## 三、JetBrains IDE（ACP）
+
+PyCharm、IntelliJ IDEA、WebStorm 等 JetBrains 自家 IDE 通过 Agent Client Protocol（ACP）接入 Kiana：运行 `kiana ide install jetbrains` 把 Kiana 条目写进 `~/.jetbrains/acp.json` 的 `agent_servers`，再到 AI Chat 的 Configure ACP Agents 里选择 Kiana。安装、撤销、当前能力和限制见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
+
 ## 相关页面
 
 - [快速开始](getting-started.md)
+- [JetBrains IDE 接入（ACP）](jetbrains.md)
 - [交互模式（TUI）](interactive-mode.md)
 - [IDE、Git 与审查集成](integrations.md)
 - [CLI 参考](cli.md)

@@ -64,9 +64,13 @@ pub fn answer_text_holds(output: Option<&Value>) -> Option<bool> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkDispatch {
+    /// 工单所属的项目标识。
     pub project: String,
+    /// 这次 Work 要达成的目标说明。
     pub objective: String,
+    /// 验收条件列表；机器可判定的条件会在派工卡上提前提示。
     pub acceptance_criteria: Vec<String>,
+    /// 这项 Work 是否允许访问网络。
     #[serde(default)]
     pub network: bool,
 }
@@ -76,8 +80,11 @@ pub struct WorkDispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkDecision {
+    /// 只批准这一次调用。
     Once,
+    /// 批准在本次工单运行期间复用，工单结束即作废。
     Ticket,
+    /// 拒绝这次操作。
     Deny,
 }
 
@@ -85,26 +92,40 @@ pub enum WorkDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkApproval {
+    /// 这条审批请求的 ID，审批决定必须回显它。
     pub request_id: String,
+    /// 所属工单的 ID。
     pub ticket_id: String,
+    /// 所属项目标识。
     pub project: String,
+    /// 这条 Work 的数值 ID。
     pub work_id: i64,
+    /// 所属运行实例的 ID。
     pub run_id: String,
+    /// 待审批操作使用的工具名。
     pub tool: String,
+    /// 面向用户的动作摘要。
     pub summary: String,
+    /// 为什么需要这次审批。
     pub reason: String,
+    /// 审批请求失效的 Unix 毫秒时间戳。
     pub expires_at: u64,
     /// A redacted or ambiguous operation is deny-only. Dangerous operations
     /// are never eligible for a ticket grant.
     pub allow_once: bool,
+    /// 是否允许用 Ticket 方式批准。
     pub allow_ticket: bool,
 }
 
+/// 工单在本地与转发的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkState {
+    /// 工单正在执行。
     Running,
+    /// 工单已被接受。
     Accepted,
+    /// 工单结果需要人工复核。
     NeedsReview,
 }
 
@@ -113,8 +134,11 @@ pub enum WorkState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkResult {
+    /// 工单 ID。
     pub ticket_id: String,
+    /// 工单当前状态。
     pub state: WorkState,
+    /// 执行账本产出的已批准聚合字段；没有时省略。
     pub receipt: Option<Value>,
 }
 
@@ -128,20 +152,30 @@ pub struct WorkResult {
     deny_unknown_fields
 )]
 pub enum WorkMessage {
+    /// 工单状态变化的消息。
     TaskStatus {
+        /// 工单状态。
         state: WorkState,
+        /// 工单 ID。
         ticket_id: String,
+        /// 工单所属项目。
         project: String,
     },
+    /// 一条待处理的审批请求。
     ApprovalRequest(WorkApproval),
+    /// 对某条审批请求的决定。
     ApprovalDecision {
+        /// 被回应的审批请求 ID。
         request_id: String,
+        /// 审批决定。
         decision: WorkDecision,
+        /// 可选的理由；没有时省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
     /// Close sibling cards after either the project or the PM decides.
     ApprovalClosed {
+        /// 要关闭的审批请求 ID。
         request_id: String,
     },
     /// Sent only by the relay after durably accepting a terminal receipt.

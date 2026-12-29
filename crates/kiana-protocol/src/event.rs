@@ -47,6 +47,7 @@ macro_rules! event_union {
                 #[serde(rename = $tag)]
                 $variant {
                     $($field)*
+                    /// 所有事件变体共有的上下文（时间戳、子代理运行和查询标识）。
                     #[serde(flatten)]
                     context: EventContext,
                 },
@@ -54,7 +55,12 @@ macro_rules! event_union {
             /// A future event with its original top-level tag and all original fields.
             #[serde(untagged, serialize_with = $serde_path)]
             #[schemars(schema_with = $schema_path)]
-            Unknown { event_type: String, raw: Value },
+            Unknown {
+                /// 未知事件的原始 `type` 标签，原样保留以便重新发出。
+                event_type: String,
+                /// 未知事件的完整原始 JSON 对象，包含原有全部字段。
+                raw: Value,
+            },
         }
 
         impl<'de> Deserialize<'de> for $name {
@@ -167,11 +173,14 @@ event_union! {
     StreamEvent, unknown_stream, "super::StreamEvent", "unknown_stream::serialize", "unknown_stream::schema" {
         /// Reports the negotiated protocol version, capabilities, and limits.
         SystemInit = "system_init" {
+            /// 握手时协商的协议版本、能力和限额。
             #[serde(flatten)] initialize: InitializeResponse,
+            /// 本次会话的运行时与 session 元数据（工作目录、模型、权限模式等）。
             #[serde(flatten)] metadata: SystemInitMetadata,
         },
         /// Tells the recipient to stop waiting for an outstanding control request.
         ControlCancelRequest = "control_cancel_request" {
+            /// 要取消的那条控制请求的 ID；没有匹配的在途请求时接收方应忽略。
             #[serde(flatten, with = "cancel_request_id")]
             #[schemars(with = "crate::control_schema::RequestIdWire")]
             request_id: String,
@@ -312,6 +321,7 @@ event_union! {
         SubagentEvent = "subagent_event" {
             /// Identifier of the subagent run described by this update.
             run_id: String,
+            /// 子代理事件的具体种类，决定剩余字段的读法。
             #[serde(flatten)] kind: SubagentEventKind,
         },
         /// Reports token usage and cost for a provider and model.
@@ -324,7 +334,10 @@ event_union! {
             usage: ResultUsage,
         },
         /// Reports a Work lifecycle update.
-        WorkEvent = "work_event" { #[serde(flatten)] event: WorkEvent, },
+        WorkEvent = "work_event" {
+            /// 扁平的 Work 生命周期事件：协议版本、序号、时间戳、Work 标识和事件种类。
+            #[serde(flatten)] event: WorkEvent,
+        },
         /// Reports a failed provider API attempt and whether it will retry.
         ApiRetry = "api_retry" {
             /// Number of the attempt that failed.

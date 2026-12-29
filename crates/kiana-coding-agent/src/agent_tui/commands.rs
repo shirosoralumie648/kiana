@@ -166,6 +166,9 @@ impl Ui {
             }
             return self.takeover();
         }
+        if name == "/side" {
+            return self.side.command(rpc, args).await;
+        }
         if self.other_tab(name, args, command) {
             return Ok(());
         }
@@ -209,6 +212,7 @@ impl Ui {
             Action::Quit if args.is_empty() => self.exit = Some(Exit::Quit),
             Action::Help => self.show_help(),
             Action::Init if args.is_empty() => return self.init_project(),
+            Action::SetupGithub if args.is_empty() => return self.setup_github(),
             Action::Trust if args.is_empty() => return self.trust_panel(),
             Action::Login => return self.provider_panel(name == "/logout", args).await,
             Action::Compact => return self.compact(args),
@@ -232,6 +236,8 @@ impl Ui {
             Action::Model => return self.model(args).await,
             Action::Effort => return self.effort(args),
             Action::Plan => return Box::pin(self.plan(rpc, command)).await,
+            Action::Flow => return self.flow_command(args).await,
+            Action::Goal => return Box::pin(self.goal(rpc, args)).await,
             Action::Rename => {
                 self.ensure_writable()?;
                 if args.is_empty() || args.contains('\n') {
@@ -248,12 +254,8 @@ impl Ui {
                 .feed
                 .note(false, "请在终端运行 kiana work 打开私人管家和团队。"),
             Action::Ultra => {
-                if self.ultra.resume() {
-                    return Ok(());
-                }
-                self.idle()?;
-                let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
-                return self.ultra.open(project, args).await;
+                self.ultra_task(args).await?;
+                return Ok(());
             }
             Action::LocalReport
                 if name == "/worktree"
@@ -301,9 +303,11 @@ impl Ui {
                     .map_err(|e| e.to_string())?;
                 self.notice = "已复制最近一次回复".into()
             }
+            Action::Phone => return self.phone_command(args).await,
             Action::Config => return Box::pin(self.configure(rpc, name, args)).await,
             Action::Quit
             | Action::Init
+            | Action::SetupGithub
             | Action::Trust
             | Action::Rewind
             | Action::New
@@ -399,3 +403,6 @@ impl Ui {
 }
 
 use super::routes::Action;
+
+#[cfg(test)]
+mod tests;

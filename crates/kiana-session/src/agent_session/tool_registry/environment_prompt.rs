@@ -12,6 +12,8 @@ use super::*;
 
 const MAX_PATHS: usize = 16;
 const MAX_DOMAINS: usize = 24;
+const MAX_WORKFLOWS: usize = 32;
+const MAX_WORKFLOW_BYTES: u64 = 1024 * 1024;
 
 struct EnvironmentFacts {
     date: String,
@@ -27,6 +29,7 @@ struct EnvironmentFacts {
     approvals: ApprovalFacts,
     model: Option<String>,
     project_trusted: bool,
+    workflows: Vec<(String, String)>,
 }
 
 struct PermissionFacts {
@@ -113,9 +116,45 @@ fn collect_environment_facts(core: &Core) -> EnvironmentFacts {
         approvals: collect_approval_facts(core),
         model,
         project_trusted: core.settings_manager.is_project_trusted(),
+        workflows: collect_workflow_facts(core),
     }
 }
-
+/// 列出项目 `.kiana/workflows/*.yaml` 的名字和描述，让模型知道有哪些流程可让用户运行。
+fn collect_workflow_facts(core: &Core) -> Vec<(String, String)> {
+    if !core.settings_manager.is_project_trusted() {
+        return Vec::new();
+    }
+    let dir = Path::new(&core.with_session(|m| m.get_cwd().to_owned())).join(".kiana/workflows");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut workflows: Vec<(String, String)> = entries
+        .flatten()
+        .filter_map(|entry| workflow_facts(&entry.path()))
+        .take(MAX_WORKFLOWS)
+        .collect();
+    workflows.sort_by(|left, right| left.0.cmp(&right.0));
+    workflows
+}
+fn workflow_facts(path: &Path) -> Option<(String, String)> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+        return None;
+    }
+    let name = path.file_stem()?.to_str()?;
+    let text = crate::work_engine::storage::read_text(path, MAX_WORKFLOW_BYTES).ok()?;
+    let definition = crate::workflow::WorkflowDefinition::from_yaml(&text).ok()?;
+    if definition.id() != name {
+        return None;
+    }
+    let description = definition
+        .as_value()
+        .get("description")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("（没有描述）");
+    Some((display_text(name), display_text(description)))
+}
 fn collect_permission_facts(core: &Core) -> PermissionFacts {
     let engine = lock(&core.permissions).clone();
     let Some(engine) = engine else {
@@ -264,11 +303,28 @@ fn render_environment_section(facts: &EnvironmentFacts) -> String {
                 .to_string(),
         );
     }
+    push_workflow_lines(&mut lines, &facts.workflows);
     lines.push(
         "If a tool or command is blocked or denied: do not retry by switching paths, tools, or arguments, do not disable the sandbox or bypass approval, and do not repeatedly retry network operations the sandbox blocks. Report the block accurately and continue with what is allowed."
             .to_string(),
     );
     lines.join("\n")
+}
+
+fn push_workflow_lines(lines: &mut Vec<String>, workflows: &[(String, String)]) {
+    if workflows.is_empty() {
+        return;
+    }
+    let entries = workflows
+        .iter()
+        .map(|(name, description)| format!("{name} — {description}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    lines.push(format!("Project workflows (.kiana/workflows): {entries}"));
+    lines.push(
+        "When the user says to follow a project workflow, first explain its steps and have them run `/flow run <name>` to preview (use `/flow preview <name>` to see the steps first), then `/flow run --yes <name>` to start."
+            .to_string(),
+    );
 }
 
 fn push_permission_lines(lines: &mut Vec<String>, permission: &PermissionFacts) {
@@ -434,7 +490,7 @@ fn push_approval_lines(lines: &mut Vec<String>, approvals: &ApprovalFacts) {
         lines.push("AskUserQuestion: available (an interactive user can answer).".to_string());
     } else if approvals.unattended {
         lines.push(
-            "AskUserQuestion: unavailable (unattended run; no interactive user can answer)."
+            "AskUserQuestion: unavailable (unattended run; no interactive user can answer). When information is missing, proceed with the most reasonable default and list every decision under `我替你决定了什么` at the end of your final response; never take a dangerous action on your own (deleting data, spending money, or anything irreversible)."
                 .to_string(),
         );
     } else {

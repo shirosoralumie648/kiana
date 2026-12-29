@@ -886,3 +886,126 @@ fn nested_codemode_calls_carry_their_step_into_items_and_approvals() {
     assert_eq!(card[0]["method"], "item/network/requestApproval");
     assert_eq!(card[0]["params"]["scriptStep"], 3);
 }
+
+#[test]
+fn pending_question_waits_for_a_click_and_keeps_its_id() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"颜色","question":"选哪个颜色？","options":[{"label":"红"},{"label":"蓝"}]}]
+    });
+    assert!(events.event(&request).is_empty());
+    assert!(events.pending_ids().is_empty());
+    assert_eq!(events.pending_questions().len(), 1);
+    assert_eq!(events.pending_questions()[0].id, "q1");
+    assert_eq!(events.pending_questions()[0].header, "颜色");
+    assert_eq!(events.pending_questions()[0].question, "选哪个颜色？");
+    assert!(
+        events
+            .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["红"]}}}}))
+            .is_none()
+    );
+
+    let (packet, source) = events.open_pending_question(0).unwrap();
+    assert_eq!(packet["id"], "q1");
+    assert_eq!(packet["method"], "item/tool/requestUserInput");
+    assert_eq!(source["method"], "ask_user");
+    assert!(events.pending_questions().is_empty());
+    let reply = events
+        .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["蓝"]}}}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null}])
+    );
+}
+
+#[test]
+fn pending_question_survives_turns_and_clears_with_the_thread() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"}]}]
+    });
+    events.event(&request);
+    events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(events.pending_questions().len(), 1);
+    events.start("thread", "turn2");
+    assert_eq!(events.pending_questions().len(), 1);
+    events.start("other", "turn3");
+    assert!(events.pending_questions().is_empty());
+}
+
+#[test]
+fn pending_question_duplicate_and_close_are_cleared() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"}]}]
+    });
+    assert!(events.event(&request).is_empty());
+    let duplicate = events.event(&request);
+    assert_eq!(duplicate[0]["unavailable"], true);
+    assert_eq!(events.pending_questions().len(), 1);
+    events.resolve_request("q1");
+    assert!(events.pending_questions().is_empty());
+
+    events.event(&request);
+    let closed = events.event(&json!({"type":"extension_ui_closed","id":"q1"}));
+    assert!(closed.is_empty());
+    assert!(events.pending_questions().is_empty());
+}
+
+#[test]
+fn pending_question_opened_dialog_survives_agent_settled() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"},{"label":"B"}]}]
+    });
+    events.event(&request);
+    let (packet, _) = events.open_pending_question(0).unwrap();
+    assert_eq!(packet["id"], "q1");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        settled
+            .iter()
+            .all(|node| node["method"] != "serverRequest/resolved")
+    );
+    let reply = events
+        .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["B"]}}}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null}])
+    );
+}
+
+#[test]
+fn pending_question_opened_dialog_survives_a_new_turn() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"},{"label":"B"}]}]
+    });
+    events.event(&request);
+    events.open_pending_question(0).unwrap();
+    events.start("thread", "turn2");
+    let reply = events
+        .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["B"]}}}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null}])
+    );
+
+    events.event(&request);
+    events.open_pending_question(0).unwrap();
+    events.start("other", "turn3");
+    assert!(events.pending_ids().is_empty());
+    assert!(
+        events
+            .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["A"]}}}}))
+            .is_none()
+    );
+}

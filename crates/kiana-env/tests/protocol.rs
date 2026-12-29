@@ -40,10 +40,10 @@ fn handshake_then_hello_reports_the_machine() {
 
 #[test]
 fn busy_errors_distinguish_duplicate_ids_from_capacity() {
-    let dir = TempDir::new("busy-requests");
+    let dir = TempDir::with_prefix("kiana-env-rs-busy-requests-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let watch = json!({ "targets": [{ "path": dir.str() }], "mode": "polling" });
+    let watch = json!({ "targets": [{ "path": dir.path_str() }], "mode": "polling" });
     for id in 1..=64 {
         daemon.request(id, "watch", watch.clone());
     }
@@ -113,15 +113,15 @@ fn a_frame_with_no_json_is_the_same_as_an_empty_object() {
 
 #[test]
 fn lstat_reports_info_and_missing_paths() {
-    let dir = TempDir::new("lstat");
-    dir.write("file.txt", b"hello");
+    let dir = TempDir::with_prefix("kiana-env-rs-lstat-");
+    dir.write_file("file.txt", b"hello");
     dir.mkdir("sub");
     #[cfg(unix)]
     std::os::unix::fs::symlink("file.txt", dir.path().join("link")).unwrap();
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
 
-    let info = daemon.call(1, "lstat", json!({ "path": dir.join("file.txt") }));
+    let info = daemon.call(1, "lstat", json!({ "path": dir.join_str("file.txt") }));
     assert_eq!(info["name"], json!("file.txt"));
     assert_eq!(info["kind"], json!("file"));
     assert_eq!(info["size"], json!(5));
@@ -130,16 +130,16 @@ fn lstat_reports_info_and_missing_paths() {
     assert!(info["dev"].is_u64());
     assert!(info["ino"].is_u64());
 
-    let info = daemon.call(2, "lstat", json!({ "path": dir.join("sub") }));
+    let info = daemon.call(2, "lstat", json!({ "path": dir.join_str("sub") }));
     assert_eq!(info["kind"], json!("directory"));
 
     #[cfg(unix)]
     {
-        let info = daemon.call(3, "lstat", json!({ "path": dir.join("link") }));
+        let info = daemon.call(3, "lstat", json!({ "path": dir.join_str("link") }));
         assert_eq!(info["kind"], json!("symlink"));
     }
 
-    let missing = dir.join("missing");
+    let missing = dir.join_str("missing");
     assert_error(
         &daemon.call_error(4, "lstat", json!({ "path": missing })),
         "ENOENT",
@@ -154,14 +154,14 @@ fn lstat_reports_info_and_missing_paths() {
 
 #[test]
 fn realpath_resolves_links() {
-    let dir = TempDir::new("realpath");
-    dir.write("file.txt", b"");
+    let dir = TempDir::with_prefix("kiana-env-rs-realpath-");
+    dir.write_file("file.txt", b"");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let result = daemon.call(1, "realpath", json!({ "path": dir.join("file.txt") }));
-    let resolved = std::fs::canonicalize(dir.join("file.txt")).unwrap();
+    let result = daemon.call(1, "realpath", json!({ "path": dir.join_str("file.txt") }));
+    let resolved = std::fs::canonicalize(dir.join_str("file.txt")).unwrap();
     assert_eq!(result["path"], json!(resolved.to_string_lossy()));
-    let missing = dir.join("missing");
+    let missing = dir.join_str("missing");
     let failure = daemon.call_error(2, "realpath", json!({ "path": missing }));
     assert_eq!(failure["code"], json!("ENOENT"));
     assert_eq!(failure["syscall"], json!("realpath"));
@@ -169,10 +169,10 @@ fn realpath_resolves_links() {
 
 #[test]
 fn write_creates_parents_and_can_keep_a_handle() {
-    let dir = TempDir::new("write");
+    let dir = TempDir::with_prefix("kiana-env-rs-write-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let path = dir.join("a/b/c.txt");
+    let path = dir.join_str("a/b/c.txt");
     daemon.call_payload(1, "write", json!({ "path": path }), b"one");
     assert_eq!(std::fs::read(&path).unwrap(), b"one");
     daemon.call_payload(2, "write", json!({ "path": path, "append": true }), b"two");
@@ -187,7 +187,7 @@ fn write_creates_parents_and_can_keep_a_handle() {
     assert_eq!(std::fs::read(&path).unwrap(), b"123");
     daemon.call(7, "close", json!({ "handle": handle }));
     // Without `parents`, a missing parent fails.
-    let missing_parent = dir.join("nope/x.txt");
+    let missing_parent = dir.join_str("nope/x.txt");
     let failure = daemon.call_error(
         8,
         "write",
@@ -224,10 +224,10 @@ fn a_failed_chunk_write_poisons_the_handle() {
 
 #[test]
 fn truncate_fsync_and_rename_behave_like_node() {
-    let dir = TempDir::new("misc");
+    let dir = TempDir::with_prefix("kiana-env-rs-misc-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let path = dir.join("a.txt");
+    let path = dir.join_str("a.txt");
     daemon.call_payload(1, "write", json!({ "path": path }), b"abcdef");
     daemon.call(2, "truncate", json!({ "path": path, "size": 3 }));
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
@@ -235,12 +235,12 @@ fn truncate_fsync_and_rename_behave_like_node() {
         &daemon.call_error(
             3,
             "truncate",
-            json!({ "path": dir.join("missing"), "size": 0 }),
+            json!({ "path": dir.join_str("missing"), "size": 0 }),
         ),
         "ENOENT",
         &format!(
             "ENOENT: no such file or directory, open '{}'",
-            dir.join("missing")
+            dir.join_str("missing")
         ),
     );
     assert_error(
@@ -250,17 +250,17 @@ fn truncate_fsync_and_rename_behave_like_node() {
     );
     daemon.call(5, "fsync", json!({ "path": path }));
     assert_error(
-        &daemon.call_error(6, "fsync", json!({ "path": dir.str() })),
+        &daemon.call_error(6, "fsync", json!({ "path": dir.path_str() })),
         "EISDIR",
         &format!(
             "EISDIR: illegal operation on a directory, open '{}'",
-            dir.str()
+            dir.path_str()
         ),
     );
-    let to = dir.join("b.txt");
+    let to = dir.join_str("b.txt");
     daemon.call(7, "rename", json!({ "path": path, "to": to }));
     assert_eq!(std::fs::read(&to).unwrap(), b"abc");
-    let from = dir.join("missing");
+    let from = dir.join_str("missing");
     let failure = daemon.call_error(8, "rename", json!({ "path": from, "to": to }));
     assert_eq!(failure["code"], json!("ENOENT"));
     assert_eq!(failure["syscall"], json!("rename"));
@@ -274,21 +274,21 @@ fn truncate_fsync_and_rename_behave_like_node() {
 
 #[test]
 fn mkdir_recursive_and_rm_follow_node() {
-    let dir = TempDir::new("mkrm");
+    let dir = TempDir::with_prefix("kiana-env-rs-mkrm-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let made = dir.join("made");
+    let made = dir.join_str("made");
     daemon.call(1, "mkdir", json!({ "path": made }));
     assert_error(
         &daemon.call_error(2, "mkdir", json!({ "path": made })),
         "EEXIST",
         &format!("EEXIST: file already exists, mkdir '{made}'"),
     );
-    let deep = dir.join("x/y/z");
+    let deep = dir.join_str("x/y/z");
     daemon.call(3, "mkdir", json!({ "path": deep, "recursive": true }));
     assert!(std::path::Path::new(&deep).is_dir());
-    dir.write("file", b"");
-    let through_file = dir.join("file/x");
+    dir.write_file("file", b"");
+    let through_file = dir.join_str("file/x");
     assert_error(
         &daemon.call_error(
             4,
@@ -299,7 +299,7 @@ fn mkdir_recursive_and_rm_follow_node() {
         &format!("ENOTDIR: not a directory, mkdir '{through_file}'"),
     );
     dir.mkdir("tree/inner");
-    let tree = dir.join("tree");
+    let tree = dir.join_str("tree");
     let failure = daemon.call_error(5, "rm", json!({ "path": tree }));
     assert_eq!(failure["code"], json!("ERR_FS_EISDIR"));
     assert_eq!(
@@ -310,7 +310,7 @@ fn mkdir_recursive_and_rm_follow_node() {
     );
     daemon.call(6, "rm", json!({ "path": tree, "recursive": true }));
     assert!(!std::path::Path::new(&tree).exists());
-    let missing = dir.join("missing");
+    let missing = dir.join_str("missing");
     assert_error(
         &daemon.call_error(7, "rm", json!({ "path": missing })),
         "ENOENT",
@@ -321,16 +321,16 @@ fn mkdir_recursive_and_rm_follow_node() {
 
 #[test]
 fn mkdtemp_creates_a_random_directory() {
-    let dir = TempDir::new("mkdtemp");
+    let dir = TempDir::with_prefix("kiana-env-rs-mkdtemp-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let prefix = dir.join("pre-");
+    let prefix = dir.join_str("pre-");
     let result = daemon.call(1, "mkdtemp", json!({ "path": prefix }));
     let created = result["path"].as_str().expect("path").to_string();
     assert!(created.starts_with(&prefix));
     assert_eq!(created.len(), prefix.len() + 6);
     assert!(std::path::Path::new(&created).is_dir());
-    let missing = dir.join("missing/pre-");
+    let missing = dir.join_str("missing/pre-");
     let failure = daemon.call_error(2, "mkdtemp", json!({ "path": missing }));
     assert_eq!(failure["code"], json!("ENOENT"));
     assert_eq!(failure["path"], json!(format!("{missing}XXXXXX")));
@@ -339,12 +339,12 @@ fn mkdtemp_creates_a_random_directory() {
 
 #[test]
 fn open_reads_regular_files_and_refuses_others() {
-    let dir = TempDir::new("open");
-    dir.write("a.txt", b"hello");
+    let dir = TempDir::with_prefix("kiana-env-rs-open-");
+    dir.write_file("a.txt", b"hello");
     dir.mkdir("sub");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "open", json!({ "path": dir.join("a.txt") }));
+    let opened = daemon.call(1, "open", json!({ "path": dir.join_str("a.txt") }));
     let handle = opened["handle"].as_u64().unwrap();
     assert_eq!(opened["info"]["kind"], json!("file"));
     assert_eq!(opened["info"]["size"], json!(5));
@@ -368,11 +368,11 @@ fn open_reads_regular_files_and_refuses_others() {
         "unknown handle",
     );
     assert_error(
-        &daemon.call_error(7, "open", json!({ "path": dir.join("sub") })),
+        &daemon.call_error(7, "open", json!({ "path": dir.join_str("sub") })),
         "EISDIR",
         "EISDIR: illegal operation on a directory, read",
     );
-    let missing = dir.join("missing");
+    let missing = dir.join_str("missing");
     assert_error(
         &daemon.call_error(8, "open", json!({ "path": missing })),
         "ENOENT",
@@ -383,27 +383,27 @@ fn open_reads_regular_files_and_refuses_others() {
 #[cfg(unix)]
 #[test]
 fn open_refuses_a_final_symbolic_link_with_no_follow() {
-    let dir = TempDir::new("nofollow");
-    dir.write("a.txt", b"hello");
-    std::os::unix::fs::symlink(dir.join("a.txt"), dir.path().join("link")).unwrap();
+    let dir = TempDir::with_prefix("kiana-env-rs-nofollow-");
+    dir.write_file("a.txt", b"hello");
+    std::os::unix::fs::symlink(dir.join_str("a.txt"), dir.path().join("link")).unwrap();
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     let failure = daemon.call_error(
         1,
         "open",
-        json!({ "path": dir.join("link"), "noFollow": true }),
+        json!({ "path": dir.join_str("link"), "noFollow": true }),
     );
     assert_error(&failure, "SYMLINK", "Refusing to follow a symbolic link");
-    assert_eq!(failure["path"], json!(dir.join("link")));
+    assert_eq!(failure["path"], json!(dir.join_str("link")));
     // Following is the default.
-    let opened = daemon.call(2, "open", json!({ "path": dir.join("link") }));
+    let opened = daemon.call(2, "open", json!({ "path": dir.join_str("link") }));
     assert_eq!(opened["info"]["size"], json!(5));
 }
 
 #[cfg(unix)]
 #[test]
 fn open_in_read_mode_opens_any_file_like_node() {
-    let dir = TempDir::new("readmode");
+    let dir = TempDir::with_prefix("kiana-env-rs-readmode-");
     dir.mkdir("sub");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
@@ -411,7 +411,7 @@ fn open_in_read_mode_opens_any_file_like_node() {
     let opened = daemon.call(
         1,
         "open",
-        json!({ "path": dir.join("sub"), "mode": "read" }),
+        json!({ "path": dir.join_str("sub"), "mode": "read" }),
     );
     assert_eq!(opened["stat"]["kind"], json!("directory"));
     assert!(opened["handle"].as_u64().is_some());
@@ -419,13 +419,14 @@ fn open_in_read_mode_opens_any_file_like_node() {
 
 #[test]
 fn opendir_and_readdir_page_entries() {
-    let dir = TempDir::new("readdir");
-    dir.write("b.txt", b"");
-    dir.write("a.txt", b"");
-    dir.mkdir("sub");
+    let dir = TempDir::with_prefix("kiana-env-rs-readdir-");
+    let root = dir.scratch_dir().to_string_lossy().into_owned();
+    dir.write_file("scratch/b.txt", b"");
+    dir.write_file("scratch/a.txt", b"");
+    dir.mkdir("scratch/sub");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "opendir", json!({ "path": dir.str() }));
+    let opened = daemon.call(1, "opendir", json!({ "path": root }));
     let handle = opened["handle"].as_u64().unwrap();
     let first = daemon.call(2, "readdir", json!({ "handle": handle, "max": 1 }));
     assert_eq!(first["entries"].as_array().unwrap().len(), 1);
@@ -452,11 +453,11 @@ fn opendir_and_readdir_page_entries() {
         "not a directory handle",
     );
     assert_error(
-        &daemon.call_error(6, "opendir", json!({ "path": dir.join("a.txt") })),
+        &daemon.call_error(6, "opendir", json!({ "path": format!("{root}/a.txt") })),
         "ENOTDIR",
-        &format!("ENOTDIR: not a directory, opendir '{}'", dir.join("a.txt")),
+        &format!("ENOTDIR: not a directory, opendir '{root}/a.txt'"),
     );
-    let missing = dir.join("missing");
+    let missing = format!("{root}/missing");
     let failure = daemon.call_error(7, "opendir", json!({ "path": missing }));
     assert_eq!(failure["code"], json!("ENOENT"));
     assert_eq!(failure["syscall"], json!("opendir"));
@@ -467,14 +468,14 @@ fn opendir_and_readdir_page_entries() {
 fn readdir_reports_names_that_are_not_utf8_like_node() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    let dir = TempDir::new("rawnames");
+    let dir = TempDir::with_prefix("kiana-env-rs-rawnames-");
     // A name with a byte that is not valid UTF-8, and one that is.
     let bad = dir.path().join(OsStr::from_bytes(b"bad\xff"));
     std::fs::write(&bad, b"").unwrap();
-    dir.write("good", b"");
+    dir.write_file("good", b"");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "opendir", json!({ "path": dir.str() }));
+    let opened = daemon.call(1, "opendir", json!({ "path": dir.path_str() }));
     let handle = opened["handle"].as_u64().unwrap();
     let page = daemon.call(2, "readdir", json!({ "handle": handle, "max": 10 }));
     let entries = page["entries"].as_array().unwrap();
@@ -489,12 +490,12 @@ fn readdir_reports_names_that_are_not_utf8_like_node() {
 
 #[test]
 fn scan_lines_measures_the_selection() {
-    let dir = TempDir::new("scanlines");
+    let dir = TempDir::with_prefix("kiana-env-rs-scanlines-");
     let content: &[u8] = b"one\ntwo\nthree\n";
-    dir.write("a.txt", content);
+    dir.write_file("a.txt", content);
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "open", json!({ "path": dir.join("a.txt") }));
+    let opened = daemon.call(1, "open", json!({ "path": dir.join_str("a.txt") }));
     let handle = opened["handle"].as_u64().unwrap();
     let all = daemon.call(2, "scanLines", json!({ "handle": handle, "startLine": 0 }));
     assert_eq!(all["newlines"], json!(3));
@@ -536,13 +537,14 @@ fn scan_lines_measures_the_selection() {
 
 #[test]
 fn list_files_lists_the_tree() {
-    let dir = TempDir::new("listfiles");
-    dir.write("a.txt", b"");
-    dir.write("sub/b.txt", b"");
-    dir.mkdir("empty");
+    let dir = TempDir::with_prefix("kiana-env-rs-listfiles-");
+    let root = dir.scratch_dir().to_string_lossy().into_owned();
+    dir.write_file("scratch/a.txt", b"");
+    dir.write_file("scratch/sub/b.txt", b"");
+    dir.mkdir("scratch/empty");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    daemon.request(1, "listFiles", json!({ "path": dir.str() }));
+    daemon.request(1, "listFiles", json!({ "path": root }));
     let frame = daemon.reply(1);
     assert_eq!(frame.json["count"], json!(4));
     assert_eq!(frame.json["truncated"], json!(false));
@@ -565,13 +567,13 @@ fn list_files_lists_the_tree() {
         "EINVAL",
         "missing field path",
     );
-    let missing = dir.join("missing");
+    let missing = format!("{root}/missing");
     assert_error(
         &daemon.call_error(3, "listFiles", json!({ "path": missing })),
         "ENOENT",
         &format!("ENOENT: no such file or directory, scandir '{missing}'"),
     );
-    let file = dir.join("a.txt");
+    let file = format!("{root}/a.txt");
     let failure = daemon.call_error(4, "listFiles", json!({ "path": file }));
     assert_eq!(failure["code"], json!("ENOTDIR"));
     assert_eq!(
@@ -579,11 +581,7 @@ fn list_files_lists_the_tree() {
         json!(format!("ENOTDIR: not a directory, scandir '{file}'"))
     );
     assert_error(
-        &daemon.call_error(
-            5,
-            "listFiles",
-            json!({ "path": dir.str(), "maxEntries": "x" }),
-        ),
+        &daemon.call_error(5, "listFiles", json!({ "path": root, "maxEntries": "x" })),
         "EINVAL",
         "invalid field maxEntries",
     );
@@ -603,18 +601,18 @@ fn close_of_an_unknown_handle_succeeds() {
 
 #[test]
 fn handles_of_the_kind_mismatch_report_ebadf() {
-    let dir = TempDir::new("handles");
-    dir.write("a.txt", b"x");
+    let dir = TempDir::with_prefix("kiana-env-rs-handles-");
+    dir.write_file("a.txt", b"x");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "opendir", json!({ "path": dir.str() }));
+    let opened = daemon.call(1, "opendir", json!({ "path": dir.path_str() }));
     let dir_handle = opened["handle"].as_u64().unwrap();
     assert_error(
         &daemon.call_error(2, "pread", json!({ "handle": dir_handle, "length": 1 })),
         "EBADF",
         "not a file handle",
     );
-    let opened = daemon.call(3, "open", json!({ "path": dir.join("a.txt") }));
+    let opened = daemon.call(3, "open", json!({ "path": dir.join_str("a.txt") }));
     let file_handle = opened["handle"].as_u64().unwrap();
     assert_error(
         &daemon.call_error(4, "readdir", json!({ "handle": file_handle, "max": 1 })),
@@ -625,11 +623,11 @@ fn handles_of_the_kind_mismatch_report_ebadf() {
 
 #[test]
 fn refuses_more_than_4096_open_handles() {
-    let dir = TempDir::new("emfile");
-    dir.write("a.txt", b"x");
+    let dir = TempDir::with_prefix("kiana-env-rs-emfile-");
+    dir.write_file("a.txt", b"x");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let path = dir.join("a.txt");
+    let path = dir.join_str("a.txt");
     for id in 0..4096u32 {
         let opened = daemon.call(id + 1, "open", json!({ "path": path }));
         assert!(opened["handle"].as_u64().is_some(), "handle {id}");
@@ -643,15 +641,15 @@ fn refuses_more_than_4096_open_handles() {
 
 #[test]
 fn cancelling_a_scan_lines_request_stops_it() {
-    let dir = TempDir::new("cancel-scan");
+    let dir = TempDir::with_prefix("kiana-env-rs-cancel-scan-");
     let mut content = Vec::new();
     for index in 0..200_000 {
         content.extend_from_slice(format!("line {index}\n").as_bytes());
     }
-    dir.write("big.txt", &content);
+    dir.write_file("big.txt", &content);
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "open", json!({ "path": dir.join("big.txt") }));
+    let opened = daemon.call(1, "open", json!({ "path": dir.join_str("big.txt") }));
     let handle = opened["handle"].as_u64().unwrap();
     daemon.request(2, "scanLines", json!({ "handle": handle, "startLine": 0 }));
     daemon.cancel(2, false);
@@ -661,13 +659,13 @@ fn cancelling_a_scan_lines_request_stops_it() {
 
 #[test]
 fn cancelling_a_list_files_request_stops_it() {
-    let dir = TempDir::new("cancel-list");
+    let dir = TempDir::with_prefix("kiana-env-rs-cancel-list-");
     for index in 0..50 {
-        dir.write(&format!("d{index}/f"), b"");
+        dir.write_file(&format!("d{index}/f"), b"");
     }
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    daemon.request(1, "listFiles", json!({ "path": dir.str() }));
+    daemon.request(1, "listFiles", json!({ "path": dir.path_str() }));
     daemon.cancel(1, false);
     let failure = error(daemon.reply(1));
     assert_eq!(failure["code"], json!("aborted"));
@@ -707,9 +705,9 @@ fn json_length_beyond_the_frame_ends_the_connection() {
 
 #[test]
 fn answers_requests_concurrently_and_in_any_order() {
-    let dir = TempDir::new("concurrent");
+    let dir = TempDir::with_prefix("kiana-env-rs-concurrent-");
     for index in 0..20 {
-        dir.write(&format!("f{index}"), b"x");
+        dir.write_file(&format!("f{index}"), b"x");
     }
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
@@ -717,7 +715,7 @@ fn answers_requests_concurrently_and_in_any_order() {
         daemon.request(
             id + 1,
             "lstat",
-            json!({ "path": dir.join(&format!("f{id}")) }),
+            json!({ "path": dir.join_str(&format!("f{id}")) }),
         );
     }
     let mut seen = Vec::new();
@@ -732,12 +730,12 @@ fn answers_requests_concurrently_and_in_any_order() {
 
 #[test]
 fn a_result_with_a_large_payload_keeps_its_bytes() {
-    let dir = TempDir::new("bigpread");
+    let dir = TempDir::with_prefix("kiana-env-rs-bigpread-");
     let content: Vec<u8> = (0..1_000_000u32).map(|index| (index % 251) as u8).collect();
-    dir.write("big.bin", &content);
+    dir.write_file("big.bin", &content);
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let opened = daemon.call(1, "open", json!({ "path": dir.join("big.bin") }));
+    let opened = daemon.call(1, "open", json!({ "path": dir.join_str("big.bin") }));
     let handle = opened["handle"].as_u64().unwrap();
     daemon.request(
         2,

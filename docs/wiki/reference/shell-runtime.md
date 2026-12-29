@@ -21,6 +21,7 @@ Shell 运行时启动命令、准备 Bash 初始化快照、维护会话工作�
 | `shell.snapshot.dir` | `<agent_dir>/shell-snapshots` | 非空路径字符串，支持 `~` 展开。 | `shell.snapshot.dir must be a string`<br>`shell.snapshot.dir must be a non-empty path` |
 | `shell.snapshot.timeoutMs` | `10000` | 整数，`100` 至 `60000`。 | `shell.snapshot.timeoutMs must be a non-negative integer`<br>`shell.snapshot.timeoutMs must be >= 100`<br>`shell.snapshot.timeoutMs must be <= 60000` |
 | `background.maxConcurrency` | `8` | 整数，`1` 至 `4294967295`。限制进程中同时运行的后台任务数。 | `background.maxConcurrency must be an integer between 1 and 4294967295` |
+| `background.model` | `auto` | `auto`、`off` 或模型 ID。后台杂事（自动起标题、记忆抽取与整理、离开后回来小结）使用的小模型。`auto` 按当前服务商在同一厂商家族里选最便宜够用的小模型，没有合适模型就跳过，不拿主模型顶替；`off` 关闭全部后台模型请求。 | `background.model must be a string`<br>`background.model must be "auto", "off", or a model id` |
 | `background.retentionMs` | `604800000`（7 天） | 可用 `u64` 表示的非负整数。启动恢复先执行 sweep，再按保留期删除已通知、未关联 Work 的过期终态任务输出。设为 `0` 时跳过清理。 | `background.retentionMs must be a non-negative integer` |
 
 `shell`、`shell.snapshot`、`background` 都要求 JSON 对象。类型错误分别产生 `shell must be an object`、`shell.snapshot must be an object`、`background must be an object`。对象内的未知键产生 `<完整键名> is not a recognized setting`。[Shell 校验代码](../../../crates/kiana-config/src/settings/shell.rs) [后台设置校验代码](../../../crates/kiana-config/src/settings/background.rs)

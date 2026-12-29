@@ -532,7 +532,7 @@ pub(super) fn wrap_stream_with_session_policy(
                     .map_err(request_compile::denied)?,
                 None => context,
             };
-            let mut options = options;
+            let mut options = helpers::with_cache_retention(options, &core, &model, &context);
             if apply_policy_in_wrapper {
                 let mut simple = options.take().unwrap_or_default();
                 apply_session_request_policy(&model, &context, &mut simple)?;

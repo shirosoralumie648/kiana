@@ -46,6 +46,12 @@ MULTICALL_FORMAT = b"kiana-rpc\nkiana-host\n"
 LINUX_MAX_BYTES = 120_000_000
 OTHER_MAX_BYTES = 160_000_000
 CODEX_MAX_BYTES = 380_000_000
+CLOUD_MAX_BYTES = 60_000_000
+CLOUD_REQUIRED = (
+    "VERSION", "package.json", "wrangler.toml", "README.md", "LICENSE", "NOTICE",
+    "build/index.js", "build/index_bg.wasm", "scripts/deploy.mjs", "scripts/doctor.mjs",
+    "scripts/wrangler.mjs", "scripts/vapid.mjs", "scripts/node.mjs", "scripts/model-catalog.mjs",
+)
 CHECKSUM_EXCLUSIONS = {"SHA256SUMS", "manifest.json", "manifest.json.sig"}
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")
 BLOCK_SIZE = 1024 * 1024
@@ -58,7 +64,17 @@ FORBIDDEN_BYTES = {
     for marker in FORBIDDEN_TEXT
     for encoding in ("ascii", "utf-16-le", "utf-16-be")
 }
-MARKER_OVERLAP = max(map(len, FORBIDDEN_BYTES)) - 1
+SYMBOL_PLATFORMS = ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
+BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+SYMBOL_METADATA = frozenset({"BUILD-ID", "platform"})
+# 构建机私人路径不得出现在调试信息里；按小写流式扫描，兼容 UTF-16。
+PRIVATE_PATH_TEXT = ("/home/runner", "/users/runner", "d:\\a\\", "c:\\users\\runneradmin", "runner/work")
+PRIVATE_PATH_BYTES = {
+    marker.encode(encoding): marker
+    for marker in PRIVATE_PATH_TEXT
+    for encoding in ("ascii", "utf-16-le", "utf-16-be")
+}
+MARKER_OVERLAP = max(map(len, (*FORBIDDEN_BYTES, *PRIVATE_PATH_BYTES))) - 1
 
 
 def unique_object(pairs):
@@ -95,6 +111,17 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def metadata_line(text: str) -> str | None:
+    """Strip at most one trailing line ending; reject any other surrounding whitespace."""
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if "\n" in text or "\r" in text or text != text.strip():
+        return None
+    return text
+
+
 def scan_path_text(path: str, display: str) -> None:
     parts = path.replace("\\", "/").casefold().split("/")
     if "reference_project" in parts:
@@ -102,6 +129,9 @@ def scan_path_text(path: str, display: str) -> None:
     for marker in FORBIDDEN_TEXT:
         if marker in path.casefold():
             raise ValueError(f"{display}: forbidden marker {marker}")
+    for marker in PRIVATE_PATH_TEXT:
+        if marker in path.casefold():
+            raise ValueError(f"{display}: private build path {marker}")
 
 
 def member_name(raw_name: str, display: str) -> str:
@@ -119,7 +149,8 @@ def member_name(raw_name: str, display: str) -> str:
 
 
 def scan_bytes(
-    file: BinaryIO, display: str, *, limit: int | None = None, notice: bool = False
+    file: BinaryIO, display: str, *, limit: int | None = None, notice: bool = False,
+    private_paths: bool = False,
 ) -> bool:
     # A NOTICE attribution is the only content exception. Read the member
     # anyway so archive integrity checks still reach the end of its stream.
@@ -135,6 +166,10 @@ def scan_bytes(
             for needle, marker in FORBIDDEN_BYTES.items():
                 if needle in chunk:
                     raise ValueError(f"{display}: forbidden marker {marker}")
+            if private_paths:
+                for needle, marker in PRIVATE_PATH_BYTES.items():
+                    if needle in chunk:
+                        raise ValueError(f"{display}: private build path {marker}")
             tail = chunk[-MARKER_OVERLAP:]
         if limit is not None:
             limit -= len(block)
@@ -149,10 +184,11 @@ def scan_member(
     *,
     release_text: bool = False,
     notice: bool = False,
+    private_paths: bool = False,
 ) -> None:
     lowered = name.lower()
     if not lowered.endswith((".zip", ".vsix", *TAR_SUFFIXES)):
-        nonblank = scan_bytes(file, display, notice=notice)
+        nonblank = scan_bytes(file, display, notice=notice, private_paths=private_paths)
         if release_text and not nonblank:
             raise ValueError(f"{display}: empty release metadata")
         return
@@ -162,7 +198,7 @@ def scan_member(
     with tempfile.TemporaryFile() as nested:
         shutil.copyfileobj(file, nested, BLOCK_SIZE)
         nested.seek(0)
-        inspect_archive(nested, lowered, display, depth + 1)
+        inspect_archive(nested, lowered, display, depth + 1, private_paths=private_paths)
 
 
 def inspect_archive(
@@ -172,6 +208,7 @@ def inspect_archive(
     depth: int = 0,
     *,
     text_paths: frozenset[str] = frozenset(),
+    private_paths: bool = False,
 ) -> dict[str, tuple[int, int]]:
     """Return sizes and modes of regular members after checking every entry."""
     regular = {}
@@ -193,15 +230,16 @@ def inspect_archive(
             member, normalized, location, depth,
             release_text=release_text or is_notice,
             notice=is_notice,
+            private_paths=private_paths,
         )
 
     if name.endswith((".zip", ".vsix")):
         with zipfile.ZipFile(file) as archive:
-            scan_bytes_from_metadata(archive.comment, display)
+            scan_bytes_from_metadata(archive.comment, display, private_paths=private_paths)
             for entry in archive.infolist():
                 normalized = check_name(entry.orig_filename)
                 location = f"{display}:{normalized}"
-                scan_bytes_from_metadata(entry.comment, location)
+                scan_bytes_from_metadata(entry.comment, location, private_paths=private_paths)
                 mode = entry.external_attr >> 16
                 if stat.S_IFMT(mode) not in (0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG):
                     raise ValueError(f"{location}: unsupported ZIP member type")
@@ -229,8 +267,8 @@ def inspect_archive(
     return regular
 
 
-def scan_bytes_from_metadata(data: bytes, display: str) -> None:
-    scan_bytes(BytesIO(data), display)
+def scan_bytes_from_metadata(data: bytes, display: str, *, private_paths: bool = False) -> None:
+    scan_bytes(BytesIO(data), display, private_paths=private_paths)
 
 
 def check_archive_contents(archive: Path) -> None:
@@ -275,6 +313,78 @@ def check_archive_contents(archive: Path) -> None:
                 content = bundle.extractfile(marker).read()
         if content != MULTICALL_FORMAT:
             raise ValueError(f"{archive.name}: invalid {MULTICALL_MARKER}")
+
+
+def symbol_assets(version: str) -> set[str]:
+    return {
+        f"kiana-{version}-{platform}.symbols.{'zip' if platform.startswith('windows-') else 'tar.gz'}"
+        for platform in SYMBOL_PLATFORMS
+    }
+
+
+def symbol_platform(name: str) -> str | None:
+    for platform in SYMBOL_PLATFORMS:
+        suffix = ".zip" if platform.startswith("windows-") else ".tar.gz"
+        if name.endswith(f"-{platform}.symbols{suffix}"):
+            return platform
+    return None
+
+
+def read_archive_member(path: Path, name: str) -> bytes:
+    if path.name.endswith(".zip"):
+        with zipfile.ZipFile(path) as archive:
+            return archive.read(name)
+    with tarfile.open(path, "r:gz") as archive:
+        member = archive.extractfile(name)
+        if member is None:
+            raise ValueError(f"{path.name}: cannot read {name}")
+        return member.read()
+
+
+def check_symbol_archive(path: Path, version: str | None = None, *, build_id: str | None = None) -> str:
+    """Validate one symbol bundle and return the build identifier it records."""
+    name = path.name
+    platform = symbol_platform(name)
+    if platform is None:
+        raise ValueError(f"{name}: unexpected symbol archive name")
+    if version is not None and name not in symbol_assets(version):
+        raise ValueError(f"{name}: symbol archive does not match {version}")
+    with path.open("rb") as file:
+        members = inspect_archive(file, name, name, text_paths=SYMBOL_METADATA, private_paths=True)
+    if not SYMBOL_METADATA.issubset(members):
+        missing = ", ".join(sorted(SYMBOL_METADATA - members.keys()))
+        raise ValueError(f"{name}: missing symbol metadata: {missing}")
+    debug = sorted(set(members) - SYMBOL_METADATA)
+    if not debug:
+        raise ValueError(f"{name}: missing symbol files")
+    for member in debug:
+        parts = PurePosixPath(member).parts
+        if platform.startswith("windows-"):
+            allowed = len(parts) == 1 and parts[0].lower().endswith(".pdb")
+        elif platform.startswith("macos-"):
+            allowed = len(parts) > 1 and parts[0].endswith(".dSYM")
+        else:
+            allowed = len(parts) == 1 and parts[0].lower().endswith((".debug", ".dwp"))
+        if not allowed:
+            raise ValueError(f"{name}: unexpected symbol member {member}")
+        if not members[member][0]:
+            raise ValueError(f"{name}: empty symbol member {member}")
+    if platform.startswith("macos-"):
+        dwarf = [
+            member for member in debug
+            if "/Contents/Resources/DWARF/" in member and members[member][0]
+        ]
+        if not dwarf:
+            raise ValueError(f"{name}: missing DWARF members in the dSYM")
+    value = metadata_line(read_archive_member(path, "BUILD-ID").decode("utf-8", "strict"))
+    if value is None or not BUILD_ID.fullmatch(value):
+        raise ValueError(f"{name}: invalid BUILD-ID")
+    if build_id is not None and value != build_id:
+        raise ValueError(f"{name}: BUILD-ID {value!r} does not match expected {build_id!r}")
+    recorded = metadata_line(read_archive_member(path, "platform").decode("utf-8", "strict"))
+    if recorded != platform:
+        raise ValueError(f"{name}: platform {recorded!r} does not match {platform}")
+    return value
 
 
 def scan_tree(root: Path) -> set[str]:
@@ -358,6 +468,68 @@ def ide_assets(version: str) -> set[str]:
     return packages | {name + ".sha256" for name in packages}
 
 
+def cloud_asset(version: str) -> str:
+    base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
+    return f"kiana-cloud-{base}.tar.gz"
+
+
+def check_cloud_archive(path: Path, version: str) -> None:
+    """Validate the Node-only account service archive shipped in the release."""
+    base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
+    top = f"kiana-cloud-{base}"
+    size = path.stat().st_size
+    if size >= CLOUD_MAX_BYTES:
+        raise ValueError(f"{path.name}: {size} bytes exceeds package budget (must be < {CLOUD_MAX_BYTES})")
+    with path.open("rb") as file:
+        members = inspect_archive(file, path.name, path.name)
+    prefix = f"{top}/"
+    if not members or any(not name.startswith(prefix) for name in members):
+        raise ValueError(f"{path.name}: cloud archive must keep all files under {top}/")
+    relative = {name[len(prefix):] for name in members}
+    for name in relative:
+        parts = name.split("/")
+        if any(part in ("node_modules", "target") for part in parts):
+            raise ValueError(f"{path.name}: forbidden cloud package path {name}")
+        if parts[-1] in ("Cargo.toml", "Cargo.lock") or name.endswith((".test.mjs", ".spec.mjs")):
+            raise ValueError(f"{path.name}: forbidden cloud package path {name}")
+    missing = [name for name in CLOUD_REQUIRED if name not in relative]
+    if not any(name.startswith("web/") for name in relative):
+        missing.append("web/")
+    if not any(name.startswith("migrations/") for name in relative):
+        missing.append("migrations/")
+    if missing:
+        raise ValueError(f"{path.name}: missing cloud package files: {', '.join(missing)}")
+    with tarfile.open(path, "r:gz") as archive:
+        def read(name: str) -> bytes:
+            member = archive.extractfile(f"{prefix}{name}")
+            if member is None:
+                raise ValueError(f"{path.name}: cannot read cloud package file {name}")
+            return member.read()
+        if read("VERSION").decode("utf-8", "replace").strip() != base:
+            raise ValueError(f"{path.name}: cloud VERSION does not match {base}")
+        package = json.loads(read("package.json"), object_pairs_hook=unique_object)
+        if not isinstance(package, dict) or package.get("name") != "kiana-cloud":
+            raise ValueError(f"{path.name}: invalid cloud package.json")
+        if package.get("private") is not True or package.get("type") != "module" or package.get("version") != base:
+            raise ValueError(f"{path.name}: invalid cloud package.json")
+        scripts = package.get("scripts")
+        if (not isinstance(scripts, dict)
+                or scripts.get("deploy:setup") != "node scripts/deploy.mjs"
+                or scripts.get("doctor") != "node scripts/doctor.mjs"):
+            raise ValueError(f"{path.name}: invalid cloud package.json scripts")
+        if package.get("wranglerVersion") != "4.176.0":
+            raise ValueError(f"{path.name}: cloud package.json wranglerVersion must be 4.176.0")
+        wrangler = read("wrangler.toml").decode("utf-8", "replace")
+    if re.search(
+        r"""^\s*\[\[?\s*["']?build["']?(?:\s*\.\s*[^\]]*?)?\s*\]\]?\s*(?:#.*)?$""",
+        wrangler,
+        re.MULTILINE,
+    ):
+        raise ValueError(f"{path.name}: cloud wrangler.toml must not contain a [build] section")
+    if not re.search(r'^\s*main\s*=\s*"build/index\.js"', wrangler, re.MULTILINE):
+        raise ValueError(f"{path.name}: cloud wrangler.toml must point main at build/index.js")
+
+
 def check_ide_package(path: Path) -> None:
     """Validate the per-platform checksum before trusting the combined manifest."""
     if read_checksums(path.with_name(path.name + ".sha256")) != {path.name: sha256(path)}:
@@ -373,7 +545,13 @@ def check_ide_package(path: Path) -> None:
 
 
 def check_required_assets(files: set[str], version: str, *, signed: bool = True) -> tuple[set[str], str]:
-    archives = {name for name in files if name.endswith((".tar.gz", ".zip"))}
+    symbols = symbol_assets(version)
+    cloud = cloud_asset(version)
+    archives = {
+        name
+        for name in files
+        if name.endswith((".tar.gz", ".zip")) and name not in symbols and name != cloud
+    }
     accepted: set[str] = set()
     for group in PLATFORMS + OPTIONAL_PLATFORMS:
         names = {f"kiana-{version}-{platform}" for platform in group}
@@ -396,7 +574,9 @@ def check_required_assets(files: set[str], version: str, *, signed: bool = True)
             (".appimage", ".deb", ".dmg", ".exe", ".msi", ".update.json", ".vsix")
         ):
             raise ValueError(f"unexpected desktop asset: {name}")
-    required = RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix} | ide_assets(version)
+    required = (
+        RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix} | ide_assets(version) | symbols | {cloud}
+    )
     if not signed:
         required.remove("manifest.json.sig")
         if "manifest.json.sig" in files:
@@ -442,6 +622,7 @@ def check_release(directory: Path, *, candidate: bool = False, github_only: bool
     elif not isinstance(key_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", key_id):
         raise ValueError("manifest keyId must identify a release signing key")
     archives, vsix = check_required_assets(files, version, signed=signed)
+    symbols = symbol_assets(version)
     checksums = read_checksums(directory / "SHA256SUMS")
     expected_names = files - CHECKSUM_EXCLUSIONS
     if checksums.keys() != expected_names:
@@ -461,12 +642,17 @@ def check_release(directory: Path, *, candidate: bool = False, github_only: bool
     if manifest.get("distribution") != checksums:
         raise ValueError("manifest distribution does not match SHA256SUMS")
 
+    symbol_ids = {}
     for path in sorted(directory.iterdir()):
         name = path.name
         if name in checksums and sha256(path) != checksums[name]:
             raise ValueError(f"SHA256 mismatch for {name}")
         if name in archives:
             check_archive_contents(path)
+        elif name in symbols:
+            symbol_ids[name] = check_symbol_archive(path, version=version)
+        elif name == cloud_asset(version):
+            check_cloud_archive(path, version)
         elif name in ide_packages(version):
             check_ide_package(path)
         elif name == vsix:
@@ -475,6 +661,9 @@ def check_release(directory: Path, *, candidate: bool = False, github_only: bool
         else:
             with path.open("rb") as file:
                 scan_member(file, name, name, notice=name == "NOTICE")
+
+    if len(set(symbol_ids.values())) != len(symbol_ids):
+        raise ValueError("symbol archives must carry distinct build identifiers")
 
     for name in RELEASE_METADATA:
         if not (directory / name).read_text(encoding="utf-8").strip():
@@ -502,8 +691,13 @@ def self_test() -> int:
             self.archives = [f"kiana-{self.version}-{group[0]}" for group in PLATFORMS]
             self.optional = [name.replace("kiana-", "kiana-codex-", 1) for name in self.archives]
             self.vsix = "kiana-vscode-1.0.0.vsix"
+            self.cloud = cloud_asset(self.version)
             for name in self.archives + self.optional:
                 self.write_archive(name)
+            self.symbols = symbol_assets(self.version)
+            for platform in SYMBOL_PLATFORMS:
+                self.write_symbol_archive(platform)
+            self.write_cloud_archive(self.cloud)
             for name in SBOMS:
                 (self.directory / name).write_text(
                     '{"bomFormat":"CycloneDX","components":[{"name":"fixture"}]}', encoding="utf-8"
@@ -568,6 +762,69 @@ def self_test() -> int:
                         entry.mode = 0o755
                         archive.addfile(entry, BytesIO(data))
 
+        def write_symbol_archive(self, platform, *, build_id=None, extra=None, newline="\n", comment=b""):
+            name = next(n for n in symbol_assets(self.version) if f"-{platform}.symbols." in n)
+            build_id = build_id if build_id is not None else f"fixture-{platform}"
+            contents = {
+                "BUILD-ID": (build_id + newline).encode("ascii"),
+                "platform": (platform + newline).encode("ascii"),
+            }
+            if platform.startswith("windows-"):
+                contents["kiana.pdb"] = b"symbols"
+            elif platform.startswith("macos-"):
+                contents["kiana.dSYM/Contents/Resources/DWARF/kiana"] = b"symbols"
+            else:
+                contents["kiana.dwp"] = b"symbols"
+            contents.update(extra or {})
+            file = self.directory / name
+            if name.endswith(".zip"):
+                with zipfile.ZipFile(file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.comment = comment
+                    for member, data in contents.items():
+                        archive.writestr(member, data)
+            else:
+                with tarfile.open(file, "w:gz") as archive:
+                    for member, data in contents.items():
+                        entry = tarfile.TarInfo(member)
+                        entry.size = len(data)
+                        entry.mode = 0o644
+                        archive.addfile(entry, BytesIO(data))
+            return name
+
+        def write_cloud_archive(self, name, extra=None, *, omit=()):
+            top = name.removesuffix(".tar.gz")
+            contents = {
+                f"{top}/VERSION": b"1.0.0\n",
+                f"{top}/package.json": json.dumps({
+                    "name": "kiana-cloud", "private": True, "type": "module", "version": "1.0.0",
+                    "scripts": {"deploy:setup": "node scripts/deploy.mjs", "doctor": "node scripts/doctor.mjs"},
+                    "wranglerVersion": "4.176.0",
+                }).encode(),
+                f"{top}/wrangler.toml": b'name = "kiana-account"\nmain = "build/index.js"\n',
+                f"{top}/README.md": b"# kiana-cloud\n",
+                f"{top}/LICENSE": b"MIT License\n",
+                f"{top}/NOTICE": b"Attribution https://opencode.ai/\n",
+                f"{top}/build/index.js": b"export default {};\n",
+                f"{top}/build/index_bg.wasm": b"\0asm",
+                f"{top}/scripts/deploy.mjs": b"export {};\n",
+                f"{top}/scripts/doctor.mjs": b"export {};\n",
+                f"{top}/scripts/wrangler.mjs": b"export {};\n",
+                f"{top}/scripts/vapid.mjs": b"export {};\n",
+                f"{top}/scripts/node.mjs": b"export {};\n",
+                f"{top}/scripts/model-catalog.mjs": b"export {};\n",
+                f"{top}/web/index.html": b"<html></html>\n",
+                f"{top}/migrations/0001_init.sql": b"CREATE TABLE t (id TEXT);\n",
+            }
+            contents.update(extra or {})
+            for key in omit:
+                contents.pop(key, None)
+            with tarfile.open(self.directory / name, "w:gz") as archive:
+                for member, data in contents.items():
+                    entry = tarfile.TarInfo(member)
+                    entry.size = len(data)
+                    entry.mode = 0o644
+                    archive.addfile(entry, BytesIO(data))
+
         def write_integrity_files(self):
             checksums = {
                 path.name: sha256(path)
@@ -590,6 +847,135 @@ def self_test() -> int:
 
         def test_compliant_release_and_notice(self):
             self.assertEqual(self.check(), (8, 1))
+
+        def test_missing_symbol_archive(self):
+            name = sorted(self.symbols)[0]
+            (self.directory / name).unlink()
+            with self.assertRaisesRegex(ValueError, r"missing release assets: kiana-.*\.symbols"):
+                self.check()
+
+        def test_symbol_archive_requires_a_valid_build_id(self):
+            self.write_symbol_archive("linux-x86_64", build_id="bad id")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "invalid BUILD-ID"):
+                self.check()
+
+        def test_symbol_archive_accepts_crlf_metadata(self):
+            self.write_symbol_archive("windows-x86_64", newline="\r\n")
+            self.write_integrity_files()
+            self.assertEqual(self.check(), (8, 1))
+
+        def test_symbol_archive_rejects_embedded_newline_in_build_id(self):
+            self.write_symbol_archive("linux-x86_64", build_id="abc\nxyz")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "invalid BUILD-ID"):
+                self.check()
+
+        def test_symbol_archive_requires_macos_dwarf_members(self):
+            name = next(n for n in symbol_assets(self.version) if "-macos-aarch64.symbols." in n)
+            contents = {
+                "BUILD-ID": b"fixture-macos-aarch64\n",
+                "platform": b"macos-aarch64\n",
+                "kiana.dSYM/Contents/Info.plist": b"plist",
+            }
+            with tarfile.open(self.directory / name, "w:gz") as archive:
+                for member, data in contents.items():
+                    entry = tarfile.TarInfo(member)
+                    entry.size = len(data)
+                    entry.mode = 0o644
+                    archive.addfile(entry, BytesIO(data))
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "missing DWARF"):
+                self.check()
+
+        def test_symbol_archive_rejects_private_build_paths(self):
+            self.write_symbol_archive("linux-x86_64", extra={"kiana.dwp": b"/home/runner/work/kiana"})
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "private build path"):
+                self.check()
+
+        def test_symbol_archive_rejects_private_build_paths_in_names_and_comments(self):
+            self.write_symbol_archive("linux-x86_64", extra={"runner/work/kiana.dwp": b"symbols"})
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "private build path"):
+                self.check()
+            self.write_symbol_archive("linux-x86_64")
+            self.write_symbol_archive("windows-x86_64", comment=b"/home/runner/work/kiana")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "private build path"):
+                self.check()
+
+        def test_symbol_archive_metadata_whitespace_is_strict(self):
+            for build_id in (" abc", "abc\n"):
+                with self.subTest(build_id=build_id):
+                    self.write_symbol_archive("linux-x86_64", build_id=build_id)
+                    self.write_integrity_files()
+                    with self.assertRaisesRegex(ValueError, "invalid BUILD-ID"):
+                        self.check()
+
+        def test_symbol_archive_rejects_unexpected_members(self):
+            self.write_symbol_archive("windows-x86_64", extra={"notes.txt": b"notes"})
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "unexpected symbol member"):
+                self.check()
+
+        def test_symbol_archives_require_distinct_build_ids(self):
+            self.write_symbol_archive("linux-x86_64", build_id="same")
+            self.write_symbol_archive("macos-aarch64", build_id="same")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "distinct build identifiers"):
+                self.check()
+
+        def test_cloud_archive_is_required(self):
+            (self.directory / self.cloud).unlink()
+            with self.assertRaisesRegex(ValueError, "missing release assets: kiana-cloud"):
+                self.check()
+
+        def test_cloud_archive_rejects_build_section_and_dependency_dirs(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, {
+                f"{top}/wrangler.toml": b'name = "x"\n[build]\ncommand = "worker-build"\nmain = "build/index.js"\n',
+            })
+            with self.assertRaisesRegex(ValueError, r"must not contain a \[build\] section"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+            for header in (b"[ build ]", b'["build"]', b"[build.upload]"):
+                self.write_cloud_archive(self.cloud, {
+                    f"{top}/wrangler.toml": b'name = "x"\n' + header
+                    + b'\ncommand = "worker-build"\nmain = "build/index.js"\n',
+                })
+                with self.assertRaisesRegex(ValueError, r"must not contain a \[build\] section"):
+                    check_cloud_archive(self.directory / self.cloud, self.version)
+            self.write_cloud_archive(self.cloud, {f"{top}/node_modules/wrangler/index.js": b"x"})
+            with self.assertRaisesRegex(ValueError, "forbidden cloud package path"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_requires_wasm_and_pinned_wrangler(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, omit=[f"{top}/build/index_bg.wasm"])
+            with self.assertRaisesRegex(ValueError, "missing cloud package files: build/index_bg.wasm"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+            self.write_cloud_archive(self.cloud, {
+                f"{top}/package.json": json.dumps({
+                    "name": "kiana-cloud", "private": True, "type": "module", "version": "1.0.0",
+                    "scripts": {"deploy:setup": "node scripts/deploy.mjs", "doctor": "node scripts/doctor.mjs"},
+                    "wranglerVersion": "9.9.9",
+                }).encode(),
+            })
+            with self.assertRaisesRegex(ValueError, "wranglerVersion must be 4.176.0"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_requires_model_catalog_module(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, omit=[f"{top}/scripts/model-catalog.mjs"])
+            with self.assertRaisesRegex(
+                ValueError, "missing cloud package files: scripts/model-catalog.mjs"
+            ):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_rejects_other_top_level(self):
+            self.write_cloud_archive(self.cloud, {"other/file": b"x"})
+            with self.assertRaisesRegex(ValueError, "cloud archive must keep all files under"):
+                check_cloud_archive(self.directory / self.cloud, self.version)
 
         def test_missing_ide_package(self):
             (self.directory / sorted(ide_packages(self.version))[0]).unlink()

@@ -21,11 +21,16 @@ use super::{
 };
 use crate::footer_data_provider::find_git_paths;
 
+mod rules_list;
+pub use rules_list::{RuleInfo, RuleOrigin, list_rules, validate_rule_pattern};
+
 /// 一条带 `paths` 的规则及其已编译的匹配器。
 #[derive(Debug, Clone)]
 struct PathRule {
     file: InstructionFile,
     matchers: Vec<GlobMatcher>,
+    /// frontmatter `paths` 里原样的匹配模式。
+    patterns: Vec<String>,
 }
 
 /// 一次根指令加载得到的按路径规则快照。
@@ -311,11 +316,11 @@ fn parse_rule(
         return;
     };
     let mut matchers = Vec::new();
-    for pattern in patterns {
-        match GlobBuilder::new(&pattern).literal_separator(false).build() {
+    for pattern in &patterns {
+        match GlobBuilder::new(pattern).literal_separator(false).build() {
             Ok(glob) => matchers.push(glob.compile_matcher()),
             Err(error) => {
-                let line = lines.pattern_line(&pattern).unwrap_or(paths_line);
+                let line = lines.pattern_line(pattern).unwrap_or(paths_line);
                 diagnostics.push(warning(
                     format!(
                         "Invalid rule path pattern {pattern:?} in {path} at line {line}: {error}"
@@ -329,7 +334,11 @@ fn parse_rule(
         return;
     }
     file.rule_trigger = None;
-    conditional.push(PathRule { file, matchers });
+    conditional.push(PathRule {
+        file,
+        matchers,
+        patterns,
+    });
 }
 
 fn parse_paths_value(

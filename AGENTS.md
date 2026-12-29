@@ -1,6 +1,6 @@
 # Kiana 开发规则
 
-给所有在这个仓库里干活的 Agent 和人。工作区包含 29 个 crate，产品和架构说明在 [Wiki](docs/wiki/00-README.md)。文档和代码不一致时，以代码、协议格式、迁移和 CI 为准。
+给所有在这个仓库里干活的 Agent 和人。工作区包含 30 个 crate，产品和架构说明在 [Wiki](docs/wiki/00-README.md)。文档和代码不一致时，以代码、协议格式、迁移和 CI 为准。
 
 ## 开工
 

@@ -9,33 +9,54 @@ use crate::{ResultObject, StreamEvent, StreamEventExt, TypedProtocolEvent, WorkE
 /// 单轮中一次工具调用的聚合视图（合并 `tool_execution_start` / `update` / `end`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCallRecord {
+    /// 工具调用的唯一 ID。
     pub tool_call_id: String,
+    /// 被调用的工具名称。
     pub tool_name: String,
+    /// 工具调用的参数。
     pub args: Value,
+    /// 父工具调用的 ID；顶层调用为 `None`。
     pub parent_tool_call_id: Option<String>,
+    /// 流式返回的部分结果。
     pub partial_results: Vec<Value>,
+    /// 工具调用的最终结果；尚未完成时为 `None`。
     pub result: Option<Value>,
+    /// 工具调用是否以错误结束。
     pub is_error: bool,
+    /// 工具执行耗时（毫秒）。
     pub duration_ms: Option<f64>,
+    /// 工具调用是否已经结束。
     pub completed: bool,
 }
 
 /// 强类型审批事件载荷。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionEventKind {
+    /// 一条待审批的权限请求。
     Requested {
+        /// 请求审批的动作或工具名，用来与策略匹配。
         action: String,
+        /// 给审批人看的一句话摘要。
         summary: String,
+        /// 为什么要发起这次审批的说明。
         reason: String,
+        /// 这条审批请求的关联 ID；来源没提供时为 `None`。
         approval_id: Option<String>,
     },
+    /// 对权限请求作出的决定。
     Decided {
+        /// 做出的决定（如 allow/deny）。
         decision: String,
+        /// 决定生效的范围；没指定时为 `None`。
         scope: Option<String>,
+        /// 做决定的理由；没给出时为 `None`。
         reason: Option<String>,
+        /// 对应审批请求的 ID；没关联时为 `None`。
         approval_id: Option<String>,
     },
+    /// 权限请求被拒绝。
     Denied {
+        /// 拒绝的原因说明。
         reason: String,
     },
 }
@@ -43,8 +64,11 @@ pub enum PermissionEventKind {
 /// 单轮中按时间顺序记录的一条工具审批/拒绝事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionEventRecord {
+    /// 触发审批事件的工具名称。
     pub tool_name: String,
+    /// 审批针对的资源或动作。
     pub target: String,
+    /// 事件的具体类型和载荷。
     pub kind: PermissionEventKind,
 }
 

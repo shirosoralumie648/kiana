@@ -7,21 +7,19 @@
 //! 成功路径在 unix 上用系统 `tar` 现场生成真实 `.tar.gz`（TS 的测试同样依赖真实解压）；
 //! 没有 `tar` 时跳过该用例。
 
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use kiana_core::http_dispatcher::configure_http_dispatcher;
 use kiana_core::tools_manager::{
     ToolStatus, ToolStatusKind, ToolsManagerEnv, ensure_tool_with, get_latest_version_with_base,
     get_tool_path_with,
 };
+use kiana_test_support::env::EnvGuard;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 const ENV_KEYS: [&str; 8] = [
     "KIANA_OFFLINE",
@@ -33,43 +31,6 @@ const ENV_KEYS: [&str; 8] = [
     "no_proxy",
     "SystemRoot",
 ];
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl EnvGuard {
-    fn clear(keys: &[&'static str]) -> Self {
-        let saved = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect::<Vec<_>>();
-        for key in keys {
-            // SAFETY: 本文件所有测试持有 `TEST_LOCK`。
-            unsafe { std::env::remove_var(key) };
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            match value {
-                // SAFETY: 测试串行化。
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                // SAFETY: 测试串行化。
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
-    }
-}
 
 fn injected_env(platform: &str, architecture: &str, bin_dir: &Path) -> ToolsManagerEnv {
     ToolsManagerEnv {
@@ -102,10 +63,8 @@ async fn mount_status(server: &MockServer, repo: &str, status: u16) {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_resolves_the_release_redirect() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(
@@ -138,10 +97,8 @@ async fn get_latest_version_resolves_the_release_redirect() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_keeps_tags_without_a_v_prefix() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(
@@ -162,10 +119,8 @@ async fn get_latest_version_keeps_tags_without_a_v_prefix() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_resolves_relative_redirect_targets() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(
@@ -186,10 +141,8 @@ async fn get_latest_version_resolves_relative_redirect_targets() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_discards_the_redirect_response_body() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(
@@ -210,10 +163,8 @@ async fn get_latest_version_discards_the_redirect_response_body() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_fails_clearly_without_a_redirect() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_status(&server, "sharkdp/fd", 404).await;
@@ -228,10 +179,8 @@ async fn get_latest_version_fails_clearly_without_a_redirect() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_treats_an_empty_location_as_missing() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(&server, "sharkdp/fd", "", 302, "").await;
@@ -246,10 +195,8 @@ async fn get_latest_version_treats_an_empty_location_as_missing() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_fails_clearly_for_non_release_redirects() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(&server, "sharkdp/fd", "https://github.com/login", 302, "").await;
@@ -264,10 +211,8 @@ async fn get_latest_version_fails_clearly_for_non_release_redirects() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_decodes_percent_encoded_tags() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(
@@ -288,10 +233,8 @@ async fn get_latest_version_decodes_percent_encoded_tags() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn rejects_path_separators_in_percent_encoded_tags() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     let server = MockServer::start().await;
     mount_redirect(
         &server,
@@ -309,10 +252,8 @@ async fn rejects_path_separators_in_percent_encoded_tags() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_reports_malformed_percent_escapes() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_redirect(
@@ -404,10 +345,8 @@ fn get_tool_path_returns_none_for_unknown_or_missing_tools() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_reports_offline_mode_through_the_callback() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     // SAFETY: 测试串行化。
     unsafe { std::env::set_var("KIANA_OFFLINE", "1") };
     let directory = tempfile::tempdir().expect("temp dir");
@@ -427,10 +366,8 @@ async fn ensure_tool_reports_offline_mode_through_the_callback() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_treats_truthy_offline_values() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     let directory = tempfile::tempdir().expect("temp dir");
     let env = injected_env("linux", "x64", directory.path());
 
@@ -462,10 +399,8 @@ async fn ensure_tool_treats_truthy_offline_values() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn direct_tool_release_lookup_reports_offline_guidance() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     // SAFETY: The environment is serialized by the test lock.
     unsafe { std::env::set_var("KIANA_OFFLINE", "on") };
 
@@ -479,10 +414,8 @@ async fn direct_tool_release_lookup_reports_offline_guidance() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_does_not_download_x86_64_binaries_on_other_architectures() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     let directory = tempfile::tempdir().expect("temp dir");
@@ -510,10 +443,8 @@ async fn ensure_tool_does_not_download_x86_64_binaries_on_other_architectures() 
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_uses_the_termux_install_hint_on_android() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     let directory = tempfile::tempdir().expect("temp dir");
     let env = injected_env("android", "arm64", directory.path());
 
@@ -531,10 +462,8 @@ async fn ensure_tool_uses_the_termux_install_hint_on_android() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_surfaces_the_error_cause_chain_when_a_download_fails() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let server = MockServer::start().await;
     mount_status(&server, "sharkdp/fd", 500).await;
@@ -568,10 +497,8 @@ async fn ensure_tool_surfaces_the_error_cause_chain_when_a_download_fails() {
 /// cause 链；Rust 侧用真实的连接拒绝复刻：Node 的文案是
 /// `connect ECONNREFUSED <host>:<port>`（`management_http` 的 errno 映射）。
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_includes_the_transport_cause_in_the_warning() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     // 取一个刚释放的回环端口（连接会被拒绝）。
     let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -637,14 +564,12 @@ fn tar_available() -> bool {
 
 #[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_downloads_extracts_and_installs_the_binary() {
     if !tar_available() {
         eprintln!("skipping: tar is not available");
         return;
     }
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
 
     let asset_stem = "fd-v10.4.2-x86_64-unknown-linux-musl";
@@ -723,10 +648,8 @@ async fn ensure_tool_downloads_extracts_and_installs_the_binary() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_prefers_an_existing_bin_over_downloading() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     let directory = tempfile::tempdir().expect("temp dir");
     let bin_dir = directory.path().join("bin");
     std::fs::create_dir_all(&bin_dir).expect("bin dir");
@@ -769,10 +692,8 @@ fn spawn_content_length_mismatch_server() -> String {
 /// 回归：undici 的 `TypeError("terminated")` 带 `ResponseContentLengthMismatchError` cause，
 /// `ensureTool` 的 cause 链应显示 `terminated: Response body length does not match ...`。
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ensure_tool_reports_the_truncated_body_cause_chain() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = EnvGuard::clear_async(&ENV_KEYS).await;
     configure_http_dispatcher(300_000).expect("configure HTTP client");
     let release_base = spawn_content_length_mismatch_server();
     let directory = tempfile::tempdir().expect("temp dir");

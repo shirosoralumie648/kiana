@@ -33,6 +33,7 @@ pub struct CacheLedgerView {
     pub compaction_repay: CacheMissCountView,
     pub upstream_ttl_expired: CacheMissCountView,
     pub model_or_prefix_changed: CacheMissCountView,
+    pub provider_miss: CacheMissCountView,
 }
 
 impl From<CacheLedgerSnapshot> for CacheLedgerView {
@@ -43,11 +44,13 @@ impl From<CacheLedgerSnapshot> for CacheLedgerView {
                 CacheMissReason::CompactionRepay => "compaction_repay".to_owned(),
                 CacheMissReason::UpstreamTtlExpired => "upstream_ttl_expired".to_owned(),
                 CacheMissReason::ModelOrPrefixChanged => "model_or_prefix_changed".to_owned(),
+                CacheMissReason::ProviderMiss => "provider_miss".to_owned(),
             }),
             normal_suffix_growth: value.normal_suffix_growth.into(),
             compaction_repay: value.compaction_repay.into(),
             upstream_ttl_expired: value.upstream_ttl_expired.into(),
             model_or_prefix_changed: value.model_or_prefix_changed.into(),
+            provider_miss: value.provider_miss.into(),
         }
     }
 }

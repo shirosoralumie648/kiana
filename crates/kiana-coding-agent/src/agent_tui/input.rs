@@ -133,6 +133,46 @@ impl Ui {
         Ok(())
     }
 
+    async fn dialog_key(&mut self, rpc: &mut Rpc, key: &str, rows: usize) -> Result<(), String> {
+        let Some(dialog) = self.dialogs.front_mut() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let answer = match dialog.deferred_route(key, self.last_typed, now) {
+            DraftRoute::Card => dialog.key_at(key, rows, now),
+            DraftRoute::Engage => {
+                dialog.engage(now);
+                dialog.note_draft(&self.draft.text);
+                None
+            }
+            DraftRoute::Draft => {
+                type_draft_key(&mut self.draft, key);
+                self.last_typed = Some(now);
+                dialog.note_draft(&self.draft.text);
+                None
+            }
+            DraftRoute::Swallow => {
+                dialog.note_draft(&self.draft.text);
+                None
+            }
+        };
+        if let Some(answer) = answer {
+            let declined_without_reason = dialog.is_approval()
+                && answer["result"]["decision"] == "decline"
+                && answer["result"]["reason"]
+                    .as_str()
+                    .is_none_or(|reason| reason.trim().is_empty());
+            self.dialogs.pop_front();
+            if declined_without_reason && !self.session.continue_after_reject() {
+                self.stopped_by_reject = true;
+            }
+            if let Some(reply) = self.events.answer(&answer) {
+                rpc.send(&reply).await.map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn key(
         &mut self,
         rpc: &mut Rpc,
@@ -141,45 +181,15 @@ impl Ui {
     ) -> Result<(), String> {
         let is = |s| matches_key(key, s);
         let previous = self.pending_key.take();
+        if self.exit_prompt.is_some() {
+            return self.exit_prompt_key(rpc, key).await;
+        }
         if is("ctrl+d") && !self.dialogs.is_empty() {
-            self.exit = Some(Exit::Quit);
+            self.request_exit();
             return Ok(());
         }
-        if let Some(dialog) = self.dialogs.front_mut() {
-            let now = Instant::now();
-            let answer = match dialog.deferred_route(key, self.last_typed, now) {
-                DraftRoute::Card => dialog.key_at(key, rows, now),
-                DraftRoute::Engage => {
-                    dialog.engage(now);
-                    dialog.note_draft(&self.draft.text);
-                    None
-                }
-                DraftRoute::Draft => {
-                    type_draft_key(&mut self.draft, key);
-                    self.last_typed = Some(now);
-                    dialog.note_draft(&self.draft.text);
-                    None
-                }
-                DraftRoute::Swallow => {
-                    dialog.note_draft(&self.draft.text);
-                    None
-                }
-            };
-            if let Some(answer) = answer {
-                let declined_without_reason = dialog.is_approval()
-                    && answer["result"]["decision"] == "decline"
-                    && answer["result"]["reason"]
-                        .as_str()
-                        .is_none_or(|reason| reason.trim().is_empty());
-                self.dialogs.pop_front();
-                if declined_without_reason && !self.session.continue_after_reject() {
-                    self.stopped_by_reject = true;
-                }
-                if let Some(reply) = self.events.answer(&answer) {
-                    rpc.send(&reply).await.map_err(|e| e.to_string())?;
-                }
-            }
-            return Ok(());
+        if self.dialogs.front().is_some() {
+            return self.dialog_key(rpc, key, rows).await;
         }
         if let Some(help) = &mut self.help {
             if help.key(key) {
@@ -191,6 +201,9 @@ impl Ui {
             if is("escape") || is("ctrl+c") {
                 self.stop_compaction();
             }
+            return Ok(());
+        }
+        if self.stale_cache.is_some() && self.stale_cache_key(rpc, key).await? {
             return Ok(());
         }
         self.notice.clear();
@@ -211,6 +224,9 @@ impl Ui {
         if self.init.is_some() {
             return self.init_key(rpc, key).await;
         }
+        if self.setup_github.is_some() {
+            return self.setup_github_key(rpc, key).await;
+        }
         if self.model_quote_pending() {
             return self.model_quote_key(key).await;
         }
@@ -227,13 +243,10 @@ impl Ui {
         if self.picker.is_none() && self.transcript_key(key).await? {
             return Ok(());
         }
-        if (is("enter") || is("tab"))
-            && if self.picker.is_some() {
-                self.query.rejected
-            } else {
-                self.draft.rejected
-            }
-        {
+        if self.side.is_open() {
+            return self.side.key(rpc, key).await;
+        }
+        if (is("enter") || is("tab")) && self.submission_rejected() {
             return Err(Editor::TOO_LONG.into());
         }
         if self.picker.is_some() {
@@ -244,8 +257,17 @@ impl Ui {
         }
         if draft_typing_key(key) {
             self.last_typed = Some(Instant::now());
+            self.session.prewarm_background_transport();
         }
         self.composer_key(rpc, key, rows, previous).await
+    }
+
+    fn submission_rejected(&self) -> bool {
+        if self.picker.is_some() {
+            self.query.rejected
+        } else {
+            self.draft.rejected
+        }
     }
 
     async fn composer_key(
@@ -290,6 +312,14 @@ impl Ui {
         {
             return self.retry_turn(rpc).await;
         }
+        if is("enter")
+            && self.goal_awaiting_confirmation()
+            && !self.events.active()
+            && self.images.is_empty()
+            && self.draft.text.is_empty()
+        {
+            return self.resume_goal(rpc).await;
+        }
         if self.path_key(key, rows) {
             return Ok(());
         }
@@ -298,7 +328,7 @@ impl Ui {
         } else if matches!(action, Some(Chat::ClearOrQuit | Chat::Cancel)) {
             self.cancel_or_quit(action == Some(Chat::ClearOrQuit), previous);
         } else if is("ctrl+d") && self.draft.text.is_empty() {
-            self.exit = Some(Exit::Quit)
+            self.request_exit()
         } else if is("f1") || (key == "?" && self.draft.text.is_empty()) {
             self.show_help();
         } else if action == Some(Chat::Commands) || (self.draft.text.is_empty() && key == "/") {
@@ -377,8 +407,41 @@ impl Ui {
             rows,
         } = batch;
         for input in keys {
+            if self.exit_prompt.is_some() {
+                match &input {
+                    Input::Key(k) => {
+                        stale = true;
+                        if let Err(error) = Box::pin(self.exit_prompt_key(rpc, k)).await {
+                            self.notice = error;
+                        }
+                        dirty = true;
+                    }
+                    Input::Pointer(p) if p.gesture == mouse::Gesture::Click => {
+                        let target = self.hits.target(*p).map(|(target, _)| *target);
+                        if let Some(target) = target {
+                            stale = true;
+                            if let Err(error) =
+                                Box::pin(self.pointer(rpc, target, 0, p.gesture, rows)).await
+                            {
+                                self.notice = error;
+                            }
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if was_open && !self.approvals.active() {
                 break;
+            }
+            if self.approvals.active()
+                && let Input::Key(k) = &input
+                && matches_key(k, "ctrl+d")
+            {
+                self.request_exit();
+                dirty = true;
+                continue;
             }
             if self.approvals.active() {
                 self.approvals

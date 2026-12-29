@@ -1,32 +1,10 @@
 use std::fs::{self, File, FileTimes};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Barrier;
 use std::time::{Duration, SystemTime};
 
+use kiana_test_support::temp::TestDir;
 use kiana_tui::components::editor::PasteStore;
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let mut random = [0u8; 8];
-        getrandom::fill(&mut random).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("kiana-pastes-{:016x}", u64::from_ne_bytes(random)));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn age(path: &Path, duration: Duration) {
     File::options()
@@ -41,14 +19,14 @@ fn age(path: &Path, duration: Duration) {
 fn persist_across_instances() {
     let dir = TestDir::new();
     let content = "../a 🌱\r\nsecond line\t\n";
-    let first = PasteStore::new(dir.path());
+    let first = PasteStore::new(dir.scratch_dir());
     let key = first.store(content);
     assert_eq!(first.store(content), key);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    let file = dir.path().join(format!("{key}.txt"));
+    assert_eq!(fs::read_dir(dir.scratch_dir()).unwrap().count(), 1);
+    let file = dir.scratch_dir().join(format!("{key}.txt"));
     assert_eq!(fs::read(file).unwrap(), content.as_bytes());
     assert_eq!(
-        PasteStore::new(dir.path()).read(&key).as_deref(),
+        PasteStore::new(dir.scratch_dir()).read(&key).as_deref(),
         Some(content)
     );
     assert_eq!(key.len(), 16);
@@ -61,7 +39,7 @@ fn persist_across_instances() {
 #[test]
 fn matches_sha256_vectors() {
     let dir = TestDir::new();
-    let store = PasteStore::new(dir.path());
+    let store = PasteStore::new(dir.scratch_dir());
     assert_eq!(store.store(""), "e3b0c44298fc1c14");
     assert_eq!(store.store("abc"), "ba7816bf8f01cfea");
     assert_eq!(
@@ -88,11 +66,11 @@ fn file_mode_0600() {
         return;
     }
     let dir = TestDir::new();
-    let store = PasteStore::new(dir.path());
+    let store = PasteStore::new(dir.scratch_dir());
     // SAFETY: This test is isolated in a process dedicated to the restrictive umask case.
     unsafe { libc::umask(0o777) };
     let key = store.store("private");
-    let file = dir.path().join(format!("{key}.txt"));
+    let file = dir.scratch_dir().join(format!("{key}.txt"));
     assert_eq!(
         fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
@@ -108,9 +86,9 @@ fn file_mode_0600() {
 #[test]
 fn missing_file_degrades() {
     let dir = TestDir::new();
-    let store = PasteStore::new(dir.path());
+    let store = PasteStore::new(dir.scratch_dir());
     let key = store.store("original");
-    let file = dir.path().join(format!("{key}.txt"));
+    let file = dir.scratch_dir().join(format!("{key}.txt"));
     fs::write(&file, "orig").unwrap();
     assert_eq!(store.read(&key), None);
     assert_eq!(store.warning_count(), 1);
@@ -123,16 +101,16 @@ fn missing_file_degrades() {
 fn stray_tmp_never_read_and_startup_only_cleans_stale_temp_files() {
     let dir = TestDir::new();
     let key = "ba7816bf8f01cfea";
-    let old = dir.path().join(format!("{key}.txt.tmp.4.0"));
-    let recent = dir.path().join(format!("{key}.txt.tmp.4.1"));
-    let unrelated = dir.path().join("random.txt.tmp.4.0");
+    let old = dir.scratch_dir().join(format!("{key}.txt.tmp.4.0"));
+    let recent = dir.scratch_dir().join(format!("{key}.txt.tmp.4.1"));
+    let unrelated = dir.scratch_dir().join("random.txt.tmp.4.0");
     for file in [&old, &recent, &unrelated] {
         fs::write(file, "abc").unwrap();
     }
     for file in [&old, &unrelated] {
         age(file, Duration::from_secs(90_000));
     }
-    let store = PasteStore::new(dir.path());
+    let store = PasteStore::new(dir.scratch_dir());
     assert!(!old.exists());
     assert!(recent.exists());
     assert!(unrelated.exists());
@@ -146,9 +124,9 @@ fn write_is_atomic_rename() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let dir = TestDir::new();
-    let store = PasteStore::new(dir.path());
+    let store = PasteStore::new(dir.scratch_dir());
     let key = "ba7816bf8f01cfea";
-    let path = dir.path().join(format!("{key}.txt"));
+    let path = dir.scratch_dir().join(format!("{key}.txt"));
     fs::write(&path, "ab").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let old = File::open(&path).unwrap();
@@ -158,7 +136,7 @@ fn write_is_atomic_rename() {
     assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
     assert_eq!(std::io::read_to_string(old).unwrap(), "ab");
     assert_eq!(fs::read_to_string(path).unwrap(), "abc");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.scratch_dir()).unwrap().count(), 1);
 }
 
 #[test]
@@ -169,7 +147,7 @@ fn concurrent_identical_writes_deduplicate() {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 scope.spawn(|| {
-                    let store = PasteStore::new(dir.path());
+                    let store = PasteStore::new(dir.scratch_dir());
                     start.wait();
                     assert_eq!(store.store("identical\n"), store.store("identical\n"));
                     assert_eq!(store.warning_count(), 0);
@@ -180,18 +158,20 @@ fn concurrent_identical_writes_deduplicate() {
             handle.join().unwrap();
         }
     });
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.scratch_dir()).unwrap().count(), 1);
 }
 
 #[test]
 fn cleanup_respects_cutoff() {
     let dir = TestDir::new();
-    let store = PasteStore::new(dir.path());
-    let old = dir.path().join(format!("{}.txt", store.store("expired")));
+    let store = PasteStore::new(dir.scratch_dir());
+    let old = dir
+        .scratch_dir()
+        .join(format!("{}.txt", store.store("expired")));
     let current = store.store("recent");
-    let unrelated = dir.path().join("random.txt");
+    let unrelated = dir.scratch_dir().join("random.txt");
     fs::write(&unrelated, "old").unwrap();
-    let matching_directory = dir.path().join("0123456789abcdef.txt");
+    let matching_directory = dir.scratch_dir().join("0123456789abcdef.txt");
     fs::create_dir(&matching_directory).unwrap();
     let seven_days = Duration::from_secs(7 * 86_400);
     for file in [&old, &unrelated] {
@@ -199,7 +179,7 @@ fn cleanup_respects_cutoff() {
     }
     #[cfg(unix)]
     let link = {
-        let link = dir.path().join("ffffffffffffffff.txt");
+        let link = dir.scratch_dir().join("ffffffffffffffff.txt");
         std::os::unix::fs::symlink(&unrelated, &link).unwrap();
         link
     };
@@ -220,7 +200,7 @@ fn cleanup_respects_cutoff() {
 #[test]
 fn unwritable_directory_falls_back_once() {
     let dir = TestDir::new();
-    let root = dir.path().join("file");
+    let root = dir.scratch_dir().join("file");
     fs::write(&root, "not a directory").unwrap();
     let store = PasteStore::new(&root);
     let first = store.store("first");
@@ -234,10 +214,10 @@ fn unwritable_directory_falls_back_once() {
 #[test]
 fn cleanup_skips_a_symlinked_root() {
     let dir = TestDir::new();
-    let target = dir.path().join("target");
+    let target = dir.scratch_dir().join("target");
     let store = PasteStore::new(&target);
     let key = store.store("preserve");
-    let link = dir.path().join("linked-store");
+    let link = dir.scratch_dir().join("linked-store");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let linked_store = PasteStore::new(&link);
     assert_eq!(

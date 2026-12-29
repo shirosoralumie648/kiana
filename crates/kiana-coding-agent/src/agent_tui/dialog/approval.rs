@@ -245,12 +245,7 @@ impl Dialog {
         last_typed: Option<Instant>,
         now: Instant,
     ) -> DraftRoute {
-        if self.action.is_none()
-            || self.scope.project
-            || self.feedback
-            || self.scope.editing
-            || self.guard.engaged
-        {
+        if self.action.is_none() || self.feedback || self.scope.editing || self.guard.engaged {
             return DraftRoute::Card;
         }
         if matches_key(key, "escape") || matches_key(key, "ctrl+c") {
@@ -352,7 +347,7 @@ impl Dialog {
     }
 
     pub(in crate::agent_tui) fn note_draft(&mut self, text: &str) {
-        if self.action.is_none() || self.scope.project {
+        if self.action.is_none() {
             return;
         }
         self.guard.banner = true;
@@ -375,7 +370,7 @@ impl Dialog {
         width: usize,
         t: Theme,
     ) -> Vec<String> {
-        if self.guard.banner && !self.scope.project {
+        if self.guard.banner {
             let w = width.saturating_sub(4).max(2);
             let note = t.ink(
                 Hint,

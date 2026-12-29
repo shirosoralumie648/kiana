@@ -63,7 +63,7 @@ fn keys(value: &serde_json::Value) -> Vec<String> {
 /// Finding 1（major）：fork 时来源 label 没有 `timestamp`，重建的 label 条目必须省略该键。
 #[test]
 fn branched_session_omits_missing_label_timestamp() {
-    let temp = temp_dir("gate-branch-label-missing-");
+    let temp = TempProject::with_prefix("gate-branch-label-missing-");
     let dir = temp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let path = write_file(
@@ -103,7 +103,7 @@ fn branched_session_omits_missing_label_timestamp() {
 /// Finding 1：非字符串 label timestamp 保留原始 JSON 类型（TS 的 `JSON.stringify`）。
 #[test]
 fn branched_session_preserves_non_string_label_timestamp() {
-    let temp = temp_dir("gate-branch-label-number-");
+    let temp = TempProject::with_prefix("gate-branch-label-number-");
     let dir = temp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let path = write_file(
@@ -138,7 +138,7 @@ fn branched_session_preserves_non_string_label_timestamp() {
 /// `parentId` 键被省略；`getBranch()` 只含新条目。
 #[test]
 fn raw_non_object_tail_makes_leaf_undefined_and_omits_parent_id() {
-    let temp = temp_dir("gate-raw-tail-");
+    let temp = TempProject::with_prefix("gate-raw-tail-");
     let dir = temp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let path = write_file(
@@ -175,7 +175,7 @@ fn raw_non_object_tail_makes_leaf_undefined_and_omits_parent_id() {
 /// Finding 3：`{}` 行（对象但无字符串 id）同样让 leaf 变成 `undefined`，且不写入空串 parentId。
 #[test]
 fn id_less_object_tail_makes_leaf_undefined_and_omits_parent_id() {
-    let temp = temp_dir("gate-idless-tail-");
+    let temp = TempProject::with_prefix("gate-idless-tail-");
     let dir = temp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let path = write_file(
@@ -220,7 +220,7 @@ fn id_less_object_tail_makes_leaf_undefined_and_omits_parent_id() {
 /// 追加条目写 `"parentId":null`，树里两者都是根。
 #[test]
 fn null_id_entry_keeps_null_leaf() {
-    let temp = temp_dir("gate-null-id-");
+    let temp = TempProject::with_prefix("gate-null-id-");
     let dir = temp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let path = write_file(
@@ -247,7 +247,7 @@ fn null_id_entry_keeps_null_leaf() {
 /// 追加条目省略 `parentId`（评审期望）。
 #[test]
 fn non_string_id_entry_is_counted_and_raw_id_preserved() {
-    let temp = temp_dir("gate-number-id-");
+    let temp = TempProject::with_prefix("gate-number-id-");
     let dir = temp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let path = write_file(
@@ -450,7 +450,7 @@ fn usage_breakdown_reads_raw_message_of_unknown_entry() {
 /// Finding 9：`findMostRecentSession(dir, "")` 的空串 cwd 是假值 → 不做 cwd 过滤。
 #[test]
 fn find_most_recent_session_empty_cwd_does_not_filter() {
-    let temp = temp_dir("gate-recent-cwd-");
+    let temp = TempProject::with_prefix("gate-recent-cwd-");
     let dir = temp.path().to_path_buf();
     let old_path = dir.join("old.jsonl").to_string_lossy().into_owned();
     let new_path = dir.join("new.jsonl").to_string_lossy().into_owned();

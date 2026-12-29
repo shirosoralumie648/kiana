@@ -283,6 +283,7 @@ impl Desk {
             return Err(Error::Invalid);
         }
         self.preferences.model = model;
+        self.preferences.model_disabled = self.preferences.model.is_none();
         Ok(())
     }
 

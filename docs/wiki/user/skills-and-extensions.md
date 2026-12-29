@@ -418,11 +418,14 @@ kiana install ./local/path
 | 名称 | 说明 |
 | --- | --- |
 | `llama.cpp` | 本地 llama.cpp provider 与 `/llama` 命令；不可被同名扩展替换（`--no-extensions` 或 `-builtin:llama.cpp` 仍可关闭） |
+| `mcp` | MCP 支持与 `/mcp` 命令；可被同名扩展替换 |
 | `codemode` | codemode 工具；可被同名扩展替换 |
 | `tool-search` | 工具搜索；可被同名扩展替换 |
-| `mcp` | MCP 支持与 `/mcp` 命令；可被同名扩展替换 |
+| `xlsx-form` | Excel 模板填写（`xlsx_form`）；默认不激活，按需启用（`--tools xlsx_form`、`defaultTools`、`setActiveTools()`），不进入每个 Agent 会话；可被同名扩展替换 |
 
 `--no-mcp` 等价于按名禁用内置 `mcp`（不连接服务器、不暴露 MCP 工具），并不影响其它内置扩展。
+
+`xlsx-form` 默认不激活、不进入每个 Agent 会话：它的 `xlsx_form` 工具按需通过 `--tools xlsx_form`、settings 的 `defaultTools` 或 `setActiveTools()` 启用。详见[工具](tools.md#excel-模板填写xlsx_form)。
 
 ### 扩展发现
 

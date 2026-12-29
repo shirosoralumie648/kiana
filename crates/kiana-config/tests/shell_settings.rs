@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use kiana_config::settings::diagnostics::{DiagnosticKind, SettingsDiagnostic};
 use kiana_config::settings::{
-    BackgroundSettings, Settings, SettingsManager, SettingsManagerCreateOptions, ShellSettings,
-    ShellSnapshotSettings, validate_shell_settings,
+    BackgroundModelSetting, BackgroundSettings, Settings, SettingsManager,
+    SettingsManagerCreateOptions, ShellSettings, ShellSnapshotSettings, validate_shell_settings,
 };
 use kiana_core::shell::{Platform, shell_config_with};
 use kiana_json::js_object::stringify;
@@ -400,6 +400,7 @@ fn background_settings_parse_and_validate() {
     let files = TestSettings::new();
     let defaults = BackgroundSettings {
         max_concurrency: 8,
+        model: BackgroundModelSetting::Auto,
         retention_ms: 604_800_000,
     };
     assert_eq!(
@@ -416,6 +417,9 @@ fn background_settings_parse_and_validate() {
             json!({"maxConcurrency": 4_294_967_296_u64}),
             "background.maxConcurrency",
         ),
+        (json!({"model": ""}), "background.model"),
+        (json!({"model": 7}), "background.model"),
+        (json!({"model": null}), "background.model"),
         (json!({"retentionMs": -1}), "background.retentionMs"),
         (json!({"retentionMs": "7d"}), "background.retentionMs"),
         (json!({"bogus": 1}), "background.bogus"),
@@ -429,17 +433,51 @@ fn background_settings_parse_and_validate() {
         assert_warning(&manager.background_settings_diagnostics(), path);
     }
 
-    files.write_global(json!({"background": {"maxConcurrency": 2, "retentionMs": 0}}));
+    files.write_global(json!({
+        "background": {"maxConcurrency": 2, "model": "claude-haiku-5-5", "retentionMs": 0}
+    }));
     assert_eq!(
         files.manager().get_background_settings_with_diagnostics(),
         (
             BackgroundSettings {
                 max_concurrency: 2,
+                model: BackgroundModelSetting::Model("claude-haiku-5-5".into()),
                 retention_ms: 0
             },
             vec![]
         )
     );
+    files.write_global(json!({"background": {"model": "off"}}));
+    assert_eq!(
+        files.manager().get_background_settings().model,
+        BackgroundModelSetting::Off
+    );
+    files.write_global(json!({"background": {"model": "auto"}}));
+    assert_eq!(
+        files.manager().get_background_settings().model,
+        BackgroundModelSetting::Auto
+    );
+    files.write_global(json!({"background": {"model": " OFF "}}));
+    assert_eq!(
+        files.manager().get_background_settings().model,
+        BackgroundModelSetting::Off
+    );
+    files.write_global(json!({"background": {"model": "GPT-6-Luna"}}));
+    assert_eq!(
+        files.manager().get_background_settings().model,
+        BackgroundModelSetting::Model("GPT-6-Luna".into())
+    );
+    for invalid in [" ", "has space", "bad\nid", "x".repeat(257).as_str()] {
+        files.write_global(json!({"background": {"model": invalid}}));
+        assert_eq!(
+            files.manager().get_background_settings().model,
+            BackgroundModelSetting::Auto
+        );
+        assert_warning(
+            &files.manager().background_settings_diagnostics(),
+            "background.model",
+        );
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 import type { Dialog, Planning } from './planning';
+import type { ProvenanceResponse, RecordResponse, RecordStepResponse } from './record';
 // The webview never has a network connection. All bearer-authorized
 // requests and foreground recovery live in the trusted extension host.
 import { randomUUID } from 'node:crypto';
@@ -144,6 +145,17 @@ export type ProjectEnvironment = {
   envrc_present: boolean;
   envrc_preview?: string | null;
 };
+export type RuleOrigin = 'project' | 'global' | 'claude';
+export type RuleInfo = {
+  path: string;
+  origin: RuleOrigin;
+  patterns: string[];
+  eager: boolean;
+  bytes: number;
+};
+export type RuleDiagnostic = { file: string; line: number | null; message: string };
+export type RuleList = { rules: RuleInfo[]; diagnostics: RuleDiagnostic[] };
+export type SavedRule = { path: string; etag: string };
 export type Approval = {
   approval_id: string;
   decision_seq: number;
@@ -156,6 +168,7 @@ export type Approval = {
   decision_scope?: object;
   payload: { truncated: boolean };
 };
+export type PromptAttachment = { attachment_ref: string; media_type: string };
 export type ModelInfo = { provider: string; id: string; name?: string; input: string[] };
 export type SessionModelInfo = {
   model: ModelInfo | null;
@@ -938,6 +951,12 @@ export class Host {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     return (await (await this.request('/api/v1/spaces/' + this.space + '/' + route, body)).json()) as T;
   }
+  rules() {
+    return this.project<RuleList>('rules');
+  }
+  saveRule(request: { name: string; content: string; paths: string[] }) {
+    return this.project<SavedRule>('rules', request);
+  }
   async environment(cwd = '') {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     const query = cwd ? '?cwd=' + encodeURIComponent(cwd) : '';
@@ -994,6 +1013,26 @@ export class Host {
   async history(session_id: string) {
     const page = await this.rpc<{ items: Entry[] }>('sessions.messages', { session_id, limit: 100 });
     return page.items;
+  }
+  async record(session_id: string): Promise<RecordResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = '?session_id=' + encodeURIComponent(session_id);
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/record' + query)
+    ).json()) as RecordResponse;
+  }
+  async recordStep(session_id: string, entry_id: string): Promise<RecordStepResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = '?session_id=' + encodeURIComponent(session_id) + '&step=' + encodeURIComponent(entry_id);
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/record' + query)
+    ).json()) as RecordStepResponse;
+  }
+  async provenance(): Promise<ProvenanceResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/provenance?limit=1000')
+    ).json()) as ProvenanceResponse;
   }
   async sessions(): Promise<SessionHeader[]> {
     const page = await this.rpc<{ items?: SessionHeader[] }>('sessions.list', {});
@@ -1109,15 +1148,31 @@ export class Host {
       idempotency_key: randomUUID(),
     });
   }
-  prompt(view: Snapshot, text: string) {
+  prompt(view: Snapshot, text: string, attachments: PromptAttachment[] = []) {
     if (!this.ready || view.incomplete || view.active_turn || view.focus.resolution !== 'none')
       throw new HostError('E_CONFLICT');
     return this.rpc<{ turn_id: string; accepted_seq: number }>('session.prompt', {
       session_id: view.session_id,
       text,
-      attachments: [],
+      attachments,
       expected_focus_epoch: view.focus.focus_epoch ?? 0,
       idempotency_key: randomUUID(),
+    });
+  }
+  steer(
+    sessionId: string,
+    text: string,
+    expectedTurnId: string,
+    expectedScope: object,
+    anchors: unknown[] = [],
+  ) {
+    if (!this.ready) throw new HostError('E_UNAVAILABLE');
+    return this.rpc<{ accepted: boolean; queued: boolean; anchors?: unknown[] }>('steer', {
+      session_id: sessionId,
+      text,
+      expected_turn_id: expectedTurnId,
+      expected_scope: expectedScope,
+      anchors,
     });
   }
   recover(view: Snapshot, action: 'continue' | 'discard' | 'restart', interruption: Interruption) {

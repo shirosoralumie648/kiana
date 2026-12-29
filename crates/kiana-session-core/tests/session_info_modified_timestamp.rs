@@ -22,7 +22,7 @@ fn create_session_file(path: &str) {
 /// TS: "uses last user/assistant message timestamp instead of file mtime"
 #[tokio::test]
 async fn uses_last_user_assistant_message_timestamp_instead_of_file_mtime() {
-    let temp = temp_dir("kiana-session-modified-");
+    let temp = TempProject::with_prefix("kiana-session-modified-");
     let file_path = format!("{}/modified.jsonl", temp.path().to_string_lossy());
     create_session_file(&file_path);
 
@@ -69,7 +69,7 @@ async fn uses_last_user_assistant_message_timestamp_instead_of_file_mtime() {
 /// 期望值由 TS 参考实现生成（vitest probe `list`）。
 #[tokio::test]
 async fn build_session_info_matches_typescript_on_malformed_files() {
-    let temp = temp_dir("kiana-session-info-malformed-");
+    let temp = TempProject::with_prefix("kiana-session-info-malformed-");
     let dir = temp.path().to_string_lossy().into_owned();
     std::fs::write(
         format!("{dir}/a.jsonl"),
@@ -107,7 +107,7 @@ async fn build_session_info_matches_typescript_on_malformed_files() {
 /// 期望值由 TS 参考实现生成（vitest probe，`SessionManager.list(cwd, dir)`）。
 #[tokio::test]
 async fn build_session_info_matches_typescript_for_unvalidated_message_content() {
-    let temp = temp_dir("kiana-session-info-content-");
+    let temp = TempProject::with_prefix("kiana-session-info-content-");
     let dir = temp.path().to_string_lossy().into_owned();
     let header = |id: &str| {
         format!(
@@ -190,7 +190,7 @@ async fn build_session_info_matches_typescript_for_unvalidated_message_content()
 /// 期望值由 TS 参考实现生成（vitest probe）。
 #[tokio::test]
 async fn build_session_info_uses_js_date_coercion_for_created() {
-    let temp = temp_dir("kiana-session-created-");
+    let temp = TempProject::with_prefix("kiana-session-created-");
     let dir = temp.path().to_string_lossy().into_owned();
     let cases: [(&str, &str); 4] = [
         ("null", "null"),
@@ -230,7 +230,7 @@ async fn build_session_info_uses_js_date_coercion_for_created() {
 /// JS `String(value)` 转换（`5` → `"5"`、`7` → `"7"`；`null`/缺省保持 `None`）。
 #[tokio::test]
 async fn build_session_info_stringifies_raw_id_and_parent_session() {
-    let temp = temp_dir("kiana-session-raw-header-");
+    let temp = TempProject::with_prefix("kiana-session-raw-header-");
     let dir = temp.path().to_string_lossy().into_owned();
     std::fs::write(
         format!("{dir}/raw.jsonl"),
@@ -252,7 +252,7 @@ async fn build_session_info_stringifies_raw_id_and_parent_session() {
 
 #[tokio::test]
 async fn large_session_listing_reads_complete_records_from_head_and_tail() {
-    let temp = temp_dir("kiana-session-info-large-");
+    let temp = TempProject::with_prefix("kiana-session-info-large-");
     let dir = temp.path().to_string_lossy().into_owned();
     let mut contents = concat!(
         r#"{"type":"session","id":"large","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/tmp"}"#,

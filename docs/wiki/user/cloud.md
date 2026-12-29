@@ -4,23 +4,26 @@ Kiana 的本机 Agent 和 Work 默认可以独立运行。使用多设备功能�
 
 ## 从零部署
 
-如果发行包没有默认账号地址，你可以使用可信管理员提供的地址，也可以自己部署。自托管会在 Cloudflare 上公开服务并使用 D1、R2 和 Durable Objects，可能产生费用。先确认账号已开通 R2，准备一个 GitHub OAuth App，并按[部署说明](../../../cloud/README.md#从零部署)安装 Rust、Node.js 和 `worker-build`。
+如果发行包没有默认账号地址，你可以使用可信管理员提供的地址，也可以自己部署。自托管会在 Cloudflare 上公开服务并使用 D1、R2 和 Durable Objects，可能产生费用。先确认账号已开通 R2，准备一个 GitHub OAuth App，并安装 Node.js 24.2 或更高版本；不需要安装 Rust 或 `worker-build`。
 
-从仓库根目录运行以下命令。
+装有 kiana 时，一条命令即可部署：
 
 ```sh
-cd cloud
-npm ci
 npx wrangler login
-npm run deploy:setup
-npm run doctor
+kiana cloud deploy
 ```
 
-脚本会显示目标账号和回调地址。把这个地址完整复制到 GitHub OAuth App，确认后再输入客户端 ID 和密钥。推送可以暂时关闭。脚本会创建缺少的资源、应用迁移、部署服务并打印访问地址。脚本默认把仓库根 `Cargo.toml` 的当前发行版写入 `PUBLIC_LATEST_VERSION` 供客户端检查新版本；需要指定其他版本时可在部署前设置同名环境变量覆盖。再次执行时保留同一套账号和数据，版本未变时跳过重复发布。自检会报告缺少的迁移、OAuth 配置、R2 写入和推送状态。最后用下节的设备登录验证 GitHub 的实际授权。
+它会从 GitHub Release 下载与本机 kiana 同版本的 `kiana-cloud-<版本>.tar.gz`，用同目录的 `SHA256SUMS` 校验后才解压，再运行 `node scripts/deploy.mjs`。可用 `--name <Worker>` 指定 Worker 名称，`--yes` 跳过确认，`--push` 开启推送，`--force` 强制重新发布。它会把服务地址保存到本机，不能与 `--ephemeral` 或 `--no-config` 一起使用。发行包内的 `VERSION` 与本机 kiana 版本不一致时会先打印警告；没有 `--yes` 时询问是否继续，默认不继续。部署成功后服务地址保存在本机 `cloud-origin` 文件，接着进入 `kiana login --device-code`，之后可用 `kiana devices list` 查看设备。`kiana cloud deploy` 只支持正式版本 tag（`vX.Y.Z`），预发布 tag 的发行包不会被下载。
+
+也可以从 [Releases](https://github.com/shirosoralumie648/kiana/releases) 下载 `kiana-cloud-<版本>.tar.gz`，解压后在目录里运行 `node scripts/deploy.mjs` 和 `node scripts/doctor.mjs`。从仓库部署的方法见[部署说明](../../../cloud/README.md#从零部署)。
+
+脚本会显示目标账号和回调地址。把这个地址完整复制到 GitHub OAuth App，确认后再输入客户端 ID 和密钥。推送可以暂时关闭。脚本会创建缺少的资源、应用迁移、部署服务并打印访问地址。脚本默认把当前发行版写入 `PUBLIC_LATEST_VERSION` 供客户端检查新版本；需要指定其他版本时可在部署前设置同名环境变量覆盖。再次执行时保留同一套账号和数据，版本未变时跳过重复发布。自检会报告缺少的迁移、OAuth 配置、R2 写入、推送状态和规划模型配置。最后用下节的设备登录验证 GitHub 的实际授权。
+
+`deploy:setup` 还会问要不要给管家配一个规划模型（可跳过）。选协议、填模型 ID 和地址，再隐藏输入密钥；脚本把模型写入 `MODEL_CATALOG`、把默认规划模型写入 `PM_DEFAULT_MODEL`，密钥只存在 Worker Secret（`MODEL_KEY_…`），不写进配置或日志。跳过时部署照常完成，管家按规则派工，之后可在网页管家设置或 `kiana work pm model` 里选。`npm run doctor` 会按实际生效的模型列表（`MODEL_CATALOG` 加上管理后台的托管模型，以及管理员的 `config.models` 白名单）检查规划模型配置；设置可选的 `DOCTOR_TOKEN` 后还会探测上游连通性。`MODEL_CATALOG` 缺失或解析失败按“地址/配置不对”报错，不算通过；读取管理员配置（`admin_revisions`）失败也会报错。本地 `npm run doctor -- --local http://127.0.0.1:8787` 从 `.dev.vars` 读取绑定和 Secret 名（可用 `--dev-vars <文件>` 指定），只探测本地回环地址；文件不存在或读不了会直接报错。
 
 管理员可另行配置[签名模型目录](../../../cloud/README.md#发布模型目录)。它只提供模型参考资料，无需登录账号。自托管时，模型目录与设备备份使用不同的 R2 桶。
 
-发行包可在编译时用 `KIANA_DEFAULT_CLOUD_ORIGIN` 指定地址。设置 `KIANA_API_BASE_URL` 会覆盖编译值，已有设备令牌仍绑定原账号服务。未配置时 `kiana login` 会显示设置指引，本地会话可照常使用。
+发行包可在编译时用 `KIANA_DEFAULT_CLOUD_ORIGIN` 指定默认地址。优先级从高到低：运行时设置的 `KIANA_API_BASE_URL`、`kiana cloud deploy` 保存的本地地址、`KIANA_DEFAULT_CLOUD_ORIGIN`。已有设备令牌仍绑定原账号服务。未配置时 `kiana login` 会显示设置指引，本地会话可照常使用。
 
 ## 登录与撤销
 
@@ -53,6 +56,10 @@ kiana connect
 `kiana connect` 默认没有允许读取的项目目录。在测试目录中加上 `--allow-root . --auto-approve-readonly` 才会自动批准该目录内符合条件的只读请求。仅开放必要范围，按 Ctrl+C 结束。普通连接不会执行项目命令。通过 WebSocket 的加密信封由两个端点处理，中继仅转发密文，校验方向并拒绝在同一加密任务中传送明文结果。登录、设备状态和路由元数据由账号服务读取。
 
 账号服务不可用时仍可直接通过已配置的模型使用本机 Agent。设置新服务地址不会把旧账号下的令牌转过去。
+
+## 云端请求失败时
+
+云端请求、设备登录和账号操作失败时，终端会先说明属于哪一类失败（离线、未登录、登录已过期、没有权限、被限流、服务端出错、超时、网络不通、响应中断或过大、凭据文件损坏等），再给出下一步。凭据文件损坏或读写失败时会带出文件路径。中文和英文界面各有一套文字，原来的错误文字保留在说明里。
 
 ## 换设备继续对话
 

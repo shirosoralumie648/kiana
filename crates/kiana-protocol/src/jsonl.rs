@@ -76,8 +76,12 @@ pub const DEFAULT_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// JSONL 分帧错误。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LineReadError {
+    /// 一行超过单行字节上限：该帧被丢弃，读取器继续找下一个 LF。
     #[error("JSONL line exceeds the {max_line_bytes}-byte limit")]
-    LineTooLong { max_line_bytes: usize },
+    LineTooLong {
+        /// 触发的单行字节上限（来自调用方配置或 `DEFAULT_MAX_LINE_BYTES`）。
+        max_line_bytes: usize,
+    },
 }
 
 /// The complete lines and framing errors produced by one input chunk.
@@ -88,7 +92,9 @@ pub enum LineReadError {
 #[derive(Debug, Default, PartialEq, Eq)]
 #[must_use = "inspect the lines and framing errors returned for this chunk"]
 pub struct LineReadBatch {
+    /// 这一块输入中成功切出的完整行（不含换行符）。
     pub lines: Vec<String>,
+    /// 这一块输入中被拒绝的帧；与成功行一起按帧顺序产生。
     pub errors: Vec<LineReadError>,
 }
 

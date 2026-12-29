@@ -29,7 +29,9 @@ fn validate_wire_integer(value: u64) -> Result<(), IdentityWireError> {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginMode {
+    /// 绑定设备密钥的持久登录。
     PersistentDevice,
+    /// 只在内存中保留会话和凭据的临时登录。
     EphemeralGuest,
 }
 
@@ -43,10 +45,15 @@ impl LoginMode {
 /// 账户已绑定的 Ed25519 公钥记录。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeviceKeyRecord {
+    /// 设备记录的唯一标识。
     pub device_id: String,
+    /// 已绑定的 Ed25519 公钥，32 字节的十六进制编码（64 个字符）。
     pub public_key_ed25519_hex: String,
+    /// 设备平台标识；空白时记录不生效。
     pub platform: String,
+    /// 登记时间（毫秒时间戳）；大于 `now_ms` 时 `is_active_at` 为 false。
     pub enrolled_at_ms: u64,
+    /// 是否已撤销；撤销后 `is_active_at` 为 false。
     pub revoked: bool,
 }
 
@@ -178,14 +185,19 @@ impl EphemeralSessionPolicy {
 /// 创建或消费二次确认挑战时的错误。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum StepUpApprovalError {
+    /// 挑战字段为空、有效窗口非法或时间超出 JavaScript 精确整数范围。
     #[error("step-up challenge has missing fields or an invalid validity window")]
     InvalidChallenge,
+    /// 挑战已被一份答复消费。
     #[error("step-up challenge has already been consumed")]
     AlreadyConsumed,
+    /// 当前时间不在 `[issued_at_ms, expires_at_ms)` 窗口内。
     #[error("step-up challenge is outside its validity window")]
     Expired,
+    /// 答复的设备 ID、动作摘要或 nonce 与签发的挑战不符。
     #[error("step-up approval does not match the issued challenge")]
     Mismatch,
+    /// 连续不匹配次数达到 `MAX_STEP_UP_ATTEMPTS`，挑战作废。
     #[error("step-up challenge has exhausted its failed attempts")]
     AttemptsExhausted,
 }

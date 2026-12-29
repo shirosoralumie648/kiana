@@ -400,6 +400,7 @@ KIANA_TEST_BIN=/path/to/legacy-kiana KIANA_CLOUD_DIR=/path/to/legacy-checkout \
 
 - 调整 Wiki 或 README 后运行 `python3 scripts/check_architecture.py --check-docs`。它离线核对本地链接、Markdown 标题和显式锚点，跳过代码块和外部网址。链接到同名小节时，第二个标题使用 `-1` 后缀。改名后也要核对其他页面的入口。
 - 只改注释时，先按[注释规范](maintainer/comment-standards.md)保存原文件，再用 `scripts/check_comment_only_diff.py` 比较代码。文档链接还需用 `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` 检查。
+- 8 个 crate（kiana-json、kiana-sdk、kiana-lsp、kiana-codemode、kiana-host、kiana-desktop-core、kiana-protocol、kiana-ext-api）的 `src/lib.rs` 开了 `#![deny(missing_docs)]`：公开项缺说明会在 `cargo check` / `cargo clippy` 阶段直接报错。
 - 升级 Wasmtime 后，核对 [Cargo.lock](../../Cargo.lock) 中的 `cranelift-codegen` 与[本机代码缓存指纹](../../crates/kiana-codemode/src/wasm/disk_cache.rs)。即使输入的 Wasm 字节未变，编译器补丁也可能改变生成的原生代码。Linux 上运行 `cargo test --locked -p kiana-codemode --lib wasm::disk_cache` 验证。
 - 变更版本、安装脚本或发布流水线后，按[候选构建、验证和发布](13-release-and-compatibility.md)的顺序操作。候选包可以先下载验收，标签只指向通过检查的提交。
 
@@ -418,6 +419,8 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 - 测试要重新启动自己时，用 `test_name!("测试名")` 取全名。写旧名字会匹配不到任何测试，而程序照样返回成功。
 - CI 用 `cargo nextest`，每条测试一个进程。普通 `cargo test` 里它们共用主题、模型接口登记表这些整个进程只有一份的东西，同时跑会互相影响。跑 `kiana-session`、`kiana-tui`、`kiana-extensions` 时加 `-- --test-threads=1`。
 - 会改掉整个进程的状态、又不还原的测试单独编成程序，要单独跑的也是。名单和原因在 [check_tests_wired.py](../../scripts/check_tests_wired.py) 的 `ALONE`，跑它们用 `--test 文件名`。
+- 大结构、长文本断言用 `pretty_assertions::assert_eq`（不要全量替换）：在所在模块顶部写 `use pretty_assertions::assert_eq;`（嵌套 `mod` 内要各自 `use` 或 `use super::assert_eq;`），对应 crate 的 `[dev-dependencies]` 写 `pretty_assertions = { workspace = true }`，失败时能直接看出两边差异。
+- 单个测试文件（`crates/*/tests/**/*.rs`、`crates/*/src/**/tests.rs`）不超过 2000 行；已超的旧文件列在 `.config/test-length-ratchet.json` 里，只许变短。`python3 -B scripts/check_architecture.py --check-test-length` 检查。
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 
@@ -626,7 +629,26 @@ python3 scripts/check_desktop_isolation.py
 python3 scripts/check_i18n_catalog.py
 ```
 
-[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 29 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+`scripts/check_architecture.py --check-ratchet` 同时按 crate 数公开的 `Result<_, String>` 函数：上限存在 `.config/result-string-ratchet.json`，未登记的 crate 上限是 0，只许变少；超限时报出 crate、`path:line 函数名`、当前值和上限，`--json` 报告带按 crate 的 `result_string_counts` 和 `result_string_limits`。`--update-ratchet` 会在两个检查都无错时把 `.config/arch-ratchet.json` 和这份上限一起收紧。
+
+[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib`（30 个 crate）和 `--tests`（29 个 crate，`kiana-test-support` 没有 `tests/` 目标）。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+
+## 性能基准
+
+两个 Criterion-free 的 bench 用 `harness = false`，`cargo bench` 会直接运行（加 `-- --smoke` 是 PR 冒烟用的快速档）。本机命令：
+
+```bash
+cargo bench -p kiana-tui --bench alt_screen_bench
+cargo bench -p kiana-tui --bench render_churn_bench
+cargo test --release -p kiana-coding-agent --test suite_terminal -- u3_terminal::compiled_binary_startup_latency --ignored --nocapture
+cargo test --release -p kiana-tui --test suite_screen -- alt_screen_large_transcript_bench:: --ignored --nocapture
+```
+
+PR 入口是 [`gate-check.yml`](../../.github/workflows/gate-check.yml) 的 `perf-smoke` 任务（只跑两个 bench 的 `--smoke`，只看退出码）；每晚入口是 [`perf.yml`](../../.github/workflows/perf.yml)（用正式版编译设置在固定 `ubuntu-24.04` 上量四个数，写进 `perf-trend` 的 30 天表）。汇总、趋势和回退判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)，单测命令：
+
+```bash
+python3 -B scripts/test_check_perf_report.py
+```
 
 ## 验证 wasm 核心库
 

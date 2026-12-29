@@ -17,6 +17,28 @@ impl Feed {
             );
             return Some(self.rows.len() - 1);
         }
+        if packet["type"] == "hook_notification"
+            && matches!(
+                packet["hookEvent"].as_str(),
+                Some("background_model" | "background_recap")
+            )
+        {
+            self.note(
+                packet["level"] == "warning",
+                text(&packet["message"]).trim().to_owned(),
+            );
+            return Some(self.rows.len() - 1);
+        }
+        // The model sends progress notes to the user while working; they are
+        // plain notices, not hook warnings.
+        if packet["type"] == "hook_notification" && packet["hookEvent"] == "agent_message" {
+            let message = text(&packet["message"]).trim();
+            if message.is_empty() {
+                return None;
+            }
+            self.note(packet["level"] == "warning", message.to_owned());
+            return Some(self.rows.len() - 1);
+        }
         if packet["type"] != "hook_notification"
             || packet["level"].as_str().unwrap_or_default() != "warning"
         {
@@ -211,6 +233,31 @@ mod tests {
             .join("\n");
         assert!(screen.contains("本地提示"), "{screen}");
         assert!(screen.contains("钩子 PostToolUse"), "{screen}");
+    }
+
+    #[test]
+    fn agent_message_notifications_show_as_plain_notices() {
+        let mut feed = Feed::default();
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "agent_message",
+            "level": "info",
+            "message": "正在检查测试结果"
+        }));
+        assert_eq!(index, Some(0));
+        assert!(matches!(&feed.rows[0], Entry::Notice(false, body) if body == "正在检查测试结果"));
+        let viewport = feed.viewport(Theme::Plain, 120, 20, &mut 0);
+        let screen = viewport.lines.join("\n");
+        assert!(screen.contains("正在检查测试结果"), "{screen}");
+        assert!(!screen.contains("钩子"), "{screen}");
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "agent_message",
+            "level": "warning",
+            "message": "这一步可能失败"
+        }));
+        assert_eq!(index, Some(1));
+        assert!(matches!(&feed.rows[1], Entry::Notice(true, body) if body == "这一步可能失败"));
     }
 
     #[test]

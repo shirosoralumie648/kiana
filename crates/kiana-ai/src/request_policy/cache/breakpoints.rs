@@ -245,5 +245,32 @@ fn mark_last_content_block(message: &mut Value) -> bool {
         .is_some_and(insert_marker)
 }
 
+/// 该模型的 API 是否支持长 prompt 缓存保留（Anthropic `ttl:"1h"` /
+/// OpenAI `prompt_cache_retention: "24h"` / Bedrock cachePoint `ttl:"1h"` /
+/// kiana-messages `cacheRetention`）。
+///
+/// `anthropic-messages` 与 `openai-responses` / `openai-completions` 各自读
+/// `supportsLongCacheRetention` 兼容开关；`bedrock-converse-stream` 在
+/// `supports_prompt_caching` 为真时写 `cachePoint` 的 `ttl:"1h"`，`kiana-messages`
+/// 在显式选项时写 `cacheRetention`，两者都支持长保留。`mistral-conversations`、
+/// `google-generative-ai` 等没有该参数的 API 一律 `false`，避免把
+/// `CacheRetention::Long` 变成请求体里的多余字段。
+pub fn supports_long_cache_retention(model: &Model) -> bool {
+    match model.api.as_str() {
+        "anthropic-messages" => {
+            crate::api::anthropic_messages::get_anthropic_compat(model)
+                .supports_long_cache_retention
+        }
+        "openai-responses" => {
+            crate::api::openai_responses::get_compat(model).supports_long_cache_retention
+        }
+        "openai-completions" => {
+            crate::api::openai_completions::get_compat(model).supports_long_cache_retention
+        }
+        "bedrock-converse-stream" | "kiana-messages" => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests;

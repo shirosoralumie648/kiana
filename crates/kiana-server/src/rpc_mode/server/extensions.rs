@@ -28,6 +28,7 @@ impl RpcServer {
     /// `rebindSession()`：绑定扩展、重新订阅会话事件。
     #[doc(hidden)]
     pub async fn rebind_session(self: &Arc<Self>) {
+        self.close_side().await;
         self.projection_failed.store(false, Ordering::SeqCst);
         let session = self.host.session();
         *lock(&self.session) = Some(Arc::clone(&session));

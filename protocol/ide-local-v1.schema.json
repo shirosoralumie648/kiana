@@ -2123,7 +2123,8 @@
         "normal_suffix_growth",
         "compaction_repay",
         "upstream_ttl_expired",
-        "model_or_prefix_changed"
+        "model_or_prefix_changed",
+        "provider_miss"
       ]
     },
     "CacheMissCount": {
@@ -2149,7 +2150,7 @@
     },
     "CacheLedgerSnapshot": {
       "type": "object",
-      "description": "Cumulative four-category prompt cache miss ledger for the bound agent session.",
+      "description": "Cumulative five-category prompt cache miss ledger for the bound agent session.",
       "properties": {
         "latest_reason": {
           "$ref": "#/$defs/CacheMissReason"
@@ -2165,13 +2166,17 @@
         },
         "model_or_prefix_changed": {
           "$ref": "#/$defs/CacheMissCount"
+        },
+        "provider_miss": {
+          "$ref": "#/$defs/CacheMissCount"
         }
       },
       "required": [
         "normal_suffix_growth",
         "compaction_repay",
         "upstream_ttl_expired",
-        "model_or_prefix_changed"
+        "model_or_prefix_changed",
+        "provider_miss"
       ],
       "additionalProperties": false
     },

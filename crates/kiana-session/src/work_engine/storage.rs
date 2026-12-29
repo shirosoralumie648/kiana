@@ -60,7 +60,7 @@ pub(super) fn list(directory: &Path, extension: &str) -> io::Result<Vec<String>>
     Ok(ids)
 }
 
-pub(super) fn read_text(path: &Path, limit: u64) -> io::Result<String> {
+pub(crate) fn read_text(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
     open_regular(path)?
         .take(limit + 1)

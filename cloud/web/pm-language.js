@@ -28,7 +28,13 @@ document.addEventListener('DOMContentLoaded', () => {
     '账号用量':'Account usage','加密备份':'Encrypted backups','设备配对':'Pair device','退出登录':'Sign out',
     '和管家对话':'Talk to the assistant','消息':'Message','发送':'Send','工单':'Tickets','工作台':'Workspace','派工选项':'Dispatch options',
     '交代任务，或用 @项目名 指定项目…':'Describe a task or use @project to select it…',
-    '每行一项，可留空。例如 file:README.md exists':'Optional, one per line. Example: file:README.md exists'
+    '每行一项，可留空。例如 file:README.md exists':'Optional, one per line. Example: file:README.md exists',
+    '审批确认':'Approval confirmation','每次都要':'Every time','5 分钟':'5 minutes','15 分钟':'15 minutes','1 小时':'1 hour',
+    '这台设备不支持通行密钥。':'This device does not support passkeys.',
+    '在支持的设备上重新登录后再批准':'Sign in again on a supported device to approve',
+    '或回到执行设备处理。':'Or handle it on the executor device.',
+    '现在按规则派工，配上规划模型后能拆任务、挑设备。':'Dispatch follows the rules now; add a planning model to split tasks and pick devices.',
+    '配置规划模型':'Set up a planning model','模型目录':'Model catalog','知道了':'Got it'
   };
   const staticRows = [];
   for (const root of [...document.body.children]) {

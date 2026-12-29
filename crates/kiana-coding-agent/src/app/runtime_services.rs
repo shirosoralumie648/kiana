@@ -19,7 +19,9 @@ use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption}
 use kiana_config::settings::IdeSettings;
 use kiana_config::settings::SettingsManager;
 use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
-use kiana_extensions::builtins::{McpExtensionOptions, create_mcp_extension};
+use kiana_extensions::builtins::{
+    McpExtensionOptions, XlsxFormGuard, create_mcp_extension, create_xlsx_form_extension_with_guard,
+};
 use kiana_resources::loader::DefaultResourceLoaderOptions;
 use kiana_session::agent_session::sandbox_config::SandboxEnvSnapshot;
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
@@ -54,11 +56,12 @@ pub(super) async fn load_runtime_services(
     project: &mut RuntimeProject,
     cwd: &str,
     agent_dir: &str,
+    xlsx_guard: Option<XlsxFormGuard>,
 ) -> Result<(AgentSessionServices, RuntimeIntegrations), AgentSessionRuntimeError> {
     let runtime_settings_manager = project.settings_manager.clone();
     let should_resolve_project_trust = project.should_resolve_project_trust;
     let (extension_factories, integrations) =
-        runtime_extensions(captures, cwd, &runtime_settings_manager);
+        runtime_extensions(captures, cwd, &runtime_settings_manager, xlsx_guard);
     let credential_settings = runtime_settings_manager.clone();
     let credential_agent_dir = kiana_core::paths::resolve_path(
         agent_dir,
@@ -186,6 +189,7 @@ fn runtime_extensions(
     captures: &mut CreateRuntimeCaptures,
     cwd: &str,
     runtime_settings_manager: &SettingsManager,
+    mut xlsx_guard: Option<XlsxFormGuard>,
 ) -> (Vec<InlineExtension>, RuntimeIntegrations) {
     // 阶段 3：创建会话服务（设置、模型运行时、资源加载器）。CLI 的扩展/技能/提示词/
     // 主题路径在这一步并入资源加载；`--no-mcp` 通过禁用内置 `"mcp"` 扩展实现。
@@ -240,6 +244,15 @@ fn runtime_extensions(
                         runtime_settings_manager.clone(),
                         cwd.to_owned(),
                     );
+                    extension
+                }
+                InlineExtension::Named {
+                    name,
+                    factory,
+                    builtin: Some(true),
+                    ..
+                } if name == "xlsx-form" => {
+                    *factory = create_xlsx_form_extension_with_guard(xlsx_guard.take());
                     extension
                 }
                 InlineExtension::Named { name, .. } if name == "web-tools" => {

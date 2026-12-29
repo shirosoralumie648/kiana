@@ -150,7 +150,7 @@ test('a private Work changes the discussion without turning the desk into an exe
     // A private Work can retrieve its own archived tool observations. It
     // still cannot read a project checkout, launch a worker or dispatch it.
     assert.ok(names(request).every(name=>[
-      'AskUserQuestion','edit_workbench','peek_artifact','update_plan',
+      'AskUserQuestion','edit_workbench','peek_artifact','update_plan','wait','send_message_to_user',
     ].includes(name)), JSON.stringify(names(request)));
   }
   assert.deepEqual(JSON.parse(await cli('portfolio','--json')).tickets,[]);
@@ -338,6 +338,7 @@ test('desk to Project PM to a real Worker write, checks, report and invalidated 
     assert.ok(names.includes('read') && names.includes('write'));
     assert.ok(!names.some(name => [
       'update_plan','AskUserQuestion','EnterPlanMode','ExitPlanMode','dispatch_project','task',
+      'wait','send_message_to_user',
     ].includes(name)));
   }
   assert.match(textContent(workers[0]),/写入清单并核对结果/);

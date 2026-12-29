@@ -106,6 +106,7 @@ pub fn print_auth_command_help(output: &crate::cli::setup::Output) {
     help.push_str("  kiana login --device-code [--name <设备名>]  登记并保存本机身份\n");
     help.push_str("  kiana auth device-code                     临时验证，不保存凭据\n");
     help.push_str("  kiana devices list | revoke <ID> | logout  管理已登记设备\n");
+    help.push_str("  kiana cloud deploy                         部署账号服务（需要 Node.js，先 npx wrangler login）\n");
     help.push_str("用 KIANA_API_BASE_URL 指定云端服务。模型渠道的 API Key 或 OAuth 另行配置。\n");
     output.write_stdout(&help);
 }

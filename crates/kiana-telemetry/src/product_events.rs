@@ -104,6 +104,9 @@ pub enum ProductEvent {
     },
     Crash {
         stack: Vec<FrameId>,
+        /// 正式版构建编号（编译期注入），对应一份 Release 附件里的符号包。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_id: Option<String>,
     },
     Session {
         duration_ms: u32,
@@ -121,7 +124,15 @@ pub enum ProductEvent {
 impl ProductEvent {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
-            Self::Crash { stack } if stack.len() > MAX_STACK => Err("too many crash frames"),
+            Self::Crash { stack, build_id } => {
+                if stack.len() > MAX_STACK {
+                    return Err("too many crash frames");
+                }
+                if build_id.as_deref().is_some_and(|id| !valid_build_id(id)) {
+                    return Err("invalid build identifier");
+                }
+                Ok(())
+            }
             Self::Command { count: 0, .. } | Self::Tool { count: 0 } => Err("zero event count"),
             _ => Ok(()),
         }
@@ -149,11 +160,39 @@ impl ProductEvent {
     }
 }
 
-/// A truncated, one-way digest of a function symbol. Never an address,
-/// exception payload or raw stack frame, even on malformed queue input.
+/// Build identifiers are a single safe token (no path separators, spaces or
+/// user text), at most 64 characters, starting with an ASCII letter or digit.
+pub fn valid_build_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// One crash frame, always 16 lowercase hex digits on the wire.
+///
+/// With a `buildId`, the value is the u64 big-endian encoding of the frame's
+/// offset from the main module's load base (runtime address minus load base).
+/// Builds without an injected build id (dev/test builds) still record these
+/// offsets but omit `buildId`, so they cannot be matched to a symbol bundle.
+/// Legacy events recorded before that change carry the first eight bytes of
+/// the SHA-256 of a function symbol instead. Neither is a raw address or a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct FrameId(pub [u8; 8]);
+
+impl FrameId {
+    pub fn from_offset(offset: u64) -> Self {
+        Self(offset.to_be_bytes())
+    }
+
+    pub fn as_offset(self) -> u64 {
+        u64::from_be_bytes(self.0)
+    }
+}
 
 impl TryFrom<String> for FrameId {
     type Error = &'static str;
@@ -265,6 +304,7 @@ mod tests {
             },
             E::Crash {
                 stack: vec![FrameId([0xaf; 8])],
+                build_id: None,
             },
             E::Session {
                 duration_ms: 210,
@@ -344,7 +384,8 @@ mod tests {
         assert!(ProductBatch::new(vec![ProductEvent::Tool { count: 1 }; MAX_BATCH + 1]).is_err());
         assert!(
             ProductBatch::new(vec![ProductEvent::Crash {
-                stack: vec![FrameId([0; 8]); MAX_STACK + 1]
+                stack: vec![FrameId([0; 8]); MAX_STACK + 1],
+                build_id: None,
             }])
             .is_err()
         );

@@ -227,7 +227,9 @@ const LOG_FIELDS: &str = "
     CASE WHEN finish IS NULL AND started_ms<?2 THEN 'unfinished' ELSE error_class END AS errorClass,
     elapsed_ms AS elapsedMs,first_output_ms AS firstOutputMs,streamed,admitted,
     input_tokens AS inputTokens,output_tokens AS outputTokens,cache_read_tokens AS cacheReadTokens,
-    cache_write_tokens AS cacheWriteTokens,reasoning_tokens AS reasoningTokens,cost_micros AS costMicros,
+    cache_write_tokens AS cacheWriteTokens,cache_write_5m_tokens AS cacheWrite5mTokens,
+    cache_write_1h_tokens AS cacheWrite1hTokens,reasoning_tokens AS reasoningTokens,
+    cost_micros AS costMicros,cost_estimated AS costEstimated,
     search_requested AS searchRequested,search_uses AS searchUses,search_cost_micros AS searchCostMicros,
     price_version AS priceVersion";
 

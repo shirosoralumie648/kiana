@@ -51,7 +51,7 @@ pub(in crate::service) async fn read(
           WHEN 'command' THEN json_extract(dimension,'$.command')
           WHEN 'error' THEN json_extract(dimension,'$.category')
           WHEN 'provider' THEN json_extract(dimension,'$.provider')||'/'||json_extract(dimension,'$.protocol')
-          WHEN 'crash' THEN json_extract(dimension,'$.stack')
+          WHEN 'crash' THEN coalesce(json_extract(dimension,'$.buildId'),'legacy')||':'||json_extract(dimension,'$.stack')
           ELSE 'all' END AS label,
           sum(samples) AS samples,sum(total) AS total,sum(duration_ms) AS durationMs,min(day) AS firstDay
         FROM product_events WHERE day>=?1 AND day<=?2 GROUP BY event,release,label
@@ -64,7 +64,7 @@ pub(in crate::service) async fn read(
         CASE WHEN event='crash' AND label<>'other' THEN NOT EXISTS(
           SELECT 1 FROM product_events p WHERE p.day<?1
           AND json_extract(p.dimension,'$.event')='crash'
-          AND json_extract(p.dimension,'$.stack')=masked.label
+          AND (coalesce(json_extract(p.dimension,'$.buildId'),'legacy')||':'||json_extract(p.dimension,'$.stack'))=masked.label
         ) ELSE 0 END AS newFingerprint
       FROM masked GROUP BY event,release,label
       HAVING sum(samples)>=?3 ORDER BY event,samples DESC,label LIMIT 1000",

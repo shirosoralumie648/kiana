@@ -56,9 +56,9 @@
 
 | 层级 | 对象 | 要求 | 可度量方式 |
 |---|---|---|---|
-| T0 | crate 根（`lib.rs` / `main.rs`） | `//!` 必须回答：职责、为什么存在、上下游、入口、核心类型、执行流程、失败模式、阅读顺序 | 29 个 crate |
+| T0 | crate 根（`lib.rs` / `main.rs`） | `//!` 必须回答：职责、为什么存在、上下游、入口、核心类型、执行流程、失败模式、阅读顺序 | 30 个 crate |
 | T1 | 每个非平凡源文件 | `//!` 模块说明：职责、调用方和主要流程；生成物须注明生成方式 | 按当前源码清单核对 |
-| T2 | 公开 API 项 | `///`：语义、字段/参数、返回值、错误、不变量；已有文档只补缺失部分 | 按当前公开 API 清单核对 |
+| T2 | 公开 API 项 | `///`：语义、字段/参数、返回值、错误、不变量；已有文档只补缺失部分 | 8 个 crate（kiana-json、kiana-sdk、kiana-lsp、kiana-codemode、kiana-host、kiana-desktop-core、kiana-protocol、kiana-ext-api）由 `#![deny(missing_docs)]` 编译强制，其余按当前公开 API 清单核对 |
 | T3 | 复杂函数/算法 | `//` 解释阶段、为什么这样实现、关键假设、复杂度（可确认时）、边界 | 由审阅者按清单抽查 |
 | T4 | 特殊机制 | 状态机、并发/锁/取消、unsafe/FFI、持久化、外部 IO、错误恢复：单独成节说明 | 审阅清单逐项确认 |
 
@@ -181,7 +181,7 @@
 2. **格式检查**：`cargo fmt --all -- --check`（不自动格式化）。注意 rustfmt 的一些启发式会受
    注释影响：例如给枚举变体补 `///` 后，rustfmt 可能把原本多行的结构体变体折叠成一行。
    一旦发现这种 diff，应删除/调整触发它的注释来恢复基线排版，**不得**重排代码。
-3. **编译检查**：受影响 crate 的 `cargo check -p <crate> --all-targets`。
+3. **编译检查**：受影响 crate 的 `cargo check -p <crate> --all-targets`。开了 `#![deny(missing_docs)]` 的 crate 缺说明会在这里和 `cargo clippy` 阶段直接报错；编译器只保证“有说明”，不保证写得清楚，准确性仍按第 5 条抽查。
 4. **文档检查**：`RUSTDOCFLAGS='-D warnings' cargo doc -p <crate> --no-deps`，不得新增警告；
    检查 intra-doc link 与代码块标记。注意 `rustdoc::private_intra_doc_links`：公开文档里
    链接 `pub(crate)`/私有项（如 `spawn_error_message`、`MAX_SAFE_INTEGER`）也会告警，

@@ -150,6 +150,7 @@ pub mod ls;
 pub mod lsp;
 pub mod notebook;
 pub mod notebook_edit;
+pub mod office;
 pub mod output_accumulator;
 mod output_clean;
 pub mod path_utils;

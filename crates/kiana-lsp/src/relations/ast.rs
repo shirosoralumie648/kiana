@@ -14,11 +14,17 @@ use super::model::{
 /// Languages supported by the built-in tree-sitter AST symbol extractor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AstLanguage {
+    /// 由 tree-sitter 解析的 Rust 源文件。
     Rust,
+    /// 由 tree-sitter 解析的 TypeScript 源文件。
     TypeScript,
+    /// 由 tree-sitter 解析的 TSX 源文件。
     Tsx,
+    /// 由 tree-sitter 解析的 JavaScript 源文件。
     JavaScript,
+    /// 由 tree-sitter 解析的 JSX 源文件。
     Jsx,
+    /// 由 tree-sitter 解析的 Python 源文件。
     Python,
 }
 

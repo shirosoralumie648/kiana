@@ -19,6 +19,7 @@ include = [
     "scripts/release_packages.py",
     "scripts/auto_release.py",
     "scripts/rust_lex.py",
+    "scripts/symbolize_crash.py",
 ]
 executionEnvironments = [
     { root = ".", extraPaths = ["scripts"] },

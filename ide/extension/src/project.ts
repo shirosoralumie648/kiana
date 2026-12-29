@@ -1,6 +1,10 @@
 import { workProjection } from './work_projection';
+import { buildRecordView, emptyRecord, lastAssistantText, type RecordView } from './record';
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import { composePrompt, isSensitivePath, parseTags, type ComposerTag } from './composer';
 import type { Panel } from './extension';
 import { modelPatch, providerId, providerPatch, publicCatalog, type Catalog } from './providers';
 import {
@@ -58,7 +62,21 @@ import {
 
 // `entry` is the end of the conversation when the message was sent, `seq` the
 // Host's receipt. Together they tell whether the turn left any trace.
-type Waiting = { text: string; entry: string | undefined; seq?: number };
+type Waiting = { text: string; entry: string | undefined; seq?: number; tags?: ComposerTag[] };
+
+type CandidateItem = {
+  kind: string;
+  label: string;
+  token?: string;
+  path?: string;
+  line?: number;
+  text?: string;
+};
+
+// 入队时的对话去向：模型或计划模式变了，就取回核对，不自动发出。
+type QueueDestination = { model: string; planning: string };
+
+type QueueItem = { id: number; text: string; tags?: ComposerTag[]; destination: QueueDestination };
 
 // 每个对话各自保存草稿、审批、待审改动和滚动所需的现场，切走再切回来不丢。
 type ConversationState = {
@@ -70,7 +88,7 @@ type ConversationState = {
   toolOutput: string;
   reviewPath: string | undefined;
   pending: Baseline | undefined;
-  unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
+  unsent: { id: number; mode: 'agent' | 'work'; text: string; tags?: ComposerTag[] } | undefined;
   failure: string;
   error: string;
   fallbackNotice: string;
@@ -80,6 +98,7 @@ type ConversationState = {
   waiting: Waiting | undefined;
   notifiedInterruption: string | undefined;
   stats: SessionStats | undefined;
+  record: RecordView | undefined;
 };
 
 type ConversationItem = {
@@ -153,8 +172,22 @@ export class Project {
   // The model that actually answered was a fallback, and why.
   private fallbackNotice = '';
   // A message that never ran. The panel puts it back into the input box.
-  private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
+  private unsent: { id: number; mode: 'agent' | 'work'; text: string; tags?: ComposerTag[] } | undefined;
   private unsentCount = 0;
+  private activeFile: string | undefined;
+  private queues = new Map<string, QueueItem[]>();
+  private queueSeq = 0;
+  private queuePaused = new Map<string, string>();
+  private queueAdvancing = false;
+  private sentHistory = new Map<string, string[]>();
+  private composerNotices = new Map<string, string>();
+  private modelChoices: { provider: string; id: string; label: string }[] = [];
+  private modelChoicesLoaded = false;
+  private candidateCache: { at: number; paths: string[] } | undefined;
+  private candidateRequest = 0;
+  private candidateCancel: vscode.CancellationTokenSource | undefined;
+  private pendingSelection: ComposerTag | undefined;
+  private readyView: vscode.WebviewView | undefined;
   private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
@@ -171,6 +204,11 @@ export class Project {
   private store: ConversationStore = emptyStore();
   private states = new Map<string, ConversationState>();
   private stats: SessionStats | undefined;
+  private record: RecordView | undefined;
+  private recordLoad = 0;
+  private recordOpen = false;
+  private recordPending: Promise<void> | undefined;
+  private recordPendingSeq = -1;
   private compacting = false;
   private switching = false;
   private restoreChecked = false;
@@ -180,6 +218,20 @@ export class Project {
   private pendingView: Snapshot | undefined;
   private postedConversationsKey = '';
   private postedConversations: ConversationItem[] = [];
+
+  private noticeKey(): string {
+    return this.mode + ':' + (this.snapshot?.session_id ?? '');
+  }
+
+  private get composerNotice(): string {
+    return this.composerNotices.get(this.noticeKey()) ?? '';
+  }
+
+  private set composerNotice(value: string) {
+    const key = this.noticeKey();
+    if (value) this.composerNotices.set(key, value);
+    else this.composerNotices.delete(key);
+  }
 
   constructor(
     private panel: Panel,
@@ -195,7 +247,23 @@ export class Project {
     this.disposables.push(
       this.environmentStatus,
       vscode.window.onDidChangeActiveTextEditor(() => {
-        if (this.selected) void this.refreshEnvironment();
+        if (this.selected) {
+          void this.refreshEnvironment();
+          this.updateActiveFile();
+        }
+      }),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        this.candidateCache = undefined;
+      }),
+    );
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+    this.disposables.push(
+      watcher,
+      watcher.onDidCreate(() => {
+        this.candidateCache = undefined;
+      }),
+      watcher.onDidDelete(() => {
+        this.candidateCache = undefined;
       }),
     );
   }
@@ -346,6 +414,7 @@ export class Project {
       waiting: this.waiting,
       notifiedInterruption: this.notifiedInterruption,
       stats: this.stats,
+      record: this.record,
     });
   }
 
@@ -370,6 +439,7 @@ export class Project {
       this.waiting = saved.waiting;
       this.notifiedInterruption = saved.notifiedInterruption;
       this.stats = saved.stats;
+      this.record = saved.record && !saved.record.loading ? saved.record : undefined;
     } else {
       this.messages = [];
       this.approvals = [];
@@ -389,6 +459,7 @@ export class Project {
       this.waiting = undefined;
       this.notifiedInterruption = undefined;
       this.stats = undefined;
+      this.record = undefined;
     }
     if (this.planningPoll) {
       clearTimeout(this.planningPoll);
@@ -406,6 +477,7 @@ export class Project {
       persisted !== view.session_id &&
       findConversation(this.store, persisted) !== undefined;
     if (previous !== undefined && previous !== view.session_id) {
+      this.recordLoad++;
       this.saveCurrentState();
       this.loadState(view.session_id);
       this.snapshot = view;
@@ -694,8 +766,18 @@ export class Project {
 
   /** Webview 重新加载后要求下一次渲染带上完整历史列表。 */
   webviewReady() {
+    this.readyView = this.view;
     this.postedConversationsKey = '';
     this.render();
+    if (this.pendingSelection) {
+      const tag = this.pendingSelection;
+      this.pendingSelection = undefined;
+      void this.view?.webview.postMessage({ action: 'addTag', scope: this.scope, tag, focus: true });
+    }
+  }
+
+  private webviewIsReady(): boolean {
+    return !!this.view && this.readyView === this.view;
   }
 
   private event(frame: Frame, cursor: Cursor) {
@@ -717,6 +799,8 @@ export class Project {
     }
     // A failed model request already has its own row in the conversation.
     if (frame.type === 'run.failed' && code !== 'provider_error') this.notRun(runFailure(code, started));
+    if (frame.type === 'run.failed' && code === 'provider_error')
+      this.pauseQueue('这一轮失败了，排队消息已暂停。请核对后继续。');
     // The user pressed stop before the turn began.
     if (frame.type === 'run.settled' && p?.aborted && this.waiting)
       this.notRun('已停止。这条消息还没有开始处理。');
@@ -801,13 +885,14 @@ export class Project {
   /** Explains a failed turn. A message that never started goes back to the user. */
   private notRun(why: string) {
     this.failure = why;
-    if (this.waiting) this.giveBack(this.waiting.text, 'agent');
+    if (this.waiting) this.giveBack(this.waiting.text, 'agent', this.waiting.tags);
     this.waiting = undefined;
+    this.pauseQueue('这一轮没有正常结束，排队消息已暂停。请核对后继续。');
     this.render();
   }
 
-  private giveBack(text: string, mode: 'agent' | 'work') {
-    this.unsent = { id: ++this.unsentCount, mode, text };
+  private giveBack(text: string, mode: 'agent' | 'work', tags?: ComposerTag[]) {
+    this.unsent = { id: ++this.unsentCount, mode, text, ...(tags?.length ? { tags } : {}) };
     this.render();
   }
 
@@ -907,15 +992,16 @@ export class Project {
   }
 
   // The panel empties its input box as soon as the user presses send.
-  private async submit(text: string) {
-    if (!text.trim()) return;
+  private async submit(text: string, tags: ComposerTag[] = [], confirmSensitive = false): Promise<boolean> {
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
     const mode = this.mode;
     let taken = false;
     try {
-      taken = await this.send(text);
+      taken = await this.send(text, tags, confirmSensitive);
     } finally {
-      if (!taken) this.giveBack(text, mode);
+      if (!taken) this.giveBack(text, mode, tags);
     }
+    return taken;
   }
 
   private refuse(why: string) {
@@ -964,7 +1050,9 @@ export class Project {
     const host = this.host;
     if (!host?.ready || this.disposed) return;
     const view = initial ?? (await host.snapshot());
+    const previousSession = this.snapshot?.session_id;
     const keepActive = this.adoptSession(view);
+    const switched = previousSession !== undefined && previousSession !== view.session_id;
     const cards = await host.approvals(view);
     const history = await host.history(view.session_id);
     if (this.snapshot?.session_id !== view.session_id) {
@@ -982,10 +1070,13 @@ export class Project {
     this.snapshot = view;
     this.stats = stats;
     this.syncSessionModel();
+    this.updateActiveFile();
     await this.pollPlanning();
+    this.checkQueueDestination();
     this.approvals = cards;
     this.terminal?.refresh();
     this.scheduleThumbnails();
+    const wasBusy = this.busy;
     this.busy = Boolean(view.active_turn);
     if (this.error === this.rereadError) this.error = '';
     this.rereadError = '';
@@ -1008,6 +1099,7 @@ export class Project {
       }
     }
     this.updateActiveRecord(view, history, !keepActive);
+    if (this.recordOpen) await this.loadRecord();
     await this.persistStore();
     await this.context.workspaceState.update(this.storageKey, {
       session: view.session_id,
@@ -1015,6 +1107,12 @@ export class Project {
     });
     this.render();
     this.notifyInterruption(view);
+    if (wasBusy && !this.busy) {
+      if (switched) this.pauseQueue('这一轮在你离开期间结束了，排队消息已暂停。请核对后继续。');
+      else if (!this.failure && !view.interruption) void this.advanceQueue();
+      else if (view.interruption) this.pauseQueue('这一轮被中断，排队消息已暂停。请核对后继续。');
+    }
+    void this.loadModelChoices();
   }
 
   // A snapshot drops events the stream has not delivered yet, and so does a
@@ -1058,7 +1156,9 @@ export class Project {
     const view = this.snapshot;
     if (this.mode !== 'agent' || !host?.ready || !view) return false;
     try {
-      await planningAction(host, view, this.planningDialogs, message);
+      const updated = await planningAction(host, view, this.planningDialogs, message);
+      if (updated && this.snapshot === view) this.snapshot = { ...view, planning: updated };
+      this.checkQueueDestination();
       await this.pollPlanning();
       return true;
     } catch (error) {
@@ -1073,24 +1173,38 @@ export class Project {
   }
 
   /** True once the Host, or the assistant in Work mode, has the message. */
-  private async send(text: string): Promise<boolean> {
+  private async send(text: string, tags: ComposerTag[] = [], confirmSensitive = false): Promise<boolean> {
     const host = this.host;
-    if (!text.trim()) return false;
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
     this.error = '';
     this.failure = '';
     this.fallbackNotice = '';
+    this.composerNotice = '';
     this.unsent = undefined;
     if (!host?.ready) return this.refuse('还没连上 Host，消息没有发出。连上后再发一次。');
     if (text.length > 32000) return this.refuse('消息超过 32000 个字符，没有发出。请分成几条发。');
-    if (this.mode === 'work') return (await this.work?.send(text.trim())) === true;
+    if (this.mode === 'work') {
+      if (tags.length) return this.refuse('Work 模式暂不支持引用和图片，请切回 Agent 模式再发。');
+      return (await this.work?.send(text.trim())) === true;
+    }
     if (/^\/plan(?:\s|$)/.test(text.trim()) && this.snapshot?.planning) {
       const action = { '/plan': 'enter', '/plan off': 'leave' }[text.trim()];
       if (!action) return this.refuse('使用顶部计划控件查看、编辑或批准计划。');
       await this.planning({ action: 'planningMode', value: action });
       return true;
     }
+    const sensitive = tags.find((tag) => tag.path && isSensitivePath(tag.path));
+    if (sensitive && !confirmSensitive)
+      return this.refuse('引用里包含疑似密钥文件（' + sensitive.path + '），请确认后再发送。');
+    const composed = composePrompt(text, tags, (path) => this.readProjectFile(path));
+    if (!composed.ok) return this.refuse(composed.error);
     if (this.submitting || this.busy || !this.review)
       return this.refuse('当前任务还没结束，消息没有发出。结束后再发一次。');
+    if (tags.some((tag) => tag.kind === 'image') && !this.imageCapable()) {
+      this.composerNotice = this.visionNotice();
+      this.render();
+      return false;
+    }
     this.submitting = true;
     this.render();
     let sent: Waiting | undefined;
@@ -1099,9 +1213,10 @@ export class Project {
       const start = await this.captureBaseline(host, view.session_id);
       this.pending = start;
       // The turn can start or fail before this request returns.
-      this.waiting = sent = { text: text.trim(), entry: this.lastEntry };
-      sent.seq = (await host.prompt(view, text.trim())).accepted_seq;
+      this.waiting = sent = { text: text.trim(), entry: this.lastEntry, ...(tags.length ? { tags } : {}) };
+      sent.seq = (await host.prompt(view, composed.text, composed.attachments)).accepted_seq;
       this.busy = true;
+      this.recordSent(view.session_id, text.trim());
       if (!start) this.error = '当前无法记录轮前文件状态，请手动审查改动。';
       return true;
     } catch (err) {
@@ -1122,6 +1237,483 @@ export class Project {
       this.render();
       this.schedule();
     }
+  }
+
+  private readProjectFile(path: string): string | undefined {
+    const root = this.host?.root;
+    if (!root) return undefined;
+    try {
+      const base = realpathSync(root);
+      const real = realpathSync(join(root, path));
+      if (real !== base && !real.startsWith(base + sep)) return undefined;
+      return readFileSync(real, 'utf8');
+    } catch {
+      return undefined;
+    }
+  }
+
+  private recordSent(sessionId: string, text: string) {
+    const list = this.sentHistory.get(sessionId) ?? [];
+    if (list.at(-1) !== text) list.push(text);
+    if (list.length > 20) list.splice(0, list.length - 20);
+    this.sentHistory.set(sessionId, list);
+  }
+
+  private queueKey(): string {
+    return this.snapshot?.session_id ?? '';
+  }
+
+  private queueDestination(): QueueDestination {
+    const model = this.sessionModel?.model;
+    return {
+      model: model ? model.provider + '/' + model.id : '',
+      planning: this.snapshot?.planning?.mode ?? '',
+    };
+  }
+
+  private destinationChanged(was: QueueDestination, now: QueueDestination): boolean {
+    if (was.model && now.model && was.model !== now.model) return true;
+    if (was.planning && now.planning && was.planning !== now.planning) return true;
+    return false;
+  }
+
+  private checkQueueDestination(): void {
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    if (!list?.length) return;
+    if (this.destinationChanged(list[0].destination, this.queueDestination()))
+      this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
+  }
+
+  private queueState(): { id: number; text: string; images?: number }[] {
+    return (this.queues.get(this.queueKey()) ?? []).map((item) => {
+      const images = item.tags?.filter((tag) => tag.kind === 'image').length ?? 0;
+      return { id: item.id, text: item.text, ...(images ? { images } : {}) };
+    });
+  }
+
+  private enqueue(text: string, tags: ComposerTag[]) {
+    if (this.mode !== 'agent') {
+      this.composerNotice = 'Work 模式暂不支持排队，消息已放回输入框。';
+      this.giveBack(text, this.mode, tags);
+      return;
+    }
+    if (!this.snapshot) {
+      this.composerNotice = '还没有连上会话，排队没有加入。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
+    const key = this.queueKey();
+    const list = this.queues.get(key) ?? [];
+    if (list.length >= 16) {
+      this.composerNotice = '排队已满（最多 16 条）。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    const paused = this.queuePaused.has(key);
+    const wasEmpty = list.length === 0;
+    list.push({
+      id: ++this.queueSeq,
+      text: text.trim(),
+      ...(tags.length ? { tags } : {}),
+      destination: this.queueDestination(),
+    });
+    this.queues.set(key, list);
+    if (paused) {
+      this.composerNotice = '已加入排队；队列处于暂停，请核对后继续。';
+      this.render();
+      return;
+    }
+    if (!wasEmpty) {
+      this.render();
+      return;
+    }
+    this.composerNotice = '';
+    this.render();
+    if (!this.busy && !this.submitting) void this.advanceQueue();
+  }
+
+  private async queueEdit(id: number) {
+    if (!this.webviewIsReady()) return;
+    const key = this.queueKey();
+    const list = this.queues.get(key) ?? [];
+    const item = list.find((entry) => entry.id === id);
+    if (!item) return;
+    const delivered = await this.view?.webview.postMessage({
+      action: 'queueEdit',
+      scope: this.scope,
+      text: item.text,
+      tags: item.tags ?? [],
+    });
+    if (delivered === false) return;
+    if (this.queues.get(key) !== list) return;
+    const index = list.findIndex((entry) => entry.id === id);
+    if (index < 0) return;
+    list.splice(index, 1);
+    if (!list.length) this.queues.delete(key);
+    this.composerNotice = '';
+    this.render();
+  }
+
+  private queueDelete(id: number) {
+    const key = this.queueKey();
+    const list = this.queues.get(key) ?? [];
+    const index = list.findIndex((item) => item.id === id);
+    if (index < 0) return;
+    list.splice(index, 1);
+    if (!list.length) this.queues.delete(key);
+    this.render();
+  }
+
+  private queueMove(id: number, delta: number) {
+    const list = this.queues.get(this.queueKey()) ?? [];
+    const index = list.findIndex((item) => item.id === id);
+    const next = index + delta;
+    if (index < 0 || next < 0 || next >= list.length) return;
+    [list[index], list[next]] = [list[next], list[index]];
+    this.render();
+  }
+
+  private queueResume() {
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    if (!list?.length) return;
+    if (this.destinationChanged(list[0].destination, this.queueDestination())) {
+      this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
+      return;
+    }
+    this.queuePaused.delete(key);
+    this.composerNotice = '';
+    this.render();
+    if (!this.busy && !this.submitting) void this.advanceQueue();
+  }
+
+  private pauseQueue(why: string) {
+    const key = this.queueKey();
+    if (!this.queues.get(key)?.length) return;
+    this.queuePaused.set(key, why);
+    this.composerNotice = why;
+    this.render();
+  }
+
+  private async advanceQueue(): Promise<void> {
+    if (this.queueAdvancing || this.disposed || this.mode !== 'agent') return;
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    if (!list?.length || this.queuePaused.has(key)) return;
+    if (this.busy || this.submitting) return;
+    if (this.destinationChanged(list[0].destination, this.queueDestination())) {
+      this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
+      return;
+    }
+    this.queueAdvancing = true;
+    try {
+      const next = list.shift();
+      if (!list.length) this.queues.delete(key);
+      this.render();
+      if (next) {
+        const taken = await this.submit(next.text, next.tags ?? []);
+        if (!taken) this.pauseQueue('排队消息没有发出，排队已暂停。请核对后继续。');
+      }
+    } finally {
+      this.queueAdvancing = false;
+    }
+  }
+
+  private async steer(text: string, tags: ComposerTag[], confirmSensitive = false): Promise<void> {
+    const host = this.host;
+    const view = this.snapshot;
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
+    this.composerNotice = '';
+    if (this.mode !== 'agent') {
+      this.composerNotice = 'Work 模式暂不支持插话，消息已放回输入框。';
+      this.giveBack(text, this.mode, tags);
+      return;
+    }
+    if (!host?.ready || !view?.active_turn) {
+      this.composerNotice = '当前没有正在执行的轮次，插话没有发出。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    if (tags.some((tag) => tag.kind === 'image')) {
+      this.composerNotice = '插话不支持图片，图片可以等这一轮结束后再发。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    const sensitive = tags.find((tag) => tag.path && isSensitivePath(tag.path));
+    if (sensitive && !confirmSensitive) {
+      this.composerNotice = '引用里包含疑似密钥文件（' + sensitive.path + '），请确认后再发送。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    const composed = composePrompt(text, tags, (path) => this.readProjectFile(path));
+    if (!composed.ok) {
+      this.composerNotice = composed.error;
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    try {
+      const result = await host.steer(
+        view.session_id,
+        composed.text,
+        view.active_turn.turn_id,
+        view.active_turn.conversation_scope,
+      );
+      this.composerNotice = result.queued ? '已加入当前任务的下一步。' : '已插话。';
+      this.error = '';
+      this.failure = '';
+      this.recordSent(view.session_id, text.trim());
+      this.render();
+    } catch (err) {
+      this.composerNotice = '';
+      this.giveBack(text, 'agent', tags);
+      this.failure =
+        err instanceof HostError && err.code === 'E_CONFLICT'
+          ? '这一轮已经结束，插话没有发出。消息已放回输入框，请重新发送。'
+          : '插话没有发出。' + reason(err);
+      this.render();
+    }
+  }
+
+  private async switchSessionModel(provider: string, id: string): Promise<void> {
+    if (this.busy || this.submitting) {
+      this.modelSwitchError = '当前仍有任务正在处理，模型未切换。';
+      this.render();
+      return;
+    }
+    await this.performModelSwitch({ provider, id }, false);
+  }
+
+  private async loadModelChoices(): Promise<void> {
+    if (this.modelChoicesLoaded || !this.host?.ready || this.disposed) return;
+    this.modelChoicesLoaded = true;
+    try {
+      const models = await this.host.models();
+      this.modelChoices = models.map((model) => ({
+        provider: model.provider,
+        id: model.id,
+        label: model.label,
+      }));
+      this.render();
+    } catch {
+      this.modelChoices = [];
+      this.modelChoicesLoaded = false;
+    }
+  }
+
+  private updateActiveFile(): void {
+    const host = this.host;
+    const document = vscode.window.activeTextEditor?.document;
+    let next: string | undefined;
+    if (host && document && document.uri?.scheme === 'file') {
+      next = projectPath(host.root, document.fileName) || undefined;
+    }
+    if (next !== this.activeFile) {
+      this.activeFile = next;
+      this.render();
+    }
+  }
+
+  async addSelection(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    const document = editor?.document;
+    if (!editor || !document) return;
+    if (document.uri.scheme !== 'file') {
+      void vscode.window.showInformationMessage('只能引用本地工作区内的文件。');
+      return;
+    }
+    const root = this.host?.root ?? this.root;
+    const path = projectPath(root, document.fileName);
+    if (!path) {
+      void vscode.window.showInformationMessage('只能引用当前工作区内的文件。');
+      return;
+    }
+    const selection = editor.selection;
+    const start = selection.start.line + 1;
+    let end = selection.end.line + 1;
+    if (selection.end.character === 0 && selection.end.line > selection.start.line)
+      end = selection.end.line;
+    const content = this.readProjectFile(path);
+    const chars = content
+      ? content
+          .split(/\r?\n/)
+          .slice(start - 1, end)
+          .join('\n').length
+      : undefined;
+    const tag: ComposerTag = {
+      id: 'selection:' + path + ':' + start + '-' + end,
+      kind: 'selection',
+      label: path + ':' + start + '-' + end,
+      path,
+      start,
+      end,
+      ...(chars !== undefined ? { chars } : {}),
+    };
+    if (!this.webviewIsReady()) {
+      this.pendingSelection = tag;
+      await vscode.commands.executeCommand('kiana.chat.focus');
+      if (!this.webviewIsReady()) return;
+      if (this.pendingSelection === tag) this.pendingSelection = undefined;
+    }
+    void this.view?.webview.postMessage({ action: 'addTag', scope: this.scope, tag, focus: true });
+    this.view?.show?.(true);
+  }
+
+  private async candidateFiles(token: vscode.CancellationToken): Promise<string[]> {
+    if (this.candidateCache && Date.now() - this.candidateCache.at < 30_000)
+      return this.candidateCache.paths;
+    const uris = await vscode.workspace.findFiles('**/*', undefined, undefined, token);
+    if (token.isCancellationRequested) return [];
+    const paths: string[] = [];
+    if (Array.isArray(uris)) {
+      for (const uri of uris) {
+        const path = projectPath(this.host?.root ?? this.root, uri.fsPath);
+        if (path) paths.push(path);
+      }
+    }
+    this.candidateCache = { at: Date.now(), paths };
+    return paths;
+  }
+
+  private async candidates(m: Record<string, unknown>): Promise<void> {
+    if (this.mode !== 'agent') return;
+    const seq = typeof m.seq === 'number' ? m.seq : 0;
+    const query = isText(m.query) ? m.query.trim().toLowerCase() : '';
+    const request = ++this.candidateRequest;
+    this.candidateCancel?.cancel();
+    this.candidateCancel?.dispose();
+    const cancel = new vscode.CancellationTokenSource();
+    this.candidateCancel = cancel;
+    const live = () => request === this.candidateRequest && !cancel.token.isCancellationRequested;
+    const items: CandidateItem[] = [];
+    const limits: Record<string, number> = {
+      current: 1,
+      file: 30,
+      folder: 10,
+      symbol: 20,
+      diagnostic: 20,
+      diff: 20,
+      history: 10,
+    };
+    const counts = new Map<string, number>();
+    const add = (item: CandidateItem) => {
+      const count = counts.get(item.kind) ?? 0;
+      if (count >= (limits[item.kind] ?? 0)) return;
+      counts.set(item.kind, count + 1);
+      items.push(item);
+    };
+    try {
+      if (this.activeFile && this.activeFile.toLowerCase().includes(query))
+        add({
+          kind: 'current',
+          label: this.activeFile,
+          token: '@' + this.activeFile,
+          path: this.activeFile,
+        });
+      if (!live()) return;
+      const paths = await this.candidateFiles(cancel.token);
+      if (!live()) return;
+      const scored = paths
+        .filter((path) => path.toLowerCase().includes(query))
+        .map((path) => {
+          const lower = path.toLowerCase();
+          const base = lower.slice(lower.lastIndexOf('/') + 1);
+          return { path, rank: base.startsWith(query) ? 0 : lower.startsWith(query) ? 1 : 2 };
+        })
+        .sort((a, b) => a.rank - b.rank || a.path.length - b.path.length || a.path.localeCompare(b.path));
+      for (const item of scored.slice(0, 30))
+        add({ kind: 'file', label: item.path, token: '@' + item.path, path: item.path });
+      const dirs = new Set<string>();
+      for (const item of scored) {
+        const index = item.path.lastIndexOf('/');
+        if (index > 0) dirs.add(item.path.slice(0, index));
+      }
+      for (const dir of [...dirs].slice(0, 10))
+        add({ kind: 'folder', label: dir + '/', token: '@' + dir + '/', path: dir });
+    } catch {
+      // 搜索不可用时少给候选，不影响输入。
+    }
+    if (!live()) return;
+    try {
+      const symbols = await vscode.commands.executeCommand<unknown>(
+        'vscode.executeWorkspaceSymbolProvider',
+        query,
+      );
+      if (!live()) return;
+      if (Array.isArray(symbols)) {
+        for (const symbol of symbols.slice(0, 20)) {
+          const info = symbol as {
+            name?: string;
+            location?: { uri?: { fsPath?: string }; range?: { start?: { line?: number } } };
+          };
+          const path = info.location?.uri?.fsPath
+            ? projectPath(this.host?.root ?? this.root, info.location.uri.fsPath)
+            : '';
+          const line = (info.location?.range?.start?.line ?? 0) + 1;
+          if (path)
+            add({
+              kind: 'symbol',
+              label: (info.name ?? path) + ' · ' + path + ':' + line,
+              token: '@' + path + ':' + line,
+              path,
+              line,
+            });
+        }
+      }
+    } catch {
+      // 符号搜索不可用。
+    }
+    if (!live()) return;
+    try {
+      const diagnostics = vscode.languages.getDiagnostics();
+      if (Array.isArray(diagnostics)) {
+        for (const [uri, list] of diagnostics) {
+          const path = projectPath(this.host?.root ?? this.root, uri.fsPath);
+          if (!path || !Array.isArray(list)) continue;
+          for (const diagnostic of list) {
+            if ((diagnostic.severity ?? 2) > 1) continue;
+            const line = diagnostic.range.start.line + 1;
+            const text = (diagnostic.message ?? '').slice(0, 80);
+            if (!path.toLowerCase().includes(query) && !text.toLowerCase().includes(query)) continue;
+            add({
+              kind: 'diagnostic',
+              label: path + ':' + line + ' ' + text,
+              token: '@' + path + ':' + line,
+              path,
+              line,
+              text,
+            });
+          }
+        }
+      }
+    } catch {
+      // 诊断不可用。
+    }
+    if (!live()) return;
+    try {
+      const status = await this.host?.project<{ changelists?: { files?: { path?: string }[] }[] }>(
+        'git/status',
+      );
+      if (!live()) return;
+      const files = (status?.changelists ?? []).flatMap((list) => list.files ?? []);
+      for (const file of files.slice(0, 20)) {
+        const path = file.path ?? '';
+        if (path && path.toLowerCase().includes(query))
+          add({ kind: 'diff', label: path, token: '@' + path, path });
+      }
+    } catch {
+      // 改动列表不可用。
+    }
+    for (const message of this.messages
+      .filter((row) => row.role === 'user')
+      .slice(-20)
+      .reverse()) {
+      if (query && !message.text.toLowerCase().includes(query)) continue;
+      add({ kind: 'history', label: message.text.slice(0, 80), text: message.text });
+    }
+    if (!live()) return;
+    void this.view?.webview.postMessage({ action: 'candidates', scope: this.scope, seq, items });
   }
 
   private async decide(card: Approval, allow: boolean) {
@@ -1225,8 +1817,8 @@ export class Project {
       this.thumbnailRequested.clear();
       this.thumbnailEvicted.clear();
     }
-    // Only conversations with image references need the current model's modalities.
-    if (this.messages.some((row) => row.images?.length)) this.scheduleSessionModelSync();
+    // 每个会话都要知道当前模型的能力（能否看图片、下拉里选中哪个）。
+    this.scheduleSessionModelSync();
     this.scheduleThumbnails();
   }
 
@@ -1275,6 +1867,7 @@ export class Project {
           this.sessionModel = res;
           this.render();
           this.scheduleThumbnails();
+          this.checkQueueDestination();
         }
       } catch {
         // Background model lookup failure stays out of modelSwitchError and state.error.
@@ -1284,7 +1877,21 @@ export class Project {
 
   private visionAvailableFlag(): boolean {
     const sm = this.sessionModel;
-    return !!sm?.model && !sm.model.input?.includes('image');
+    return !!sm?.model && !sm.model.input?.includes('image') && (sm.visionModels?.length ?? 0) > 0;
+  }
+
+  private hasVisionModels(): boolean {
+    return (this.sessionModel?.visionModels?.length ?? 0) > 0;
+  }
+
+  private imageCapable(): boolean {
+    return this.sessionModel?.model?.input?.includes('image') ?? false;
+  }
+
+  private visionNotice(): string {
+    return this.hasVisionModels()
+      ? '当前模型看不到图片，可以先点「换一个能看图的模型」再发。'
+      : '当前模型看不到图片，且没有可用的图片模型，请先在设置中配置支持图片的模型。';
   }
 
   private decoratedMessages(): Message[] {
@@ -1496,6 +2103,7 @@ export class Project {
     }
     this.render();
     this.scheduleThumbnails();
+    if (switched) this.checkQueueDestination();
     if (switched || uncertain) {
       try {
         await this.refresh();
@@ -1953,6 +2561,7 @@ export class Project {
       case 'mode':
         if (m.value !== 'agent' && m.value !== 'work') return;
         this.mode = m.value;
+        if (this.mode === 'work') this.recordOpen = false;
         this.work?.show(this.mode === 'work');
         this.render();
         return;
@@ -1997,15 +2606,41 @@ export class Project {
           },
         );
       case 'send':
-        if (isText(m.text)) await this.submit(m.text);
+        if (isText(m.text) || Array.isArray(m.tags))
+          await this.submit(isText(m.text) ? m.text : '', parseTags(m.tags), m.confirmSensitive === true);
+        return;
+      case 'steer':
+        if (isText(m.text)) await this.steer(m.text, parseTags(m.tags), m.confirmSensitive === true);
+        return;
+      case 'queue':
+        if (isText(m.text)) this.enqueue(m.text, parseTags(m.tags));
+        return;
+      case 'queueEdit':
+        if (typeof m.id === 'number') this.queueEdit(m.id);
+        return;
+      case 'queueDelete':
+        if (typeof m.id === 'number') this.queueDelete(m.id);
+        return;
+      case 'queueMove':
+        if (typeof m.id === 'number' && (m.delta === -1 || m.delta === 1)) this.queueMove(m.id, m.delta);
+        return;
+      case 'queueResume':
+        this.queueResume();
+        return;
+      case 'candidates':
+        return this.candidates(m);
+      case 'sessionModel':
+        if (isText(m.provider) && isText(m.id)) await this.switchSessionModel(m.provider, m.id);
         return;
       case 'stop':
         if (
           this.mode === 'agent' &&
           this.snapshot?.active_turn &&
           m.id === this.snapshot.active_turn.turn_id
-        )
+        ) {
           await this.host?.interrupt(this.snapshot);
+          this.pauseQueue('已停止，排队消息已暂停。请核对后继续。');
+        }
         return;
       case 'refreshSettings':
         if (this.host?.ready) {
@@ -2065,6 +2700,92 @@ export class Project {
       case 'save':
         if (isText(m.key) && typeof m.version === 'number') await this.save(m.key, m.value, m.version);
         return;
+      case 'record':
+        return this.loadRecord();
+      case 'recordOpen':
+        this.recordOpen = m.open === true;
+        if (!this.recordOpen) this.recordLoad++;
+        return;
+      case 'recordStep':
+        if (isText(m.entryId)) await this.recordStep(m.entryId);
+        return;
+    }
+  }
+
+  private async loadRecord() {
+    if (this.mode !== 'agent') return;
+    if (this.recordPending && this.recordPendingSeq === this.recordLoad) return this.recordPending;
+    const seq = ++this.recordLoad;
+    const pending = this.loadRecordNow(seq);
+    this.recordPending = pending;
+    this.recordPendingSeq = seq;
+    try {
+      await pending;
+    } finally {
+      if (this.recordPending === pending) this.recordPending = undefined;
+    }
+  }
+
+  private async loadRecordNow(seq: number) {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) {
+      this.record = { ...emptyRecord(), error: '记录暂不可用' };
+      this.render();
+      return;
+    }
+    this.record = { ...(this.record ?? emptyRecord()), loading: true, error: '' };
+    this.render();
+    try {
+      const [page, provenance] = await Promise.all([
+        host.record(id),
+        host.provenance().catch(() => undefined),
+      ]);
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      const reply = lastAssistantText(
+        this.partial.trim() ? [...this.messages, { role: 'assistant', text: this.partial }] : this.messages,
+      );
+      const view = buildRecordView(page.entries, reply, provenance, id);
+      this.record = {
+        ...view,
+        generatedAtMs: page.generated_at_ms,
+        skippedLines: page.skipped_lines,
+      };
+    } catch {
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      this.record = { ...(this.record ?? emptyRecord()), loading: false, error: '记录暂不可用' };
+    }
+    this.render();
+  }
+
+  private async recordStep(entryId: string) {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) return;
+    const seq = this.recordLoad;
+    try {
+      const step = await host.recordStep(id, entryId);
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      void this.view?.webview.postMessage({
+        action: 'recordStep',
+        scope: this.scope,
+        entryId,
+        content: step.content,
+        totalLines: step.content_total_lines,
+        truncated: step.content_truncated,
+        error: '',
+      });
+    } catch {
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      void this.view?.webview.postMessage({
+        action: 'recordStep',
+        scope: this.scope,
+        entryId,
+        content: '',
+        totalLines: 0,
+        truncated: false,
+        error: '原文暂不可用',
+      });
     }
   }
 
@@ -2169,11 +2890,19 @@ export class Project {
       dialogs: agent ? this.planningDialogs : [],
       turnId: agent ? this.snapshot?.active_turn?.turn_id : undefined,
       error: [this.error, this.failure].filter(Boolean).join(' ') || (!agent ? work?.warning : ''),
-      unsent: this.unsent?.mode === this.mode ? { id: this.unsent.id, text: this.unsent.text } : undefined,
+      unsent:
+        this.unsent?.mode === this.mode
+          ? {
+              id: this.unsent.id,
+              text: this.unsent.text,
+              ...(this.unsent.tags?.length ? { tags: this.unsent.tags } : {}),
+            }
+          : undefined,
       partial: agent ? this.partial : '',
       tool: agent ? this.tool : '',
       toolOutput: agent ? this.toolOutput : '',
       messages: agent ? this.decoratedMessages() : (work?.messages ?? []),
+      record: agent ? this.record : undefined,
       approvals: agent
         ? this.approvals.map((a) => ({
             id: a.approval_id,
@@ -2214,11 +2943,20 @@ export class Project {
           ? this.active.model_id
           : '',
       visionAvailable: this.visionAvailableFlag(),
+      hasVisionModels: agent ? this.hasVisionModels() : false,
       canSwitchBack: !!this.previousSessionModel,
       modelSwitching: this.modelSwitching,
       modelSwitchError: this.modelSwitchError,
       fallbackNotice: agent ? this.fallbackNotice : '',
       sessionModelId: this.sessionModel?.model?.id ?? '',
+      sessionModelProvider: this.sessionModel?.model?.provider ?? '',
+      imageCapable: agent ? this.imageCapable() : false,
+      modelChoices: agent ? this.modelChoices : [],
+      activeFile: agent ? this.activeFile : undefined,
+      queue: agent ? this.queueState() : [],
+      queuePaused: agent ? (this.queuePaused.get(this.snapshot?.session_id ?? '') ?? '') : '',
+      history: agent ? (this.sentHistory.get(this.snapshot?.session_id ?? '') ?? []) : [],
+      composerNotice: this.composerNotice,
       thinking: this.active?.effective_thinking,
       hasLevels: (this.active?.supported_thinking_levels?.length ?? 0) > 1,
       settings: this.settings?.values.editor,
@@ -2245,6 +2983,8 @@ export class Project {
     if (this.rereadTimer) clearTimeout(this.rereadTimer);
     if (this.paint) clearTimeout(this.paint);
     if (this.planningPoll) clearTimeout(this.planningPoll);
+    this.candidateCancel?.cancel();
+    this.candidateCancel?.dispose();
     this.work?.dispose();
     this.editor?.dispose();
     this.outputTerminal.dispose();

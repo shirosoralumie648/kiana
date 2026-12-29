@@ -116,7 +116,7 @@ class WorkspaceCoverageTests(unittest.TestCase):
                 self.assertNotIn("desktop/src-tauri", workflow)
                 self.assertNotIn("desktop/ui/", workflow)
         release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("needs: [prepare, build, desktop, ide]", release_workflow)
+        self.assertIn("needs: [prepare, build, desktop, ide, cloud]", release_workflow)
         self.assertIn("uses: ./.github/workflows/ide.yml", release_workflow)
         self.assertIn("pattern: kiana-ide-package-*", release_workflow)
         self.assertEqual(release_workflow.count("name: release-vscode"), 2)
@@ -128,6 +128,7 @@ class ReleaseTests(FixtureTests):
     def test_release_workflow_packages_native_clients(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn("scripts/release.py package", workflow)
+        self.assertIn("scripts/release.py symbols", workflow)
         script = ROOT / "scripts/release.py"
         for platform in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
             with self.subTest(platform=platform):
@@ -151,6 +152,28 @@ class ReleaseTests(FixtureTests):
                 release.check_archive_contents(root / "dist" / f"kiana-v1.0.0-{platform}.{archive}")
 
                 release.check_archive_contents(root / "dist" / f"kiana-codex-v1.0.0-{platform}.{archive}")
+
+                build_id = f"{HEAD[:12]}-{platform}"
+                if platform.startswith("macos-"):
+                    debug = root / "kiana.dSYM"
+                    (debug / "Contents/Resources/DWARF").mkdir(parents=True)
+                    (debug / "Contents/Resources/DWARF/kiana").write_bytes(b"symbols")
+                else:
+                    debug = root / ("kiana.dwp" if platform.startswith("linux-") else "kiana.pdb")
+                    debug.write_bytes(b"symbols")
+                subprocess.run([sys.executable, "-B", script, "symbols", "--tag", "v1.0.0",
+                                "--platform", platform, "--build-id", build_id, "--debug", debug],
+                               cwd=root, check=True)
+                self.assertEqual(
+                    release.check_symbol_archive(
+                        root / "dist" / f"kiana-v1.0.0-{platform}.symbols.{archive}",
+                        version="v1.0.0", build_id=build_id),
+                    build_id,
+                )
+                if not windows:
+                    with tarfile.open(root / "dist" / f"kiana-v1.0.0-{platform}.symbols.tar.gz") as bundle:
+                        for member in bundle.getmembers():
+                            self.assertEqual((member.uid, member.gid), (0, 0))
 
     def test_archive_requires_one_executable_and_the_matching_metadata(self):
         for windows in (False, True):

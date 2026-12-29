@@ -139,6 +139,7 @@ pub struct SubagentParentContext {
     pub(crate) notify_hook_warning: Option<Arc<dyn Fn(HookEvent, String) + Send + Sync>>,
     /// 父会话的私人内容触碰标记；子代理读到的私人内容也写回同一份状态。
     pub(crate) private_content: Arc<Mutex<PrivateTouchState>>,
+    pub(crate) denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
 }
 
 type RunHook = Arc<
@@ -192,13 +193,8 @@ impl SubagentParentContext {
             hook_transcript_path: None,
             notify_hook_warning: None,
             private_content: Arc::new(Mutex::new(PrivateTouchState::default())),
+            denied_effects: Arc::new(Mutex::new(Default::default())),
         }
-    }
-
-    /// 共享父会话的私人内容触碰状态，让子代理和父会话互相看到。
-    pub(crate) fn with_private_content(mut self, state: Arc<Mutex<PrivateTouchState>>) -> Self {
-        self.private_content = state;
-        self
     }
 
     /// 设置父允许集合。
@@ -289,16 +285,15 @@ pub struct SubagentRuntimeOptions {
     pub yield_contract: Option<YieldContract>,
     /// 子代理终态时要判定的 acceptance criteria（空列表仍生成 `Unverified` 报告）。
     pub acceptance_criteria: Vec<String>,
-    /// A personal PM owns the next decision when a worker cannot proceed.
-    /// A denial is terminal for this assignment, even in headless sessions.
+    /// A personal PM owns the next decision when a worker cannot proceed. A denial is terminal for this assignment, even in headless sessions.
     pub pm_assignment: bool,
-    /// Only a PM may ask the background supervisor to verify this exact
-    /// attempt after its terminal record has been stored.
+    /// Only a PM may ask the background supervisor to verify this exact attempt after its terminal record has been stored.
     pub pm_verify_on_completion: bool,
     /// P3：审批 Broker 句柄；`None` 时 `Ask` 仍 fail-closed（Deny）。
     pub approval_broker: Option<crate::approval_broker::ApprovalBrokerHandle>,
     /// P3：审批绑定的 Work/Run 身份。
     pub approval_binding: Option<crate::approval_broker::ApprovalBinding>,
+    pub follow_up: Option<Arc<super::follow_up::FollowUpInbox>>,
 }
 
 impl Default for SubagentRuntimeOptions {
@@ -320,6 +315,7 @@ impl Default for SubagentRuntimeOptions {
             pm_verify_on_completion: false,
             approval_broker: None,
             approval_binding: None,
+            follow_up: None,
         }
     }
 }
@@ -469,7 +465,7 @@ pub struct SubagentRuntime {
     next_execution_seq: AtomicU64,
     budget: TokenBudget,
     turns: AtomicU64,
-    options: SubagentRuntimeOptions,
+    pub(super) options: SubagentRuntimeOptions,
     isolation: Option<IsolatedWorkspace>,
     /// 终态决定保留隔离工作区时置位：Drop 不再清理，ownership 记录也已
     /// 标记 `retained`，启动 sweep 不会回收。
@@ -712,6 +708,7 @@ impl SubagentRuntime {
         .with_confinement(confinement.clone())
         .with_mcp_annotations(parent.mcp_annotations.clone())
         .with_private_content(Arc::clone(&parent.private_content))
+        .with_denied_effects(Arc::clone(&parent.denied_effects))
         .with_bundled_extension_tools(parent.bundled_extension_tools.clone())
         .with_tool_authorization(
             parent.parent_permission_engine.as_deref(),
@@ -1681,7 +1678,8 @@ impl SubagentToolCall<'_> {
                 }
                 (approval_id, digest)
             }
-            ApprovalOutcome::Denied { reason } => {
+            ApprovalOutcome::Denied { reason, decided_by } => {
+                permissions.record_user_rejection(decided_by.as_deref(), &reason, request);
                 let message = format!("approval denied for `{tool_name}`: {reason}");
                 on_failure(message.clone());
                 return Err(self.permission_denied(message));

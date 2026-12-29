@@ -2547,8 +2547,10 @@ class TestWorkflowAndRepoContract(unittest.TestCase):
         self.assertEqual(sorted(writers), ["packages", "promote", "record", "release"])
         self.assertEqual(publishers, ["release"])
 
-    def test_promote_and_record_guards_and_needs_unchanged(self):
-        self.assertIn("needs: [prepare, gates, desktop, ide, build, verify, attest, release, promote]", self.blocks["record"])
+    def test_promote_and_record_guards_and_needs_match_approved_workflow(self):
+        # record.needs 加入 cloud 是协调者 2026-12-28 批准的例外扩展：
+        # 让 scripts/auto_release.py 的自动失败记录能看到 cloud 构建失败。
+        self.assertIn("needs: [prepare, gates, desktop, ide, build, cloud, verify, attest, release, promote]", self.blocks["record"])
         self.assertIn("needs: [prepare, verify]", self.blocks["promote"])
         for name in ("promote", "record"):
             cond = [l for l in self.blocks[name].splitlines() if l.startswith("    if: ")]
@@ -2558,7 +2560,7 @@ class TestWorkflowAndRepoContract(unittest.TestCase):
         self.assertEqual(self.workflow.count("name: release-vscode"), 2)
         self.assertNotIn("desktop/src-tauri", self.workflow)
         self.assertNotIn("desktop/ui/", self.workflow)
-        self.assertIn("needs: [prepare, build, desktop, ide]", self.workflow)
+        self.assertIn("needs: [prepare, build, desktop, ide, cloud]", self.workflow)
         self.assertIn("pattern: kiana-ide-package-*", self.workflow)
         doc = (ROOT / "docs/wiki/13-release-and-compatibility.md").read_text(encoding="utf-8")
         for needle in ("## 构建证明、签名和自更新", "KIANA_RELEASE_UPDATE_KEYS",

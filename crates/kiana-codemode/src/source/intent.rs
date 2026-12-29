@@ -8,10 +8,13 @@ use super::{CodemodeSourceError, CodemodeSourceOptions, parse_codemode_source};
 /// property keys in source order. Resolve them against the actual tool registry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodemodeSourceIntent {
+    /// 从源码 options 行解析出的选项（没有 options 行时取默认值）。
     pub options: CodemodeSourceOptions,
+    /// 源码里直接点到的工具名，按首次出现的顺序，供审批和 UI 预览使用。
     pub referenced_tools: Vec<String>,
     /// Computed properties and uses of the tools object as a value need runtime resolution.
     pub uses_dynamic_tools_access: bool,
+    /// 源码是否调用了 `store`，用于判断是否需要写权限。
     pub writes_store: bool,
 }
 

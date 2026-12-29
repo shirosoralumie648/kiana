@@ -32,6 +32,7 @@ libc = { workspace = true }
 # 测试里校验 prelude.js 与 quickjs.wasm 的指纹（spec §2.2.7 / docs/wiki/reference/ARCHITECTURE.md §8 第 22 条）。
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }
 
 [features]
 # 阶段 1 的验收里程碑（§8.4 第 3 步）要求 `wasm` 后端：`tests/vm.rs` 直接驱动

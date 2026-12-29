@@ -499,6 +499,7 @@ class ImageInputTest(unittest.TestCase):
             KIANA_OFFLINE="1",
             KIANA_TELEMETRY="0",
             OTEL_SDK_DISABLED="true",
+            KIANA_KEEP_ALIVE="0",
         )
 
     def cli(self, *args):

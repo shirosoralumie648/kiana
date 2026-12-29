@@ -24,5 +24,8 @@ kiana-tui.workspace = true
 kiana-session-core.workspace = true
 kiana-resources = { workspace = true, features = ["tui"] }
 
+[dev-dependencies]
+kiana-test-support = { workspace = true }
+
 [[test]]
 name = "suite"

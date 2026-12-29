@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""每晚 Windows / macOS 全量测试：收集 JUnit 结果，维护 nightly-red issue。"""
+"""每晚 Windows / macOS 全量测试和未引用快照检查：收集 JUnit 结果，维护 nightly-red issue。"""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ import gate_status
 
 PLATFORMS = ("windows", "macos")
 NAMES = {"windows": "Windows", "macos": "macOS"}
+EXTRA_JOBS = {"snapshots": "未引用快照"}
 JUNIT = Path("target/nextest/ci/junit.xml")
 FAILURES = Path("scripts/nightly_failures.txt")
 LABEL = "nightly-red"
@@ -317,6 +318,33 @@ def platform_state(platform, job, summary):
     return state
 
 
+def extra_state(name, job):
+    result = ""
+    if isinstance(job, dict):
+        result = job.get("result") or job.get("conclusion") or ""
+    result = str(result or "unknown")
+    state = {
+        "platform": name,
+        "name": EXTRA_JOBS[name],
+        "job": result,
+        "summary": None,
+        "state": "unknown",
+        "reasons": [],
+    }
+    if result == "success":
+        state["state"] = "green"
+    elif result in RED_RESULTS:
+        state["state"] = "red"
+        state["reasons"].append("未引用快照检查失败")
+    elif result in UNKNOWN_RESULTS:
+        state["state"] = "unknown"
+        state["reasons"].append(f"任务 {result}，不算绿")
+    else:
+        state["state"] = "unknown"
+        state["reasons"].append(f"任务结果未知（{result}），不算绿")
+    return state
+
+
 def cell(text):
     return str(text or "").replace("\n", " ").replace("|", "&#124;")
 
@@ -433,6 +461,8 @@ def write_report_summary(states, sha, run_url, run_number, load_errors, failure_
                 f"- {state['name']}：跑了 {summary.get('ran', 0)} 条，跳过 {summary.get('skipped', 0)} 条，"
                 f"{STATE_LABELS[state['state']]}"
             )
+        elif state["platform"] in EXTRA_JOBS:
+            lines.append(f"- {state['name']}：{STATE_LABELS[state['state']]}")
         else:
             lines.append(f"- {state['name']}：没有摘要，{STATE_LABELS[state['state']]}")
     lines += [
@@ -465,6 +495,7 @@ def report(run_id=None, run_number=None, results=None, results_dir=None, failure
         failures_path = FAILURES
     summaries, load_errors = find_summaries(results_dir)
     states = [platform_state(platform, results.get(platform), summaries.get(platform)) for platform in PLATFORMS]
+    states += [extra_state(name, results.get(name)) for name in EXTRA_JOBS]
     sha = report_sha(summaries)
     repo = gate_status.slug()
     run_url = f"https://github.com/{repo}/actions/runs/{run_id}" if repo else f"运行 {run_id}"
@@ -482,9 +513,9 @@ def report(run_id=None, run_number=None, results=None, results_dir=None, failure
             comment = f"`{(sha or 'dev')[:8]}` 的每晚 Windows/macOS 全量测试变绿了，自动关闭。"
             gate_status.api(f"issues/{issue['number']}/comments", "POST", {"body": comment})
             gate_status.api(f"issues/{issue['number']}", "PATCH", {"state": "closed", "state_reason": "completed"})
-            print(f"两个系统都通过，关闭 #{issue['number']}")
+            print(f"每晚检查都通过，关闭 #{issue['number']}")
         else:
-            print("两个系统都通过，没有需要关闭的 nightly-red issue。")
+            print("每晚检查都通过，没有需要关闭的 nightly-red issue。")
         return 0
     if not any_red:
         print("有系统被取消或没有结果，不能算绿，记录保持不变。")

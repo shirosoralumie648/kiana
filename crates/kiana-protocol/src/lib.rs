@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! 定义无界面 CLI 与 SDK 共用的线协议数据和编解码。
 //!
 //! # 这个 crate 解决什么问题
@@ -56,21 +58,31 @@ pub const PROTOCOL_VERSION: &str = "1.0";
 /// JSON 语法解析成功后，协议字段的校验错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
+    /// 需要 JSON 对象的地方拿到了别的类型；参数是出现问题的字段名。
     #[error("Expected a JSON object for {0}")]
     ExpectedObject(&'static str),
+    /// 协议字段缺失或取值非法；参数是字段名。
     #[error("Invalid or missing protocol field '{0}'")]
     InvalidField(&'static str),
+    /// 字段类型与协议要求不符；记录字段名、期望类型与实际看到的类型。
     #[error("Invalid field '{field}': expected {expected}, got {actual}")]
     InvalidFieldType {
+        /// 类型不对的字段名。
         field: Cow<'static, str>,
+        /// 协议要求的类型描述。
         expected: &'static str,
+        /// 实际看到的类型描述。
         actual: &'static str,
     },
+    /// 字段类型正确但取值不在协议允许范围内。
     #[error("Invalid field '{field}': expected {expected}")]
     UnexpectedFieldValue {
+        /// 取值不合法的字段名。
         field: Cow<'static, str>,
+        /// 协议允许的取值描述。
         expected: &'static str,
     },
+    /// `control_request` 缺少 `request` 对象；无法判断要执行哪种控制操作。
     #[error("Missing request on control_request (expected an object)")]
     MissingRequest,
 }

@@ -14,9 +14,10 @@ use kiana_core::http_dispatcher::{
     resolve_tls_options,
 };
 use kiana_ext_api::types::InlineExtension;
+use kiana_extensions::builtins::xlsx_form::index::XlsxFormGuard;
 use kiana_extensions::builtins::{
     CodemodeExtensionOptions, McpExtensionOptions, create_codemode_extension, create_mcp_extension,
-    create_tool_search_extension,
+    create_tool_search_extension, create_xlsx_form_extension_with_guard,
 };
 use kiana_resources::loader::DefaultResourceLoaderOptions;
 use kiana_session::agent_session::sandbox_config::{
@@ -137,6 +138,7 @@ async fn extension_options(
     settings: &SettingsManager,
     no_extensions: bool,
     diagnostics: &Diagnostics,
+    xlsx_guard: Option<XlsxFormGuard>,
 ) -> DefaultResourceLoaderOptions {
     let mut options = DefaultResourceLoaderOptions {
         no_extensions,
@@ -186,6 +188,10 @@ async fn extension_options(
             create_codemode_extension(CodemodeExtensionOptions::default()),
         ),
         builtin("tool-search", create_tool_search_extension()),
+        builtin(
+            "xlsx-form",
+            create_xlsx_form_extension_with_guard(xlsx_guard),
+        ),
     ]);
     options
 }
@@ -195,6 +201,7 @@ pub(crate) async fn create_services(
     agent_dir: String,
     no_extensions: bool,
     diagnostics: &Diagnostics,
+    xlsx_guard: Option<XlsxFormGuard>,
 ) -> Result<AgentSessionServices, AgentSessionRuntimeError> {
     let process_cwd = std::env::current_dir()
         .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
@@ -224,7 +231,7 @@ pub(crate) async fn create_services(
         diagnostics,
     )?;
     let resource_loader_options =
-        extension_options(&cwd, &settings, no_extensions, diagnostics).await;
+        extension_options(&cwd, &settings, no_extensions, diagnostics, xlsx_guard).await;
     let auth_path = Path::new(&agent_dir)
         .join("auth.json")
         .to_string_lossy()

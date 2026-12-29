@@ -40,7 +40,7 @@ flowchart TD
 2. [对话与派工](../../crates/kiana-pm-core/src/conversation.rs)处理进度、项目查询和明确指定的任务。可选的[规划器](../../crates/kiana-pm-core/src/advice.rs)取最多八条近期消息、六项工单摘要和 48 项在线项目登记信息，包括用户填写的简介。它可以回复、建议验收条件，或用[共用工单提案](../../crates/kiana-pm-core/src/brief.rs)将一个目标拆成最多八项独立任务。推理在写锁之外完成。账本版本变化后拒绝过时建议。
 3. [选设备](../../crates/kiana-pm-core/src/routing.rs)先核对用户指定的设备，再检查项目归属、在线状态和读写、执行、联网能力。未获得唯一匹配时保留 `queued`，设置 `attention` 和可选的 `choices`。[提案路由](../../crates/kiana-pm-core/src/planner.rs)记录拒绝设备建议的原因。模型提案默认等待带 `confirmed` 的 `choose` 动作，确认时按当前登记重新过滤。仅账号设置 `autoRead` 允许直接派出匹配的只读提案。
 4. [存储接口](../../crates/kiana-pm-core/src/store.rs)以单个版本写入对话、偏好和工单。云端由 [Account 对象](../../cloud/src/service/relay/pm.rs)串行处理，自托管由[本机宿主](../../crates/kiana-server/src/personal_pm/mod.rs)和[独占文件锁](../../crates/kiana-session/src/personal_home/account.rs)保证单写者。最近 128 个请求编号用于去重。跨进程断线后先读工单，避免使用新编号重复提交。
-5. [中继](../../cloud/src/route.rs)将 `taskId`、发起者、接收者和有效期绑定。设备通过 [Work 消息](../../crates/kiana-protocol/src/mesh_sync/relay/work.rs)回报项目工单号及审批。每个审批决定绑定到请求号。允许操作需要二次确认，过期或已经处理的决定失效。
+5. [中继](../../cloud/src/route.rs)将 `taskId`、发起者、接收者和有效期绑定。设备通过 [Work 消息](../../crates/kiana-protocol/src/mesh_sync/relay/work.rs)回报项目工单号及审批。每个审批决定绑定到请求号。允许操作需要二次确认，过期或已经处理的决定失效。拒绝要带 1–512 字节的理由，不能含控制字符。网页端对写入、执行和联网的批准还要在本机做一次通行密钥（指纹、面容或设备密码）确认，可在设置里选免重复验证的时长；这只是本机确认门，服务端尚未做 WebAuthn 身份绑定。
 6. [执行者](../../crates/kiana-coding-agent/src/executor/tickets.rs)以项目为单位核对目录、信任和额度。只有当项目实际验收通过且回执有效时，管家才记录 `accepted`。检查无法判定时为 `needs_review`。连接层的成功和模型的总结都不足以通过验收。
 
 ## 人工验收与返工
@@ -48,6 +48,7 @@ flowchart TD
 - `needs_review` 工单可由用户人工处理：`Action::Review` 带 `decision`（`accept` 或 `rework`）、可选的返工要求 `reason` 和确认标记 `confirmed`。云端由[账号对象](../../cloud/src/service/relay/pm.rs)从已认证账号和请求头 `X-Kiana-Device` 记录操作人、来源（`device`/`browser`）和设备；自托管记录服务器设备。决定和人工验收记录写入工单并追加到[时间线](../../cloud/src/service/relay/pm_history/timeline.rs)的 `manual_review` 事件。
 - 人工通过进入 `accepted_manual`（已验收（人工）），与自动通过的 `accepted` 区分；保留原回执和原因类别供审计。执行设备离线或已撤销时仍可人工通过，`manualReview.executorChecked` 为 `false`，并注明“执行结果未在设备上复查”。
 - 人工退回把原单标为 `reworked`，原单的目标、验收条件、回执和记录不改写；[人工验收状态机](../../crates/kiana-pm-core/src/review.rs)生成子单 `pm-{请求编号}-0`，通过 `reworkOf` 关联原单，派回原设备（原设备未知时回到设备选择），并把原单回执和用户这句话按 [Work 返工交接](user/work-rework-handoff.md)的 `rework-handoff` 格式附在子单目标后。
+- 人工退回的理由按 Unicode 字符计数，最多 512 个字符；子单目标仍受 4096 字节上限约束。
 - 同一工单并发验收由账本单写者和 `needs_review` 且尚未人工处理的检查串行判定：先到的生效，后到的返回冲突，云端映射为 HTTP 409 `pm_state_changed`，网页和终端提示“该工单已处理或状态已变化”。网页提交同时带 `X-Kiana-Pm-Revision`，版本落后同样返回 409。
 - 已知限制：`kiana-pm-core` 不依赖会话层的秘密脱敏，交接和回执内容只去控制字符并按预算截断，不保证剔除用户写进目标或回执里的敏感文本；执行设备离线或撤销时退回生成的子单可能直接进入派工失败（`dispatch_unavailable`）。
 

@@ -158,8 +158,7 @@ impl Core {
                 &self.prompt_templates_snapshot(),
             );
         }
-        // 新回合从 deny 计数归零开始（保留 `KIANA_HOOK_DEPTH`）；流式期间排队的
-        // steering/follow-up 属于当前回合，不重置上限。
+        // 新回合从 deny 计数归零开始（保留 `KIANA_HOOK_DEPTH`）；流式期间排队的 steering/follow-up 属于当前回合，不重置上限。
         if !streaming {
             lock(&self.hook_turn).reset_turn();
             self.begin_async_hooks();
@@ -182,6 +181,7 @@ impl Core {
                 expanded.push_str("</hook-context>");
             }
         }
+        expanded = self.note_attached_reads(expanded).await;
         ensure_replay_session()?;
         let deliver_while_streaming = if replay_session_id.is_some() {
             self.is_streaming_active()
@@ -348,7 +348,7 @@ impl Core {
                 Some(DeliverAs::FollowUp) => self.agent.follow_up(agent_message),
                 _ => self.agent.steer(agent_message),
             }
-            self.record_requirement_best_effort(&requirement_text, RequirementSource::System);
+            self.note_steering_and_record_requirement(&requirement_text);
         } else if trigger_turn == Some(true) {
             if self.is_emitting_agent_settled.load(Ordering::SeqCst) {
                 lock(&self.deferred_settled_actions).push(DeferredSettledAction::CustomMessage {
@@ -838,7 +838,7 @@ impl Core {
         self.emit(AgentSessionEvent::AgentSettled { aborted });
         self.is_emitting_agent_settled
             .store(false, Ordering::SeqCst);
-        self.emit_unfinished_plan_notice(aborted);
+        self.after_agent_settled(aborted);
 
         // TS: `const deferred = this._deferredSettledActions.splice(0)` —— 一次性快照；
         // 处理期间新入队的动作不会被同一批执行。动作的错误会向外抛出（最后 reject

@@ -924,6 +924,16 @@
       "default": "off",
       "description": "模型缓存的预热方式。"
     },
+    "cacheRetention": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "5m",
+        "1h"
+      ],
+      "default": "auto",
+      "description": "模型提示缓存的保留时长：auto、5m 或 1h。"
+    },
     "websocketConnectTimeoutMs": {
       "anyOf": [
         {
@@ -1049,11 +1059,14 @@
         "maxConcurrency": {
           "type": "number"
         },
+        "model": {
+          "type": "string"
+        },
         "retentionMs": {
           "type": "number"
         }
       },
-      "description": "后台任务并发数和保留时长。"
+      "description": "后台任务并发数、保留时长和后台小模型。"
     },
     "work": {
       "type": "object",

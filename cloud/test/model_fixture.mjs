@@ -5,6 +5,7 @@ import {startCloud} from './fixture.mjs';
 const chat='/v1/chat/completions', messages='/v1/messages';
 
 export async function setup(t,limit=5,extras={},beforePlan) {
+  const {MODEL_FIXTURE_COST,...cloudExtras}=extras;
   const calls=[],tools=[];
   const upstream=createServer(async(req,res)=>{
     const chunks=[];
@@ -40,6 +41,12 @@ export async function setup(t,limit=5,extras={},beforePlan) {
       },140);
       res.on('close',()=>clearTimeout(delay));
       return;
+    }
+    if(text.includes('CACHE_CREATION_FIXTURE') && req.url===messages && !stream) {
+      res.writeHead(200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({content:[{type:'text',text:'cache fixture reply'}],
+        usage:{input_tokens:7,output_tokens:3,cache_creation_input_tokens:5,
+          cache_creation:{ephemeral_5m_input_tokens:2,ephemeral_1h_input_tokens:3}}}));
     }
     if(text.includes('REDIRECT_KEY')){
       res.writeHead(307,{location:chat});
@@ -108,7 +115,8 @@ export async function setup(t,limit=5,extras={},beforePlan) {
   await once(upstream,'listening');
   t.after(()=>{upstream.closeAllConnections();upstream.close();});
   const origin='http://127.0.0.1:'+upstream.address().port;
-  const common={contextWindow:98304,maxTokens:4096,secret:'MODEL_KEY_TEST',structuredOutput:true,cost:{input:1.2,output:3.5}};
+  const common={contextWindow:98304,maxTokens:4096,secret:'MODEL_KEY_TEST',structuredOutput:true,
+    cost:MODEL_FIXTURE_COST??{input:1.2,output:3.5}};
   const models=[{...common,id:'sky-chat',name:'Sky Chat',api:'openai-completions',endpoint:origin+chat,
     thinkingLevelMap:{off:null,low:'low',medium:'medium',high:'high'}},
     {...common,id:'sky-msg',name:'Sky Messages',api:'anthropic-messages',endpoint:origin+messages},
@@ -116,7 +124,7 @@ export async function setup(t,limit=5,extras={},beforePlan) {
     {...common,id:'sky-gemini',name:'Sky Gemini',api:'google-generative-ai',
       endpoint:origin+'/v1beta/models/actual-gemini:generateContent'}];
   const f=await startCloud(t,{MODEL_KEY_TEST:'operator-key-do-not-copy',
-     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models), ...extras});
+     MODEL_REQUESTS_PER_DAY:String(limit), MODEL_CATALOG:JSON.stringify(models), ...cloudExtras});
   return {...f,calls,tools,upstream:origin};
 }
 

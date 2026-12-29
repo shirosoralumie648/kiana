@@ -19,6 +19,7 @@ mod agent_session_branching;
 mod agent_session_compaction;
 mod agent_session_compaction_live;
 mod agent_session_compaction_model_overrides;
+mod agent_session_compaction_prefix;
 mod agent_session_concurrent;
 mod agent_session_dynamic_provider;
 mod agent_session_dynamic_tools;

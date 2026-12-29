@@ -67,6 +67,7 @@
     "inlineBudget": 3000
   },
   "cacheWarming": "off",
+  "cacheRetention": "auto",
   "fullscreenExitOutput": "transcript",
   "fullscreenScrollbar": "auto",
   "fullscreenCopyOnSelect": true,

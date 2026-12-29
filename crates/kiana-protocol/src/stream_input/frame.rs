@@ -15,8 +15,11 @@ use crate::{ProtocolError, string_at};
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "StreamInputFrameWire")]
 pub enum StreamInputFrame {
+    /// 带 query_id 与多模态内容块的用户输入帧。
     User(UserInputFrame),
+    /// 对控制请求的响应帧。
     ControlResponse(ControlResponseFrame),
+    /// 其余按旧版 `StreamInputMessage` 解析的消息。
     Other(StreamInputMessage),
 }
 
@@ -36,7 +39,9 @@ pub struct UserInputFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum UserInputContent {
+    /// 纯文本形式的用户输入。
     Text(String),
+    /// 按顺序排列的文本与图片内容块。
     Blocks(Vec<UserInputBlock>),
 }
 
@@ -44,10 +49,12 @@ pub enum UserInputContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UserInputBlock {
+    /// 文本内容块。
     Text {
         /// Text carried by this block.
         text: String,
     },
+    /// 图片内容块，携带媒体类型与 base64 数据。
     Image {
         /// Media type of the image.
         media_type: String,

@@ -105,8 +105,8 @@ mod registry;
 mod state;
 mod text;
 
-pub use digest::fingerprint_bytes;
 use digest::fingerprint_file;
+pub use digest::{fingerprint_bytes, fingerprint_file_digest};
 pub use registry::{ReadStateRegistry, with_read_scope};
 pub use state::ReadScope;
 use state::ReadSelection;
@@ -136,7 +136,7 @@ pub fn read_tool_system_prompt_contribution() -> ReadToolSystemPromptContributio
 }
 
 /// 无行号且使用标准输出上限时的兼容描述。
-pub const READ_TOOL_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
+pub const READ_TOOL_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files are read as structured text with position markers. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 
 /// `[Current model does not support images. The image will be omitted from this request.]`
 pub const NON_VISION_IMAGE_NOTE: &str =
@@ -1203,13 +1203,13 @@ pub(crate) fn effective_cwd(ctx: &Arc<dyn ExtensionToolContextApi>, fallback: &s
 ///
 /// 字段在构造时冻结（cwd、缩放开关、回退缩放档、后端），执行期间不共享可变状态；
 /// 后端 trait 本身要求 `Send + Sync`。
-struct ReadExecute {
+pub(crate) struct ReadExecute {
     cwd: String,
-    text: ReadTextSettings,
+    pub(crate) text: ReadTextSettings,
     pdf: PdfReadSettings,
     auto_resize_images: bool,
     resize_options: Option<ModelImageResizeOptions>,
-    operations: Arc<dyn ReadOperations>,
+    pub(crate) operations: Arc<dyn ReadOperations>,
     read_state: Arc<ReadStateRegistry>,
     path_filter: Option<PathFilter>,
     tool_id: u64,
@@ -1233,7 +1233,7 @@ pub fn clear_pdf_records(session_file: &Path, file: Option<&Path>) -> std::io::R
     pdf_records::clear(session_file, file)
 }
 
-fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
+pub(crate) fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
     AgentToolResult {
         content: vec![UserContentBlock::Text(TextContent {
             kind_text: TextKind::Text,
@@ -1248,7 +1248,7 @@ fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
     }
 }
 
-fn read_success(
+pub(crate) fn read_success(
     content: Vec<UserContentBlock>,
     details: Option<ReadToolDetails>,
 ) -> AgentToolResult<JsonValue> {
@@ -1992,10 +1992,9 @@ impl ReadExecute {
         {
             return Ok(self.read_directory(&absolute_path).await);
         }
-        let local_ranges = remote.is_none()
-            && absolute_path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+        let extension = absolute_path.extension();
+        let local_ranges =
+            remote.is_none() && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
         let fragment::PreviewRequest {
             preview_version,
             byte_range,
@@ -2003,9 +2002,7 @@ impl ReadExecute {
             Ok(request) => request,
             Err(error) => return Ok(read_failure(error)),
         };
-        let pdf = absolute_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+        let pdf = extension.is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let pages = match raw_params.get("pages") {
             None => None,
             Some(_) if !pdf => {
@@ -2057,10 +2054,12 @@ impl ReadExecute {
                 .await;
         }
 
+        if let Some(result) = crate::office::try_read(self, &absolute_path, &read_state).await {
+            return Ok(result);
+        }
+
         // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。
-        let notebook = absolute_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"));
+        let notebook = extension.is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
         let mime_type = if notebook {
             None
         } else {

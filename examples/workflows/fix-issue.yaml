@@ -1,0 +1,42 @@
+# 处理 issue 流程：Agent 读 issue 并改代码 → 跑测试 → 人工确认 diff → 提交。
+# 输入：issue（issue 编号）。
+# 人工确认点：confirm_diff —— 看过改动和测试结果后，才提交。
+schema_version: 1
+id: fix-issue
+entry: read_issue
+description: 处理 issue：读 issue 并改代码，跑测试，人工确认 diff 后提交
+inputs:
+  type: object
+  required: [issue]
+  properties:
+    issue: {type: string, minLength: 1}
+nodes:
+  - id: read_issue
+    type: agent
+    role: reader
+    prompt: >-
+      读 issue #${inputs.issue}，总结问题、复现步骤和验收标准。
+    next: fix
+
+  - id: fix
+    type: agent
+    role: builder
+    prompt: >-
+      按 issue #${inputs.issue} 的要求改代码，保持改动最小。
+    next: test
+
+  - id: test
+    type: command
+    argv: [cargo, test, --workspace]
+    next: confirm_diff
+
+  - id: confirm_diff
+    type: human_gate
+    prompt: >-
+      请看一下 issue #${inputs.issue} 的改动和测试结果，确认后提交。
+    next: commit
+
+  - id: commit
+    type: command
+    argv: [git, commit, -am, "fix: issue ${inputs.issue}"]
+    end: passed

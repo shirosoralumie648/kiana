@@ -15,6 +15,7 @@ const EXCERPT_PUNCTUATION: &[char] = &[
     '。', '！', '？', '；', ';', '.', '!', '?', '，', ',', '\n', '\r',
 ];
 const PROMPT_HEADING: &str = "用户原话（以下为照录原文，未改写；如与上面的任务书、改写或追加要求冲突，以原话为准，并在结果中指出）：";
+const FOLLOW_UP_HEADING: &str = "用户追加要求（任务进行中提出，以下为照录原文，未改写；请在本步结束后采用；如与上面的任务书、改写或追加要求冲突，以原话为准，并在结果中指出）：";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -105,18 +106,30 @@ pub(crate) fn append_prompt(prompt: String, quotes: &[Quote]) -> String {
     out.push_str("\n\n");
     out.push_str(PROMPT_HEADING);
     for quote in quotes {
-        out.push_str("\n- 时间：");
-        out.push_str(&display_time(quote.at_ms));
-        out.push_str("；出处：");
-        out.push_str(&quote.source);
-        if let Some(excerpt) = &quote.excerpt {
-            out.push('；');
-            out.push_str(excerpt);
-        }
-        out.push('\n');
-        out.push_str(&quote.text);
+        push_quote(&mut out, quote);
     }
     out
+}
+
+/// Render one running follow-up quote as the user message the runner injects
+/// at the next turn boundary.
+pub(crate) fn follow_up_message(quote: &Quote) -> String {
+    let mut out = String::from(FOLLOW_UP_HEADING);
+    push_quote(&mut out, quote);
+    out
+}
+
+fn push_quote(out: &mut String, quote: &Quote) {
+    out.push_str("\n- 时间：");
+    out.push_str(&display_time(quote.at_ms));
+    out.push_str("；出处：");
+    out.push_str(&quote.source);
+    if let Some(excerpt) = &quote.excerpt {
+        out.push('；');
+        out.push_str(excerpt);
+    }
+    out.push('\n');
+    out.push_str(&quote.text);
 }
 
 fn display_time(at_ms: u64) -> String {

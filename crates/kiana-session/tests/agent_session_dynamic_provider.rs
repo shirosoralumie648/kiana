@@ -25,6 +25,7 @@ use kiana_resources::loader::{
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
+use kiana_test_support::temp::TempProject;
 use serde_json::json;
 
 use session_support::{install_engine, lock, run};
@@ -238,11 +239,10 @@ async fn create_session(
     (result.session, capture)
 }
 
-fn temp_dirs() -> (tempfile::TempDir, String, String) {
-    let temp = tempfile::tempdir().expect("temp");
-    let cwd = temp.path().to_string_lossy().into_owned();
-    let agent_dir = temp.path().join("agent").to_string_lossy().into_owned();
-    std::fs::create_dir_all(&agent_dir).expect("agent");
+fn temp_project_dirs() -> (TempProject, String, String) {
+    let temp = TempProject::new();
+    let cwd = temp.path_str();
+    let agent_dir = temp.agent_dir().to_string_lossy().into_owned();
     (temp, cwd, agent_dir)
 }
 
@@ -261,7 +261,7 @@ async fn capture_prompt_base_url(
 async fn applies_top_level_register_provider_overrides_to_the_active_model() {
     run(async {
         let _engine = install_engine();
-        let (_temp, cwd, agent_dir) = temp_dirs();
+        let (_temp, cwd, agent_dir) = temp_project_dirs();
         let factory: ExtensionFactory = Arc::new(|kiana| {
             kiana.register_provider(ProviderRegistration::Config {
                 name: "anthropic".to_string(),
@@ -287,7 +287,7 @@ async fn applies_top_level_register_provider_overrides_to_the_active_model() {
 async fn applies_session_start_register_provider_overrides_to_the_active_model() {
     run(async {
         let _engine = install_engine();
-        let (_temp, cwd, agent_dir) = temp_dirs();
+        let (_temp, cwd, agent_dir) = temp_project_dirs();
         let factory: ExtensionFactory = Arc::new(|kiana| {
             let kiana_for_start = Arc::clone(&kiana);
             let _ = kiana.on(
@@ -324,7 +324,7 @@ async fn applies_session_start_register_provider_overrides_to_the_active_model()
 async fn applies_command_time_register_provider_overrides_without_reload() {
     run(async {
         let _engine = install_engine();
-        let (_temp, cwd, agent_dir) = temp_dirs();
+        let (_temp, cwd, agent_dir) = temp_project_dirs();
         // 命令 handler 是 `Send + Sync`，不能捕获 `Arc<dyn ExtensionApi>`（trait 不带
         // Send/Sync）；用线程本地槽位在会话线程上取回同一个 API 对象。
         let factory: ExtensionFactory = Arc::new(|kiana| {
@@ -373,7 +373,7 @@ async fn applies_command_time_register_provider_overrides_without_reload() {
 async fn registers_native_kiana_ai_providers_during_extension_loading() {
     run(async {
         let _engine = install_engine();
-        let (_temp, cwd, agent_dir) = temp_dirs();
+        let (_temp, cwd, agent_dir) = temp_project_dirs();
         let factory: ExtensionFactory = Arc::new(|kiana| {
             kiana.register_provider(ProviderRegistration::Native(native_anthropic_provider(
                 "http://localhost:8080/native-top-level",
@@ -398,7 +398,7 @@ async fn registers_native_kiana_ai_providers_during_extension_loading() {
 async fn registers_native_kiana_ai_providers_at_command_time() {
     run(async {
         let _engine = install_engine();
-        let (_temp, cwd, agent_dir) = temp_dirs();
+        let (_temp, cwd, agent_dir) = temp_project_dirs();
         let factory: ExtensionFactory = Arc::new(|kiana| {
             KIANA_SLOT.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&kiana)));
             kiana.register_command(

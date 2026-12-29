@@ -1,6 +1,6 @@
 //! 记忆的默认开启、动态开关（`/memory on|off`）与用户明说“记住”的宿主入口（#289）。
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use kiana_config::settings::{FingerprintExpectation, SettingsScope};
 use kiana_ext_api::ui::{
@@ -176,12 +176,11 @@ impl Core {
             if let Some(gate) = lock(&self.permissions).clone() {
                 memory.enable_permission_gate(gate, &self.cwd);
             }
-            let weak: Weak<Core> = lock(&self.self_ref).clone();
-            let model: Arc<dyn Fn() -> Option<kiana_ai::types::Model> + Send + Sync> =
-                Arc::new(move || weak.upgrade().map(|core| core.agent.model()));
-            let bridge: Arc<dyn MemoryModelBridge> =
-                Arc::new(ProviderMemoryModel::new(self.model_runtime.clone(), model));
-            memory.set_model_bridge(bridge);
+            if let Some(background) = self.background_model_service() {
+                let bridge: Arc<dyn MemoryModelBridge> =
+                    Arc::new(ProviderMemoryModel::new(background, memory.stop_token()));
+                memory.set_model_bridge(bridge);
+            }
             let session_id = lock(&self.session_manager).get_session_id().to_string();
             memory.spawn_background_extraction(Some(session_id));
             self.replace_memory(Some(memory));
@@ -229,6 +228,7 @@ impl Core {
                 ],
                 multi_select: false,
             }],
+            pending: false,
         };
         let opts = ExtensionUIDialogOptions {
             signal: None,

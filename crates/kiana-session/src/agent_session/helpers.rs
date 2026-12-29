@@ -2,6 +2,14 @@
 //! Core 和会话设置模块使用这些函数来准备请求与转换事件。
 
 use super::*;
+use kiana_ai::api::input_projection::project_transcript_for_model;
+use kiana_ai::request_policy::{estimate_input_tokens, supports_long_cache_retention};
+use kiana_ai::types::CacheRetention;
+use kiana_ai::utils::provider_env::get_provider_env_value;
+use kiana_config::settings::CacheRetentionMode;
+
+#[path = "attached_reads.rs"]
+mod attached_reads;
 
 /// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
 pub(super) fn message_key(message: &AgentMessage) -> String {
@@ -182,6 +190,85 @@ pub(super) fn apply_session_request_policy(
         wrap_on_payload_with_cache_breakpoints(options, plan.cache);
     }
     Ok(())
+}
+
+/// 会话的 `cacheRetention` 设置 → 本次请求的 [`CacheRetention`]：`5m` → `Short`；`1h` → 支持长保留时 `Long`，否则 `None`；`auto` → 支持长保留且估算输入达到 [`AUTO_LONG_CACHE_MIN_INPUT_TOKENS`] 时 `Long`，否则 `None`。
+pub(super) fn session_cache_retention(
+    mode: CacheRetentionMode,
+    model: &Model,
+    context: &TranscriptContext,
+) -> Option<CacheRetention> {
+    let input_tokens = estimate_input_tokens(context);
+    session_cache_retention_for_tokens(mode, model, input_tokens)
+}
+
+/// 同 [`session_cache_retention`]，入参是已算好的输入 token 估算；`/status` 的缓存保留阈值也走这一份。
+pub(crate) fn session_cache_retention_for_tokens(
+    mode: CacheRetentionMode,
+    model: &Model,
+    input_tokens: u64,
+) -> Option<CacheRetention> {
+    match mode {
+        CacheRetentionMode::FiveMinutes => Some(CacheRetention::Short),
+        CacheRetentionMode::OneHour => {
+            supports_long_cache_retention(model).then_some(CacheRetention::Long)
+        }
+        CacheRetentionMode::Auto => (supports_long_cache_retention(model)
+            && input_tokens >= AUTO_LONG_CACHE_MIN_INPUT_TOKENS)
+            .then_some(CacheRetention::Long),
+    }
+}
+
+/// 本次请求实际生效的缓存保留时长：显式设置优先，否则按进程环境变量 `KIANA_CACHE_RETENTION=long` 与模型能力回落；只读进程环境变量，scoped `ProviderEnv` 里的同名变量读不到（显示口径的已知限制）。
+pub(crate) fn effective_cache_retention(
+    mode: CacheRetentionMode,
+    model: &Model,
+    input_tokens: u64,
+) -> CacheRetention {
+    if let Some(retention) = session_cache_retention_for_tokens(mode, model, input_tokens) {
+        return retention;
+    }
+    let env_long = get_provider_env_value("KIANA_CACHE_RETENTION", None);
+    if env_long.as_deref() == Some("long") && supports_long_cache_retention(model) {
+        CacheRetention::Long
+    } else {
+        CacheRetention::Short
+    }
+}
+
+/// 按请求路径 `estimate_input_tokens` 的口径估算当前会话的输入 token 数。
+pub(crate) fn cache_retention_input_tokens(session: &crate::AgentSession, model: &Model) -> u64 {
+    let context = AgentContext {
+        messages: session.messages(),
+        tools: Some(session.agent().tools()),
+    };
+    let transcript = project_transcript_for_model(model, transcript_for_context(&context));
+    estimate_input_tokens(&transcript)
+}
+
+/// `cacheRetention=auto` 的“长对话”估算输入下限（token）；与 `STALE_CACHE_MIN_CONTEXT_TOKENS` 同值 32k 但有意各自独立。
+pub(super) const AUTO_LONG_CACHE_MIN_INPUT_TOKENS: u64 = 32_000;
+
+/// 按会话的 `cacheRetention` 设置给请求选项补上 `cache_retention`（已有显式值时不覆盖）。
+pub(super) fn with_cache_retention(
+    options: Option<kiana_ai::types::SimpleStreamOptions>,
+    core: &Weak<Core>,
+    model: &kiana_ai::types::Model,
+    context: &kiana_ai::types::TranscriptContext,
+) -> Option<kiana_ai::types::SimpleStreamOptions> {
+    let Some(core) = core.upgrade() else {
+        return options;
+    };
+    let Some(retention) =
+        session_cache_retention(core.settings_manager.get_cache_retention(), model, context)
+    else {
+        return options;
+    };
+    let mut simple = options.unwrap_or_default();
+    if simple.base.cache_retention.is_none() {
+        simple.base.cache_retention = Some(retention);
+    }
+    Some(simple)
 }
 
 /// 组合 `onPayload` 与 cache 断点注入：先让调用方回调改写 payload，再在最终载荷上标记。
@@ -399,118 +486,6 @@ pub(super) fn normalize_message_content(message: AgentMessage) -> AgentMessage {
     }
 }
 
-/// [`AgentEvent`] → [`AgentSessionEvent`]。
-pub(super) fn session_event_from_agent_event(event: &AgentEvent) -> Option<AgentSessionEvent> {
-    session_event_from_agent_event_inner(event, None)
-}
-
-/// 事件转换时对 `MessageEnd` 消息的替换包装；单独成类型是为了让调用方显式写出
-/// “这个消息已被扩展替换”的意图（见 `session_event_from_agent_event_with_message`）。
-pub(super) enum ReplacementMessage {
-    Replace(AgentMessage),
-}
-
-/// [`session_event_from_agent_event`] 的带替换版本；`message_replacement` 只用于
-/// `MessageEnd`（扩展 `message_end` 的替换消息）。
-pub(super) fn session_event_from_agent_event_with_message(
-    event: &AgentEvent,
-    replacement: ReplacementMessage,
-) -> Option<AgentSessionEvent> {
-    match replacement {
-        ReplacementMessage::Replace(message) => {
-            session_event_from_agent_event_inner(event, Some(message))
-        }
-    }
-}
-
-/// [`AgentEvent`] → [`AgentSessionEvent`] 的逐变体映射；`AgentEnd` 返回 `None`
-/// （公开侧由 `handle_agent_event` 附加 `will_retry` 后单独构造）。
-fn session_event_from_agent_event_inner(
-    event: &AgentEvent,
-    message_replacement: Option<AgentMessage>,
-) -> Option<AgentSessionEvent> {
-    match event {
-        AgentEvent::AgentStart => Some(AgentSessionEvent::AgentStart),
-        AgentEvent::AgentEnd { .. } => None,
-        AgentEvent::TurnStart => Some(AgentSessionEvent::TurnStart),
-        AgentEvent::TurnEnd {
-            message,
-            tool_results,
-        } => Some(AgentSessionEvent::TurnEnd {
-            message: message.clone(),
-            tool_results: tool_results.clone(),
-        }),
-        AgentEvent::MessageStart { message } => Some(AgentSessionEvent::MessageStart {
-            message: message.clone(),
-        }),
-        AgentEvent::MessageUpdate {
-            assistant_message_event,
-            message,
-        } => Some(AgentSessionEvent::MessageUpdate {
-            assistant_message_event: assistant_message_event.clone(),
-            message: message.clone(),
-        }),
-        AgentEvent::MessageEnd { message } => Some(AgentSessionEvent::MessageEnd {
-            message: message_replacement.unwrap_or_else(|| message.clone()),
-        }),
-        AgentEvent::ToolExecutionStart {
-            tool_call_id,
-            tool_name,
-            args,
-        } => Some(AgentSessionEvent::ToolExecutionStart {
-            tool_call_id: tool_call_id.clone(),
-            tool_name: tool_name.clone(),
-            args: args.clone(),
-            parent_tool_call_id: None,
-        }),
-        AgentEvent::ToolExecutionUpdate {
-            tool_call_id,
-            tool_name,
-            args,
-            partial_result,
-        } => Some(AgentSessionEvent::ToolExecutionUpdate {
-            tool_call_id: tool_call_id.clone(),
-            tool_name: tool_name.clone(),
-            args: args.clone(),
-            partial_result: partial_result.clone(),
-            parent_tool_call_id: None,
-        }),
-        AgentEvent::ToolExecutionEnd {
-            tool_call_id,
-            tool_name,
-            result,
-            is_error,
-            duration_ms,
-        } => Some(AgentSessionEvent::ToolExecutionEnd {
-            tool_call_id: tool_call_id.clone(),
-            tool_name: tool_name.clone(),
-            result: result.clone(),
-            is_error: *is_error,
-            duration_ms: *duration_ms,
-            parent_tool_call_id: None,
-        }),
-    }
-}
-
-/// 把回答空间不足（或压缩后仍放不下）转成流入口会直接返回的 `AiError`。
-///
-/// `input_overflow` 区分“输入本身超过预检”与“输入放得下但留给回答的空间不足”，只影响
-/// 错误名；`compaction_enabled`/`compaction_attempted` 用于说明是否尝试过压缩。
-pub(super) fn answer_room_error(
-    room: &kiana_session_core::compaction::AnswerRoomEstimate,
-    input_overflow: bool,
-    compaction_enabled: bool,
-    compaction_attempted: bool,
-) -> kiana_ai::AiError {
-    let name = if input_overflow {
-        "ContextWindowExceeded"
-    } else {
-        "AnswerRoomInsufficient"
-    };
-    kiana_ai::AiError::new(
-        kiana_ai::AiErrorKind::Request,
-        room.explanation(compaction_enabled, compaction_attempted),
-    )
-    .with_name(name)
-    .with_detail(serde_json::to_value(room).unwrap_or(serde_json::Value::Null))
-}
+#[path = "helpers_events.rs"]
+mod helpers_events;
+pub(super) use helpers_events::*;

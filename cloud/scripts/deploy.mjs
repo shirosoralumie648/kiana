@@ -7,6 +7,8 @@ import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import { vapidKey } from './vapid.mjs';
 import { diagnose, missingMigrations } from './doctor.mjs';
+import { MODEL_APIS, checkModel, readCatalog, secretNameFor, upsertModel } from './model-catalog.mjs';
+import { requireNode } from './node.mjs';
 import {
   account,
   originFor,
@@ -18,6 +20,8 @@ import {
   SetupError,
   template,
 } from './wrangler.mjs';
+
+requireNode();
 
 export async function ask(label, secret = false) {
   if (!process.stdin.isTTY)
@@ -51,10 +55,10 @@ const yes = (answer) => /^(y|yes|是)$/i.test(answer);
 const getText = (bindings, name) => bindings?.get(name)?.text;
 const findDb = (run, name) => run(['d1', 'list', '--json']).find((db) => db.name === name)?.uuid;
 
-function workspaceVersion() {
+function workspaceVersion(directory = root) {
   let source;
   try {
-    source = readFileSync(join(root, '..', 'Cargo.toml'), 'utf8');
+    source = readFileSync(join(directory, '..', 'Cargo.toml'), 'utf8');
   } catch {
     throw new SetupError('无法读取仓库根目录的 Cargo.toml 中的 [workspace.package] version。');
   }
@@ -72,25 +76,44 @@ function workspaceVersion() {
   throw new SetupError('无法从仓库根目录的 Cargo.toml 读取 [workspace.package] 的 version。');
 }
 
+const LATEST_RULE =
+  '必须是至少三段点分的版本号（例如 1.2.3），不超过 64 字节，以 ASCII 数字开头，只含 ASCII 字母数字和 .-+。';
+
+function validLatest(version) {
+  return (
+    typeof version === 'string' &&
+    Buffer.byteLength(version, 'utf8') <= 64 &&
+    version.split('.').length >= 3 &&
+    /^[0-9]/.test(version) &&
+    !/[^0-9A-Za-z.+-]/.test(version)
+  );
+}
+
 // Keep the same rules as cloud/src/service/capabilities.rs release().
-export function latestVersion(env = process.env) {
+// A packaged archive carries VERSION next to the scripts; a checkout falls
+// back to the workspace Cargo.toml.
+export function latestVersion(env = process.env, directory = root) {
   const override = env.PUBLIC_LATEST_VERSION;
-  const version = override === undefined || override === '' ? workspaceVersion() : override;
-  if (
-    typeof version !== 'string' ||
-    Buffer.byteLength(version, 'utf8') > 64 ||
-    version.split('.').length < 3 ||
-    !/^[0-9]/.test(version) ||
-    /[^0-9A-Za-z.+-]/.test(version)
-  ) {
-    throw new SetupError(
-      'PUBLIC_LATEST_VERSION 必须是至少三段点分的版本号（例如 1.2.3），不超过 64 字节，以 ASCII 数字开头，只含 ASCII 字母数字和 .-+。',
-    );
+  if (override !== undefined && override !== '') {
+    if (!validLatest(override)) throw new SetupError('PUBLIC_LATEST_VERSION ' + LATEST_RULE);
+    return override;
   }
+  let packaged;
+  try {
+    packaged = readFileSync(join(directory, 'VERSION'), 'utf8').trim();
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw new SetupError('无法读取发行包的 VERSION 文件。');
+  }
+  if (packaged !== undefined) {
+    if (!validLatest(packaged)) throw new SetupError('发行包 VERSION ' + LATEST_RULE);
+    return packaged;
+  }
+  const version = workspaceVersion(directory);
+  if (!validLatest(version)) throw new SetupError('Cargo.toml [workspace.package] version ' + LATEST_RULE);
   return version;
 }
 
-function render({ name, database, bucket, catalog }, uuid, origin, subject, version) {
+function render({ name, database, bucket, catalog }, uuid, origin, subject, version, planner = {}) {
   if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(uuid ?? '')) {
     throw new SetupError('D1 没有返回有效的数据库 ID。');
   }
@@ -110,7 +133,9 @@ function render({ name, database, bucket, catalog }, uuid, origin, subject, vers
     '\nPUBLIC_LATEST_VERSION = ' +
     JSON.stringify(version) +
     '\n' +
-    (subject ? 'PM_VAPID_SUBJECT = ' + JSON.stringify(subject) + '\n' : '')
+    (subject ? 'PM_VAPID_SUBJECT = ' + JSON.stringify(subject) + '\n' : '') +
+    (planner.catalog != null ? 'MODEL_CATALOG = ' + JSON.stringify(planner.catalog) + '\n' : '') +
+    (planner.defaultModel != null ? 'PM_DEFAULT_MODEL = ' + JSON.stringify(planner.defaultModel) + '\n' : '')
   );
 }
 
@@ -172,6 +197,116 @@ async function credentials(bindings, options, env, prompt) {
   return { secrets, subject };
 }
 
+function wholeNumber(answer, fallback, label) {
+  if (answer === undefined || answer === '') return fallback;
+  const value = Number(answer);
+  if (!Number.isInteger(value) || value <= 0) throw new SetupError(label + ' 必须是正整数。');
+  return value;
+}
+
+async function chooseApi(prompt) {
+  const lines = MODEL_APIS.map((entry, i) => i + 1 + ') ' + entry.label + ' — ' + entry.value).join('\n');
+  const answer = (await prompt('选择协议：\n' + lines + '\n输入序号或协议名（默认 1）: ')).trim();
+  if (answer === '') return MODEL_APIS[0].value;
+  const byIndex = MODEL_APIS[Number(answer) - 1];
+  if (byIndex) return byIndex.value;
+  if (MODEL_APIS.some((entry) => entry.value === answer)) return answer;
+  throw new SetupError('未知协议：' + answer);
+}
+
+// Optional planning-model step. Returns the MODEL_CATALOG text and default
+// model variable to render, plus secret values to pass only via --secrets-file.
+async function planningModel(bindings, options, env, prompt, log = () => {}) {
+  const existing = getText(bindings, 'MODEL_CATALOG') || undefined;
+  const existingDefault = getText(bindings, 'PM_DEFAULT_MODEL') || undefined;
+  if (existing && readCatalog(existing) === null)
+    throw new SetupError('现有 MODEL_CATALOG 无法通过校验，请先修正再运行 deploy:setup。');
+  const keep = { catalog: existing, defaultModel: existingDefault, secrets: {} };
+  const skip = () => {
+    log(
+      existing || existingDefault
+        ? '保留现有规划模型配置。'
+        : '未配置规划模型：管家按规则派工，配上规划模型后能拆任务、挑设备。',
+    );
+    return { ...keep, skipped: true };
+  };
+  const envApi = (env.KIANA_MODEL_API || '').trim();
+  const envEndpoint = (env.KIANA_MODEL_ENDPOINT || '').trim();
+  const envId = (env.KIANA_MODEL_ID || '').trim();
+  const envKey = env.KIANA_MODEL_KEY || '';
+  if ([envApi, envEndpoint, envId, envKey].some((v) => v !== '')) {
+    if (!envApi || !envEndpoint || !envId || !envKey)
+      throw new SetupError(
+        '无人值守配置规划模型需要同时设置 KIANA_MODEL_API、KIANA_MODEL_ENDPOINT、KIANA_MODEL_ID、KIANA_MODEL_KEY。',
+      );
+    if (!envKey.trim() || /[\r\n]/.test(envKey)) throw new SetupError('缺少有效的 API 密钥。');
+    const list = existing ? readCatalog(existing) : [];
+    const same = list.find((entry) => entry.id === envId);
+    const taken = new Set([...list.map((entry) => entry.secret), ...secretBindingNames(bindings)]);
+    const model = {
+      id: envId,
+      name: (env.KIANA_MODEL_NAME || envId).trim(),
+      api: envApi,
+      contextWindow: wholeNumber(env.KIANA_MODEL_CONTEXT_WINDOW, 128000, 'KIANA_MODEL_CONTEXT_WINDOW'),
+      maxTokens: wholeNumber(env.KIANA_MODEL_MAX_TOKENS, 8192, 'KIANA_MODEL_MAX_TOKENS'),
+      structuredOutput: true,
+      cost: { input: 0, output: 0 },
+      endpoint: envEndpoint,
+      secret: (env.KIANA_MODEL_SECRET || '').trim() || same?.secret || secretNameFor(envId, taken),
+    };
+    const issues = checkModel(model);
+    if (issues.length) throw new SetupError('规划模型配置不合法：' + issues.map((i) => i.message).join('；'));
+    let catalog;
+    try {
+      catalog = upsertModel(existing ?? '', model);
+    } catch (error) {
+      throw new SetupError('规划模型配置不合法：' + error.message);
+    }
+    const secrets = bindings?.has(model.secret) ? {} : { [model.secret]: envKey };
+    return { catalog, defaultModel: envId, secrets };
+  }
+  if (options.yes) return skip();
+  if (prompt === ask && !process.stdin.isTTY) return skip();
+  if (!yes((await prompt('是否给管家配一个规划模型？[y/N] ')) ?? '')) return skip();
+  const api = await chooseApi(prompt);
+  const endpoint = (await prompt('模型地址（https）: ')).trim();
+  const id = (await prompt('模型 ID: ')).trim();
+  const name = (await prompt('显示名称（回车用模型 ID）: ')).trim() || id;
+  const contextWindow = wholeNumber(await prompt('上下文窗口（回车 128000）: '), 128000, '上下文窗口');
+  const maxTokens = wholeNumber(await prompt('最大输出 tokens（回车 8192）: '), 8192, '最大输出 tokens');
+  const list = existing ? readCatalog(existing) : [];
+  const taken = new Set([...list.map((entry) => entry.secret), ...secretBindingNames(bindings)]);
+  const suggested = secretNameFor(id, taken);
+  const secret = (await prompt('Worker Secret 名（回车 ' + suggested + '）: ')).trim() || suggested;
+  const key = await prompt('API 密钥（输入已隐藏）: ', true);
+  if (!key || !key.trim() || /[\r\n]/.test(key)) throw new SetupError('缺少有效的 API 密钥。');
+  const model = {
+    id,
+    name,
+    api,
+    contextWindow,
+    maxTokens,
+    structuredOutput: true,
+    cost: { input: 0, output: 0 },
+    endpoint,
+    secret,
+  };
+  const issues = checkModel(model);
+  if (issues.length) throw new SetupError('规划模型配置不合法：' + issues.map((i) => i.message).join('；'));
+  let catalog;
+  try {
+    catalog = upsertModel(existing ?? '', model);
+  } catch (error) {
+    throw new SetupError('规划模型配置不合法：' + error.message);
+  }
+  return { catalog, defaultModel: id, secrets: { [secret]: key } };
+}
+
+function secretBindingNames(bindings) {
+  if (!bindings) return [];
+  return [...bindings.values()].filter((v) => v?.type === 'secret_text').map((v) => v.name);
+}
+
 // Tests replace only provider and filesystem boundaries. The same planning,
 // identity checks, secret selection and migration decisions run in both modes.
 export async function setup(
@@ -231,7 +366,9 @@ export async function setup(
   ) {
     throw new SetupError('已取消，未修改云端资源。');
   }
-  const { secrets, subject } = await credentials(current, options, env, prompt);
+  const { secrets: credentialSecrets, subject } = await credentials(current, options, env, prompt);
+  const planner = await planningModel(current, options, env, prompt, log);
+  const secrets = { ...credentialSecrets, ...planner.secrets };
   log('正在检查 Worker 构建…');
   run(['deploy', '--dry-run']);
   if (!registered) {
@@ -244,7 +381,7 @@ export async function setup(
   }
   if (!storage) run(['r2', 'bucket', 'create', bucket, '--no-update-config']);
   if (!metadata) run(['r2', 'bucket', 'create', catalog, '--no-update-config']);
-  const text = render(target, db, origin, subject, latest);
+  const text = render(target, db, origin, subject, latest, planner);
   const revision = digest(text);
   write(config, text + 'KIANA_DEPLOY_REV = ' + JSON.stringify(revision) + '\n');
   const flags = ['--config', config, '--remote'];
@@ -266,11 +403,24 @@ export async function setup(
   log('Kiana 服务地址 ' + origin);
   log('export KIANA_API_BASE_URL=' + origin);
   log('kiana login --device-code');
-  const ok = await inspect({ run, origin, flags, bucket, log, waitForDns: !!deploy });
+  const fresh = (await settings(api, name)) ?? current;
+  const ok = await inspect({
+    run,
+    origin,
+    flags,
+    bucket,
+    log,
+    waitForDns: !!deploy,
+    bindings: fresh,
+    database,
+    token: env.DOCTOR_TOKEN,
+    allowPlannerUnset: planner.skipped === true && !getText(current, 'MODEL_CATALOG'),
+  });
   if (!ok)
     throw new SetupError(
       '部署自检未通过。新域名生效可能需要几分钟，稍后运行 npm run doctor -- --name ' + name + '。',
     );
+  if (options['origin-file']) write(options['origin-file'], origin + '\n');
   return origin;
 }
 
@@ -282,10 +432,14 @@ if (import.meta.main) {
         yes: { type: 'boolean' },
         push: { type: 'boolean' },
         force: { type: 'boolean' },
+        'origin-file': { type: 'string' },
         help: { type: 'boolean' },
       },
     });
-    if (values.help) console.log('npm run deploy:setup -- [--name <Worker>] [--push] [--force] [--yes]');
+    if (values.help)
+      console.log(
+        'npm run deploy:setup -- [--name <Worker>] [--push] [--force] [--yes] [--origin-file <文件>]',
+      );
     else await setup(values);
   } catch (error) {
     console.error(safe(error));

@@ -121,10 +121,11 @@ pub(super) fn configured_default(
             |level| (level, None),
         );
         let sent = thinking_level_sent(&found, thinking_level);
-        let warning = if !runtime.has_account_catalog(provider) {
-            // 列表没取到：即使内置目录里有这个型号，也没有向账号核对过，必须提示。
-            Some(unverified_model_notice(model_id, sent, thinking_level))
-        } else if !sent {
+        // The ordinary default (currently Medium) is an implementation choice. It
+        // must not be reported as a user-selected unsupported level. A warning is
+        // appropriate when the user set a global/per-model level, or when the
+        // default resolver itself had to make a separate fallback decision.
+        let warning = if explicit.is_some() && !sent {
             Some(join_notice(
                 default_warning,
                 format!(

@@ -3,8 +3,8 @@
 
 use crate::support;
 
+use kiana_test_support::temp::TempProject;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kiana_extensions::engine::EngineConfig;
@@ -73,19 +73,6 @@ fn eval_json(harness: &Harness, script: &str) -> serde_json::Value {
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/node")
-}
-
-static UNIQUE: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let unique = UNIQUE.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "kiana-node-shims-{}-{tag}-{unique}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +167,8 @@ fn path_win32_handles_drives_and_unc() {
 
 #[test]
 fn fs_sync_roundtrip_and_errors() {
-    let dir = temp_dir("fs");
+    let temp = TempProject::with_prefix("kiana-node-shims-fs-");
+    let dir = temp.path();
     let harness = node_harness();
     let file = dir.join("hello.txt");
     let missing = dir.join("missing.txt");
@@ -228,12 +216,12 @@ fn fs_sync_roundtrip_and_errors() {
         value["missingError"],
         serde_json::json!(["ENOENT", -2, "open", missing.to_string_lossy()])
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fs_readdir_is_not_sorted_and_dirents_do_not_follow_symlinks() {
-    let dir = temp_dir("readdir");
+    let temp = TempProject::with_prefix("kiana-node-shims-readdir-");
+    let dir = temp.path();
     for name in ["zebra", "alpha", "middle"] {
         std::fs::write(dir.join(name), b"x").expect("write");
     }
@@ -289,12 +277,12 @@ fn fs_readdir_is_not_sorted_and_dirents_do_not_follow_symlinks() {
     assert_eq!(dirent_map["folder"], (false, true, false));
     #[cfg(unix)]
     assert_eq!(dirent_map["link"], (false, false, true));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fs_mkdir_mkdtemp_unlink_and_rmdir() {
-    let dir = temp_dir("mkdtemp");
+    let temp = TempProject::with_prefix("kiana-node-shims-mkdtemp-");
+    let dir = temp.path();
     let harness = node_harness();
     let script = format!(
         r#"
@@ -323,7 +311,6 @@ fn fs_mkdir_mkdtemp_unlink_and_rmdir() {
     assert_eq!(value["empty"], 0);
     assert_eq!(value["temporaryGone"], true);
     assert_eq!(value["nestedGone"], true);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +327,8 @@ fn os_url_util_and_events() {
     assert!(harness.eval::<bool>("os.homedir().length > 0 && os.tmpdir().length > 0"));
     assert_eq!(harness.eval::<String>("os.EOL"), "\n");
 
-    let dir = temp_dir("url");
+    let temp = TempProject::with_prefix("kiana-node-shims-url-");
+    let dir = temp.path();
     let path = dir.join("a b.txt");
     let script = format!(
         r#"
@@ -392,7 +380,6 @@ fn os_url_util_and_events() {
         ),
         r#"[1,"once"]"#
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -487,7 +474,8 @@ fn os_metadata_and_stat_fields_are_populated() {
             .eval::<bool>("os.totalmem() > 0 && os.freemem() > 0 && os.freemem() <= os.totalmem()")
     );
 
-    let dir = temp_dir("stat-metadata");
+    let temp = TempProject::with_prefix("kiana-node-shims-stat-metadata-");
+    let dir = temp.path();
     let file = dir.join("file.txt");
     std::fs::write(&file, b"hello").expect("write file");
     set_global_path(&harness, "__statFile", &file);
@@ -514,7 +502,6 @@ fn os_metadata_and_stat_fields_are_populated() {
         ),
         r#"{"isFile":true,"size":5,"mode":"number","ino":"number","dev":"number","nlink":true,"mtime":true,"atime":true,"ctime":true,"birthtime":true,"ctimeIsFinite":true}"#
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -600,7 +587,8 @@ fn set_global_path(harness: &Harness, name: &str, path: &Path) {
 #[tokio::test(flavor = "current_thread")]
 async fn fs_promises_and_watch_use_the_completion_queue() {
     run_local(async {
-        let dir = temp_dir("async-fs");
+        let temp = TempProject::with_prefix("kiana-node-shims-async-fs-");
+        let dir = temp.path();
         let file = dir.join("data.txt");
         let harness = node_harness();
         set_global_path(&harness, "__dir", &dir);
@@ -659,7 +647,6 @@ async fn fs_promises_and_watch_use_the_completion_queue() {
                 .await,
             "fs.watch close did not emit 'close'"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     })
     .await;
 }
@@ -1312,7 +1299,8 @@ fn path_edge_cases_match_node() {
 
 #[test]
 fn fs_write_file_flags_and_recursive_mkdir_return_value() {
-    let dir = temp_dir("fs-flags");
+    let temp = TempProject::with_prefix("kiana-node-shims-fs-flags-");
+    let dir = temp.path();
     let existing = dir.join("existing.txt");
     std::fs::write(&existing, b"old").expect("seed");
     let harness = node_harness();
@@ -1359,7 +1347,6 @@ fn fs_write_file_flags_and_recursive_mkdir_return_value() {
     assert_eq!(value["second"], serde_json::Value::Null);
     assert_eq!(value["dirRead"], serde_json::json!(["EISDIR", "read"]));
     assert_eq!(value["appended"], "oldappend");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,7 +1356,8 @@ fn fs_write_file_flags_and_recursive_mkdir_return_value() {
 #[tokio::test(flavor = "current_thread")]
 async fn child_process_error_messages_and_binary_stdout() {
     run_local(async {
-        let dir = temp_dir("child-binary");
+        let temp = TempProject::with_prefix("kiana-node-shims-child-binary-");
+        let dir = temp.path();
         let binary = dir.join("bin");
         std::fs::write(&binary, [0xff, 0xfe, 0x41, 0x42]).expect("write binary");
         let harness = node_harness();
@@ -1419,7 +1407,6 @@ async fn child_process_error_messages_and_binary_stdout() {
         );
         assert_eq!(harness.eval::<i32>("__cp.execCode"), 7);
         assert_eq!(harness.eval::<String>("__cp.execStderr"), "bad");
-        let _ = std::fs::remove_dir_all(&dir);
     })
     .await;
 }
@@ -1970,7 +1957,8 @@ async fn child_process_stdin_and_failure_fidelity() {
 
 #[test]
 fn fs_rm_rmdir_copyfile_and_async_options_match_node() {
-    let dir = temp_dir("fs-semantics");
+    let temp = TempProject::with_prefix("kiana-node-shims-fs-semantics-");
+    let dir = temp.path();
     let harness = node_harness();
     set_global_path(&harness, "__dir", &dir);
     harness.eval::<()>(
@@ -2065,13 +2053,13 @@ fn fs_rm_rmdir_copyfile_and_async_options_match_node() {
         harness.eval::<String>("JSON.stringify(__f.direntKeys)"),
         r#"["name","parentPath"]"#
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn fs_promises_recursive_readdir_and_throw_if_no_entry() {
     run_local(async {
-        let dir = temp_dir("fs-promises");
+        let temp = TempProject::with_prefix("kiana-node-shims-fs-promises-");
+        let dir = temp.path();
         let harness = node_harness();
         set_global_path(&harness, "__dir", &dir);
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
@@ -2110,7 +2098,6 @@ async fn fs_promises_recursive_readdir_and_throw_if_no_entry() {
             harness.eval::<String>("JSON.stringify(__p.rmdir)"),
             r#"["TypeError","ERR_INVALID_ARG_VALUE","The property 'options.recursive' is no longer supported. Received true"]"#
         );
-        let _ = std::fs::remove_dir_all(&dir);
     })
     .await;
 }

@@ -10,8 +10,11 @@ use kiana_config::settings::{SettingsManager, versioning::CURRENT_SETTINGS_VERSI
 use kiana_ext_api::types::ContextUsage;
 use kiana_session::AgentSession;
 use kiana_session::panel_commands::execute_headless;
-use kiana_session::readonly_commands::{OutputFormat, execute, format_context};
+use kiana_session::readonly_commands::{
+    OutputFormat, execute, format_context, format_recent_cache_miss,
+};
 use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+use kiana_session_core::cache_stats::{CACHE_TTL_MS, CacheMissReason, RecentCacheMiss};
 use kiana_session_core::session_manager::SessionManager;
 use kiana_session_core::usage_totals::get_usage_cost_breakdown;
 use serde_json::{Value, json};
@@ -93,7 +96,8 @@ async fn status_keys_exact() {
                 "sessionId",
                 "cwd",
                 "permissionMode",
-                "configFiles"
+                "configFiles",
+                "backgroundUsage"
             ]
         );
         assert_eq!(value["version"], kiana_core::config::VERSION);
@@ -416,4 +420,38 @@ async fn autocompact_state() {
         harness.cleanup();
     })
     .await;
+}
+
+#[test]
+fn recent_cache_miss_summary_names_the_cause_and_the_cost() {
+    let miss = RecentCacheMiss {
+        cause: CacheMissReason::UpstreamTtlExpired,
+        missed_tokens: 100_000.0,
+        missed_cost: 0.345,
+        idle_ms: 400_000.0,
+        timestamp_ms: 0.0,
+        ttl_ms: CACHE_TTL_MS,
+        ttl_from_snapshot: true,
+    };
+    let text = format_recent_cache_miss(&miss);
+    assert!(text.contains("最近一次缓存未命中"), "{text}");
+    assert!(text.contains("空闲太久过期"), "{text}");
+    assert!(text.contains("已空闲 7 分钟"), "{text}");
+    assert!(text.contains("阈值 5 分钟"), "{text}");
+    assert!(text.contains("100000 token"), "{text}");
+    assert!(text.contains("$0.35"), "{text}");
+    assert!(text.contains("时间未知"), "{text}");
+    assert!(!text.contains("按当前设置估算"), "{text}");
+    let estimated = RecentCacheMiss {
+        ttl_from_snapshot: false,
+        ..miss
+    };
+    let text = format_recent_cache_miss(&estimated);
+    assert!(text.contains("阈值 5 分钟，按当前设置估算"), "{text}");
+    let suffix = RecentCacheMiss {
+        cause: CacheMissReason::NormalSuffixGrowth,
+        ..miss
+    };
+    let text = format_recent_cache_miss(&suffix);
+    assert!(text.contains("新增内容未缓存"), "{text}");
 }

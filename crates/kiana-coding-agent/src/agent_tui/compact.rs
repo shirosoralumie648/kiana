@@ -40,6 +40,9 @@ impl Ui {
         if let Some(job) = self.compaction.as_mut() {
             if job.instructions.is_some() {
                 self.compaction = None;
+                if let Some(text) = self.stale_cache_resend.take() {
+                    self.draft = Editor::new(text);
+                }
                 self.notice = "已取消压缩。".into();
             } else {
                 job.cancelled = true;
@@ -95,17 +98,27 @@ impl Ui {
         if packet["id"] != job.id {
             return false;
         }
-        if packet["success"] == true {
+        let cancelled = job.cancelled;
+        if cancelled {
+            self.restore_stale_cache_draft();
+            if packet["success"] == true {
+                self.feed = Feed::load(&self.session, self.work);
+                self.compaction_done(&packet["data"]);
+                self.scroll = 0;
+                self.notice = "压缩已完成。".into();
+            } else {
+                self.notice = "已取消压缩。".into();
+            }
+        } else if packet["success"] == true {
             self.feed = Feed::load(&self.session, self.work);
             self.compaction_done(&packet["data"]);
             self.scroll = 0;
-        } else if job.cancelled {
-            self.feed.note(false, "已取消压缩。");
+            self.notice.clear();
         } else {
             let reason = packet["error"].as_str().unwrap_or("模型暂时无法生成摘要");
             self.feed.compaction_failure(reason);
+            self.notice.clear();
         }
-        self.notice.clear();
         self.compaction = None;
         true
     }

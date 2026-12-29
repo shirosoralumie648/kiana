@@ -76,7 +76,7 @@ git push origin origin/dev:refs/heads/master
 
 | 什么时候 | 命令 | 作用 |
 | --- | --- | --- |
-| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
+| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖。`scripts/lane.py` 新开或复用的工作树会自动装好 |
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
 | 推送前 | `python3 scripts/precheck.py --fast` | 不编译，一两分钟。编译在 PR 的 CI 里做，全部测试在进 `dev` 的 PR 里跑。直接推 `dev` 或 `release` 的，要先在本机跑完整的 `precheck.py` |
@@ -85,7 +85,7 @@ git push origin origin/dev:refs/heads/master
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
 | 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
 
-推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”，超过 300 行或碰到权限、沙箱、数据格式、计费的还要写 `审过：<提交号>`（由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，改过要重看）；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
 
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
@@ -125,7 +125,7 @@ git push origin origin/dev:refs/heads/master
 2. **先提交文档**。协调者从最新的 `next` 拉出批次分支，例如 `feat/work-inbox`。第一个提交只写 Wiki，把这批要改的行为都标成在做。
 3. **一条一个工作树**。用 `python3 scripts/lane.py ../kiana-310 -b task/310` 拉出，编过的部分直接沿用，见[新工作树不从头编](#新工作树不从头编)。Agent 只改自己那条的文件，跑对应的测试，做完留一个本地提交，不推送。提交里包括改好的 Wiki 小节。
 4. **公用文件最后改**。`CHANGELOG.md`、版本号、Wiki 目录页和依赖版本由协调者统一改，其他 Agent 只在交活时说明需要改什么。
-5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。
+5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。超过 300 行或碰到权限、沙箱、数据格式、计费的提交必须这样做：核对报告写明被核对的提交号，作者在提交说明写 `审过：<提交号>`；之后又改过要重看。提交标题写用户能看到的变化，纯内部改动写“内部整理，用户看不到变化”。
 6. **一条一条收**。协调者用 `git cherry-pick` 按依赖顺序拿过来，每拿一条就跑 `python3 scripts/precheck.py`。有冲突时，让写的人在最新的批次分支上重做，不要猜着合。
 7. **推一次，提一个 PR**。全部收完后从用户入口走一遍，再推送批次分支，提 PR 到 `next`。每条 issue 保留自己的提交，合并时不要压成一个，出问题才能单独撤回。
 8. **收拾**。合并后用 `git worktree remove` 清掉工作树，删掉本地的 `task/…` 分支。
@@ -362,7 +362,9 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
-每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。两个系统各跑各的，结果摘要会写明各跑了多少条、跳过多少条。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失或任务失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过后自动关闭。手动触发用 `workflow_dispatch`。
+每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。两个系统各跑各的，结果摘要会写明各跑了多少条、跳过多少条。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
+
+每晚 [`perf.yml`](../../.github/workflows/perf.yml) 在固定 `ubuntu-24.04` 上用正式版编译设置测 `--help` 冷启动、第一屏、2,000 行一帧、流式一帧，写进 `perf-trend` issue 的最近 30 天表；连续两晚比前 7 晚中位数慢 20% 以上才开 `perf-regression` issue。PR 的 `perf-smoke` 只跑两个 bench 的 `--smoke` 确认没坏，不看快慢。汇总和判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)。手动触发用 `workflow_dispatch`。
 
 以下命令对应仓库质量门禁中的常用检查。
 

@@ -86,13 +86,13 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 
 ### 2.1 分层（按最长路径）
 
-根 workspace 包含 29 个 crate。下图按常规内部依赖的最长路径分层。
+根 workspace 包含 30 个 crate。下图按常规内部依赖的最长路径分层。
 
 ```text
 L0   kiana-json  kiana-sandbox
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L2   kiana-ai  kiana-memory  kiana-pm-core  kiana-sdk
-L3   kiana-agent-core  kiana-core
+L3   kiana-agent-core  kiana-core  kiana-test-support
 L4   kiana-policy  kiana-session-core  kiana-tui
 L5   kiana-config
 L6   kiana-desktop-core  kiana-ext-api
@@ -125,6 +125,7 @@ kiana-ai               -> kiana-json, kiana-telemetry
 kiana-sdk              -> kiana-json, kiana-protocol
 kiana-agent-core       -> kiana-ai, kiana-json, kiana-telemetry
 kiana-core             -> kiana-ai, kiana-json
+kiana-test-support     -> kiana-ai
 kiana-policy           -> kiana-core, kiana-json, kiana-sandbox
 kiana-session-core     -> kiana-agent-core, kiana-ai, kiana-core, kiana-json
 kiana-tui              -> kiana-core, kiana-json
@@ -2341,7 +2342,7 @@ cargo test -p kiana-tui --features x11,native                 # 6 passed（nativ
 > 以免默认构建掩盖 feature 门控里的 dead code/未用依赖。
 
 骨架规模（2026-10-26 快照）：30 个 crate、756 个 `.rs` 文件、10,516 行（含注释与契约类型）；
-当前 workspace 包含 29 个 crate。
+当前 workspace 包含 30 个 crate。
 骨架期已实现的跨 crate 契约约 6,800 行（`kiana-json` 约 2,300、`kiana-telemetry` 766、`kiana-ai` 的 `types.rs`/`error.rs`/
 `event_stream.rs`/`http/` 1,630、`kiana-tui` 的 `tui.rs`/`terminal_colors.rs`/`colors.rs`/`native/`
 约 1,100、`kiana-chord` 的 `wire.rs`/`errors.rs` 686、`kiana-mcp` 的 `jsonrpc.rs` 333、

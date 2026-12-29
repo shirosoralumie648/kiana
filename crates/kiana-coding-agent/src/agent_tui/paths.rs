@@ -1,9 +1,10 @@
 //! Project filename completion. Search on a blocking worker so a large tree
 //! never holds up typing, approval or interrupt. A result owns its query.
+use super::path_scan::{Index, ResultSet};
 use super::*;
-use kiana_tui::fuzzy::fuzzy_match;
 use kiana_tui::text::get_grapheme_segmenter;
-use std::{path::Path, sync::Arc};
+use std::path::Path;
+use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,110 +69,26 @@ fn valid_command(s: &str) -> bool {
         && !s.split('/').any(|v| v == "..")
 }
 
-struct Index {
-    loaded: Instant,
-    paths: Vec<String>,
+pub(super) fn choice_for(path: &str, kind: Kind) -> Choice {
+    let id = match kind {
+        Kind::Reference if path.contains(char::is_whitespace) => format!("@\"{path}\""),
+        Kind::Reference => format!("@{path}"),
+        Kind::Command => shell_word(path),
+    };
+    Choice::new(id, path, "")
 }
-
-impl Index {
-    fn build(root: &Path) -> Self {
-        let loaded = Instant::now();
-        let mut paths = Vec::new();
-        let mut bytes = 0usize;
-        let walker = ignore::WalkBuilder::new(root)
-            .follow_links(false)
-            .require_git(false)
-            .hidden(false)
-            .filter_entry(|entry| {
-                entry.depth() == 0
-                    || !matches!(
-                        entry.file_name().to_str(),
-                        Some(".git" | "node_modules" | "target" | ".venv" | "__pycache__")
-                    )
-            })
-            .build();
-        for entry in walker.flatten() {
-            if paths.len() >= 40_000
-                || bytes >= 4 * 1024 * 1024
-                || loaded.elapsed() >= Duration::from_secs(2)
-            {
-                break;
-            }
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let Some(path) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else {
-                continue;
-            };
-            if path.contains('"')
-                || path.chars().any(char::is_control)
-                || crate::terminal_ui::clean(path) != path
-            {
-                continue;
-            }
-            bytes += path.len();
-            paths.push(path.replace(std::path::MAIN_SEPARATOR, "/"));
-        }
-        Self { loaded, paths }
-    }
-
-    fn search(&self, query: &str, kind: Kind) -> Vec<Choice> {
-        let query = query.to_lowercase();
-        let mut ranked = Vec::new();
-        for path in &self.paths {
-            let file = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-            let level = if file == query {
-                0
-            } else if file.starts_with(&query) {
-                1
-            } else if file.contains(&query) {
-                2
-            } else if path.to_lowercase().contains(&query) {
-                3
-            } else if query.len() >= 2 && fuzzy_match(&query, path).matches {
-                4
-            } else {
-                continue;
-            };
-            ranked.push((level, path.len(), path));
-        }
-        ranked.sort_unstable();
-        ranked
-            .into_iter()
-            .take(12)
-            .map(|(_, _, path)| {
-                let id = match kind {
-                    Kind::Reference => {
-                        if path.contains(char::is_whitespace) {
-                            format!("@\"{path}\"")
-                        } else {
-                            format!("@{path}")
-                        }
-                    }
-                    Kind::Command => shell_word(path),
-                };
-                Choice::new(id, path, "")
-            })
-            .collect()
-    }
-}
-
-struct ResultSet {
-    query: String,
-    kind: Kind,
-    index: Arc<Index>,
-    choices: Vec<Choice>,
-}
-
 #[derive(Default)]
 pub(super) struct Paths {
-    cache: Option<Arc<Index>>,
-    pending: Option<JoinHandle<ResultSet>>,
-    query: Option<String>,
-    kind: Option<Kind>,
-    since: Option<Instant>,
-    items: Vec<Choice>,
-    selected: usize,
+    pub(super) index: Option<Arc<Index>>,
+    pub(super) pending: Option<JoinHandle<ResultSet>>,
+    pub(super) query: Option<String>,
+    pub(super) kind: Option<Kind>,
+    pub(super) since: Option<Instant>,
+    pub(super) items: Vec<Choice>,
+    pub(super) selected: usize,
+    pub(super) dismissed: bool,
+    pub(super) searched: usize,
+    seen: Option<(Option<String>, bool, usize)>,
 }
 
 impl Paths {
@@ -179,19 +96,49 @@ impl Paths {
         self.since = None;
         self.items.clear();
         self.selected = 0;
+        self.dismissed = true;
+        self.seen = None;
+    }
+
+    pub(super) fn status(&self) -> Option<String> {
+        self.index.as_deref().and_then(Index::status)
+    }
+
+    /// 菜单看得见的三种状态：状态行、是否激活、条目数。用来判断一次 poll 是否改了画面。
+    pub(super) fn visibility(&self, editor: &Editor, kind: Kind) -> (Option<String>, bool, usize) {
+        (self.status(), self.active(editor, kind), self.items.len())
     }
 
     pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         if self.pending.is_some() {
             return Some(now + Duration::from_millis(25));
         }
-        self.since.map(|t| t + Duration::from_millis(70))
+        if let Some(since) = self.since {
+            return Some(since + Duration::from_millis(70));
+        }
+        let index = self.index.as_ref()?;
+        if self.dismissed || self.query.is_none() {
+            return None;
+        }
+        if index.scanned_count() > self.searched || !index.is_finished() {
+            return Some(now + Duration::from_millis(50));
+        }
+        None
     }
 
     pub(super) fn active(&self, editor: &Editor, kind: Kind) -> bool {
-        !self.items.is_empty()
-            && self.kind == Some(kind)
+        self.kind == Some(kind)
             && self.query.as_deref() == token(editor, kind)
+            && !self.dismissed
+            && (!self.items.is_empty() || self.status().is_some())
+    }
+}
+
+impl Drop for Paths {
+    fn drop(&mut self) {
+        if let Some(index) = self.index.take() {
+            index.cancel();
+        }
     }
 }
 
@@ -209,6 +156,11 @@ impl Ui {
             return false;
         }
         let kind = self.path_kind();
+        let before = self
+            .paths
+            .seen
+            .clone()
+            .unwrap_or_else(|| self.paths.visibility(&self.draft, kind));
         let query = (!self.overlay_open() && !self.draft.rejected)
             .then(|| match kind {
                 Kind::Reference => self.draft.reference().filter(|s| valid_reference(s)),
@@ -224,44 +176,68 @@ impl Ui {
             state.dismiss();
             state.query = query;
             state.kind = next_kind;
+            state.dismissed = false;
+            state.searched = 0;
             state.since = state.query.as_ref().map(|_| Instant::now());
+        }
+        if state.query.is_some()
+            && state
+                .index
+                .as_ref()
+                .is_none_or(|index| index.root != self.cwd)
+        {
+            if let Some(old) = state.index.take() {
+                old.cancel();
+            }
+            state.index = Some(Index::spawn(Path::new(&self.cwd)));
+            state.searched = 0;
+            state.since = Some(Instant::now());
         }
         if state.pending.as_ref().is_some_and(|job| job.is_finished())
             && let Ok(result) = state.pending.take().unwrap().await
         {
-            state.cache = Some(result.index);
-            if state.query.as_deref() == Some(&result.query)
+            let same_index = state
+                .index
+                .as_ref()
+                .is_some_and(|index| Arc::ptr_eq(index, &result.index));
+            if same_index
+                && state.query.as_deref() == Some(result.query.as_str())
                 && state.kind == Some(result.kind)
-                && state.since.is_some()
+                && !state.dismissed
             {
                 state.items = result.choices;
+                state.searched = result.scanned;
                 state.since = None;
                 changed = true;
             }
         }
         if state.pending.is_none()
-            && state
-                .since
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(70))
-            && let Some(query) = state.query.clone()
+            && !state.dismissed
+            && let (Some(query), Some(index)) = (state.query.clone(), state.index.clone())
         {
-            let cwd = self.cwd.clone();
-            let search_kind = state.kind.unwrap_or(Kind::Reference);
-            let cache = state
-                .cache
-                .clone()
-                .filter(|c| c.loaded.elapsed() < Duration::from_secs(15));
-            state.pending = Some(tokio::task::spawn_blocking(move || {
-                let index = cache.unwrap_or_else(|| Arc::new(Index::build(Path::new(&cwd))));
-                let choices = index.search(&query, search_kind);
-                ResultSet {
-                    query,
-                    kind: search_kind,
-                    index,
-                    choices,
-                }
-            }));
+            let debounced = state
+                .since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(70));
+            let grew = index.scanned_count() > state.searched;
+            if debounced || (state.since.is_none() && grew) {
+                let search_kind = state.kind.unwrap_or(Kind::Reference);
+                let scanned = index.scanned_count();
+                state.since = None;
+                state.pending = Some(tokio::task::spawn_blocking(move || {
+                    let choices = index.search(&query, search_kind);
+                    ResultSet {
+                        query,
+                        kind: search_kind,
+                        index,
+                        choices,
+                        scanned,
+                    }
+                }));
+            }
         }
+        let after = self.paths.visibility(&self.draft, kind);
+        let changed = changed || before != after;
+        self.paths.seen = Some(after);
         changed
     }
 
@@ -269,7 +245,9 @@ impl Ui {
         if rows < 9 || !self.paths.active(&self.draft, self.path_kind()) {
             return 0;
         }
-        (rows / 5).clamp(1, 4).min(self.paths.items.len())
+        let status = usize::from(self.paths.status().is_some());
+        let menu = (rows / 5).clamp(1, 4).min(self.paths.items.len());
+        (menu + status).max(1)
     }
 
     pub(super) fn path_rows(
@@ -283,15 +261,25 @@ impl Ui {
         if cap == 0 {
             return;
         }
-        let menu = menu::choices(self.theme, &state.items, state.selected, w, cap);
+        let mut left = cap;
+        if let Some(status) = state.status() {
+            let line = crate::terminal_ui::style::clip(&status, w);
+            before.push(self.theme.ink(crate::terminal_ui::style::Hint, &line));
+            left -= 1;
+        }
+        if left == 0 || state.items.is_empty() {
+            return;
+        }
+        let top = before.len();
+        let menu = menu::choices(self.theme, &state.items, state.selected, w, left);
         hits.choices(
-            before.len(),
+            top,
             state.selected,
             state.items.len(),
             menu.len(),
             Target::Path,
         );
-        hits.wheel(0, before.len(), w, menu.len(), Target::PathMenu);
+        hits.wheel(0, top, w, menu.len(), Target::PathMenu);
         before.extend(menu);
     }
 
@@ -332,6 +320,8 @@ impl Ui {
         }
         if matches_key(key, "escape") {
             self.paths.dismiss();
+        } else if self.paths.items.is_empty() {
+            return false;
         } else if matches_key(key, "up") || matches_key(key, "down") {
             self.step_path(matches_key(key, "down"));
         } else if matches_key(key, "tab")
@@ -358,24 +348,4 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bash_token_only_completes_path_arguments_at_end() {
-        assert_eq!(bash_token(&Editor::new("cat src/ma")), Some("src/ma"));
-        assert_eq!(bash_token(&Editor::new("cat ")), None);
-        assert_eq!(bash_token(&Editor::new("git")), None);
-        assert_eq!(bash_token(&Editor::new("./scr")), Some("./scr"));
-        let mut moved = Editor::new("cat src/ma");
-        moved.key("left");
-        assert_eq!(bash_token(&moved), None);
-    }
-
-    #[test]
-    fn shell_word_quotes_paths_with_spaces() {
-        assert_eq!(shell_word("src/main.rs"), "src/main.rs");
-        assert_eq!(shell_word("my file.txt"), "'my file.txt'");
-        assert_eq!(shell_word("it's.txt"), "'it'\\''s.txt'");
-    }
-}
+mod tests;

@@ -177,7 +177,9 @@ async fn unchecked_output_is_marked_without_changing_unstructured_text() {
         no_schema.details["outputSchemaCheck"]["status"],
         "not_checked"
     );
-    assert_eq!(output_text(&no_schema), "server response");
+    assert!(output_text(&no_schema).contains("server response"));
+    assert!(output_text(&no_schema).contains("calendar/list_events"));
+    assert!(output_text(&no_schema).contains("untrusted"));
 }
 
 #[test]
@@ -325,10 +327,12 @@ async fn treats_truthy_non_boolean_is_error_as_an_error() {
         .await
         .expect("convert");
     assert_eq!(converted.is_error, Some(true));
+    assert_eq!(converted.content.len(), 2);
     assert_eq!(
-        converted.content,
-        vec![text_block("MCP tool s/t returned an error")]
+        converted.content[1],
+        text_block("MCP tool s/t returned an error")
     );
+    assert!(output_text(&converted).contains("untrusted"));
     let structured = converted.structured_content.expect("structured content");
     assert_eq!(structured["isError"], json!(1));
     assert_eq!(object_keys(&structured), vec!["content", "isError"]);

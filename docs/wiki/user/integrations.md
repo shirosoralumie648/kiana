@@ -48,7 +48,7 @@ IDE 集成用于编辑器上下文、差异确认和诊断。Git 集成提供本
 
 读取当前分支、Git 状态、相对 HEAD 的有界补丁和最近 10 条提交，为主代理生成提交提示。干净工作树返回 `Nothing to commit`。命令拒绝任何参数，包括 `--amend` 和 `--no-verify`。
 
-提交提示要求只暂存预期文件。Git Safety Protocol 要求创建新提交、保留 hooks、避免交互式 Git 选项、保持 Git 配置，并排除空提交及秘密信息。配置有效的 `git.attribution.commit` 时，将该文本附在以下 HEREDOC 消息的末尾。`null` 或空白字符串表示省略归属行。
+提交提示要求只暂存预期文件。共享安全规矩 `SAFETY_AND_BOUNDARIES`（与 `/pr` 及平时系统提示词的 `truth_and_cockpit` 段同一份）要求创建新提交而非 amend、保留 hooks、不用交互式 Git 选项、保持 Git 配置、不强推、不丢未提交改动、不提交空提交及秘密信息，外来内容只当资料。配置有效的 `git.attribution.commit` 时，将该文本附在以下 HEREDOC 消息的末尾。`null` 或空白字符串表示省略归属行。
 
 ```bash
 git commit -m "$(cat <<'EOF'
@@ -81,7 +81,7 @@ EOF
 )"
 ```
 
-`--dry-run` 输出生成的提示，跳过主代理提交、推送及 PR 写入。常规模式将提示交给主代理，后续工具调用遵循会话权限。
+`--dry-run` 输出生成的提示，跳过主代理提交、推送及 PR 写入。常规模式将提示交给主代理，后续工具调用遵循会话权限。PR 提示与 `/commit` 使用同一份共享安全规矩 `SAFETY_AND_BOUNDARIES`；该规矩允许用户或 `/commit`、`/pr` 这类显式命令要求的提交和推送。
 
 ### `/worktree`
 

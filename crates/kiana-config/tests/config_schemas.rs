@@ -92,6 +92,7 @@ fn validates_representative_settings_json_documents() {
     let valid = json!({
         "theme": "dark",
         "cacheWarming": "idle",
+        "cacheRetention": "1h",
         "http": {
             "caFile": "./ca.pem",
             "clientCert": "./client.pem",
@@ -109,6 +110,7 @@ fn validates_representative_settings_json_documents() {
         "the representative settings.json document must validate"
     );
     assert!(!accepts(json!({ "cacheWarming": "always" })));
+    assert!(!accepts(json!({ "cacheRetention": "sometimes" })));
 }
 
 #[test]
@@ -344,6 +346,7 @@ fn settings_defaults_match_the_typescript_source() {
     assert_eq!(defaults.output_pad, 1.0);
     assert_eq!(defaults.autocomplete_max_visible, 5.0);
     assert_eq!(defaults.cache_warming, schema::CacheWarmingMode::Off);
+    assert_eq!(defaults.cache_retention, schema::CacheRetentionMode::Auto);
     assert_eq!(defaults.tui_mode, TuiMode::Regular);
     assert_eq!(
         defaults.fullscreen_exit_output,
@@ -460,6 +463,7 @@ fn settings_defaults_expand_to_a_settings_value() {
         "warnings",
         "codemode",
         "cacheWarming",
+        "cacheRetention",
         "tuiMode",
         "fullscreenExitOutput",
         "fullscreenScrollbar",
@@ -528,6 +532,7 @@ fn rejects_malformed_known_settings_fields() {
         json!({ "defaultThinkingLevel": "bogus" }),
         json!({ "modelThinkingLevels": { "provider/model": "bogus" } }),
         json!({ "cacheWarming": "always" }),
+        json!({ "cacheRetention": "sometimes" }),
         json!({ "tuiMode": "other" }),
         json!({ "fullscreenExitOutput": "nothing" }),
         json!({ "fullscreenScrollbar": "sometimes" }),
@@ -902,6 +907,7 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "http",
         "credentials",
         "cacheWarming",
+        "cacheRetention",
         "websocketConnectTimeoutMs",
         "tuiMode",
         "fullscreenExitOutput",

@@ -94,37 +94,100 @@ pub(super) fn loop_guard_and_turn_reminder(
     let turn_limit_runtime = Arc::clone(runtime);
     let prepare_next_turn: AgentPrepareNextTurnWithContextFn = Arc::new(
         move |_turn: kiana_agent_core::types::PrepareNextTurnContext,
-              _signal: Option<CancellationToken>| {
+              signal: Option<CancellationToken>| {
             let runtime = Arc::clone(&turn_limit_runtime);
             let reminded = Arc::clone(&turn_limit_reminded);
             Box::pin(async move {
-                if runtime.terminal().is_some() || reminded.load(Ordering::SeqCst) {
+                if runtime.terminal().is_some() {
                     return None;
                 }
-                let max_turns = runtime
-                    .max_turns()
-                    .unwrap_or(crate::subagent::runtime::DEFAULT_MAX_TURNS);
-                let remaining = u64::from(max_turns).saturating_sub(runtime.turns_used());
-                if remaining == 0 || remaining > TURN_LIMIT_WARNING_REMAINING {
+                if turn_will_stop(&runtime, signal.as_ref()) {
                     return None;
                 }
-                if reminded.swap(true, Ordering::SeqCst) {
+                let mut messages = Vec::new();
+                if let Some(inbox) = runtime.follow_up() {
+                    for text in inbox.drain() {
+                        messages.push(AgentMessage::Standard(Message::User(UserMessage {
+                            role: UserRole::User,
+                            content: UserContent::Text(text),
+                            timestamp: now_ms(),
+                        })));
+                    }
+                }
+                if !reminded.load(Ordering::SeqCst) {
+                    let max_turns = runtime
+                        .max_turns()
+                        .unwrap_or(crate::subagent::runtime::DEFAULT_MAX_TURNS);
+                    let remaining = u64::from(max_turns).saturating_sub(runtime.turns_used());
+                    if remaining != 0
+                        && remaining <= TURN_LIMIT_WARNING_REMAINING
+                        && !reminded.swap(true, Ordering::SeqCst)
+                    {
+                        messages.push(AgentMessage::Standard(Message::User(UserMessage {
+                            role: UserRole::User,
+                            content: UserContent::Text(format!(
+                                "Turn limit warning: you have {remaining} of {max_turns} turns left. Wrap up now and return the findings you have gathered so far, including the files you read and anything you could not verify."
+                            )),
+                            timestamp: now_ms(),
+                        })));
+                    }
+                }
+                if messages.is_empty() {
                     return None;
                 }
                 Some(AgentLoopTurnUpdate {
-                    messages: Some(vec![AgentMessage::Standard(Message::User(UserMessage {
-                        role: UserRole::User,
-                        content: UserContent::Text(format!(
-                            "Turn limit warning: you have {remaining} of {max_turns} turns left. Wrap up now and return the findings you have gathered so far, including the files you read and anything you could not verify."
-                        )),
-                        timestamp: now_ms(),
-                    }))]),
+                    messages: Some(messages),
                     ..Default::default()
                 })
             })
         },
     );
     (loop_guard, prepare_next_turn)
+}
+
+/// 这一轮准备完之后是否马上会被中止（abort 或墙钟 deadline 已到）。那种情况下
+/// `prepare_turn` 会丢弃刚 drain 出来的消息，所以这时不 drain，把要求留在 inbox。
+fn turn_will_stop(runtime: &SubagentRuntime, signal: Option<&CancellationToken>) -> bool {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        return true;
+    }
+    runtime
+        .parent()
+        .shared_budget
+        .as_ref()
+        .is_some_and(|budget| {
+            budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remaining_wall_clock()
+                .is_some_and(|remaining| remaining.is_zero())
+        })
+}
+
+fn take_follow_up(runtime: &SubagentRuntime) -> Option<String> {
+    let messages = runtime.follow_up()?.drain();
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages.join("\n\n"))
+    }
+}
+
+/// 新 Run 的首轮（stop-hook 重跑、空答案重试等）把 inbox 里的追加要求接到 prompt 后面。
+pub(super) fn append_follow_up(runtime: &SubagentRuntime, prompt: &mut String) {
+    if let Some(text) = take_follow_up(runtime) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&text);
+    }
+}
+
+/// 最后一步回答之后到达的追加要求：把它当作下一轮的 prompt，再跑一轮。
+pub(super) fn continue_with_follow_up(runtime: &SubagentRuntime, prompt: &mut String) -> bool {
+    let Some(text) = take_follow_up(runtime) else {
+        return false;
+    };
+    *prompt = text;
+    true
 }
 
 /// 模型错误写入终态；防死循环硬停（`loopDetected`）记为 `loop_capped`。
@@ -211,4 +274,72 @@ pub(super) fn finish_yield(
 /// JSON 文本输出统一走 `kiana-json`：数字格式与键序必须复刻 `JSON.stringify`。
 fn encode_json(value: &JsonValue) -> String {
     kiana_json::stringify(&kiana_json::normalize_numbers(value.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subagent::follow_up::FollowUpInbox;
+    use crate::subagent::{SubagentParentContext, SubagentRuntimeOptions, ToolPool};
+
+    fn runtime_with_inbox(inbox: Arc<FollowUpInbox>) -> Arc<SubagentRuntime> {
+        let definition = crate::agent_definition::builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.name == "general-purpose")
+            .expect("general-purpose");
+        let parent = SubagentParentContext::new(
+            "parent-session",
+            std::env::temp_dir(),
+            ToolPool::new(Vec::new()),
+        );
+        Arc::new(
+            SubagentRuntime::prepare(
+                definition,
+                parent,
+                SubagentRuntimeOptions {
+                    follow_up: Some(inbox),
+                    ..Default::default()
+                },
+            )
+            .expect("prepare"),
+        )
+    }
+
+    #[test]
+    fn append_follow_up_adds_pending_messages_to_the_prompt() {
+        let inbox = Arc::new(FollowUpInbox::new());
+        inbox.push("第一条".into(), 1);
+        inbox.push("第二条".into(), 2);
+        let runtime = runtime_with_inbox(Arc::clone(&inbox));
+        let mut prompt = "原来的提示".to_string();
+        append_follow_up(&runtime, &mut prompt);
+        assert!(prompt.starts_with("原来的提示"), "{prompt}");
+        assert!(prompt.contains("第一条"), "{prompt}");
+        assert!(prompt.contains("第二条"), "{prompt}");
+        assert!(inbox.drain().is_empty());
+    }
+
+    #[test]
+    fn continue_with_follow_up_uses_the_message_as_the_next_prompt() {
+        let inbox = Arc::new(FollowUpInbox::new());
+        inbox.push("接着做".into(), 1);
+        let runtime = runtime_with_inbox(Arc::clone(&inbox));
+        let mut prompt = "原来的提示".to_string();
+        assert!(continue_with_follow_up(&runtime, &mut prompt));
+        assert_eq!(prompt, "接着做");
+        assert!(!continue_with_follow_up(&runtime, &mut prompt));
+    }
+
+    #[test]
+    fn a_cancelled_turn_does_not_drain_the_inbox() {
+        let inbox = Arc::new(FollowUpInbox::new());
+        inbox.push("留着".into(), 1);
+        let runtime = runtime_with_inbox(Arc::clone(&inbox));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(turn_will_stop(&runtime, Some(&cancel)));
+        assert!(!turn_will_stop(&runtime, None));
+        assert_eq!(inbox.delivered(), 0);
+        assert_eq!(inbox.drain().len(), 1);
+    }
 }

@@ -842,7 +842,6 @@ fn indirect_writers_mark_analysis_incomplete() {
     for command in [
         "touch /workspace/ok && sed -i 's/x/y/' /etc/passwd",
         "touch /workspace/ok && perl -pi -e 's/x/y/' /etc/passwd",
-        "find /etc -name x -delete",
         "touch /workspace/ok && xargs rm < list",
         "git checkout -- .",
         "git clean -fd",
@@ -852,8 +851,32 @@ fn indirect_writers_mark_analysis_incomplete() {
     }
     let (paths, _) = extract_write_paths_with_completeness("sed -i 's/x/y/' /etc/passwd");
     assert!(paths.iter().any(|path| path == "/etc/passwd"), "{paths:?}");
-    let (paths, _) = extract_write_paths_with_completeness("find /etc -name x -delete");
+    let (paths, complete) = extract_write_paths_with_completeness("find /etc -name x -delete");
     assert!(paths.iter().any(|path| path == "/etc"), "{paths:?}");
+    assert!(complete);
+}
+
+#[test]
+fn find_roots_after_global_options_are_collected() {
+    for command in ["find -- secret -delete", "find -O3 -D tree secret -delete"] {
+        let (paths, complete) = extract_write_paths_with_completeness(command);
+        assert!(
+            paths.iter().any(|path| path == "secret"),
+            "{command}: {paths:?}"
+        );
+        assert!(complete, "{command}");
+    }
+    for command in ["find -- secret -delete", "find -O3 -D tree secret -name x"] {
+        let paths = extract_read_paths(command);
+        assert!(
+            paths.iter().any(|path| path == "secret"),
+            "{command}: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == "."),
+            "{command}: {paths:?}"
+        );
+    }
 }
 
 #[test]

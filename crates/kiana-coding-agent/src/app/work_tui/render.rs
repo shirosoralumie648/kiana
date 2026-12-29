@@ -497,7 +497,7 @@ impl Ui {
     }
     pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
         let t = self.theme;
-        if let Some(frame) = self.approvals.frame(t, cols, rows) {
+        if let Some(frame) = self.exit_or_approval_frame(cols, rows) {
             return frame;
         }
         if let Some(help) = &self.help {

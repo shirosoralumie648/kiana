@@ -2193,6 +2193,7 @@ async fn prompt_wrapper_forwards_structured_dialogs_to_the_real_ui() {
         .ask_user(
             AskUserRequest {
                 questions: Vec::new(),
+                pending: false,
             },
             Some(ExtensionUIDialogOptions::default()),
         )
@@ -2214,8 +2215,6 @@ async fn prompt_wrapper_forwards_structured_dialogs_to_the_real_ui() {
         })
         .await;
     assert_eq!(permission, Some(PermissionCardChoice::AllowOnce));
-    assert_eq!(
-        ui.entries(),
-        ["plan_approval", "ask_user", "permission_card"]
-    );
+    let entries = ui.entries();
+    assert_eq!(entries, ["plan_approval", "ask_user", "permission_card"]);
 }

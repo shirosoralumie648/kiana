@@ -109,7 +109,7 @@ mod validation_tips;
 pub mod versioning;
 pub mod watch;
 
-pub use background::BackgroundSettings;
+pub use background::{BackgroundModelSetting, BackgroundSettings};
 pub use compaction::{CompactionModelRef, ResolvedCompactionSettings};
 pub use diagnostics::{
     DiagnosticKind, DiagnosticLike, SettingsDiagnostic, collect_settings_diagnostics,
@@ -182,16 +182,17 @@ pub use crate::settings::schema::{
     TerminalTitleSettings, TerminalTitleSettingsInput, WorkbenchSettings, WorkbenchSettingsInput,
 };
 pub use crate::settings::schema::{
-    BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings, CodemodeMode,
-    CodemodeSettings, CompactionModelOverride, CompactionSettings, CredentialsSettings,
-    CredentialsStoreMode, DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput,
-    FullscreenScrollbar, FullscreenWheelScrollLines, HttpSettings, ImageSettings, MarkdownSettings,
-    MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings, OtlpLogsSignalSettingsInput,
-    OtlpSignalSettingsInput, PackageSource, ProviderRetrySettings, QuietStartup, RetrySettings,
-    SessionRetentionSettings, SessionRetentionSettingsInput, SessionShareDestination, Settings,
-    SteeringMode, TelemetrySettingsInput, TerminalImagesSetting, TerminalSettings,
-    TextVerbositySetting, ThinkingBudgetsSettings, TimeoutSetting, ToolsSettings, TransportSetting,
-    TreeFilterMode, TuiMode, UiSettings, UpdatesSettingsInput, WarningSettings, WebSettings,
+    BranchSummarySettings, CacheRetentionMode, CacheWarmingMode, CheckpointRetentionSettings,
+    CodemodeMode, CodemodeSettings, CompactionModelOverride, CompactionSettings,
+    CredentialsSettings, CredentialsStoreMode, DefaultProjectTrust, DoubleEscapeAction,
+    FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, HttpSettings,
+    ImageSettings, MarkdownSettings, MermaidRenderingMode, ModelThinkingLevel,
+    NotificationsSettings, OtlpLogsSignalSettingsInput, OtlpSignalSettingsInput, PackageSource,
+    ProviderRetrySettings, QuietStartup, RetrySettings, SessionRetentionSettings,
+    SessionRetentionSettingsInput, SessionShareDestination, Settings, SteeringMode,
+    TelemetrySettingsInput, TerminalImagesSetting, TerminalSettings, TextVerbositySetting,
+    ThinkingBudgetsSettings, TimeoutSetting, ToolsSettings, TransportSetting, TreeFilterMode,
+    TuiMode, UiSettings, UpdatesSettingsInput, WarningSettings, WebSettings,
     parse_checkpoint_retention,
 };
 pub use crate::settings::schema::{
@@ -220,6 +221,13 @@ pub const CACHE_WARMING_MODES: [CacheWarmingMode; 3] = [
     CacheWarmingMode::Off,
     CacheWarmingMode::Streaming,
     CacheWarmingMode::Idle,
+];
+
+/// `CACHE_RETENTION_MODES`（合法值的顺序即 `includes` 检查的集合）。
+pub const CACHE_RETENTION_MODES: [CacheRetentionMode; 3] = [
+    CacheRetentionMode::Auto,
+    CacheRetentionMode::FiveMinutes,
+    CacheRetentionMode::OneHour,
 ];
 
 #[cfg(test)]

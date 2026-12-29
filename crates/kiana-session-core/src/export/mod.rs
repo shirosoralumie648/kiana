@@ -7,6 +7,7 @@
 pub mod ansi_to_html;
 pub mod assets;
 pub mod index;
+pub mod share;
 
 pub use ansi_to_html::{ansi_lines_to_html, ansi_to_html};
 pub use index::{
@@ -15,4 +16,10 @@ pub use index::{
     SessionData, ToolHtmlRenderer, export_from_file, export_from_file_with_format, export_session,
     export_session_to_html, export_to_html, export_to_markdown, export_to_plain_text,
     generate_html,
+};
+pub use share::{
+    ShareDraft, ShareError, ShareFinding, ShareFindingSummary, ShareFormat, ShareMessage,
+    ShareMessageSummary, SharePreview, ShareRendered, ShareRequest, ShareRole, ShareScope,
+    confirm_share, list_share_messages, mask_findings, parse_message_selection, placeholder,
+    preview_share, render_share, share_token,
 };

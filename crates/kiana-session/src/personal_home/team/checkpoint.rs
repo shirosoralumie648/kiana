@@ -18,6 +18,7 @@ impl Run {
             }
             Phase::Queued if !self.required_inputs_ready(i) => "必需输入待核对",
             Phase::Queued if !self.agreement_ready(i) => "共同资料待核对",
+            Phase::Queued if !self.source_writing_ready(i) => "资料要点待确认",
             Phase::Queued if self.paused => "等待恢复",
             Phase::Queued => "等前置交付",
             Phase::Working => "制作中",

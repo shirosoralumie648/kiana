@@ -1120,9 +1120,11 @@ test('conversation view renders thumbnails, notes, notice and vision switch butt
   assert.equal(details.open, false);
 });
 
-test('visionAvailable stays true with empty visionModels and switch reports config hint', async (t) => {
+test('an empty visionModels list clears visionAvailable and switch reports config hint', async (t) => {
   const { project, hostState, state, row } = await openVision(t);
   await waitFor(() => row()?.imageNotice === '当前模型看不到这张图', 'initial imageNotice missing', 5000);
+  assert.equal(state().visionAvailable, true);
+  assert.equal(state().hasVisionModels, true);
   hostState.visionModels = [];
   const getsBefore = hostState.modelGetCalls;
   await project.host.sessionModel('s1').catch(() => {});
@@ -1130,11 +1132,13 @@ test('visionAvailable stays true with empty visionModels and switch reports conf
   await waitFor(
     () =>
       hostState.modelGetCalls > getsBefore &&
-      state().visionAvailable === true &&
+      state().visionAvailable === false &&
+      state().hasVisionModels === false &&
       project.sessionModel?.visionModels?.length === 0,
-    'visionAvailable dropped with empty visionModels',
+    'visionAvailable not cleared with empty visionModels',
     5000,
   );
+  assert.equal(row().canSwitchVision, false);
   await project.safe(() => project.receive({ action: 'switchVisionModel' }));
   assert.ok(state().modelSwitchError.includes('配置支持图片的模型'), state().modelSwitchError);
   assert.equal(hostState.modelSetCalls.length, 0);
@@ -1155,6 +1159,8 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
         clientHeight: 0,
         children: [],
         style: {},
+        dataset: {},
+        addEventListener() {},
         setAttribute() {},
         removeAttribute() {},
         append(...nodes) {
