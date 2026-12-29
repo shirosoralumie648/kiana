@@ -7,7 +7,8 @@ const MAX_MERGE_DISK_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(in crate::checkpoint) fn classify_history(
     git: &GitRunner<'_>,
-    commit: &str,
+    snapshot: &BTreeMap<String, TreeEntry>,
+    batch: &mut Option<BatchReader>,
     workdir: &Path,
     changed: &[String],
     history: &RestoreHistory,
@@ -45,7 +46,7 @@ pub(in crate::checkpoint) fn classify_history(
             skip(report, path, "no_ledger", "被 Git 忽略，没有快照");
             continue;
         }
-        match plan_path(git, commit, workdir, path, effects)? {
+        match plan_path(git, snapshot, batch, workdir, path, effects)? {
             PathPlan::Unchanged => {}
             PathPlan::Skip(category, reason) => {
                 blocked.insert(*path);
@@ -136,7 +137,8 @@ enum PathPlan {
 
 fn plan_path(
     git: &GitRunner<'_>,
-    commit: &str,
+    snapshot: &BTreeMap<String, TreeEntry>,
+    batch: &mut Option<BatchReader>,
     workdir: &Path,
     path: &str,
     effects: &[&ToolFileChange],
@@ -177,7 +179,7 @@ fn plan_path(
         if observed_sha.as_deref() == after_sha {
             contents = match effect.before.as_ref() {
                 Some(before) => {
-                    let Some(bytes) = revision_bytes(git, commit, path, before) else {
+                    let Some(bytes) = revision_bytes(git, snapshot, batch, path, before)? else {
                         return Ok(PathPlan::Skip(
                             "no_ledger",
                             "缺少经校验的原始字节，文件保持不动".into(),
@@ -225,20 +227,22 @@ fn plan_path(
 
 fn revision_bytes(
     git: &GitRunner<'_>,
-    commit: &str,
+    snapshot: &BTreeMap<String, TreeEntry>,
+    batch: &mut Option<BatchReader>,
     path: &str,
     revision: &FileRevision,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, CheckpointError> {
     if let Some(text) = verified_text(revision) {
-        return Some(text.as_bytes().to_vec());
+        return Ok(Some(text.as_bytes().to_vec()));
     }
-    // The checkpoint may contain a Git-filtered version rather than the exact
-    // on-disk bytes. The digest from the tool observation must match.
-    let spec = format!("{commit}:{path}");
-    git.run(&["cat-file", "blob", &spec])
-        .ok()
-        .map(|output| output.stdout)
-        .filter(|bytes| sha256_hex(bytes) == revision.sha)
+    let Some(entry) = snapshot.get(path) else {
+        return Ok(None);
+    };
+    if batch.is_none() {
+        *batch = Some(BatchReader::start(git)?);
+    }
+    let bytes = batch.as_mut().expect("batch initialized").read(entry)?;
+    Ok((sha256_hex(&bytes) == revision.sha).then_some(bytes))
 }
 
 fn verified_text(revision: &FileRevision) -> Option<&str> {

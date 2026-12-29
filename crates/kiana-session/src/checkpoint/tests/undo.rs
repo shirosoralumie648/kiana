@@ -1380,3 +1380,6 @@ fn an_editor_that_kept_the_old_inode_can_still_save_after_undo_and_redo() {
         "a=1\nuser line\nsaved after redo\n"
     );
 }
+
+#[path = "undo_batch.rs"]
+mod batch_tests;
