@@ -45,7 +45,7 @@ fn serialize_session_branch_writes_a_linearized_branch() {
     );
     assert_eq!(
         header.get("version").and_then(serde_json::Value::as_f64),
-        Some(3.0)
+        Some(4.0)
     );
     assert_eq!(
         header.get("id").and_then(serde_json::Value::as_str),

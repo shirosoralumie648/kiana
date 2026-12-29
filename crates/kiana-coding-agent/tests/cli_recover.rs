@@ -181,6 +181,7 @@ fn usage() -> Usage {
         reasoning: None,
         total_tokens: 2,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }

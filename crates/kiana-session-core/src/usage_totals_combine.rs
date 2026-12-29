@@ -25,6 +25,15 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
         input: first.input.saturating_add(second.input),
         output: first.output.saturating_add(second.output),
         cache_read: first.cache_read.saturating_add(second.cache_read),
+        cache_read_evidence: match (&first.cache_read_evidence, &second.cache_read_evidence) {
+            (None, None) => None,
+            (Some(first), Some(second)) => Some(first.combine(second)),
+            (Some(known), None) | (None, Some(known)) => {
+                let mut evidence = known.checked();
+                evidence.legacy_unknown = true;
+                Some(evidence)
+            }
+        },
         cache_write: first.cache_write.saturating_add(second.cache_write),
         // 任一侧报告过 1h 拆分就输出和（缺省按 0）；两侧都缺省时保持 `None`，序列化省略该键。
         cache_write1h: match (first.cache_write1h, second.cache_write1h) {

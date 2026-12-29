@@ -35,7 +35,7 @@ fn entry_jsonl_fixture_round_trips_byte_exactly() {
     }
 
     // header 与关键条目的类型视图。
-    assert!(matches!(&entries[0], FileEntry::Header(header) if header.version == Some(3.0)));
+    assert!(matches!(&entries[0], FileEntry::Header(header) if header.version == Some(4.0)));
     assert!(matches!(
         &entries[1],
         FileEntry::Entry(SessionEntry::Message(_))
@@ -152,7 +152,7 @@ fn custom_entry_uses_the_typescript_key_order() {
     let header = session.get_header().expect("header");
     let serialized = entry_json_string(&FileEntry::Header(header.clone()));
     assert!(
-        serialized.starts_with("{\"type\":\"session\",\"version\":3,\"id\":\""),
+        serialized.starts_with("{\"type\":\"session\",\"version\":4,\"id\":\""),
         "{serialized}"
     );
 }

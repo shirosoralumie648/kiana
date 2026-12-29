@@ -280,6 +280,8 @@ pub use structured_output::{
     validate_structured_output_schema,
 };
 
+mod session_stats;
+pub use session_stats::*;
 mod types;
 pub use types::*;
 use types::{

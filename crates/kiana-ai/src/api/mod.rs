@@ -94,3 +94,37 @@ pub mod text_verbosity;
 pub mod transform_messages;
 pub mod typesafe_system_one;
 pub mod upstream_gateway;
+
+/// A provider token count is an integral, non-negative JSON number within u64.
+fn usage_token_count(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let number = value.as_f64()?;
+        (number.is_finite()
+            && number >= 0.0
+            && number.fract() == 0.0
+            && number < 18_446_744_073_709_551_616.0)
+            .then(|| number as u64)
+    })
+}
+
+#[cfg(test)]
+mod usage_token_count_tests {
+    use super::usage_token_count;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_integral_json_numbers_only() {
+        for (value, expected) in [
+            (json!(0), Some(0)),
+            (json!(0.0), Some(0)),
+            (json!(800.0), Some(800)),
+            (json!(-1), None),
+            (json!(1.5), None),
+            (json!("0"), None),
+            (json!(null), None),
+            (json!(1.8446744073709552e19), None),
+        ] {
+            assert_eq!(usage_token_count(&value), expected);
+        }
+    }
+}

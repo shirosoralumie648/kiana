@@ -144,6 +144,7 @@ fn preserves_web_search_requests_while_calculating_cost() {
     let mut usage = Usage {
         input: 1_000_000,
         output: 1_000_000,
+        cache_read_evidence: None,
         web_search_requests: 3,
         ..Usage::default()
     };

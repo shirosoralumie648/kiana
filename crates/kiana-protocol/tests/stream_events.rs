@@ -78,6 +78,19 @@ fn text_and_thinking_deltas_round_trip_standalone_and_inside_message_update() {
 }
 
 #[test]
+fn message_update_preserves_cache_read_evidence() {
+    let event = round_trip(concat!(
+        r#"{"type":"message_update","usage":{"cacheRead":0,"cacheReadEvidence":{"reportedRead":0,"reportedPrompt":1000,"reportedRequests":1,"unreportedRequests":1,"legacyUnknown":true}},"#,
+        r#""assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"text"}}"#,
+    ));
+    assert!(
+        matches!(event, StreamEvent::MessageUpdate { usage: Some(usage), .. }
+        if usage["cacheReadEvidence"]["reportedRequests"] == 1
+            && usage["cacheReadEvidence"]["legacyUnknown"] == true)
+    );
+}
+
+#[test]
 fn tool_subagent_usage_and_work_events_round_trip() {
     assert!(matches!(
         round_trip(r#"{"type":"tool_execution_start","toolCallId":"t","toolName":"read","args":{"path":"x"},"parentToolCallId":"p"}"#),

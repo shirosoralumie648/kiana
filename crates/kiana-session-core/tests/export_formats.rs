@@ -127,7 +127,7 @@ fn offline_export_migrates_legacy_sessions_in_memory_without_source_writes() {
 
     let html = fs::read_to_string(target).expect("HTML");
     let data = html_payload(&html);
-    assert_eq!(data["header"]["version"], 3);
+    assert_eq!(data["header"]["version"], 4);
     assert_eq!(data["header"]["future"], true);
     assert_eq!(data["entries"][0]["message"]["role"], "custom");
     assert_eq!(data["entries"][0]["parentId"], serde_json::Value::Null);

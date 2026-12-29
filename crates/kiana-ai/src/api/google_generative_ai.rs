@@ -52,14 +52,16 @@
 //! - 流内 `error.code`、非法 JSON、残缺 SSE：`read_google_events` 返回 `GoogleFailure`。
 //! - 流读完仍没有 finishReason：`"Google stream ended without a finish reason"`。
 
+use crate::api::google_shared::handle_google_chunk_with_usage_state;
+
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::api::google_shared::{
     GoogleFailure, GoogleParamsOptions, GoogleStreamState, GoogleThinkingOption, build_params,
-    build_simple_google_thinking, create_gemini_client, finish_google_block, handle_google_chunk,
-    read_google_events, request_stream_with_retry_hint,
+    build_simple_google_thinking, create_gemini_client, finish_google_block, read_google_events,
+    request_stream_with_retry_hint,
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
@@ -233,7 +235,6 @@ async fn run_stream(
     event_stream: &AssistantMessageEventStream,
     output: &mut AssistantMessage,
 ) -> Result<(), GoogleFailure> {
-    // 注册时固定的传输必须覆盖请求级路由和 fetch。直连仍不接受自定义 fetch。
     if let Some(transport) = pinned {
         options.base.upstream_gateway = None;
         options.base.fetch = Some(transport);
@@ -243,16 +244,12 @@ async fn run_stream(
         ));
     }
     let api_key = request_api_key(model, &options.base).map_err(GoogleFailure::new)?;
-    // 客户端只是构造参数（模式、key、baseUrl、头），不建立连接；URL 在 request_stream
-    // 里按 model / 请求级 httpOptions 重新计算。
     let client = create_gemini_client(
         model,
         api_key,
         options.base.headers.as_ref(),
         options.base.identity.as_ref(),
     );
-    // 阶段 2：构造请求体。system 消息先收敛成单条 systemInstruction；build_params 负责
-    // 消息/工具/思考配置转换，on_payload 可以整体替换结果（返回 None 表示不改）。
     let normalized_context = collapse_system_messages(context);
     let params_options = GoogleParamsOptions {
         temperature: options.base.temperature,
@@ -269,9 +266,6 @@ async fn run_stream(
         .map_err(|error| GoogleFailure::new(error.message))?;
     let params = super::body_extensions::google_payload(params, model, &options.base).await;
 
-    // 阶段 3：发请求并拿到响应体流。重试只覆盖“等到响应头”这一段（见 request_stream）；
-    // 读 body 阶段的错误由 read_google_events 处理，不会重试。start 事件在拿到流之后
-    // 才推，与 TS 的顺序一致。
     let mut retry = None;
     let response =
         request_stream_with_retry_hint(&client, &params, &options.base, &mut retry).await;
@@ -282,9 +276,8 @@ async fn run_stream(
     let _ = event_stream.push(AssistantMessageEvent::Start {
         partial: Box::new(output.clone()),
     });
-    // 阶段 4：逐 chunk 读 SSE。回调返回 Ok(true) 会立即停止读取；chunk 处理错误先暂存成
-    // stream_error（闭包的错误类型固定是 GoogleFailure），等读取返回后再统一返回。
     let mut state = GoogleStreamState::default();
+    let mut usage_state = crate::api::google_shared::GoogleUsageState::default();
     let on_provider_event = options.base.on_provider_stream_event.clone();
     let model_for_events = model.clone();
     let mut stream_error: Option<GoogleFailure> = None;
@@ -293,7 +286,14 @@ async fn run_stream(
         if let Some(callback) = &on_provider_event {
             callback(chunk.clone(), &model_for_events);
         }
-        if let Err(error) = handle_google_chunk(model, output, event_stream, &mut state, &chunk) {
+        if let Err(error) = handle_google_chunk_with_usage_state(
+            model,
+            output,
+            event_stream,
+            &mut state,
+            &mut usage_state,
+            &chunk,
+        ) {
             stream_error = Some(GoogleFailure::new(error.message));
             return Ok(true);
         }

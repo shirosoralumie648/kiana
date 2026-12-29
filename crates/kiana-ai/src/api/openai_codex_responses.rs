@@ -107,7 +107,7 @@ use crate::session_resources::register_session_resource_cleanup;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, AssistantRole, Context, DoneReason, ErrorReason,
     JsonObject, Message, Model, ModelThinkingLevel, ProviderHeaders, SimpleStreamOptions,
-    StopReason, StreamOptions, ToolChoice, TranscriptContext, Usage, UsageCost,
+    StopReason, StreamOptions, ToolChoice, TranscriptContext, Usage,
 };
 use crate::utils::diagnostics::{
     ThrownValue, append_assistant_message_diagnostic, create_assistant_message_diagnostic,
@@ -283,17 +283,7 @@ fn js_number_string(value: f64) -> String {
 }
 
 fn zero_usage() -> Usage {
-    Usage {
-        input: 0,
-        output: 0,
-        cache_read: 0,
-        cache_write: 0,
-        cache_write1h: None,
-        reasoning: None,
-        total_tokens: 0,
-        cost: UsageCost::default(),
-        web_search_requests: 0,
-    }
+    Usage::default()
 }
 
 // ---------------------------------------------------------------------------

@@ -124,7 +124,7 @@ fn migration_creates_a_backup_of_the_original_file() {
     assert_eq!(manager.get_session_id(), "v2-session");
 
     let rewritten = std::fs::read_to_string(&session_file).unwrap();
-    assert!(rewritten.contains(r#""version":3"#), "{rewritten}");
+    assert!(rewritten.contains(r#""version":4"#), "{rewritten}");
     assert!(rewritten.contains(r#""role":"custom""#), "{rewritten}");
 
     let backup = only_backup_path(dir, "v2.jsonl");

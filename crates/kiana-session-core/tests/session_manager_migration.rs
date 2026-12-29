@@ -47,11 +47,11 @@ fn should_add_id_and_parent_id_to_v1_entries() {
 
     migrate_session_entries(&mut entries);
 
-    // header 的 version 被设为 3（hookMessage→custom 迁移后的当前版本）。
+    // header 的 version 被设为 4（hookMessage→custom 迁移后的当前版本）。
     let header = json(&entries[0]);
     assert_eq!(
         header.get("version").and_then(serde_json::Value::as_f64),
-        Some(3.0)
+        Some(4.0)
     );
 
     // 条目获得 id/parentId。
@@ -188,7 +188,7 @@ fn v1_migration_rewrites_raw_objects_in_place() {
     let lines: Vec<&str> = content.split('\n').collect();
     assert_eq!(
         lines[0],
-        r#"{"type":"session","id":"v1-session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp/fixture","version":3}"#
+        r#"{"type":"session","id":"v1-session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp/fixture","version":4}"#
     );
 
     // 原有键位置不变；id/parentId 追加在末尾。
@@ -293,9 +293,42 @@ fn boolean_version_runs_both_migrations_like_typescript() {
     let content = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = content.trim_end().split('\n').collect();
     let header: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(header["version"], 3);
+    assert_eq!(header["version"], 4);
     let message: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert!(message.get("id").and_then(|value| value.as_str()).is_some());
     assert!(message.get("parentId").is_some());
     assert_eq!(message["message"]["role"], "custom");
+}
+
+#[test]
+fn v3_cache_usage_migration_preserves_unknown_and_backs_up_original() {
+    let temp = common::TempProject::with_prefix("kiana-cache-v3-");
+    let path = temp.path().join("session.jsonl");
+    let original = concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n",
+        "{\"type\":\"future\",\"id\":\"x\",\"usage\":{\"cacheRead\":0},\"unknown\":true}\n",
+    );
+    std::fs::write(&path, original).unwrap();
+    let path_string = path.to_str().unwrap();
+    let reader = SessionManager::open_read_only(path_string, None, None).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    drop(reader);
+    let writer = SessionManager::open(path_string, None, None).unwrap();
+    drop(writer);
+    let migrated = std::fs::read_to_string(&path).unwrap();
+    assert!(migrated.contains("\"version\":4"));
+    assert!(migrated.contains("\"usage\":{\"cacheRead\":0},\"unknown\":true"));
+    assert!(!migrated.contains("cacheReadEvidence"));
+    let backups: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("session.jsonl.bak-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), original);
 }
