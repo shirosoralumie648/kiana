@@ -432,3 +432,18 @@ async fn load_hides_prompt_notes_but_shows_matching_user_text() {
         })
         .await;
 }
+
+#[test]
+fn failed_shell_shows_reported_denial_in_collapsed_view() {
+    let mut feed = Feed::default();
+    let item = json!({"id":696,"type":"commandExecution","status":"failed",
+        "command":"git add file", "exitCode":128,
+        "aggregatedOutput":"fatal: Unable to create '.git/index.lock': Read-only file system\nCommand exited with code 128\n命令报告写入失败，当前策略没有可用的重跑许可。展开可查看完整输出。"});
+    feed.start_tool(&item);
+    feed.end_tool(&item);
+    let rendered = strip_ansi(&view(&mut feed));
+    assert!(
+        rendered.contains("当前策略没有可用的重跑许可"),
+        "{rendered}"
+    );
+}
