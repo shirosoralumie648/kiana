@@ -2,6 +2,8 @@
 
 mod charters;
 pub(crate) mod control;
+mod event_store;
+mod external_events;
 mod history;
 mod memory;
 mod orchestration;
@@ -36,6 +38,10 @@ use crate::workflow::WorkflowError;
 
 pub use charters::WorkCharter;
 pub use control::WorkRuntime;
+pub use external_events::{
+    EventClaim, EventSubscription, ExternalEvent, ExternalEventReceipt, ExternalEventResult,
+    PendingEvent, SubscriptionSpec, SubscriptionStatus, WorkEventInbox,
+};
 pub use history::{
     ComparisonField, ComparisonRequest, ComparisonStep, HistoryEvent, HistoryGroup,
     HistoryLocation, HistoryNote, HistoryOverlay, WorkComparison, WorkHistory,

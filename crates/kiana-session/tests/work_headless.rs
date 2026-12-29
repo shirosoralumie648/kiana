@@ -16,10 +16,31 @@ use kiana_session::subagent::WorkId;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 
 async fn persisted_work_harness() -> Harness {
+    persisted_work_harness_with_isolation(false).await
+}
+
+async fn persisted_work_harness_with_isolation(isolated: bool) -> Harness {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_str().unwrap();
     let sessions = temp.path().join("sessions");
     let manager = SessionManager::create(cwd, Some(sessions.to_str().unwrap()), None).unwrap();
+    let settings_manager = isolated.then(|| {
+        let root = temp.path();
+        let agent = root.join("agent");
+        kiana_config::settings::SettingsManager::create_with_config_paths(
+            cwd,
+            agent.to_str().unwrap(),
+            kiana_config::settings::SettingsManagerCreateOptions {
+                project_trusted: Some(true),
+            },
+            &kiana_config::settings::ConfigPaths {
+                system_dir: root.join("system"),
+                managed_settings: root.join("managed.json"),
+                enterprise_settings: root.join("enterprise.json"),
+                user_settings: agent.join("settings.json"),
+            },
+        )
+    });
     let continuity = ContinuityOptions {
         execution: false,
         checkpoints: false,
@@ -29,6 +50,7 @@ async fn persisted_work_harness() -> Harness {
     let harness = create_harness(HarnessOptions {
         temp_dir: Some(temp),
         session_manager: Some(manager),
+        settings_manager,
         continuity: Some(continuity),
         ..Default::default()
     })
@@ -491,6 +513,109 @@ async fn batch_entry_imports_and_displays_status_without_a_model() {
                 Err(HeadlessWorkError::Unsupported { .. })
             ));
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn interactive_manual_event_inbox_requires_confirmation_and_refuses_stale_revisions() {
+    run(async {
+        let harness = persisted_work_harness_with_isolation(true).await;
+        let session = &harness.session;
+        assert!(
+            execute_work_headless(session, "event draft test")
+                .await
+                .is_err()
+        );
+        execute_work(session, "use 1").await.unwrap();
+        let engine = session.work_engine();
+        let uid = engine.active_work_uid().await.unwrap().unwrap();
+        let inbox = engine.open_external_event_inbox(&uid).await.unwrap();
+        execute_work(session, "event draft inspect locally")
+            .await
+            .unwrap();
+        let draft = inbox.subscriptions().await.unwrap().pop().unwrap();
+        let send = |rev| format!("event send {} {rev} sample 123 local-data", draft.id);
+        assert!(execute_work(session, &send(draft.revision)).await.is_err());
+        assert!(
+            execute_work(session, &format!("event confirm {} 999", draft.id))
+                .await
+                .is_err()
+        );
+        execute_work(
+            session,
+            &format!("event confirm {} {}", draft.id, draft.revision),
+        )
+        .await
+        .unwrap();
+        let active = inbox.subscriptions().await.unwrap().pop().unwrap();
+        assert!(
+            execute_work(session, &send(active.revision))
+                .await
+                .unwrap()
+                .contains("已投递")
+        );
+        assert!(
+            execute_work(session, &send(active.revision))
+                .await
+                .unwrap()
+                .contains("重复")
+        );
+        let pending = execute_work(session, &format!("event pending {}", draft.id))
+            .await
+            .unwrap();
+        assert!(pending.contains("local-data"));
+        execute_work(
+            session,
+            &format!(
+                "event ignore {} {} sample handled-manually",
+                draft.id, active.revision
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !execute_work(session, &format!("event pending {}", draft.id))
+                .await
+                .unwrap()
+                .contains("local-data")
+        );
+        assert_eq!(
+            engine
+                .open_external_event_inbox(&uid)
+                .await
+                .unwrap()
+                .receipts(&draft.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        execute_work(
+            session,
+            &format!("event pause {} {}", draft.id, active.revision),
+        )
+        .await
+        .unwrap();
+        assert!(execute_work(session, &send(active.revision)).await.is_err());
+        let paused = inbox.subscriptions().await.unwrap().pop().unwrap();
+        execute_work(
+            session,
+            &format!("event revoke {} {}", draft.id, paused.revision),
+        )
+        .await
+        .unwrap();
+        let revoked = inbox.subscriptions().await.unwrap().pop().unwrap();
+        assert!(
+            execute_work(
+                session,
+                &format!("event confirm {} {}", draft.id, revoked.revision)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(harness.faux.state().call_count(), 0);
+        harness.cleanup();
     })
     .await;
 }
