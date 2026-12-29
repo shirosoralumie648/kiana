@@ -15,7 +15,7 @@ impl Run<'_> {
                 call.clone(),
                 explanation.to_owned(),
                 true,
-                &self.emit,
+                &self.emit.event,
                 Some(details),
             )
             .await;

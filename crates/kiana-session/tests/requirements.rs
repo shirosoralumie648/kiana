@@ -5,14 +5,14 @@ use crate::common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use kiana_agent_core::types::AgentMessage;
-use kiana_ai::providers::faux::FauxResponseStep;
+use kiana_agent_core::types::{AgentEvent, AgentMessage, QueueMode};
+use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
 use kiana_ai::types::{
     Context, Message, SystemContent, SystemMessage, SystemRole, TextContent, TextKind, UserContent,
     UserContentBlock, UserMessage, UserRole,
 };
 use kiana_ext_api::events::InputSource;
-use kiana_session::agent_session::PromptOptions;
+use kiana_session::agent_session::{PendingMessageKind, PromptOptions};
 use kiana_session::requirements::{
     REQUIREMENT_ENTRY, REQUIREMENTS_COMMAND_USAGE, RequirementList, RequirementSource,
     apply_overlays, execute_command, format_json, format_text,
@@ -688,6 +688,332 @@ async fn harness_whole_requirement_examples_reach_both_model_requests() {
 }
 
 #[tokio::test]
+async fn withdrawn_and_pending_queue_entries_are_absent_from_reopened_compaction() {
+    run(async {
+        let temp = tempfile::tempdir().expect("temporary session directory");
+        let dir = temp.path().to_str().expect("UTF-8 test directory");
+        let mut manager = SessionManager::create(dir, Some(dir), None).expect("session manager");
+        let kept_id = manager
+            .append_message(user_msg("initial question"))
+            .unwrap();
+        append_requirement(&mut manager, "delivered requirement", "user", None);
+        append_requirement(&mut manager, "automated notice", "system", None);
+        manager
+            .append_message(assistant_msg("initial answer"))
+            .unwrap();
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(manager),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+
+        session
+            .steer("single withdrawal".into(), None, None)
+            .await
+            .unwrap();
+        let (steering, _) = session.queued_user_messages();
+        assert!(session.remove_queued_user_message(PendingMessageKind::Steering, steering[0].id));
+        session
+            .steer("cleared steering".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .follow_up("cleared follow-up".into(), None, None)
+            .await
+            .unwrap();
+        let (steering, follow_up) = session.clear_queue();
+        assert_eq!(steering, ["cleared steering"]);
+        assert_eq!(follow_up, ["cleared follow-up"]);
+        session
+            .follow_up("unsubmitted original".into(), None, None)
+            .await
+            .unwrap();
+        let (_, follow_up) = session.queued_user_messages();
+        assert!(
+            session
+                .edit_queued_user_message(
+                    PendingMessageKind::FollowUp,
+                    follow_up[0].id,
+                    "pending edit".into()
+                )
+                .unwrap()
+        );
+        assert_eq!(session.get_follow_up_messages(), ["pending edit"]);
+        assert_eq!(session.pending_message_count(), 1);
+
+        session
+            .with_session_manager_mut(|manager| {
+                manager.append_compaction(
+                    "compact history",
+                    Some(&kept_id),
+                    100.0,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .expect("compaction");
+        let transcript = session.session_file().expect("transcript");
+        let reader = SessionManager::open_read_only(&transcript, Some(dir), None)
+            .expect("reopen transcript");
+        let branch = reader.get_branch(None);
+        let list = RequirementList::fold(&branch);
+        assert_eq!(
+            list.entries()
+                .iter()
+                .map(|entry| (entry.text.as_str(), entry.source))
+                .collect::<Vec<_>>(),
+            [
+                ("delivered requirement", RequirementSource::User),
+                ("automated notice", RequirementSource::System)
+            ]
+        );
+        let projection = reader.build_session_projection();
+        let mut messages = projection.messages.clone();
+        apply_overlays(&mut messages, &branch, &projection);
+        let overlays = overlay_texts(&standard_messages(&messages));
+        assert_eq!(overlays.len(), 1);
+        assert!(overlays[0].contains("delivered requirement"));
+        for unsent in [
+            "single withdrawal",
+            "cleared steering",
+            "cleared follow-up",
+            "unsubmitted original",
+            "pending edit",
+        ] {
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !get_message_text(message).contains(unsent))
+            );
+        }
+        assert_eq!(harness.faux.state().call_count(), 0);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_records_queued_requirements_only_when_delivered() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let session = &harness.session;
+        session.set_follow_up_mode(QueueMode::OneAtATime);
+        session
+            .steer("cleared steering".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .follow_up("cleared follow-up".into(), None, None)
+            .await
+            .unwrap();
+        let (cleared_steering, cleared_follow_up) = session.clear_queue_with_attachments();
+        assert_eq!((cleared_steering.len(), cleared_follow_up.len()), (1, 1));
+
+        session
+            .steer("same input".into(), None, Some(InputSource::Rpc))
+            .await
+            .unwrap();
+        session
+            .follow_up("same input".into(), None, Some(InputSource::Extension))
+            .await
+            .unwrap();
+        session
+            .follow_up("old text".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .follow_up("deleted input".into(), None, None)
+            .await
+            .unwrap();
+        let (_, follow_ups) = session.queued_user_messages();
+        assert!(
+            session
+                .edit_queued_user_message(
+                    PendingMessageKind::FollowUp,
+                    follow_ups[1].id,
+                    "edited input".into()
+                )
+                .unwrap()
+        );
+        assert!(session.remove_queued_user_message(PendingMessageKind::FollowUp, follow_ups[2].id));
+        assert!(session.requirement_list().is_empty());
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let response = faux_assistant_message("done", Default::default());
+        harness.set_responses(
+            (0..3)
+                .map(|_| {
+                    let session = session.clone();
+                    let observed = Arc::clone(&observed);
+                    let response = response.clone();
+                    FauxResponseStep::message_factory(move |_| {
+                        observed.lock().unwrap().push(session.requirement_list());
+                        std::future::ready(response.clone())
+                    })
+                })
+                .collect(),
+        );
+        session
+            .prompt("start".into(), Default::default())
+            .await
+            .unwrap();
+
+        let snapshots = observed.lock().unwrap();
+        let expected = [
+            ("start", RequirementSource::User),
+            ("same input", RequirementSource::User),
+            ("same input", RequirementSource::System),
+            ("edited input", RequirementSource::User),
+        ];
+        assert_eq!(snapshots.len(), 3);
+        for (index, snapshot) in snapshots.iter().enumerate() {
+            let delivered = snapshot
+                .entries()
+                .iter()
+                .map(|entry| (entry.text.as_str(), entry.source))
+                .collect::<Vec<_>>();
+            assert_eq!(delivered.as_slice(), &expected[..index + 2]);
+        }
+        assert_eq!(session.pending_message_count(), 0);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_does_not_record_a_queued_requirement_when_its_message_write_fails() {
+    run(async {
+        let temp = tempfile::tempdir().expect("temporary session directory");
+        let dir = temp.path().to_str().expect("UTF-8 test directory");
+        let manager = SessionManager::create(dir, Some(dir), None).expect("session manager");
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(manager),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        prompt_and_capture(&harness, "materialize the transcript").await;
+        let transcript = std::path::PathBuf::from(session.session_file().expect("transcript"));
+        let parked = transcript.with_extension("parked");
+
+        let queued = "queued message with failed write";
+        session.steer(queued.into(), None, None).await.unwrap();
+        let subscription = session.agent().subscribe(Arc::new(move |event, _| {
+            // The session's earlier subscriber writes MessageEnd while the file is absent.
+            // Restore it before the delivery callback, so a separate requirement write would work.
+            match event {
+                AgentEvent::MessageStart { message } if get_message_text(&message) == queued => {
+                    std::fs::rename(&transcript, &parked).expect("hide transcript");
+                }
+                AgentEvent::MessageEnd { message } if get_message_text(&message) == queued => {
+                    std::fs::rename(&parked, &transcript).expect("restore transcript");
+                }
+                _ => {}
+            }
+            Box::pin(async {})
+        }));
+        harness.set_responses(vec![faux_text_response("unexpected response")]);
+
+        let error = session
+            .prompt("begin the next turn".into(), Default::default())
+            .await
+            .unwrap_err();
+        subscription.unsubscribe();
+        assert!(
+            error
+                .to_string()
+                .contains("Session file was removed while open"),
+            "{error}"
+        );
+        assert!(
+            session
+                .requirement_list()
+                .entries()
+                .iter()
+                .all(|entry| entry.text != queued)
+        );
+        assert!(!harness.session_entries().iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message(message) if get_message_text(&message.message) == queued
+        )));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[test]
+fn harness_keeps_persisted_queued_requirement_when_later_listener_is_cancelled() {
+    let temp = tempfile::tempdir().expect("temporary session directory");
+    let dir = temp.path().to_str().expect("UTF-8 test directory");
+    let manager = SessionManager::create(dir, Some(dir), None).expect("session manager");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let queued = "queued message before listener cancellation";
+    let (harness, subscription) = runtime.block_on(run(async {
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(manager),
+            ..Default::default()
+        })
+        .await;
+        prompt_and_capture(&harness, "materialize the transcript").await;
+        let session = &harness.session;
+        session.steer(queued.into(), None, None).await.unwrap();
+
+        let blocked = Arc::new(tokio::sync::Notify::new());
+        let reached_listener = Arc::clone(&blocked);
+        let agent = session.agent();
+        let subscription = agent.subscribe(Arc::new(move |event, _| {
+            let reached_listener = Arc::clone(&reached_listener);
+            Box::pin(async move {
+                if matches!(event, AgentEvent::MessageEnd { message } if get_message_text(&message) == queued) {
+                    reached_listener.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+        harness.set_responses(vec![faux_text_response("unexpected response")]);
+        let session = session.clone();
+        let prompt = tokio::task::spawn_local(async move {
+            session.prompt("begin the next turn".into(), Default::default()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), blocked.notified())
+            .await
+            .expect("later listener entered after session persistence");
+        assert!(!prompt.is_finished(), "later listener must still be suspended");
+        assert!(harness.session_entries().iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message(message) if get_message_text(&message.message) == queued
+        )));
+        agent.abort();
+        prompt.abort();
+        (harness, subscription)
+    }));
+    // Agent runs on a spawned runtime task even when its caller stops waiting.
+    // Shutting down the runtime drops that task with MessageEnd still suspended.
+    drop(runtime);
+    subscription.unsubscribe();
+
+    let transcript = harness.session.session_file().expect("transcript");
+    let reader = SessionManager::open_read_only(&transcript, Some(dir), None)
+        .expect("reopen transcript after cancellation");
+    let requirements = RequirementList::fold(&reader.get_branch(None));
+    let mut queued_entries = requirements
+        .entries()
+        .iter()
+        .filter(|entry| entry.text == queued);
+    assert_eq!(
+        queued_entries.next().map(|entry| entry.source),
+        Some(RequirementSource::User)
+    );
+    assert!(queued_entries.next().is_none());
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn harness_three_compactions_keep_first_round_requirement() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
@@ -737,8 +1063,12 @@ async fn harness_three_compactions_keep_first_round_requirement() {
         let summary_index = request
             .messages
             .iter()
-            .position(|message| message.role() == "compactionSummary")
-            .expect("compaction summary");
+            .position(|message| {
+                matches!(message, Message::User(UserMessage { content: UserContent::Blocks(blocks), .. })
+                    if blocks.iter().any(|block| matches!(block, UserContentBlock::Text(text)
+                        if text.text.contains("<summary>\nsummary 2\n</summary>"))))
+            })
+            .expect("latest compaction summary in provider request");
         let overlay_index = request
             .messages
             .iter()
