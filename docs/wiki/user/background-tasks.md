@@ -138,6 +138,7 @@ Work 预算状态提供剩余额度：`limit_usd - spent_usd - reserved_usd`，�
 - `skip` 不调用模型，但会写一条执行记录：`status` 为 `completed`，`outcome` 为 `skipped_no_change`，`reason` 为脚本给的 `reason`，没给时记为「已检查，无变化」。
 - `wake` 时模型拿到的 `<managed-script-output>` 只包含 `payload` 的内容；没有 `payload` 时为空。
 - 脚本非零退出、超时仍按失败处理；标准输出超过上限时按原有上限截断，并且不解析约定 JSON，按原有截断结果交给模型或报失败。
+- 标准输出读取出错时按脚本失败处理，不解析或交付已读到的部分，也不据此结束任务；标准错误读取失败单独记录诊断并保留受上限保护的已读前缀。可恢复的中断会重试，读错不会重跑脚本。
 
 ### 任务状态目录
 
