@@ -1357,7 +1357,7 @@ fn refusal_remains_a_failure_with_structured_output_enabled() {
             assert_eq!(session.prompts(), ["prompt"]);
             let results = output.results();
             assert_eq!(results[0]["is_error"], true);
-            assert!(results[0]["result"].contains(REFUSAL));
+            assert!(results[0]["result"].as_str().unwrap().contains(REFUSAL));
             assert_eq!(
                 results[0]["content_blocks"],
                 json!([
