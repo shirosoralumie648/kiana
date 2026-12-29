@@ -160,7 +160,7 @@ fn supported(message: &str, claim: &str) -> Result<(), &'static str> {
     Err("原文不支持该完整陈述")
 }
 
-fn admitted(
+pub(super) fn admitted(
     transcript: &SessionTranscript,
     memory: RawMemoryJson,
 ) -> Result<RawMemory, &'static str> {
@@ -284,7 +284,14 @@ pub(super) fn create(draft: &ExtractionDraft, name: &str, body: &str) -> Option<
     let name = if original.body.to_lowercase().contains(&name.to_lowercase()) {
         name.to_owned()
     } else {
-        original.description.chars().take(100).collect()
+        original
+            .body
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect()
     };
     let entry = MemoryEntryDraft {
         name,

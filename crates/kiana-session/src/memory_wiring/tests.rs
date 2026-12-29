@@ -1653,9 +1653,9 @@ async fn phase1_caps_the_transcript_at_the_last_two_hundred_messages() {
     extractor.extract(&transcript).await.unwrap();
     let users = lock(&bridge.users);
     assert_eq!(users.len(), 1);
-    assert!(users[0].contains("[249] u: "));
-    assert!(users[0].contains("[50] u: "));
-    assert!(!users[0].contains("[49] u: "));
+    assert!(users[0].contains("[249] u (spoken_at: unknown): "));
+    assert!(users[0].contains("[50] u (spoken_at: unknown): "));
+    assert!(!users[0].contains("[49] u (spoken_at: unknown): "));
 }
 
 #[tokio::test]

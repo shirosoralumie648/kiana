@@ -77,8 +77,8 @@ pub use extract::{
     EXTRACTION_STATE_FORMAT_VERSION, ExtractionDraft, ExtractionHooks, ExtractionJob,
     ExtractionOutcome, ExtractionPlan, ExtractionState, ExtractionStateStore, ExtractionStatus,
     FileExtractionStore, NoHooks, Phase1Extractor, Phase2Consolidator, RawMemory, SessionCandidate,
-    SessionSource, SessionTranscript, SkipReason, SkippedSession, StateCommit, TranscriptMessage,
-    check_daily_budget, plan_extraction,
+    SessionSource, SessionTranscript, SkipReason, SkippedSession, StateCommit, TimedTranscript,
+    TranscriptMessage, check_daily_budget, plan_extraction,
 };
 pub use index::{
     INDEX_FORMAT_HEADER, INDEX_FORMAT_VERSION, INDEX_WARNING_PREFIX, IndexEntry, IndexParseError,
