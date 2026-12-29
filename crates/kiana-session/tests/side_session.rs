@@ -33,17 +33,17 @@ async fn side_session_is_in_memory_and_keeps_main_session_untouched() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let cwd = workspace.path().to_str().unwrap();
-        let mut manager = SessionManager::create(cwd, data.path().to_str(), None).unwrap();
-        manager.append_message(user_msg("Parent question")).unwrap();
-        manager
-            .append_message(assistant_msg("Parent answer"))
-            .unwrap();
+        let manager = SessionManager::create(cwd, data.path().to_str(), None).unwrap();
         let harness = create_harness(HarnessOptions {
             temp_dir: Some(workspace),
             session_manager: Some(manager),
             ..Default::default()
         })
         .await;
+        // The harness's agent context must be refreshed as messages are persisted;
+        // SideSession snapshots the live main context, not the raw session file.
+        harness.append_session_message(user_msg("Parent question"));
+        harness.append_session_message(assistant_msg("Parent answer"));
 
         let parent_file = harness.session.session_file().unwrap();
         let original = std::fs::read(&parent_file).unwrap();
@@ -53,9 +53,14 @@ async fn side_session_is_in_memory_and_keeps_main_session_untouched() {
         let side = SideSession::open(&harness.session).await.unwrap();
         assert_ne!(side.session_id(), harness.session.session_id());
         assert!(side.agent_session().session_file().is_none());
-        assert_eq!(side.messages().len(), main_before.len());
+        assert_eq!(side.messages(), main_before);
         assert!(
-            side.messages()
+            main_before
+                .iter()
+                .any(|message| get_message_text(message) == "Parent question")
+        );
+        assert!(
+            main_before
                 .iter()
                 .any(|message| get_message_text(message) == "Parent answer")
         );
@@ -64,7 +69,7 @@ async fn side_session_is_in_memory_and_keeps_main_session_untouched() {
         side.prompt("Side question".to_string()).await.unwrap();
         assert_eq!(side.visible_answer().as_deref(), Some("Side answer"));
 
-        assert_eq!(harness.session.messages().len(), main_before.len());
+        assert_eq!(harness.session.messages(), main_before);
         assert!(
             !harness
                 .session
