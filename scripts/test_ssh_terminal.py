@@ -268,7 +268,11 @@ class SshAuto(SshCase):
         self.reopening = True
         self.transport()
         self.reopening = False
-        self.expect("AGENT_LAST")
+        # The reconnect's first complete paint may already contain the reply;
+        # expect_startup consumed that paint while waiting for Kiana Agent.
+        if "AGENT_LAST" not in "".join(self.rows().values()):
+            self.expect("AGENT_LAST")
+        self.assertIn("AGENT_LAST", "".join(self.rows().values()))
         self.assertIn("AGENT_FIRST", "".join(self.rows().values()))
         self.assertEqual(len(self.requests), 1)
         self.wait_status("done")
