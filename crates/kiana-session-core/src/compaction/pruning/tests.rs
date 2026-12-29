@@ -304,3 +304,134 @@ fn skill_tool_results_are_protected_from_age_pruning() {
     assert!(!outcome.applied, "skill result must never be pruned");
     assert_eq!(outcome.entries, entries);
 }
+
+fn multimodal_history_entry() -> SessionEntry {
+    let mut entry = tool_result("multimodal", "example", "");
+    if let SessionEntry::Message(message) = &mut entry
+        && let AgentMessage::Standard(Message::ToolResult(result)) = &mut message.message
+    {
+        let image = |data: &str| {
+            UserContentBlock::Image(kiana_ai::types::ImageContent {
+                data: data.into(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            })
+        };
+        let text = |text: String| {
+            UserContentBlock::Text(TextContent {
+                text,
+                ..Default::default()
+            })
+        };
+        result.content = vec![
+            image("image-A"),
+            text(format!("caption-one {}\nTOKEN=example_", "a".repeat(9000))),
+            image("image-B"),
+            text(format!("secret_value caption-two {}", "b".repeat(9000))),
+        ];
+    }
+    entry
+}
+
+#[test]
+fn historic_archives_keep_block_boundaries_and_redact_split_secrets() {
+    use kiana_core::artifact_store::{ArtifactStore, ProjectionArchive};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let config = PruneConfig {
+        archive: Some(ProjectionArchive::new(store.clone(), "scope".into())),
+        protect_tokens: 0,
+        minimum_savings: 0,
+        ..Default::default()
+    };
+    let entries = vec![multimodal_history_entry()];
+    let aggregate = enforce_aggregate_tool_result_budget(&entries, 500, None, &config);
+    assert_eq!(aggregate.cleared.len(), 1);
+    let age = prune_tool_outputs(&entries, &config);
+    assert!(age.applied);
+    for entry in [&aggregate.entries[0], &age.entries[0]] {
+        let notice = tool_result_text(tool_result_message(entry).unwrap());
+        let uri = notice
+            .strip_prefix("[archive ")
+            .unwrap()
+            .split_once(' ')
+            .unwrap()
+            .0;
+        let record = store.read(&store.resolve(uri).unwrap().id).unwrap();
+        let image_a = record.find("[image block 0: omitted]").unwrap();
+        let text_a = record.find("[text block 1,").unwrap();
+        let image_b = record.find("[image block 2: omitted]").unwrap();
+        let text_b = record.find("[text block 3,").unwrap();
+        assert!(image_a < text_a && text_a < image_b && image_b < text_b);
+        assert!(record.contains("caption-one") && record.contains("caption-two"));
+        assert!(!record.contains("image-A") && !record.contains("image-B"));
+        assert!(!record.contains("example_") && !record.contains("secret_value"));
+    }
+}
+
+#[test]
+fn age_pruning_preserves_zero_budget_reference_as_unverified_data() {
+    use kiana_core::artifact_store::{ArtifactStore, ProjectionArchive};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path(), "session").unwrap());
+    let handle = store
+        .save_with_id(
+            "scope-0123456789abcdef0123456789abcdef",
+            "example",
+            "original text",
+        )
+        .unwrap();
+    let mut entry = multimodal_history_entry();
+    if let SessionEntry::Message(message) = &mut entry
+        && let AgentMessage::Standard(Message::ToolResult(result)) = &mut message.message
+    {
+        result
+            .content
+            .retain(|block| matches!(block, UserContentBlock::Image(_)));
+        result
+            .content
+            .insert(1, UserContentBlock::Text(TextContent::default()));
+        result.details = Some(
+            serde_json::json!({"allTextOmitted": true, "outputArchive": {"uri": handle.uri()}}),
+        );
+    }
+    let config = PruneConfig {
+        archive: Some(ProjectionArchive::new(store.clone(), "scope".into())),
+        protect_tokens: 0,
+        minimum_savings: 0,
+        ..Default::default()
+    };
+    let outcome = prune_tool_outputs(&[entry], &config);
+    assert!(outcome.applied);
+    let notice = tool_result_text(tool_result_message(&outcome.entries[0]).unwrap());
+    let uri = notice
+        .strip_prefix("[archive ")
+        .unwrap()
+        .split_once(' ')
+        .unwrap()
+        .0;
+    let record = store.read(&store.resolve(uri).unwrap().id).unwrap();
+    assert!(record.contains("original text reference (unverified)"));
+    assert!(record.contains(&handle.uri()));
+    assert_eq!(store.read(&handle.id).unwrap(), "original text");
+}
+
+#[test]
+fn historic_archive_does_not_claim_or_echo_untrusted_malformed_reference() {
+    let mut entry = multimodal_history_entry();
+    if let SessionEntry::Message(message) = &mut entry
+        && let AgentMessage::Standard(Message::ToolResult(result)) = &mut message.message
+    {
+        result.details = Some(
+            serde_json::json!({"allTextOmitted": true, "outputArchive": {"uri": "artifact://not-valid\nTOKEN=unsafe_value"}}),
+        );
+        let record = super::archive_blocks::archive_text(result);
+        assert!(record.contains("no valid reference supplied"));
+        assert!(!record.contains("unsafe_value"));
+        assert!(!record.contains("not-valid"));
+    } else {
+        panic!("expected tool result");
+    }
+}

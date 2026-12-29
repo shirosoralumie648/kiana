@@ -8,6 +8,7 @@ use kiana_ai::types::{JsonValue, ToolCall};
 use crate::compaction::estimate_tool_result_tokens;
 
 use super::active_history::{ActiveHistory, replacement_tokens};
+use super::archive_blocks::archive_text;
 use super::messages::{
     blank_result, collect_tool_calls, plain_text_tokens, tool_result_message, tool_result_text,
 };
@@ -125,7 +126,7 @@ pub fn prune_tool_outputs(entries: &[SessionEntry], config: &PruneConfig) -> Pru
             let notice = match &config.archive {
                 Some(archive) => {
                     let source = format!("{}:{}", result.tool_name, result.tool_call_id);
-                    let Some(reference) = archive.notice(&source, &text) else {
+                    let Some(reference) = archive.notice(&source, &archive_text(result)) else {
                         continue;
                     };
                     if plain_text_tokens(&reference) >= tokens {

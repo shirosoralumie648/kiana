@@ -424,7 +424,13 @@ fn convert_tool_results(
                 "text",
                 Value::String(split.caption.clone()),
             )]));
-            for image in &split.images {
+            for (number, image) in split.images.iter().enumerate() {
+                if split.images.len() > 1 {
+                    error_images.push(crate::api::google_shared::object([(
+                        "text",
+                        Value::String(format!("[Error image {}]", number + 1)),
+                    )]));
+                }
                 error_images.push(create_image_block(&image.mime_type, &image.data)?);
             }
         }

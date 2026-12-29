@@ -9,6 +9,7 @@ use kiana_core::artifact_store::ArtifactStore;
 use crate::compaction::estimate_tool_result_tokens;
 
 use super::active_history::{ActiveHistory, replacement_tokens};
+use super::archive_blocks::archive_text;
 use super::messages::{
     blank_result, collect_tool_calls, plain_text_tokens, tool_result_message, tool_result_text,
 };
@@ -180,13 +181,14 @@ pub fn plan_aggregate_tool_result_budget_hysteresis(
             continue;
         }
         let source = format!("{}:{}", result.tool_name, result.tool_call_id);
+        let archived = archive_text(result);
         let notice = if let Some(archive) = &config.archive {
-            let Some(notice) = archive.notice(&source, &original) else {
+            let Some(notice) = archive.notice(&source, &archived) else {
                 continue;
             };
             notice
         } else if let Some(store) = store {
-            let Ok(handle) = store.save(&result.tool_name, &original) else {
+            let Ok(handle) = store.save(&result.tool_name, &archived) else {
                 continue;
             };
             kiana_core::artifact_store::archive_notice(&handle.uri(), &source)

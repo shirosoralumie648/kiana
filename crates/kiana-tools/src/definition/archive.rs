@@ -7,6 +7,7 @@ use kiana_session_core::compaction::estimate_plain_text_tokens;
 use serde_json::json;
 
 mod inventory;
+mod ordered;
 mod preview;
 mod spool;
 pub(crate) use spool::remember_spool;
@@ -184,7 +185,7 @@ impl OutputArchive {
         });
         // 正文只留了末尾一段时，命令的全部输出仍在结构化结果里，存的是那一份。
         let whole = match tool {
-            "bash" | "powershell" | "shell" => result
+            "bash" | "powershell" | "shell" if result.content.len() == 1 => result
                 .structured_content
                 .as_ref()
                 .filter(|v| v["truncated"] == false)
@@ -192,24 +193,40 @@ impl OutputArchive {
             _ => None,
         };
         let output = whole.unwrap_or(&text);
-        let tokens = estimate_plain_text_tokens(output);
+        let tokens = if whole.is_some() {
+            estimate_plain_text_tokens(output)
+        } else {
+            result.content.iter().fold(0u64, |sum, item| match item {
+                UserContentBlock::Text(text) => {
+                    sum.saturating_add(estimate_plain_text_tokens(&text.text))
+                }
+                _ => sum,
+            })
+        };
         if tokens <= self.limit {
             return false;
         }
+        let multi_shell =
+            matches!(tool, "bash" | "powershell" | "shell") && result.content.len() > 1;
         let complete = whole.is_some()
-            || (!matches!(
-                result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value.get("truncated"))
-                    .and_then(JsonValue::as_bool),
-                Some(true)
-            ) && !result
-                .details
-                .get("truncation")
-                .is_some_and(|value| !value.is_null())
+            || (!multi_shell
+                && !matches!(
+                    result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|value| value.get("truncated"))
+                        .and_then(JsonValue::as_bool),
+                    Some(true)
+                )
+                && !result
+                    .details
+                    .get("truncation")
+                    .is_some_and(|value| !value.is_null())
                 && result.details.get("truncated").and_then(JsonValue::as_bool) != Some(true)
                 && result.details["outputArchive"]["complete"].as_bool() != Some(false));
+        if whole.is_none() && result.content.len() > 1 {
+            return ordered::budget(self, tool, result, tokens, complete);
+        }
         let id = format!("{}-{}", self.scope, uuid::Uuid::new_v4().simple());
         let stored = self.store.save_with_id(&id, tool, output);
         let safe = if stored.as_ref().is_ok_and(|h| !h.redacted) {
@@ -243,6 +260,16 @@ fn publish(
         .content
         .retain(|item| !matches!(item, UserContentBlock::Text(_)));
     result.content.insert(0, block(body));
+    publish_metadata(result, handle, lines, tokens, complete);
+}
+
+fn publish_metadata(
+    result: &mut AgentToolResult<JsonValue>,
+    handle: Option<ArtifactHandle>,
+    lines: usize,
+    tokens: u64,
+    complete: bool,
+) {
     // Avoid a second copy in structuredContent or an internal spool path.
     result.structured_content = result.structured_content.take().and_then(|original| {
         let code = original["exit_code"].as_i64()?;
@@ -264,6 +291,9 @@ fn publish(
     if let Some(details) = result.details.as_object_mut() {
         details.remove("fullOutputPath");
         details.remove("truncation");
+        // A failed save must never leave an unrelated or stale reference.
+        details.remove("outputArchive");
+        details.remove("allTextOmitted");
         if let Some(h) = handle {
             details.insert(
                 "outputArchive".into(),
@@ -385,6 +415,7 @@ impl AgentToolExecute for ArchiveExecute {
             let name = self.name.clone();
             tokio::task::spawn_blocking(move || {
                 if let Some(spool) = spool
+                    && result.content.len() == 1
                     && result
                         .structured_content
                         .as_ref()

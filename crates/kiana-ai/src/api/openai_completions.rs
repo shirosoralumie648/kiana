@@ -1945,7 +1945,11 @@ pub fn convert_messages(
                     let has_text = !kiana_json::js_string::js_trim(&text_result).is_empty();
                     // 文本为空时给占位符：有图用 "(see attached image)"，否则
                     // "(no tool output)"。两个字符串是当前稳定契约，改动需同步测试（spec §2.10.10）。
-                    let tool_result_text = if has_text {
+                    let sends_images =
+                        has_images && model.input.contains(&ModelInputModality::Image);
+                    let tool_result_text = if sends_images {
+                        tool_result_with_image_markers(&tool_result.content, cursor - index + 1)
+                    } else if has_text {
                         text_result
                     } else if has_images {
                         "(see attached image)".to_string()
@@ -1967,27 +1971,12 @@ pub fn convert_messages(
                             .insert("name".into(), Value::String(tool_result.tool_name.clone()));
                     }
                     params.push(Value::Object(tool_result_msg));
-                    // 图片只在模型声明支持 image 输入时才搬运；不支持时直接丢弃图片数据
-                    // 而不报错。注意占位符只在**纯图片**（无文本）时才说明「有图」；
-                    // 同时含文本与图片时走文本分支，图片无提示丢弃。
-                    if has_images && model.input.contains(&ModelInputModality::Image) {
-                        for block in &tool_result.content {
-                            if let UserContentBlock::Image(image) = block {
-                                image_blocks.push(json_object(vec![
-                                    ("type", Value::String("image_url".into())),
-                                    (
-                                        "image_url",
-                                        json_object(vec![(
-                                            "url",
-                                            Value::String(format!(
-                                                "data:{};base64,{}",
-                                                image.mime_type, image.data
-                                            )),
-                                        )]),
-                                    ),
-                                ]));
-                            }
-                        }
+                    if sends_images {
+                        append_tool_images(
+                            &mut image_blocks,
+                            &tool_result.content,
+                            cursor - index + 1,
+                        );
                     }
                     cursor += 1;
                 }
@@ -2021,6 +2010,52 @@ pub fn convert_messages(
         index += 1;
     }
     Ok(params)
+}
+
+fn tool_result_with_image_markers(content: &[UserContentBlock], result_index: usize) -> String {
+    content
+        .iter()
+        .enumerate()
+        .map(|(block_index, block)| match block {
+            UserContentBlock::Text(text) => text.text.clone(),
+            UserContentBlock::Image(_) => format!(
+                "[Image: tool result {}, block {}]",
+                result_index,
+                block_index + 1
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Chat tool messages cannot contain images. Mark each image both at its original
+// position and next to the image in the following user message.
+fn append_tool_images(output: &mut Vec<Value>, content: &[UserContentBlock], result_index: usize) {
+    for (block_index, block) in content.iter().enumerate() {
+        if let UserContentBlock::Image(image) = block {
+            output.push(json_object(vec![
+                ("type", Value::String("text".into())),
+                (
+                    "text",
+                    Value::String(format!(
+                        "[Image: tool result {}, block {}]",
+                        result_index,
+                        block_index + 1
+                    )),
+                ),
+            ]));
+            output.push(json_object(vec![
+                ("type", Value::String("image_url".into())),
+                (
+                    "image_url",
+                    json_object(vec![(
+                        "url",
+                        Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
+                    )]),
+                ),
+            ]));
+        }
+    }
 }
 
 /// `{ role, content }`（保持键序）。

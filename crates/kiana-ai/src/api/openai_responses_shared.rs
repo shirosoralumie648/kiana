@@ -905,21 +905,26 @@ fn convert_tool_result_output(model: &Model, content: &[crate::types::UserConten
         return Value::String(sanitize_surrogates(&text));
     }
     let mut output: Vec<Value> = Vec::new();
-    if has_text {
-        output.push(json_object(vec![
-            ("type", Value::String("input_text".into())),
-            ("text", Value::String(sanitize_surrogates(&text_result))),
-        ]));
-    }
-    for image in images {
-        output.push(json_object(vec![
-            ("type", Value::String("input_image".into())),
-            ("detail", Value::String("auto".into())),
-            (
-                "image_url",
-                Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
-            ),
-        ]));
+    for block in content {
+        match block {
+            crate::types::UserContentBlock::Text(text) if has_text && !text.text.is_empty() => {
+                output.push(json_object(vec![
+                    ("type", Value::String("input_text".into())),
+                    ("text", Value::String(sanitize_surrogates(&text.text))),
+                ]));
+            }
+            crate::types::UserContentBlock::Text(_) => {}
+            crate::types::UserContentBlock::Image(image) => {
+                output.push(json_object(vec![
+                    ("type", Value::String("input_image".into())),
+                    ("detail", Value::String("auto".into())),
+                    (
+                        "image_url",
+                        Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
+                    ),
+                ]));
+            }
+        }
     }
     Value::Array(output)
 }

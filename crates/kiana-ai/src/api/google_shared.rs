@@ -85,6 +85,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 mod adc_cache;
+mod ordered_tool_result;
 
 use self::adc_cache::{
     AccessToken, impersonated_token_lifetime, relative_token_lifetime, vertex_access_token,
@@ -508,8 +509,8 @@ fn supports_multimodal_function_response(model_id: &str) -> bool {
 ///    - assistant：**同 provider 且同 model** 时保留 thinking 块与 thought signature，
 ///      否则 thinking 降级成普通文本、签名丢弃；空白文本/思考块只有在带合法签名时才保留
 ///      （Gemini 会把签名挂在文本为空的 part 上，丢掉它会让推理链断裂）；
-///    - toolResult：文本用 `\n` 拼接后放进 `functionResponse.response.output`
-///      （错误则用 `error` 键），图片按模型能力嵌进 `functionResponse.parts` 或另起一轮
+///    - toolResult：纯文本放进 `functionResponse.response.output`（错误用 `error`）；
+///      多模态结果按原位置引用图片，图片按模型能力嵌入或另起一轮
 ///      user 消息；
 /// 4. 连续的 toolResult 会追加到上一个“含 functionResponse 的 user 轮”，而不是新建一轮。
 ///
@@ -542,7 +543,7 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
     let transformed = transform_messages_with(&conversation, model, Some(normalize_ref));
 
     // 首条 system 已被剥离；其余 System 在 Gemini 协议里没有位置，直接忽略。
-    for message in &transformed {
+    for (message_index, message) in transformed.iter().enumerate() {
         match message {
             Message::User(user) => match &user.content {
                 UserContent::Text(text) => {
@@ -717,25 +718,21 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
                 let has_text = !kiana_json::js_string::js_trim(&text_result).is_empty();
                 let has_images = !image_content.is_empty();
                 let supports_multimodal = supports_multimodal_function_response(&model.id);
-                let response_value = if has_text {
-                    sanitize_surrogates(&text_result)
-                } else if has_images {
-                    "(see attached image)".to_string()
+                let ordered = has_images && (has_text || image_content.len() > 1);
+                let response_value =
+                    ordered_tool_result::legacy_text(&text_result, has_text, has_images);
+                let (response_value, image_parts) = if ordered {
+                    ordered_tool_result::convert(
+                        &tool_result.content,
+                        supports_multimodal,
+                        message_index + 1,
+                    )
                 } else {
-                    String::new()
+                    (
+                        Value::String(response_value),
+                        ordered_tool_result::legacy_images(&image_content),
+                    )
                 };
-                let image_parts: Vec<Value> = image_content
-                    .iter()
-                    .map(|image| {
-                        object([(
-                            "inlineData",
-                            object([
-                                ("mimeType", Value::String(image.mime_type.clone())),
-                                ("data", Value::String(image.data.clone())),
-                            ]),
-                        )])
-                    })
-                    .collect();
 
                 let include_id = requires_tool_call_id(&model.id);
                 let mut function_response = Map::new();
@@ -744,9 +741,9 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
                 function_response.insert(
                     "response".into(),
                     if tool_result.is_error {
-                        object([("error", Value::String(response_value))])
+                        object([("error", response_value)])
                     } else {
-                        object([("output", Value::String(response_value))])
+                        object([("output", response_value)])
                     },
                 );
                 if has_images && supports_multimodal {
