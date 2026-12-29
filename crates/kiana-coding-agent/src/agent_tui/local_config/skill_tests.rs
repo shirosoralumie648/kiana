@@ -53,7 +53,7 @@ async fn session_with_skill(root: &std::path::Path, name: &str, frontmatter: &st
         resource_loader: Some(loader),
         session_manager: Some(SessionManager::in_memory(&cwd_str, None, None).unwrap()),
         settings_manager: Some(settings),
-        no_tools: Some(NoTools::All),
+        no_tools: Some(NoTools::Builtin),
         memory_enabled_override: Some(false),
         ..Default::default()
     })

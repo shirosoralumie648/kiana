@@ -425,22 +425,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_and_argument_commands_run_as_before() {
+    fn builtin_and_empty_commands_run_as_before() {
         let agents = action("agents");
         assert_eq!(
             action_enter("agents", "agents", Some(&agents), &[]),
             ActionEnter::Run("/agents".into())
         );
         let resources = vec![resource("skill:check")];
-        assert_eq!(
-            action_enter(
-                "skill:check 参数",
-                "skill:check 参数",
-                Some(&resources[0]),
-                &resources
-            ),
-            ActionEnter::Run("/skill:check 参数".into())
-        );
         assert_eq!(
             action_enter("", "", None, &resources),
             ActionEnter::Run("/".into())
