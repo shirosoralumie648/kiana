@@ -1,6 +1,8 @@
 //! The skill query goes through a normal, permission-checked model tool call.
 use crate::common;
 
+use std::sync::{Arc, Mutex};
+
 use common::*;
 use indexmap::IndexMap;
 use kiana_agent_core::types::AgentMessage;
@@ -262,6 +264,28 @@ async fn connected_mcp_server_satisfies_requires_and_allows_activation() {
     .await;
 }
 
+async fn capture_reminders(h: &Harness, prompt: &str) -> Vec<String> {
+    let captured = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&captured);
+    let response = match faux_text_response("done") {
+        FauxResponseStep::Message(message) => message,
+        FauxResponseStep::Factory(_) => unreachable!(),
+    };
+    h.set_responses(vec![FauxResponseStep::message_factory(move |request| {
+        *sink.lock().unwrap() = Some(request.context.0);
+        std::future::ready(response.clone())
+    })]);
+    h.session
+        .prompt(prompt.into(), PromptOptions::default())
+        .await
+        .unwrap();
+    let context = captured.lock().unwrap().take().expect("model request");
+    user_texts_in_context(&context)
+        .into_iter()
+        .filter(|text| text.contains("<skill_change_reminders>"))
+        .collect()
+}
+
 #[tokio::test]
 async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
     run(async {
@@ -295,29 +319,11 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
         .unwrap();
         let changed = skill_file_snapshot(&file).expect("changed snapshot");
 
-        h.set_responses(vec![faux_text_response("second")]);
-        h.session
-            .prompt("turn two".into(), PromptOptions::default())
-            .await
-            .unwrap();
-        let reminder_count = |h: &Harness| {
-            h.session
-                .messages()
-                .iter()
-                .map(get_message_text)
-                .filter(|text| text.contains("<skill_change_reminders>"))
-                .count()
-        };
+        let reminders = capture_reminders(&h, "turn two").await;
         let prompt = h.agent.system_prompt();
         assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
-        assert_eq!(reminder_count(&h), 1);
-        let note = h
-            .session
-            .messages()
-            .iter()
-            .map(get_message_text)
-            .find(|text| text.contains("<skill_change_reminders>"))
-            .unwrap();
+        assert_eq!(reminders.len(), 1, "{reminders:?}");
+        let note = &reminders[0];
         assert!(note.contains("mutable-skill"), "{note}");
         assert!(note.contains("会话版本 v1.0.0"), "{note}");
         assert!(note.contains("磁盘版本 v2.0.0"), "{note}");
@@ -325,15 +331,11 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
         assert!(note.contains(&changed.hash[..8]), "{note}");
         assert!(note.contains("当前会话仍按开始时加载的内容执行"), "{note}");
 
-        h.set_responses(vec![faux_text_response("third")]);
-        h.session
-            .prompt("turn three".into(), PromptOptions::default())
-            .await
-            .unwrap();
+        let reminders = capture_reminders(&h, "turn three").await;
         let prompt = h.agent.system_prompt();
         assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
         assert!(prompt.contains("<name>mutable-skill</name>"), "{prompt}");
-        assert_eq!(reminder_count(&h), 1);
+        assert_eq!(reminders.len(), 1, "{reminders:?}");
 
         // 会话仍按开始时加载的内容执行，直到重新加载。
         let loaded = ask(&h, "use it", vec![step(&[("name", "mutable-skill")])]).await;
@@ -346,22 +348,11 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
             "---\nname: mutable-skill\ndescription: Skill mutable-skill\nversion: 3.0.0\n---\n\nTHIRD_BODY\n",
         )
         .unwrap();
-        h.set_responses(vec![faux_text_response("fourth")]);
-        h.session
-            .prompt("turn four".into(), PromptOptions::default())
-            .await
-            .unwrap();
+        let reminders = capture_reminders(&h, "turn four").await;
         let prompt = h.agent.system_prompt();
         assert!(!prompt.contains("<skill_change_reminders>"), "{prompt}");
-        assert_eq!(reminder_count(&h), 2);
-        let latest = h
-            .session
-            .messages()
-            .iter()
-            .map(get_message_text)
-            .filter(|text| text.contains("<skill_change_reminders>"))
-            .last()
-            .unwrap();
+        assert_eq!(reminders.len(), 2, "{reminders:?}");
+        let latest = reminders.last().unwrap();
         assert!(latest.contains("磁盘版本 v3.0.0"), "{latest}");
         h.cleanup();
     })
