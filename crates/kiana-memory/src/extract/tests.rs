@@ -29,11 +29,11 @@ fn plan_filters_current_subagent_and_too_new() {
         vec![
             candidate("current", 10_000_000, false),
             candidate("sub", 10_000_000, true),
-            candidate("fresh", 20_000_000, false),
-            candidate("ok", 5_000_000, false),
+            candidate("fresh", 40_000_000, false),
+            candidate("ok", 10_000_000, false),
         ],
         &state,
-        20_000_000,
+        40_000_000,
         Some("current"),
         &config,
     );
@@ -42,14 +42,18 @@ fn plan_filters_current_subagent_and_too_new() {
     assert!(
         plan.skipped
             .iter()
-            .any(|s| s.reason == SkipReason::CurrentSession)
+            .any(|s| s.session_id == "current" && s.reason == SkipReason::CurrentSession)
     );
     assert!(
         plan.skipped
             .iter()
-            .any(|s| s.reason == SkipReason::Subagent)
+            .any(|s| s.session_id == "sub" && s.reason == SkipReason::Subagent)
     );
-    assert!(plan.skipped.iter().any(|s| s.reason == SkipReason::TooNew));
+    assert!(
+        plan.skipped
+            .iter()
+            .any(|s| s.session_id == "fresh" && s.reason == SkipReason::TooNew)
+    );
 }
 
 #[test]
