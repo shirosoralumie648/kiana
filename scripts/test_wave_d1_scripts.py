@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 import check_release_artifacts as release
 import tempfile
@@ -90,12 +91,26 @@ class WorkspaceCoverageTests(unittest.TestCase):
         self.assertEqual(len(workspace_nextest_runs), 2)
         integration_nextest_runs = [match for match in all_nextest_runs if "--tests" in match]
         self.assertEqual(len(integration_nextest_runs), 2)
-        manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        members = re.search(r"^members\s*=\s*\[(.*?)\]", manifest, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(members)
-        packages = [Path(member).name for member in re.findall(r'"([^"]+)"', members[1])]
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        packages = set()
+        integration_packages = set()
+        for member in workspace["members"]:
+            crate = ROOT / member
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+            package = manifest["package"]
+            name = package["name"]
+            packages.add(name)
+            tests = crate / "tests"
+            discovered_tests = any(path.is_file() for path in tests.glob("*.rs")) or any(
+                path.is_file() for path in tests.glob("*/main.rs")
+            )
+            if manifest.get("test") or (package.get("autotests", True) and discovered_tests):
+                integration_packages.add(name)
         for run in integration_nextest_runs:
-            self.assertCountEqual(re.findall(r"-p\s+([\w-]+)", run), packages)
+            selected = re.findall(r"-p\s+([\w-]+)", run)
+            self.assertLessEqual(integration_packages, set(selected))
+            self.assertLessEqual(set(selected), packages)
+            self.assertCountEqual(selected, set(selected))
         self.assertEqual(
             workflow.count('RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps'),
             2,
