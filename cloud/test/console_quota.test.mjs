@@ -76,6 +76,62 @@ test('cost mode adjusts completed usage and estimates missing usage', {timeout:1
   assert.equal((await blocked.json()).error.window,'weekly');
 });
 
+test('quota soft partial updates preserve missing fields atomically while null clears and PUT still replaces', {timeout:150000},async t=>{
+  const f=await setup(t,200,{MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'requests',fiveHour:8,weekly:100,monthly:200})});
+  const owner=await f.browser();
+  const limits=async()=> (await (await f.send('/api/usage/quota',owner)).json()).windows;
+  const accountId=(await (await f.send('/api/usage/quota',owner)).json()).accountId;
+  const put=await f.send('/api/usage/quota/soft',{...owner,method:'PUT',data:{fiveHour:4,weekly:90,monthly:180}});
+  assert.equal(put.status,200);
+
+  const firstPatch=await f.send('/api/usage/quota/soft',{...owner,method:'PATCH',data:{expectedAccountId:accountId,expectedUnit:'requests',weekly:80}});
+  assert.equal(firstPatch.status,200);
+  let windows=await limits();
+  assert.deepEqual(windows.map(window=>window.limit),[4,80,180]);
+
+  const concurrent=await Promise.all([
+    f.send('/api/usage/quota/soft',{...owner,method:'PATCH',data:{expectedAccountId:accountId,expectedUnit:'requests',weekly:70}}),
+    f.send('/api/usage/quota/soft',{...owner,method:'PATCH',data:{expectedAccountId:accountId,expectedUnit:'requests',monthly:150}})
+  ]);
+  assert.deepEqual(concurrent.map(response=>response.status),[200,200]);
+  windows=await limits();
+  assert.deepEqual(windows.map(window=>window.limit),[4,70,150]);
+
+  const clear=await f.send('/api/usage/quota/soft',{...owner,method:'PATCH',data:{expectedAccountId:accountId,expectedUnit:'requests',monthly:null}});
+  assert.equal(clear.status,200);
+  windows=await limits();
+  assert.deepEqual(windows.map(window=>window.limit),[4,70,200]);
+
+  const replace=await f.send('/api/usage/quota/soft',{...owner,method:'PUT',data:{fiveHour:null,weekly:60,monthly:null}});
+  assert.equal(replace.status,200);
+  windows=await limits();
+  assert.deepEqual(windows.map(window=>window.limit),[8,60,200]);
+});
+
+test('quota soft patch rejects a changed account or quota unit before writing', {timeout:150000},async t=>{
+  const f=await setup(t,200,{MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'requests',fiveHour:8,weekly:100,monthly:200})});
+  const owner=await f.browser(),other=await f.browser(101);
+  const ownerStatus=await (await f.send('/api/usage/quota',owner)).json();
+  const put=await f.send('/api/usage/quota/soft',{...owner,method:'PUT',data:{weekly:90}});
+  assert.equal(put.status,200);
+
+  const switchedAccount=await f.send('/api/usage/quota/soft',{...other,method:'PATCH',data:{expectedAccountId:ownerStatus.accountId,expectedUnit:'requests',weekly:50}});
+  assert.equal(switchedAccount.status,409);
+  const switchedUnit=await f.send('/api/usage/quota/soft',{...owner,method:'PATCH',data:{expectedAccountId:ownerStatus.accountId,expectedUnit:'cost_micros',weekly:50}});
+  assert.equal(switchedUnit.status,409);
+  const windows=(await (await f.send('/api/usage/quota',owner)).json()).windows;
+  assert.equal(windows.find(window=>window.window==='weekly').limit,90);
+});
+
+test('quota status without optional windows still identifies the current account', {timeout:150000},async t=>{
+  const f=await setup(t,200);
+  const owner=await f.browser();
+  const status=await (await f.send('/api/usage/quota',owner)).json();
+  assert.equal(typeof status.accountId,'string');
+  assert.equal(status.unit,null);
+  assert.deepEqual(status.windows,[]);
+});
+
 test('quota notices use the existing subscription only after explicit opt-in', {timeout:150000},async t=>{
   const f=await pushFixture(t,vars=>setup(t,10,{
     ...vars,MODEL_QUOTA_WINDOWS:JSON.stringify({unit:'requests',fiveHour:4})

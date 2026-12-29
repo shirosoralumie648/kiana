@@ -275,6 +275,10 @@ async fn router(req: &mut Request, env: &Env, ctx: &Context) -> Api {
             console_data::authorize(req, &user, &origin)?;
             quota::update_soft(req, &db, env, &user.account_id).await
         }
+        (Method::Patch, "/api/usage/quota/soft") => {
+            console_data::authorize(req, &user, &origin)?;
+            quota::patch_soft(req, &db, env, &user.account_id).await
+        }
         (Method::Get | Method::Put, "/api/usage/quota/push") => {
             console_data::authorize(req, &user, &origin)?;
             push::quota_push_settings(req, env, &user).await
