@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::BatchError;
 use super::manifest::{BatchRow, BatchSpec, resolve_manifest};
+pub(super) use super::store_confirmation::{confirm_received, now_ms};
 
 /// Current status of one batch item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +70,15 @@ impl BatchReceipt {
     }
 }
 
+/// Evidence retained when a reviewed attempt is retried.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchAttemptEvidence {
+    pub receipt: Option<BatchReceipt>,
+    pub citations: Vec<BatchCitation>,
+    pub cost_usd: f64,
+    pub tokens: u64,
+}
+
 /// Persisted state of one batch item, stored independently by index.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchItemRecord {
@@ -85,6 +95,15 @@ pub struct BatchItemRecord {
     pub attempts: u32,
     #[serde(default)]
     pub result: Option<Value>,
+    /// Distinguishes an explicit null result from an absent result on disk.
+    #[serde(default)]
+    pub result_is_null: bool,
+    #[serde(default)]
+    pub prior_review_reason: Option<String>,
+    #[serde(default)]
+    pub prior_needs_review: bool,
+    #[serde(default)]
+    pub prior_attempts: Vec<BatchAttemptEvidence>,
     #[serde(default)]
     pub citations: Vec<BatchCitation>,
     #[serde(default)]
@@ -196,10 +215,15 @@ impl BatchStore {
 
     /// Saves one item record atomically and independently of the other items.
     pub fn save_item(&self, batch_id: &str, record: &BatchItemRecord) -> Result<(), BatchError> {
-        let value =
-            serde_json::to_value(record).map_err(|error| BatchError::State(error.to_string()))?;
+        let mut persisted = record.clone();
+        persisted.format_version = 2;
+        persisted.result_is_null = matches!(record.result, Some(Value::Null));
+        let value = serde_json::to_value(&persisted)
+            .map_err(|error| BatchError::State(error.to_string()))?;
         let text = kiana_json::stringify_native_pretty(&value, 2);
-        write_atomic(&self.item_path(batch_id, record.index), &text)
+        let path = self.item_path(batch_id, record.index);
+        super::store_migration::backup_v1(&path)?;
+        write_atomic(&path, &text)
     }
 
     fn load_item(
@@ -214,14 +238,10 @@ impl BatchStore {
         let text = std::fs::read_to_string(&path)?;
         let value = kiana_json::parse_native(&text)
             .map_err(|error| BatchError::State(error.to_string()))?;
-        let record: BatchItemRecord =
+        super::store_migration::validate_wire(&value)?;
+        let mut record: BatchItemRecord =
             serde_json::from_value(value).map_err(|error| BatchError::State(error.to_string()))?;
-        if record.format_version != 1 {
-            return Err(BatchError::State(format!(
-                "unsupported item format version {}",
-                record.format_version
-            )));
-        }
+        super::store_migration::normalize(&mut record)?;
         Ok(Some(record))
     }
 
@@ -454,6 +474,7 @@ impl BatchStore {
             "error",
             "review_reason",
             "removed",
+            "prior_attempts",
         ];
         let mut lines = vec![header.join(",")];
         for (row, record) in spec.rows.iter().zip(records.iter()) {
@@ -497,6 +518,10 @@ impl BatchStore {
                 record.error.clone().unwrap_or_default(),
                 record.review_reason.clone().unwrap_or_default(),
                 (row.removed || record.removed).to_string(),
+                kiana_json::stringify_native(
+                    &serde_json::to_value(&record.prior_attempts)
+                        .map_err(|error| BatchError::State(error.to_string()))?,
+                ),
             ];
             lines.push(
                 fields
@@ -524,6 +549,10 @@ fn pending_record(row: &BatchRow) -> BatchItemRecord {
         status: BatchItemStatus::Pending,
         attempts: 0,
         result: None,
+        result_is_null: false,
+        prior_review_reason: None,
+        prior_needs_review: false,
+        prior_attempts: Vec::new(),
         citations: Vec::new(),
         receipt: None,
         cost_usd: 0.0,
@@ -537,40 +566,6 @@ fn pending_record(row: &BatchRow) -> BatchItemRecord {
         removed: row.removed,
         updated_at_ms: now_ms(),
     }
-}
-
-/// Verifies a received result against its receipt and recorded attempt spend.
-pub(super) fn confirm_received(record: &mut BatchItemRecord) -> Result<(), String> {
-    if record.status != BatchItemStatus::Received {
-        return Err("item is not awaiting confirmation".into());
-    }
-    if record.result.is_none() {
-        return Err("received item has no result".into());
-    }
-    let receipt = record
-        .receipt
-        .as_ref()
-        .ok_or_else(|| "received item has no receipt".to_string())?;
-    receipt.validate()?;
-    if (record.attempt_cost_usd - receipt.cost_usd).abs() > 1e-9 {
-        return Err(format!(
-            "receipt cost {} does not match recorded attempt cost {}",
-            receipt.cost_usd, record.attempt_cost_usd
-        ));
-    }
-    if record.attempt_tokens != receipt.tokens {
-        return Err(format!(
-            "receipt tokens {} does not match recorded attempt tokens {}",
-            receipt.tokens, record.attempt_tokens
-        ));
-    }
-    record.status = BatchItemStatus::Saved;
-    record.updated_at_ms = now_ms();
-    Ok(())
-}
-
-pub(super) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), BatchError> {

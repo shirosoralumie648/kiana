@@ -34,6 +34,10 @@ pub struct BatchWorkerError {
     pub message: String,
     pub receipt: Option<BatchReceipt>,
     pub external_write: bool,
+    /// The attempt ended without a usable delivery and requires human review.
+    pub delivery_uncertain: bool,
+    /// Citations returned alongside an incomplete delivery.
+    pub citations: Vec<BatchCitation>,
 }
 
 impl BatchWorkerError {
@@ -43,6 +47,8 @@ impl BatchWorkerError {
             message: message.into(),
             receipt: None,
             external_write: false,
+            delivery_uncertain: false,
+            citations: Vec::new(),
         }
     }
 }

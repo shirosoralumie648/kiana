@@ -6,6 +6,9 @@ mod fleet_worker;
 mod manifest;
 mod run;
 mod store;
+mod store_confirmation;
+mod store_migration;
+mod store_review;
 mod worker;
 
 #[cfg(test)]

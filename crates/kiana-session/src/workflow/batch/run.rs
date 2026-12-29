@@ -72,6 +72,7 @@ impl Default for BatchControl {
 pub enum RunMode {
     Pending,
     FailedOnly,
+    FailedIndex(usize),
 }
 
 /// Why a run stopped dispatching before exhausting its candidate list.
@@ -181,13 +182,16 @@ impl BatchRun {
             .iter()
             .enumerate()
             .filter_map(|(position, row)| {
-                if row.removed || row.missing {
+                if row.removed || row.missing || records[position].needs_review {
                     return None;
                 }
                 let status = records[position].status;
                 let selected = match mode {
                     RunMode::Pending => status == BatchItemStatus::Pending,
                     RunMode::FailedOnly => status == BatchItemStatus::Failed,
+                    RunMode::FailedIndex(index) => {
+                        row.index == index && status == BatchItemStatus::Failed
+                    }
                 };
                 selected.then_some(position)
             })
@@ -278,6 +282,16 @@ impl BatchRun {
         batch_id: &str,
         record: &mut BatchItemRecord,
     ) -> Result<(), BatchError> {
+        if record.error.as_deref() == Some("用户确认没有交付；可单项重试") {
+            record
+                .prior_attempts
+                .push(super::store::BatchAttemptEvidence {
+                    receipt: record.receipt.clone(),
+                    citations: record.citations.clone(),
+                    cost_usd: record.attempt_cost_usd,
+                    tokens: record.attempt_tokens,
+                });
+        }
         record.status = BatchItemStatus::Running;
         record.attempts += 1;
         record.attempt_cost_usd = 0.0;
@@ -437,7 +451,15 @@ fn apply_error(record: &mut BatchItemRecord, error: BatchWorkerError) {
         }
         record.receipt = Some(receipt);
     }
-    if external {
+    if error.delivery_uncertain {
+        record.citations = error.citations;
+        record.status = BatchItemStatus::NeedsReconciliation;
+        record.prior_needs_review = record.needs_review;
+        record.needs_review = true;
+        record.prior_review_reason = record.review_reason.take();
+        record.review_reason = Some("执行者没有交付结果，请人工核对".into());
+        record.error = Some(error.message);
+    } else if external {
         record.status = BatchItemStatus::NeedsReconciliation;
         record.error = Some(format!(
             "{} (external write outcome unknown; reconcile before retrying)",
