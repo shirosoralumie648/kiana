@@ -372,6 +372,67 @@ async fn profile_sets_model() {
     assert_models(&provider, &["e2e-model-b", "e2e-model-b", "e2e-model-b"]).await;
 }
 
+/// The saved Luna choice must win over the first, distinct account model.
+#[tokio::test(flavor = "current_thread")]
+async fn configured_luna_and_thinking_are_sent_after_account_discovery() {
+    const FIRST_MODEL: &str = "gpt-6.3-astra";
+    const SELECTED_MODEL: &str = "gpt-6-luna";
+    assert_ne!(FIRST_MODEL, SELECTED_MODEL);
+    let root = create_workspace();
+    let provider = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": FIRST_MODEL}, {"id": SELECTED_MODEL}
+        ]})))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|request: &Request| model_response(request, None))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    write_json(
+        &root.path().join("agent/models.json"),
+        &json!({"providers": {"openai": {
+            "baseUrl": format!("{}/v1", provider.uri()),
+            "api": "openai-completions", "apiKey": "fixture-test"
+        }}}),
+    );
+    write_json(
+        &root.path().join("agent/settings.json"),
+        &json!({"defaultProvider": "openai", "defaultModel": SELECTED_MODEL}),
+    );
+    let output = run_cli_with_env(
+        root.path(),
+        &["--thinking", "high", "-p", "probe"],
+        &[
+            ("KIANA_OFFLINE", "0"),
+            ("KIANA_API_BASE_URL", &provider.uri()),
+        ],
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    let requests = provider
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    let bodies: Vec<Value> = requests
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+        })
+        .map(|request| parse(std::str::from_utf8(&request.body).unwrap()).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], SELECTED_MODEL);
+    assert_ne!(bodies[0]["model"], FIRST_MODEL);
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn unknown_profile_exits_one() {
     let (root, provider) = mock_workspace(None).await;

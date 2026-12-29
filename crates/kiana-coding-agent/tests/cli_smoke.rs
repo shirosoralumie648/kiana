@@ -108,6 +108,7 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
     let status = run_cli(binary, &["--print", "/work"], &root, &[], "work-status");
     assert_eq!(status.code, 0, "stderr: {}", status.stderr_text());
     assert_eq!(status.stdout_text(), "Active work: (none)\n");
+    assert!(status.stderr_text().is_empty(), "{}", status.stderr_text());
 
     let usage = run_cli(
         binary,
@@ -116,7 +117,8 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
         &[],
         "work-usage",
     );
-    assert_eq!(usage.code, 1);
+    assert_eq!(usage.code, 1, "stderr: {}", usage.stderr_text());
+    assert!(usage.stdout_text().is_empty(), "{}", usage.stdout_text());
     assert_eq!(
         usage.stderr_text().trim(),
         kiana_session::panel_commands::WORK_COMMAND_USAGE

@@ -666,10 +666,12 @@ fn thinking_levels_accept_all_seven_values_and_reject_unknown() {
 #[test]
 fn settings_preserve_invalid_and_unknown_values() {
     let raw = json!({
-        "$schema": 42,
-        "theme": 12,
-        "tuiMode": "other",
         "unknownSetting": { "nested": [1, 2, 3] },
+        "tuiMode": "other",
+        "theme": 12,
+        "defaultModel": null,
+        "futureSetting": true,
+        "$schema": 42,
         "terminal": { "showImages": "yes", "futureOption": true },
         "markdown": { "mermaid": "sometimes" },
         "compaction": { "modelOverrides": { "provider/model": null } },
@@ -680,6 +682,23 @@ fn settings_preserve_invalid_and_unknown_values() {
     assert!(settings.schema.is_none());
     assert!(settings.theme.is_none());
     assert!(settings.tui_mode.is_none());
+    assert_eq!(settings.raw("defaultModel"), Some(Value::Null));
+    assert_eq!(settings.raw("defaultProvider"), None);
+    assert_eq!(
+        settings
+            .extra
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "$schema",
+            "defaultModel",
+            "theme",
+            "tuiMode",
+            "unknownSetting",
+            "futureSetting"
+        ]
+    );
     assert_eq!(
         settings.extra.get("unknownSetting"),
         Some(&json!({ "nested": [1, 2, 3] }))

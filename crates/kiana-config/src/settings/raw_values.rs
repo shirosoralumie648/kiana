@@ -1,5 +1,6 @@
 //! 宽松配置解析的原始值回落，以及 getter 使用的 JavaScript 转换规则。
 
+use indexmap::IndexMap;
 use kiana_core::http_dispatcher::parse_http_idle_timeout_ms;
 use serde_json::Value;
 
@@ -7,6 +8,27 @@ use super::diagnostics::{DiagnosticKind, SettingsDiagnostic};
 use super::manager::invalid_setting_error;
 use super::manager_types::SettingsValueError;
 use super::schema::{PackageSource, Settings, TimeoutSetting};
+
+// Keep the owned deserialization result in the field's frame. Expanding
+// this logic for every field reserves all of those temporaries in the same
+// unoptimized from_map frame, even when most settings are absent.
+pub(super) fn parse_typed_field<T: serde::de::DeserializeOwned>(
+    raw: &mut IndexMap<String, Value>,
+    extra: &mut IndexMap<String, Value>,
+    key: &str,
+    field: &mut Option<T>,
+) {
+    let Some(value) = raw.shift_remove(key) else {
+        return;
+    };
+    if !value.is_null()
+        && let Ok(typed) = serde_json::from_value(value.clone())
+    {
+        *field = Some(typed);
+    } else {
+        extra.insert(key.to_string(), value);
+    }
+}
 
 /// `String(number)`（ECMAScript `Number::toString`；`NaN`/`Infinity` 有专门拼写）。
 pub(crate) fn js_string_number(value: f64) -> String {
