@@ -2,6 +2,7 @@
 //! choose option values, text fields support ordinary Chinese input.
 use super::*;
 mod build;
+mod dispatch_edit;
 
 #[derive(Clone)]
 pub(super) struct Field {
@@ -78,6 +79,7 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
+    DispatchEdit,
     Reissue(String),
     Confirm(Box<Action>),
     SourceText(String, String, String),
@@ -463,6 +465,9 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
+        if matches!(self.edit, Edit::DispatchEdit) {
+            return self.submit_dispatch_edit(ui);
+        }
         if let Edit::Reissue(id) = &self.edit {
             return ui.open_card(Some(id), Some(&self.get(0)));
         }

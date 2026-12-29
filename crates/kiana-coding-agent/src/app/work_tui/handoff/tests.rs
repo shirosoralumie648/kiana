@@ -1,6 +1,53 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[test]
+fn work_receipt_must_match_every_identity_before_merging_results() {
+    let ticket = example();
+    let matches =
+        |t: &Value| receipt_matches(t, 1, "work-uid-12345678", 3, "submitted", "run-12345678");
+    assert!(matches(&ticket));
+    for (path, replacement) in [
+        ("workId", json!(2)),
+        ("workUid", json!("other-work")),
+        ("runId", json!("other-run")),
+        ("lifecycle", json!("accepted")),
+    ] {
+        let mut changed = ticket.clone();
+        changed["receipt"][path] = replacement;
+        assert!(!matches(&changed), "{path}");
+    }
+    let mut changed = ticket.clone();
+    changed["receipt"]["progress"]["revision"] = json!(4);
+    assert!(!matches(&changed));
+    changed = ticket.clone();
+    changed["outdated"] = json!(true);
+    assert!(!matches(&changed));
+    let checks = vec!["README 标题改成 Hi".to_owned()];
+    assert!(brief_matches(
+        &ticket,
+        "把 README 标题改成 Hi 并跑测试",
+        &checks
+    ));
+    assert!(!brief_matches(&ticket, "另一个目标", &checks));
+    assert!(!brief_matches(
+        &ticket,
+        "把 README 标题改成 Hi 并跑测试",
+        &["其他检查".into()]
+    ));
+}
+
+#[test]
+fn opinions_do_not_turn_an_assistant_claim_into_evidence() {
+    let mut ticket = accepted();
+    assert!(!card(&ticket, None, false).contains("你提过的意见"));
+    ticket["opinions"] = json!([{"before":"迁移","after":"复用","note":"先复用"}]);
+    let output = card(&ticket, None, false);
+    assert!(output.contains("迁移 → 复用"));
+    assert!(output.contains("待核：没有对应依据"));
+    assert!(!output.contains("已采纳"));
+}
+
 fn example() -> Value {
     json!({
         "id": "01a2a67c-1111-2222-3333-444455556666",

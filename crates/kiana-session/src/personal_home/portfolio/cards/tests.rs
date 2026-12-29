@@ -8,6 +8,178 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
+fn edits_follow_stable_items_through_reorder_and_deletion() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    link(home.path(), project.path(), "photos").unwrap();
+    let id = enqueue(
+        home.path(),
+        "photos",
+        "修改数据库",
+        vec!["file:a exists".into(), "file:b exists".into()],
+    )
+    .unwrap();
+    let mut card = DispatchCard::existing(home.path(), &id, None).unwrap();
+    // Exercise the editable proposal contract without launching a worker.
+    card.ticket = None;
+    card.draft = Some("fixture".into());
+    let objective = card.objective_item.id.clone();
+    let first = card.check_items[0].id.clone();
+    let second = card.check_items[1].id.clone();
+    card.edit_objective(&objective, "先复用现有字段").unwrap();
+    card.note_check(&first, "检查迁移文件").unwrap();
+    card.move_check(&first, None).unwrap();
+    card.edit_check(&second, "file:c exists").unwrap();
+    card.delete_check(&first).unwrap();
+    assert_eq!(card.check_items[0].id, second);
+    assert_eq!(card.opinions[1].item_id, first);
+    assert_eq!(card.opinions[2].item_id, second);
+    assert_eq!(card.opinions[3].item_id, first);
+    assert_eq!(card.opinions[3].after, None);
+    assert!(opinions::valid(
+        Some(&card.objective_item),
+        &card.objective,
+        &card.check_items,
+        &card.opinions,
+        &card.checks
+    ));
+    assert!(card.delete_check(&second).is_err()); // The final criterion cannot be removed.
+    assert!(card.note_check(&second, " ").is_err());
+    card.add_check("file:new exists").unwrap();
+    assert_eq!(
+        card.opinions.last().unwrap().item_id,
+        card.check_items.last().unwrap().id
+    );
+}
+
+#[test]
+fn edits_are_written_with_a_version_and_survive_reloading() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(root, "photos", "复用字段", vec!["file:a exists".into()]).unwrap();
+    let mut card = DispatchCard::existing(root, &id, None).unwrap();
+    card.ticket = None;
+    card.draft = Some("fixture".into());
+    let item_id = card.objective_item.id.clone();
+    card.note_objective(&item_id, "不要创建迁移").unwrap();
+    update(root, |state| {
+        editing::persist(
+            state,
+            &BTreeSet::new(),
+            &id,
+            &card.objective,
+            card.objective_item,
+            card.check_items,
+            card.opinions,
+        )
+    })
+    .unwrap();
+    let loaded = projection::snapshot(root).unwrap();
+    assert_eq!(loaded.version, opinions::VERSION);
+    assert_eq!(loaded.tickets[0].opinions[0].item_id, item_id);
+    assert_eq!(loaded.tickets[0].opinions[0].note, "不要创建迁移");
+    assert!(
+        opinions::append_prompt(String::new(), &loaded.tickets[0].opinions)
+            .contains("不要创建迁移")
+    );
+}
+
+#[test]
+fn reorder_without_comments_keeps_identifiers_when_reloaded() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let id = enqueue(
+        root,
+        "photos",
+        "复用字段",
+        vec!["file:a exists".into(), "file:b exists".into()],
+    )
+    .unwrap();
+    let mut card = DispatchCard::existing(root, &id, None).unwrap();
+    card.ticket = None;
+    card.draft = Some("fixture".into());
+    let first = card.check_items[0].id.clone();
+    card.move_check(&first, None).unwrap();
+    update(root, |state| {
+        // Simulate the enqueue transaction freezing the edited order.
+        state.tickets[0].acceptance_criteria = card.checks.clone();
+        editing::persist(
+            state,
+            &BTreeSet::new(),
+            &id,
+            &card.objective,
+            card.objective_item,
+            card.check_items,
+            card.opinions,
+        )
+    })
+    .unwrap();
+    let loaded = projection::snapshot(root).unwrap();
+    assert_eq!(loaded.tickets[0].check_items[1].id, first);
+    assert!(loaded.tickets[0].opinions.is_empty());
+    assert_eq!(loaded.version, opinions::VERSION);
+}
+
+#[test]
+fn reviewed_proposal_freezes_user_edits_with_the_ticket() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let view = DeskView {
+        scope: projection::desk_scope(root, "photos"),
+        facts: false,
+        topic: None,
+        review: false,
+    };
+    let proposal = plan::Proposal::parse(json!({"project":"photos", "objective":"修改字段", "deliverable":"代码", "out_of_scope":[], "acceptanceCriteria":["file:a exists", "file:b exists"]}), "photos").unwrap();
+    let mut card = DispatchCard::proposal(root, &proposal, "draft", &view).unwrap();
+    let item = card.objective_item.id.clone();
+    let first = card.check_items[0].id.clone();
+    card.edit_objective(&item, "先复用现有字段").unwrap();
+    card.note_check(&first, "不要创建迁移").unwrap();
+    card.move_check(&first, None).unwrap();
+    let outcome = card.confirm(root, Some(&view), false).unwrap();
+    let loaded = projection::snapshot(root).unwrap();
+    let ticket = loaded.tickets.iter().find(|t| t.id == outcome.id).unwrap();
+    assert_eq!(ticket.objective, "先复用现有字段");
+    assert_eq!(ticket.check_items[1].id, first);
+    assert_eq!(ticket.opinions[1].item_id, first);
+    assert_ne!(ticket.opinions[0].id, ticket.opinions[1].id);
+}
+
+#[test]
+fn duplicate_active_ticket_does_not_absorb_unreviewed_opinions() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    let view = DeskView {
+        scope: projection::desk_scope(root, "photos"),
+        facts: false,
+        topic: None,
+        review: false,
+    };
+    let proposal = plan::Proposal::parse(json!({"project":"photos", "objective":"修改字段", "deliverable":"代码", "out_of_scope":[], "acceptanceCriteria":["file:a exists"]}), "photos").unwrap();
+    let original = DispatchCard::proposal(root, &proposal, "draft", &view)
+        .unwrap()
+        .confirm(root, Some(&view), false)
+        .unwrap();
+    let mut duplicate = DispatchCard::proposal(root, &proposal, "draft", &view).unwrap();
+    let item = duplicate.objective_item.id.clone();
+    duplicate.note_objective(&item, "不要创建迁移").unwrap();
+    assert!(duplicate.confirm(root, Some(&view), false).is_err());
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.tickets.len(), 1);
+    assert_eq!(state.tickets[0].id, original.id);
+    assert!(state.tickets[0].opinions.is_empty());
+}
+
+#[test]
 fn a_local_hint_never_confers_a_new_binding_or_enters_the_desk() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
@@ -495,7 +667,7 @@ fn queued_handoffs_store_origin_quotes_and_reject_invalid_ones() {
     };
     let id = queue_request(root, request(vec![quote.clone()])).unwrap();
     let state = projection::snapshot(root).unwrap();
-    assert_eq!(state.version, 8);
+    assert_eq!(state.version, origin::VERSION);
     assert_eq!(state.tickets[0].origin, vec![quote.clone()]);
 
     let same = queue_request(root, request(vec![quote.clone()])).unwrap();

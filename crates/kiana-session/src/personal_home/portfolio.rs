@@ -10,11 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod approvals;
 mod cards;
+mod opinions;
 mod origin;
 pub(crate) use origin::{Quote, capture, message_time, task_text};
 pub(crate) mod plan;
 pub(crate) use cards::check_proposal;
-pub use cards::{ConfirmedDispatch, DispatchCard};
+pub use cards::{CardEditError, ConfirmedDispatch, DispatchCard};
 mod activity;
 mod locations;
 mod relay;
@@ -58,8 +59,9 @@ mod pr_watch;
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
-    ProjectQuestion, ProjectReply, answer_decision, answer_decision_with_sources, project_reply,
-    reconcile, review, review_decision, take, take_reviewed, take_reviewed_with_sources,
+    HandoffReplyUnavailable, ProjectQuestion, ProjectReply, answer_decision,
+    answer_decision_with_sources, project_handoff_reply, project_reply, reconcile, review,
+    review_decision, take, take_reviewed, take_reviewed_with_sources,
 };
 pub use pr_watch::{PrWatchError, PrWatchNotice, PrWatchRefresh};
 pub(crate) use pr_watch::{
@@ -80,7 +82,7 @@ pub use ticket_watch::{
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
-const VERSION: u32 = origin::VERSION;
+const VERSION: u32 = opinions::VERSION;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -111,6 +113,12 @@ struct Ticket {
     updated_at_ms: u64,
     objective: String,
     acceptance_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objective_item: Option<opinions::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    check_items: Vec<opinions::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opinions: Vec<opinions::Opinion>,
     // Verbatim user quotes, redacted and never paraphrased.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     origin: Vec<Quote>,
@@ -279,7 +287,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(Portfolio {
-                version: VERSION,
+                version: origin::VERSION,
                 profile: owner.into(),
                 projects: BTreeMap::new(),
                 charters: BTreeMap::new(),
@@ -322,7 +330,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                     .is_none_or(|p| p.check_results.is_empty() && p.stop_reason.is_none())
         })
     {
-        state.version = VERSION;
+        state.version = origin::VERSION;
     }
     validate(&state, owner)?;
     charter::classify(&mut state)?;
@@ -377,6 +385,17 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
                 || uuid::Uuid::parse_str(&t.id).is_err()
                 || validate_brief(&t.objective, &t.acceptance_criteria).is_err()
                 || (!t.origin.is_empty() && state.version < origin::VERSION)
+                || (t.objective_item.is_some()
+                    && (state.version < opinions::VERSION
+                        || !opinions::valid(
+                            t.objective_item.as_ref(),
+                            &t.objective,
+                            &t.check_items,
+                            &t.opinions,
+                            &t.acceptance_criteria,
+                        )))
+                || (t.objective_item.is_none()
+                    && (!t.check_items.is_empty() || !t.opinions.is_empty()))
                 || !t.origin.iter().all(Quote::valid)
                 || t.delivery.as_ref().is_some_and(|d| !d.valid())
         })

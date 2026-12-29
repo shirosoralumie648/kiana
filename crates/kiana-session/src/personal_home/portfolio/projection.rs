@@ -151,6 +151,7 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "objective": t.objective,
                 "acceptanceCriteria": t.acceptance_criteria,
                 "coverage":coverage::for_ticket(&state,t),
+                "opinions":t.opinions,
                 "activity": state.activity.get(&t.id),
                 "createdAtMs": t.created_at_ms,
                 "updatedAtMs": t.updated_at_ms,
@@ -489,6 +490,7 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
             "coverage":coverage::for_ticket(&state,ticket),
+            "opinions":ticket.opinions,
             });
             if !ticket.origin.is_empty() {
                 row["origin"] = json!(ticket.origin);

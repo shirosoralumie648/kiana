@@ -1,0 +1,169 @@
+//! Diagnostic only: real local storage and session APIs, no model provider.
+use super::*;
+use crate::continuity::ContinuityOptions;
+use crate::personal_home::portfolio::opinions;
+use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
+use crate::subagent::{
+    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkMode, WorkRecord,
+    WorkRecovery, WorkRequest, WorkResult, WorkStore, WorkTerminal, WorkUsage,
+};
+use crate::workspace_home::WorkspaceHome;
+use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
+use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
+use kiana_config::settings::SettingsManager;
+use std::path::Path;
+use std::sync::Arc;
+
+async fn open(base: &Path, state: &Path, cwd: &Path) -> (WorkspaceHome, AgentSession) {
+    let home = WorkspaceHome::prepare(base, cwd).unwrap();
+    let cwd_text = cwd.to_str().unwrap().to_owned();
+    let manager = home.open(&cwd_text).unwrap();
+    let auth = AuthStorage::in_memory(auth_data_from_value(serde_json::json!({})));
+    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(auth)),
+        models_path: ModelsPathOption::Disabled,
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let session = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd_text),
+        agent_dir: Some(state.join("agent").to_str().unwrap().to_owned()),
+        session_manager: Some(manager),
+        settings_manager: Some(SettingsManager::in_memory(Default::default())),
+        model_runtime: Some(runtime),
+        skip_default_model_discovery: true,
+        continuity: Some(ContinuityOptions {
+            execution: false,
+            checkpoints: false,
+            background: false,
+            ..ContinuityOptions::new(state.join("continuity"))
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .session;
+    session.work_engine().open_pm_home().unwrap();
+    (home, session)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_work_reply_survives_reopen_and_rejects_wrong_receipt() {
+    tokio::task::LocalSet::new().run_until(async {
+        let state = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let base = crate::workspace_home::root(state.path(), None);
+        let (home, session) = open(&base, state.path(), project_dir.path()).await;
+        link(&base, project_dir.path(), "fixture").unwrap();
+        let checks = vec!["file:report.txt exists".to_owned()];
+        let id = enqueue(&base, "fixture", "复用现有字段", checks.clone()).unwrap();
+        let opinion_id = uuid::Uuid::new_v4().to_string();
+        let claimed = update(&base, |portfolio| {
+            let ticket = portfolio.tickets.iter_mut().find(|ticket| ticket.id == id).unwrap();
+            let goal_id = uuid::Uuid::new_v4().to_string();
+            ticket.objective_item = Some(opinions::Item { id: goal_id.clone(), text: ticket.objective.clone() });
+            ticket.check_items = opinions::items(&ticket.acceptance_criteria);
+            ticket.opinions.push(opinions::Opinion { id: opinion_id.clone(), item_id: goal_id,
+                before: "添加迁移".into(), after: Some(ticket.objective.clone()), note: "不要创建迁移".into() });
+            begin_run(ticket);
+            let claimed = ticket.clone();
+            portfolio.version = opinions::VERSION;
+            Ok(claimed)
+        }).unwrap();
+        let header = session.work_engine().create("复用现有字段", checks.clone()).await.unwrap();
+        let request = WorkRequest {
+            protocol: WORK_PROTOCOL_VERSION,
+            work_id: header.work_id,
+            run_id: RunId::new(claimed.reserved_run_id.clone().unwrap()),
+            plan_id: None,
+            profile: "general-purpose".into(),
+            prompt: "复用现有字段".into(),
+            mode: WorkMode::Task,
+            approval: WorkApproval::Headless,
+            recovery: WorkRecovery::Fail,
+            acceptance_policy: WorkAcceptancePolicy::ReportOnly,
+            acceptance_criteria: checks,
+            workdir: Some(project_dir.path().to_string_lossy().into_owned()),
+            isolation: None,
+            depth: 1,
+            max_turns: None,
+            token_budget: None,
+            timeout_seconds: None,
+            max_calls: None,
+            read_only: false,
+            resumable: false,
+            profile_hash: None,
+        };
+        let store = session.durable_work_store().unwrap();
+        store.begin_run(WorkRecord::new(request.clone(), session.session_id(), None, None, 1)).await.unwrap();
+        let raw = format!("固定合成答复：尚未决定。\nopinion-report: [{{\"id\":\"{opinion_id}\",\"decision\":\"pending\"}}]");
+        let result = WorkResult { protocol: request.protocol, work_id: request.work_id,
+            run_id: Some(request.run_id.clone()), terminal: WorkTerminal::Success { output: Some(serde_json::json!(raw)) },
+            usage: WorkUsage::default(), acceptance: None, evidence: vec![], receipt_scopes: vec![],
+            session_file: None, isolation: None, review_gate: None, started_at_ms: 1, finished_at_ms: 2 };
+        store.finish(&session.session_id(), &result).await.unwrap();
+        let work = session.work_engine().status(header.work_id).await.unwrap();
+        assert_eq!(work.state, WorkLifecycle::Submitted);
+        let summary = receipt(&session, &work, &claimed);
+        record(&base, &claimed, State::NeedsReview, Some(summary)).unwrap();
+        save(&session, &claimed, &work, &raw);
+        drop(store);
+        session.dispose();
+        drop(session);
+        drop(home);
+
+        let (_home, reopened) = open(&base, state.path(), project_dir.path()).await;
+        let reply = project_handoff_reply(&reopened, &id).await.unwrap();
+        assert_eq!(reply.text, raw);
+        let reloaded = projection::snapshot(&base).unwrap();
+        assert_eq!(reloaded.version, opinions::VERSION);
+        assert_eq!(reloaded.tickets[0].opinions[0].id, opinion_id);
+        assert!(project_reply(&reopened, &id).await.is_err());
+        let original_ticket = projection::snapshot(&base).unwrap().tickets[0].clone();
+        let original = original_ticket.receipt.clone().unwrap();
+        for field in ["workId", "workUid", "runId", "revision"] {
+            update(&base, |portfolio| {
+                let current = portfolio.tickets[0].receipt.as_mut().unwrap();
+                *current = original.clone();
+                match field {
+                    "workId" => current.work_id += 1,
+                    "workUid" => current.work_uid = "other-work".into(),
+                    "runId" => current.run_id = Some("other-run".into()),
+                    "revision" => current.progress.as_mut().unwrap().revision += 1,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }).unwrap();
+            assert!(project_handoff_reply(&reopened, &id).await.is_err(), "{field}");
+        }
+        for field in ["objective", "criteria", "binding"] {
+            update(&base, |portfolio| {
+                let ticket = &mut portfolio.tickets[0];
+                *ticket = original_ticket.clone();
+                match field {
+                    "objective" => {
+                        ticket.objective = "其他目标".into();
+                        ticket.objective_item.as_mut().unwrap().text = ticket.objective.clone();
+                    }
+                    "criteria" => {
+                        ticket.acceptance_criteria[0] = "file:other.txt exists".into();
+                        ticket.check_items[0].text = ticket.acceptance_criteria[0].clone();
+                    }
+                    "binding" => ticket.binding = "other-binding".into(),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }).unwrap();
+            assert!(project_handoff_reply(&reopened, &id).await.is_err(), "{field}");
+        }
+        update(&base, |portfolio| { portfolio.tickets[0] = original_ticket.clone(); Ok(()) }).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (_other_home, other_session) = open(&base, state.path(), other.path()).await;
+        assert!(project_handoff_reply(&other_session, &id).await.is_err());
+        other_session.dispose();
+        reopened.dispose();
+    }).await;
+}
