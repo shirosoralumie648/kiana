@@ -38,9 +38,10 @@ pub(super) fn clear(state: &ModelsState) {
 }
 
 fn advance(state: &ModelsState) {
+    // Once exhausted the counter remains MAX, and snapshot() fails closed.
     if state
         .provider_epoch
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
             value.checked_add(1)
         })
         .is_err()
