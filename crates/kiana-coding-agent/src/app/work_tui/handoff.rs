@@ -320,6 +320,9 @@ pub(super) fn card(t: &Value, extra: Option<&Extra>, details_open: bool) -> Stri
             .join("\n");
         sections.push(format!("你提过的意见\n{lines}"));
     }
+    if details::feedback_target(t).is_some() {
+        sections.push("实际使用遇到问题？按 T 查看原 Work 会话的反馈入口。".into());
+    }
     sections.push(format!("助手说\n{}", assistant_text(extra)));
     sections.push(details::technical(t, extra, details_open).join("\n"));
     sections.join("\n\n")

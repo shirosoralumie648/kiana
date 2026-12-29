@@ -399,6 +399,44 @@ async fn usage_feedback_command_records_once_and_does_not_overwrite_another_requ
         let after = session.work_engine().status(WorkId(1)).await.unwrap();
         assert_eq!(after.control.review.reason, first.control.review.reason);
         assert_eq!(after.control.last_change.unwrap().command_id, operation);
+
+        let feedback_id = upgraded["feedback"]["id"].as_str().unwrap();
+        let mut later = self::request(1, "make a revised table");
+        later.run_id = RunId::new("run-followup");
+        store.begin_run(WorkRecord::new(later.clone(), session_id.clone(), None, None, 3)).await.unwrap();
+        let mut later_result = WorkResult::failure(&later, "unused", 3, 4);
+        later_result.terminal = WorkTerminal::Success { output: None };
+        store.finish(&session_id, &later_result).await.unwrap();
+        assert!(execute_work(session, &format!("run-annotate 1 followup preview {{\"feedbackId\":\"{feedback_id}\",\"runId\":\"run-1\"}}")).await.is_err());
+        let preview = execute_work(session, &format!("run-annotate 1 followup preview {{\"feedbackId\":\"{feedback_id}\",\"runId\":\"run-followup\"}}")).await.unwrap();
+        let preview: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(preview["evidence"]["userConfirmed"], false);
+        let preview_id = preview["previewId"].as_str().unwrap();
+        let preview_digest = preview["previewDigest"].as_str().unwrap();
+        let confirm = |digest: &str, consent: bool| {
+            let request = serde_json::json!({"feedbackId":feedback_id,"runId":"run-followup","previewId":preview_id,"previewDigest":digest,"confirm":consent});
+            format!("run-annotate 1 followup confirm {}", kiana_json::stringify_native(&request))
+        };
+        assert!(execute_work(session, &confirm(preview_digest, false)).await.is_err());
+        let forged = serde_json::json!({"feedbackId":feedback_id,"runId":"run-followup","previewId":"unregistered","previewDigest":preview_digest,"confirm":true});
+        assert!(execute_work(session, &format!("run-annotate 1 followup confirm {}", kiana_json::stringify_native(&forged))).await.is_err());
+        assert!(execute_work(session, &confirm("changed", true)).await.is_err());
+        let saved = execute_work(session, &confirm(preview_digest, true)).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["evidence"]["runId"], "run-followup");
+        assert_eq!(saved["evidence"]["userConfirmed"], true);
+        let mut later_again = self::request(1, "another run");
+        later_again.run_id = RunId::new("run-later");
+        store.begin_run(WorkRecord::new(later_again.clone(), session_id.clone(), None, None, 5)).await.unwrap();
+        let later_again_result = WorkResult::failure(&later_again, "unused", 5, 6);
+        store.finish(&session_id, &later_again_result).await.unwrap();
+        let retried = execute_work(session, &confirm(preview_digest, true)).await.unwrap();
+        let retried: serde_json::Value = serde_json::from_str(&retried).unwrap();
+        assert_eq!(retried["historical"], true);
+        assert_eq!(retried["evidence"]["runId"], "run-followup");
+        let overview = execute_work(session, "rework-brief 1 usage").await.unwrap();
+        assert!(overview.contains("run-followup"));
+        assert!(!overview.contains("rework_completed"));
         harness.cleanup();
     })
     .await;

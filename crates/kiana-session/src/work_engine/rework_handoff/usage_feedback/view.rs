@@ -59,6 +59,7 @@ pub(in crate::work_engine::rework_handoff) fn project_feedback(
         outcome,
         status_label,
         correspondence,
+        follow_up_evidence: record.follow_up_evidence.clone(),
         text,
     }
 }

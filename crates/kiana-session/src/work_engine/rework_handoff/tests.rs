@@ -305,6 +305,50 @@ fn feedback_request(
 }
 
 #[test]
+fn feedback_baseline_includes_runs_already_started_before_rework() {
+    let home = tempfile::tempdir().unwrap();
+    let mut header = header();
+    populate(
+        &mut header,
+        vec![test_leaf()],
+        vec![],
+        receipt_context(home.path()),
+    );
+    header.runs.get_mut(RUN).unwrap().run_seq = 1;
+    add_terminal_run(&mut header, "run-started", 2);
+    header.runs.get_mut("run-started").unwrap().state = WorkState::Running { session_file: None };
+    let mut file = UsageFeedbackFile::default();
+    let plan = prepare_feedback_submission(
+        &header,
+        &file,
+        feedback_request(
+            RUN,
+            "v1",
+            UsageIssueKind::DeliveryDefect,
+            "id,name",
+            "name,id",
+            FeedbackHandling::RequestRework,
+        ),
+        100,
+    )
+    .unwrap();
+    let mut record = commit_feedback_plan(&mut file, plan).unwrap();
+    assert_eq!(record.complete_run_baseline, Some(2));
+    record.pending_rework = None;
+    record.outcome.status = OutcomeStatus::ReworkRequested;
+    record.outcome.rework_requested_at_ms = Some(101);
+    add_terminal_run(&mut header, "run-started", 2);
+    assert!(super::usage_feedback::link::preview(&header, &record, "run-started").is_err());
+    add_terminal_run(&mut header, "run-new", 3);
+    assert!(super::usage_feedback::link::preview(&header, &record, "run-new").is_ok());
+    header.owner_epoch += 1;
+    assert!(super::usage_feedback::link::preview(&header, &record, "run-new").is_err());
+    header.owner_epoch -= 1;
+    record.complete_run_baseline = None;
+    assert!(super::usage_feedback::link::preview(&header, &record, "run-new").is_err());
+}
+
+#[test]
 fn usage_feedback_separates_defects_from_changes_and_keeps_unknown_unsatisfied() {
     let home = tempfile::tempdir().unwrap();
     let uid = WorkUid::new(WORK).unwrap();
@@ -463,6 +507,8 @@ fn usage_feedback_separates_defects_from_changes_and_keeps_unknown_unsatisfied()
     for item in legacy["feedback"].as_array_mut().unwrap() {
         let object = item.as_object_mut().unwrap();
         object.remove("pendingRework");
+        object.remove("completeRunBaseline");
+        object.remove("reworkOwnerEpoch");
         if object["handling"] == "request_rework" {
             object.get_mut("outcome").unwrap()["status"] = json!("rework_requested");
         }
