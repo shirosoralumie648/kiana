@@ -542,7 +542,7 @@ fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
         | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
         | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
         | "clear" | "legacy" | "skills" | "set-budget" | "unprotect" | "watch" | "unwatch"
-        | "watches" | "observe" | "paired" => Some(WorkDispatch::Write),
+        | "watches" | "observe" | "paired" | "batch" => Some(WorkDispatch::Write),
         _ => None,
     }
 }
