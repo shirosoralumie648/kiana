@@ -527,6 +527,7 @@ const DEMO_FLOW: &str = r#"
 schema_version: 1
 id: demo
 description: 演示流程
+entry: draft
 inputs:
   type: object
   required: [target]
