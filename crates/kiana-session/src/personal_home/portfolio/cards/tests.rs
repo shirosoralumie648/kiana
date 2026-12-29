@@ -159,8 +159,32 @@ fn completed_rework_preserves_each_original_until_confirmation() {
             vec!["file:index.txt exists".into()],
         )
         .unwrap();
+        if status == State::Accepted {
+            // An accepted ticket must have a recorded accepted run. A failed
+            // write must not persist an unsupported verdict.
+            let before = projection::snapshot(root).unwrap().tickets;
+            assert!(
+                update(root, |state| {
+                    state.tickets[0].state = State::Accepted;
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert_eq!(projection::snapshot(root).unwrap().tickets, before);
+        }
         update(root, |state| {
             state.tickets[0].state = status;
+            if status == State::Accepted {
+                state.tickets[0].receipt = Some(Receipt {
+                    work_id: 1,
+                    work_uid: "work-uid".into(),
+                    run_id: Some("run-1".into()),
+                    lifecycle: "accepted".into(),
+                    evidence: 0,
+                    phase: None,
+                    progress: None,
+                });
+            }
             state.tickets[0].device = Some(DeviceScope {
                 write: false,
                 execute: false,
