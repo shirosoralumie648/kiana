@@ -371,26 +371,24 @@ async fn nested_overlays_survive_run_start_and_stay_in_history_after_reload() {
         let requests = prompt_requests(
             &harness,
             "should we deploy on friday?",
-            vec![
-                faux_text_response("[\"deploy-rule\"]"),
-                read("sub/file.txt"),
-                faux_text_response("done"),
-            ],
+            // Recall is served by the background model or heuristic fallback;
+            // this queue is consumed only by the main model.
+            vec![read("sub/file.txt"), faux_text_response("done")],
         )
         .await;
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 2);
         let recall = |request| {
             user_texts_in_context(request)
                 .into_iter()
                 .filter(|text| text.starts_with("<memory-context>"))
                 .collect::<Vec<_>>()
         };
-        let first_recall = recall(&requests[1]);
+        let first_recall = recall(&requests[0]);
         assert_eq!(first_recall.len(), 1);
         assert!(first_recall[0].contains("deploy-rule"));
-        assert_eq!(recall(&requests[2]), first_recall);
+        assert_eq!(recall(&requests[1]), first_recall);
         let expected = [overlay(&nested, "nested instructions")];
-        assert_eq!(overlays(&requests[2]), expected);
+        assert_eq!(overlays(&requests[1]), expected);
 
         let requests = prompt_requests(
             &harness,
