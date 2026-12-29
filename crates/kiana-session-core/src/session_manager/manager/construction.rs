@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
+use crate::session_writer_lease::SessionWriterLease;
 use indexmap::IndexMap;
 
 use super::super::discovery::{read_session_header, resolve_session_dir, session_cwd_matches};
@@ -47,6 +48,7 @@ impl SessionManager {
             preloaded_file_entries,
             false,
             false,
+            None,
         )
     }
 
@@ -61,10 +63,13 @@ impl SessionManager {
         preloaded_file_entries: Option<Vec<StoredFileEntry>>,
         read_only: bool,
         require_existing: bool,
+        writer_lease: Option<SessionWriterLease>,
     ) -> Result<Self, SessionManagerError> {
         let mut manager = SessionManager {
             session_id: String::new(),
-            session_file: None,
+            session_file: writer_lease
+                .as_ref()
+                .and_then(|_| session_file.map(resolve_path_default)),
             session_dir: kiana_core::paths::normalize_path(session_dir, &Default::default()),
             cwd: resolve_path_default(cwd),
             persist,
@@ -77,7 +82,7 @@ impl SessionManager {
             label_timestamps_by_id: IndexMap::new(),
             leaf_id: LeafPointer::Null,
             leaf_selected: false,
-            writer_lease: None,
+            writer_lease,
             file_identity: None,
             selected_snapshot: None,
             selected_digest: None,
@@ -149,7 +154,7 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
-        Self::open_with_access(path, session_dir, cwd_override, false, false)
+        Self::open_with_access(path, session_dir, cwd_override, false, false, None)
     }
 
     /// 只读跟随打开：不取 writer lease，不迁移/重写文件。
@@ -160,7 +165,7 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
-        Self::open_with_access(path, session_dir, cwd_override, true, true)
+        Self::open_with_access(path, session_dir, cwd_override, true, true, None)
     }
 
     /// 打开已存在的会话；选择后被移走或清空时返回错误，不创建新会话。
@@ -169,7 +174,7 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
-        Self::open_with_access(path, session_dir, cwd_override, false, true)
+        Self::open_with_access(path, session_dir, cwd_override, false, true, None)
     }
 
     pub(super) fn open_with_access(
@@ -178,6 +183,7 @@ impl SessionManager {
         cwd_override: Option<&str>,
         read_only: bool,
         require_existing: bool,
+        writer_lease: Option<SessionWriterLease>,
     ) -> Result<Self, SessionManagerError> {
         let resolved_path = resolve_path_default(path);
         let mut header: Option<SessionHeader> = None;
@@ -219,6 +225,7 @@ impl SessionManager {
             preloaded_file_entries,
             read_only,
             require_existing,
+            writer_lease,
         )
     }
 
@@ -427,7 +434,7 @@ impl SessionManager {
                         path: explicit_path,
                     });
                 }
-                self.new_session(None)?;
+                self.new_session_preserving_writer()?;
                 self.session_file = Some(explicit_path);
                 self.file_identity = Some(observed_identity);
                 self.rewrite_file()?;
@@ -442,11 +449,18 @@ impl SessionManager {
                     path: explicit_path,
                 });
             }
-            self.new_session(None)?;
+            self.new_session_preserving_writer()?;
             self.session_file = Some(explicit_path);
             self.file_identity = Some(SessionFileIdentity::Absent);
         }
         Ok(())
+    }
+
+    fn new_session_preserving_writer(&mut self) -> Result<Option<String>, SessionManagerError> {
+        let lease = self.writer_lease.take();
+        let result = self.new_session(None);
+        self.writer_lease = lease;
+        result
     }
 
     /// `newSession(options?)`。

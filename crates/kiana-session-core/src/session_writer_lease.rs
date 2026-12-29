@@ -54,6 +54,7 @@ struct LeaseInner {
     key: PathBuf,
     lock_path: PathBuf,
     file_lock: Option<SessionFileLock>,
+    shareable: std::sync::atomic::AtomicBool,
     /// 进程内写串行化。所有通过同一 lease 的 append/rewrite 都必须持有它。
     write_lock: Mutex<()>,
 }
@@ -104,6 +105,11 @@ impl SessionWriterLease {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while let Some(existing) = registry.get(&key) {
             if let Some(inner) = existing.upgrade() {
+                if !inner.shareable.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(SessionWriterLeaseError::Busy {
+                        path: session_file.display().to_string(),
+                    });
+                }
                 return Ok(Self { inner });
             }
             // The last Arc is dropping. Let it release the kernel lock and remove this entry.
@@ -125,6 +131,7 @@ impl SessionWriterLease {
                     key: key.clone(),
                     lock_path,
                     file_lock: Some(lock),
+                    shareable: std::sync::atomic::AtomicBool::new(true),
                     write_lock: Mutex::new(()),
                 });
                 registry.insert(key, Arc::downgrade(&inner));
@@ -190,6 +197,14 @@ impl SessionWriterLease {
         session_file: &Path,
         session_id: Option<&str>,
     ) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_fresh_inner(session_file, session_id, true)
+    }
+
+    fn acquire_fresh_inner(
+        session_file: &Path,
+        session_id: Option<&str>,
+        shareable: bool,
+    ) -> Result<Self, SessionWriterLeaseError> {
         let key = lease_key(session_file);
         let lock_path = lock_path_for(&key);
         let lock_path_display = lock_path.display().to_string();
@@ -214,6 +229,7 @@ impl SessionWriterLease {
                     key: key.clone(),
                     lock_path,
                     file_lock: Some(lock),
+                    shareable: std::sync::atomic::AtomicBool::new(shareable),
                     write_lock: Mutex::new(()),
                 });
                 registry.insert(key, Arc::downgrade(&inner));
@@ -223,6 +239,16 @@ impl SessionWriterLease {
                 path: session_file.display().to_string(),
             }),
         }
+    }
+
+    pub(crate) fn acquire_for_open(path: &Path) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_fresh_inner(path, None, false)
+    }
+
+    pub(crate) fn enable_sharing(&self) {
+        self.inner
+            .shareable
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// 串行化同一进程内通过该 lease 的写入。
