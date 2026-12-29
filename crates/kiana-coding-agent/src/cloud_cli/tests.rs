@@ -60,7 +60,6 @@ fn write_tree(destination: &Path, top: &str, version_file: &str) -> Result<(), S
     Ok(())
 }
 
-#[async_trait::async_trait(?Send)]
 impl CloudDeployHost for FakeHost {
     async fn fetch(&mut self, url: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
         self.events.push(format!("fetch {url}"));

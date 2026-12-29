@@ -141,7 +141,7 @@ async fn execute(options: &args::Options, output: &Output) -> Result<i32, String
     .await
 }
 
-pub(super) fn finish(
+fn finish(
     options: &args::Options,
     state: &mut state::AutoState,
     state_dir: &Path,

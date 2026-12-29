@@ -361,11 +361,11 @@ fn plan_uninstall(path: &Path, document: Option<&Value>) -> Result<UninstallPlan
 }
 
 fn write_document(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("无法创建目录 {}：{error}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("无法创建目录 {}：{error}", parent.display()))?;
     }
     let mut text = kiana_json::stringify_pretty(value, 2);
     text.push('\n');

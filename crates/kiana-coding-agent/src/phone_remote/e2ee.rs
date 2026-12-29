@@ -85,7 +85,7 @@ pub(crate) fn generate() -> Result<(SecretKey, PublicKey), PhoneError> {
 }
 
 pub fn seal(
-    secret: &SecretKey,
+    _secret: &SecretKey,
     peer: &PublicKey,
     pair_id: &str,
     seq: u64,

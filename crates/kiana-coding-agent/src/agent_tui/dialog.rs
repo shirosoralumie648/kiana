@@ -240,9 +240,6 @@ impl Dialog {
             self.checked.push(self.selected)
         }
     }
-    pub(super) fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
-        self.key_at(key, rows, Instant::now())
-    }
     /// 当前会话的工具审批卡（Esc 直接拒绝）；Worker 派工审批不算。
     pub(super) fn is_approval(&self) -> bool {
         self.action.is_some() && !self.worker

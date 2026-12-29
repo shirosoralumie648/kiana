@@ -41,28 +41,27 @@ pub(super) enum BridgeEvent {
     Closed(String),
 }
 
-pub(super) fn spawn_bridge(
-    device: DeviceSession,
-) -> (
+type BridgeHandle = (
     Sender<ToBridge>,
     Receiver<BridgeEvent>,
     CancellationToken,
     JoinHandle<Result<(), String>>,
-) {
+);
+
+pub(super) fn spawn_bridge(device: DeviceSession) -> BridgeHandle {
     let (to_bridge, from_ui) = channel(TO_BRIDGE_CAPACITY);
     let (to_ui, from_bridge) = channel(TO_UI_CAPACITY);
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let task = tokio::task::spawn_local(async move {
         let result = bridge(device, &to_ui, from_ui, &token).await;
-        if let Err(error) = &result {
-            if to_ui
+        if let Err(error) = &result
+            && to_ui
                 .send(BridgeEvent::Closed(error.clone()))
                 .await
                 .is_err()
-            {
-                kiana_core::tracing::warn!("phone bridge: UI 通道已关闭，无法报告错误：{error}");
-            }
+        {
+            kiana_core::tracing::warn!("phone bridge: UI 通道已关闭，无法报告错误：{error}");
         }
         result
     });
@@ -321,9 +320,9 @@ async fn bridge_loop(
         }
         let socket = match relay::connect(device, &link.pair_id, cancel).await {
             Ok(socket) => socket,
-            Err(PhoneError::RelayRejected { status })
-                if matches!(status, 401 | 403 | 404 | 410) =>
-            {
+            Err(PhoneError::RelayRejected {
+                status: 401 | 403 | 404 | 410,
+            }) => {
                 return Err("手机配对已失效，请重新输入 /phone。".into());
             }
             Err(_) => {
