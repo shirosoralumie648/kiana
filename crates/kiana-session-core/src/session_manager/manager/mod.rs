@@ -112,6 +112,7 @@ pub struct SessionManager {
     needs_migration: bool,
     /// 最近一次构建的会话投影；任何修改会话状态的操作都会清空它。
     projection_cache: Mutex<Option<Arc<SessionProjection>>>,
+    active_branch_cache: Mutex<Option<Arc<[SessionEntry]>>>,
 }
 
 impl Clone for SessionManager {
@@ -140,6 +141,7 @@ impl Clone for SessionManager {
             read_only: self.read_only,
             needs_migration: self.needs_migration,
             projection_cache: Mutex::new(self.cached_projection()),
+            active_branch_cache: Mutex::new(None),
         }
     }
 }

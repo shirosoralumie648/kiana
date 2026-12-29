@@ -404,6 +404,11 @@ fn session_projection_cache_tracks_mutations_and_clone() {
     let mut manager = SessionManager::in_memory("/tmp/kiana-projection-cache", None, None)
         .expect("in-memory session");
     let initial = manager.build_session_projection_shared();
+    let initial_branch = manager.current_branch_shared();
+    assert!(Arc::ptr_eq(
+        &initial_branch,
+        &manager.current_branch_shared()
+    ));
     assert!(Arc::ptr_eq(
         &initial,
         &manager.build_session_projection_shared()
@@ -420,11 +425,15 @@ fn session_projection_cache_tracks_mutations_and_clone() {
     let after_second = manager.build_session_projection_shared();
     assert_eq!(after_second.messages.len(), 2);
     assert_eq!(assistant_text(&after_second.messages[1]), "hi");
+    let full_branch = manager.current_branch_shared();
+    assert_eq!(full_branch.as_ref(), manager.get_branch(None).as_slice());
 
     manager.branch(&first_id).unwrap();
     let after_branch = manager.build_session_projection_shared();
     assert_eq!(after_branch.messages.len(), 1);
     assert!(!Arc::ptr_eq(&after_second, &after_branch));
+    assert_eq!(manager.current_branch_shared().len(), 1);
+    assert!(!Arc::ptr_eq(&full_branch, &manager.current_branch_shared()));
 
     manager.branch(&second_id).unwrap();
     let before_replace = manager.build_session_projection_shared();
@@ -434,8 +443,13 @@ fn session_projection_cache_tracks_mutations_and_clone() {
     let after_replace = manager.build_session_projection_shared();
     assert!(!Arc::ptr_eq(&before_replace, &after_replace));
     assert_eq!(assistant_text(&after_replace.messages[1]), "changed");
+    assert_eq!(
+        manager.current_branch_shared().as_ref(),
+        manager.get_branch(None).as_slice()
+    );
 
     manager.reset_leaf();
+    assert!(manager.current_branch_shared().is_empty());
     assert!(
         manager
             .build_session_projection_shared()
@@ -455,6 +469,8 @@ fn session_projection_cache_tracks_mutations_and_clone() {
         manager.build_session_projection_shared().messages.len()
     );
     assert_eq!(manager.build_session_projection_shared().messages.len(), 2);
+    assert_eq!(cloned.current_branch_shared().len(), 3);
+    assert_eq!(manager.current_branch_shared().len(), 2);
 
     let readonly: &dyn ReadonlySessionManager = &manager;
     let shared = readonly.build_session_projection_shared();

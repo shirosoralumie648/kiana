@@ -270,9 +270,9 @@ impl Run<'_> {
 
     async fn prepare_turn(&mut self, reminders: &mut Vec<String>) -> bool {
         let mut prepared_messages = Vec::new();
-        if let Some(turn) = &self.last_turn {
+        if let Some(turn) = self.last_turn.take() {
             if let Some(prepare) = &self.config.prepare_next_turn
-                && let Some(update) = prepare(turn.clone()).await
+                && let Some(update) = prepare(turn).await
             {
                 if let Some(context) = update.context {
                     self.context = context;

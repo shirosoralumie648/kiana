@@ -512,15 +512,13 @@ impl Core {
             }
         }
         let current = self.compile_main_system_prompt(&options)?;
-        let llm: Vec<Message> = convert_to_llm(messages);
         if self.prompt_snapshot_frozen()
-            && llm
-                .iter()
-                .any(|message| matches!(message, Message::System(_)))
+            && messages.iter().any(|message| message.role() == "system")
         {
             self.apply_frozen_prompt_snapshot(&options, &current);
             return None;
         }
+        let llm = convert_to_llm(messages);
         let previous = get_current_system_message(&llm)
             .and_then(|message| message.sections)
             .unwrap_or_default();
