@@ -211,6 +211,8 @@ impl RpcServer {
         if let Some(unsubscribe) = lock(&self.unsubscribe_backpressure).take() {
             unsubscribe();
         }
+        *lock(&self.question_enabled) = false;
+        lock(&self.question_pending).clear();
         lock(&self.pending).clear();
         // 旁路会话只存在内存里：关停前先中止并释放，不写任何会话文件。
         self.close_side().await;
