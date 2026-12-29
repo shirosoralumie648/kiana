@@ -99,6 +99,10 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         .collect::<Vec<_>>()
         .join("\n");
     section("验收条件", &checks, false);
+    let opinions = opinion_text(card);
+    if !opinions.is_empty() {
+        section("你的意见", &opinions, false);
+    }
     if card["coverage"].is_array() {
         section("要求与检查", &coverage_text(card), false);
     }
@@ -118,6 +122,27 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         section("禁止事项", &strings(&card["charter"]["mustNot"]), true);
     }
     lines
+}
+
+fn opinion_text(card: &Value) -> String {
+    card["opinions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|opinion| {
+            let note = opinion["note"].as_str().unwrap_or_default();
+            if note.is_empty() {
+                format!(
+                    "{} → {}",
+                    opinion["before"].as_str().unwrap_or_default(),
+                    opinion["after"].as_str().unwrap_or("已删除")
+                )
+            } else {
+                note.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl Ui {

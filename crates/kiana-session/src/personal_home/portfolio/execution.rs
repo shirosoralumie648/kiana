@@ -15,7 +15,7 @@ pub use decision::{
     ProjectQuestion, answer_decision, answer_decision_with_sources, review_decision,
 };
 use record::{begin_run, record, record_after_run};
-pub use reply::{ProjectReply, project_reply};
+pub use reply::{HandoffReplyUnavailable, ProjectReply, project_handoff_reply, project_reply};
 
 fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {
     session.with_session_manager_mut(|manager| {
@@ -352,6 +352,7 @@ pub async fn take_reviewed_with_sources(
         |plan| plan.prompt(&ticket.objective),
     );
     let prompt = super::origin::append_prompt(prompt, &ticket.origin);
+    let prompt = super::opinions::append_prompt(prompt, &ticket.opinions);
     execute_claimed(session, &root, &ticket, policy.as_ref(), &work, prompt).await
 }
 
@@ -452,7 +453,7 @@ async fn execute_claimed(
     let undelivered = status == State::Queued;
     // The optional, local answer is never proof of delivery. If its write
     // fails, still commit the independent verdict and do not retry execution.
-    if status == State::Accepted
+    if matches!(status, State::Accepted | State::NeedsReview | State::Failed)
         && let Some(text) = reply
     {
         reply::save(session, ticket, &latest, &text);

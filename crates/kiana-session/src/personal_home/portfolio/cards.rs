@@ -2,8 +2,25 @@
 //! contains no directory, confirmation capability or project binding. Clients
 //! may return a token but cannot supply replacement project or policy fields.
 use super::*;
+mod editing;
 
 const STALE: &str = "项目、工单或前置条件已改变，请重新核对。";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CardEditError(String);
+
+impl From<String> for CardEditError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for CardEditError {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +29,7 @@ pub struct DispatchCard {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) suggestion: Option<String>,
     objective: String,
+    objective_item: opinions::Item,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     origin: Vec<Quote>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19,6 +37,8 @@ pub struct DispatchCard {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parallel: Vec<plan::Peer>,
     checks: Vec<String>,
+    check_items: Vec<opinions::Item>,
+    opinions: Vec<opinions::Opinion>,
     coverage: Vec<coverage::Row>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parallel_coverage: Vec<Vec<coverage::Row>>,
@@ -153,10 +173,16 @@ impl DispatchCard {
             parallel_coverage: vec![],
             project: request.project.clone(),
             objective: request.objective.clone(),
+            objective_item: opinions::Item {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: request.objective.clone(),
+            },
             origin: request.origin.clone(),
             delivery: Some(request.delivery.clone()),
             parallel: request.parallel.clone(),
             checks: request.acceptance_criteria.clone(),
+            check_items: opinions::items(&request.acceptance_criteria),
+            opinions: Vec::new(),
             after: request.after.clone(),
             draft: Some(key.into()),
             ticket: None,
@@ -190,10 +216,16 @@ impl DispatchCard {
             parallel_coverage: vec![],
             project: t.project.clone(),
             objective: t.objective.clone(),
+            objective_item: opinions::Item {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: t.objective.clone(),
+            },
             origin: t.origin.clone(),
             delivery: t.delivery.clone(),
             parallel: Vec::new(),
             checks: t.acceptance_criteria.clone(),
+            check_items: opinions::items(&t.acceptance_criteria),
+            opinions: Vec::new(),
             after: t.after.clone(),
             draft: None,
             ticket: None,
@@ -238,6 +270,7 @@ impl DispatchCard {
             card.assignment = t.assignment.clone();
             card.ticket = Some(id.to_owned());
         }
+        card.objective_item.text = card.objective.clone();
         card.seal(state)?;
         Ok(card)
     }
@@ -261,6 +294,7 @@ impl DispatchCard {
                 plan::validate_group(state, &self.project, &self.parallel, view.ok_or(STALE)?)?;
             }
             let follow_up = self.follow_up.clone();
+            let track_items = self.draft.is_some();
             let id = match self.ticket.clone() {
                 Some(id) => {
                     let index = state.tickets.iter().position(|t| t.id == id).ok_or(STALE)?;
@@ -305,6 +339,17 @@ impl DispatchCard {
                             origin: origin.clone(),
                         },
                     )?;
+                    if track_items {
+                        editing::persist(
+                            state,
+                            &prior,
+                            &id,
+                            &self.objective,
+                            self.objective_item,
+                            self.check_items,
+                            self.opinions,
+                        )?;
+                    }
                     if let Some(parent) = self.parent {
                         link_rework(state, &prior, &id, parent)?;
                     }
@@ -324,34 +369,7 @@ impl DispatchCard {
                     .or_default()
                     .confirm_requested = true;
             }
-            let mut parallel_ids = Vec::new();
-            // The group and every binding were checked in this same writer
-            // transaction. A failure discards the complete uncommitted state.
-            for peer in self.parallel {
-                let peer_id = queue::enqueue_locked(
-                    state,
-                    Request {
-                        alias: &peer.project,
-                        objective: &peer.objective,
-                        checks: peer.checks,
-                        delivery: Some(peer.delivery),
-                        incoming: None,
-                        after: Vec::new(),
-                        view: None,
-                        team: None,
-                        device: None,
-                        origin: self.origin.clone(),
-                    },
-                )?;
-                if !state
-                    .tickets
-                    .iter()
-                    .any(|t| t.id == peer_id && t.state == State::Queued && !t.outdated)
-                {
-                    return Err("同行任务已有执行中的工单，整组未提交。".into());
-                }
-                parallel_ids.push(peer_id);
-            }
+            let parallel_ids = enqueue_peers(state, self.parallel, &self.origin)?;
             Ok(ConfirmedDispatch {
                 id,
                 review_key,
@@ -361,6 +379,42 @@ impl DispatchCard {
             })
         })
     }
+}
+
+// The group and bindings were checked in the same writer transaction. Any
+// failure discards the complete uncommitted state.
+fn enqueue_peers(
+    state: &mut Portfolio,
+    peers: Vec<plan::Peer>,
+    origin: &[Quote],
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for peer in peers {
+        let id = queue::enqueue_locked(
+            state,
+            Request {
+                alias: &peer.project,
+                objective: &peer.objective,
+                checks: peer.checks,
+                delivery: Some(peer.delivery),
+                incoming: None,
+                after: Vec::new(),
+                view: None,
+                team: None,
+                device: None,
+                origin: origin.to_vec(),
+            },
+        )?;
+        if !state
+            .tickets
+            .iter()
+            .any(|t| t.id == id && t.state == State::Queued && !t.outdated)
+        {
+            return Err("同行任务已有执行中的工单，整组未提交。".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 fn link_rework(

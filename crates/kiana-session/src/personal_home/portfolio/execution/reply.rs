@@ -23,6 +23,10 @@ pub struct ProjectReply {
     pub truncated: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("无法确认这份工单的原始答复，请核对项目和执行记录。")]
+pub struct HandoffReplyUnavailable;
+
 fn display_text(raw: &str) -> (String, bool) {
     let mut text = kiana_core::ansi::strip_ansi(raw);
     text.retain(|ch| {
@@ -72,6 +76,31 @@ pub(super) fn save(session: &AgentSession, ticket: &Ticket, work: &WorkHeader, r
 /// Local, explicit lookup only. A missing reply must never fall back to any
 /// other answer on the branch, even when the objective or alias is reused.
 pub async fn project_reply(session: &AgentSession, id: &str) -> Result<ProjectReply> {
+    lookup(session, id, false).await
+}
+
+/// Local explicit handoff view can read a completed, unaccepted Run's reply.
+pub async fn project_handoff_reply(
+    session: &AgentSession,
+    id: &str,
+) -> std::result::Result<ProjectReply, HandoffReplyUnavailable> {
+    lookup(session, id, true)
+        .await
+        .map_err(|_| HandoffReplyUnavailable)
+}
+
+fn readable_states(ticket: State, work: WorkLifecycle, include_unaccepted: bool) -> bool {
+    ticket == State::Accepted && work == WorkLifecycle::Accepted
+        || include_unaccepted
+            && matches!(ticket, State::NeedsReview | State::Failed)
+            && matches!(work, WorkLifecycle::Submitted | WorkLifecycle::Rejected)
+}
+
+async fn lookup(
+    session: &AgentSession,
+    id: &str,
+    include_unaccepted: bool,
+) -> Result<ProjectReply> {
     if !session.on_pm_home()
         || session.is_streaming()
         || session.is_compacting()
@@ -87,7 +116,8 @@ pub async fn project_reply(session: &AgentSession, id: &str) -> Result<ProjectRe
         .iter()
         .find(|t| {
             t.id == id
-                && t.state == State::Accepted
+                && (t.state == State::Accepted
+                    || include_unaccepted && matches!(t.state, State::NeedsReview | State::Failed))
                 && t.binding == target
                 && !t.outdated
                 && view.projects.get(&t.project) == Some(&target)
@@ -103,7 +133,7 @@ pub async fn project_reply(session: &AgentSession, id: &str) -> Result<ProjectRe
     let terminal = run.terminal_result().ok_or(MISSING)?;
     if work.work_uid != prior.work_uid
         || !work.is_writable_by(&session.session_id())
-        || work.state != WorkLifecycle::Accepted
+        || !readable_states(ticket.state, work.state, include_unaccepted)
         || work.active_run_id.is_some()
         || prior.lifecycle != work.state.as_str()
         || prior.progress.as_ref().map(|p| p.revision) != Some(work.revision)
@@ -165,5 +195,39 @@ mod tests {
         let (text, cut) = display_text(&format!("{}水", "x".repeat(LIMIT - 1)));
         assert_eq!(text, "x".repeat(LIMIT - 1));
         assert!(cut);
+    }
+
+    #[test]
+    fn unaccepted_replies_are_only_available_in_the_explicit_handoff_view() {
+        assert!(readable_states(
+            State::Accepted,
+            WorkLifecycle::Accepted,
+            false
+        ));
+        assert!(!readable_states(
+            State::NeedsReview,
+            WorkLifecycle::Submitted,
+            false
+        ));
+        assert!(readable_states(
+            State::NeedsReview,
+            WorkLifecycle::Submitted,
+            true
+        ));
+        assert!(readable_states(
+            State::Failed,
+            WorkLifecycle::Rejected,
+            true
+        ));
+        assert!(!readable_states(
+            State::Failed,
+            WorkLifecycle::Running,
+            true
+        ));
+        assert!(!readable_states(
+            State::NeedsReview,
+            WorkLifecycle::Accepted,
+            true
+        ));
     }
 }

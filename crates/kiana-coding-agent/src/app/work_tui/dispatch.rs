@@ -52,6 +52,19 @@ impl Ui {
             };
         }
         let card = &view["card"];
+        if card["checkItems"].is_array()
+            && !card["ticket"].is_string()
+            && !card["parent"].is_string()
+            && !card["parallel"].is_array()
+        {
+            return if card["linked"] != true {
+                "I 逐项修改或批注   E 改一下   P 只出计划   Esc 放弃"
+            } else if view["policy"].is_null() {
+                "I 逐项修改或批注   Y 仅入队   E 改一下   P 只出计划   Esc 放弃"
+            } else {
+                "I 逐项修改或批注   Enter 开始   E 改一下   P 只出计划   Esc 放弃"
+            };
+        }
         if card["linked"] != true {
             "E 改一下   P 只出计划   Esc 放弃"
         } else if card["ticket"].is_string() {
@@ -91,6 +104,17 @@ impl Ui {
         let key = kiana_tui::keys::decode_printable_key(k)
             .unwrap_or_else(|| k.into())
             .to_ascii_lowercase();
+        if key == "i"
+            && self.card_painted
+            && !private
+            && card["checkItems"].is_array()
+            && !card["ticket"].is_string()
+            && !card["parent"].is_string()
+            && !card["parallel"].is_array()
+        {
+            self.form = Some(Form::dispatch_edit(card));
+            return Ok(());
+        }
         if key == "u" && self.card_painted && compare::eligible(&view) {
             return Box::pin(self.compare("", Some(view))).await;
         }
