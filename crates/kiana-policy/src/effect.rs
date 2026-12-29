@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use crate::request::{ActionKind, PermissionRequest, resolve_path};
-use crate::shell::{ShellKind, ShellSubcommand};
+use crate::shell::{ShellAnalysis, ShellKind, ShellSubcommand};
 
 /// 一次被用户拒绝的稳定效果。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -66,11 +66,12 @@ fn shell_delete_effects(request: &PermissionRequest) -> Vec<DeniedEffect> {
     let Some(shell) = request.shell.as_ref() else {
         return Vec::new();
     };
-    if request.analysis_incomplete
+    if (request.analysis_incomplete && !powershell_static_false_switches(request, shell))
         || !shell.is_trustworthy()
         || shell.has_command_substitution
         || shell.has_unclosed_quote
-        || crate::shell::has_dynamic_expansion(&shell.command, shell)
+        || (crate::shell::has_dynamic_expansion(&shell.command, shell)
+            && !powershell_static_false_switches(request, shell))
     {
         return Vec::new();
     }
@@ -79,6 +80,67 @@ fn shell_delete_effects(request: &PermissionRequest) -> Vec<DeniedEffect> {
         effects.extend(subcommand_delete_effects(request, shell.kind, subcommand));
     }
     effects
+}
+
+/// Only re-analyze literal false switches for effect detection. The original request,
+/// including its incomplete flag, remains unchanged for authorization.
+fn powershell_static_false_switches(request: &PermissionRequest, shell: &ShellAnalysis) -> bool {
+    if shell.kind != ShellKind::PowerShell
+        || !shell.is_trustworthy()
+        || shell.subcommands.len() != 1
+        || shell.command.contains(['`', '#'])
+    {
+        return false;
+    }
+    let mut changed = false;
+    let mut sanitized = String::new();
+    let mut start = 0;
+    let mut quote = None;
+    for (index, character) in shell.command.char_indices() {
+        match character {
+            '\'' | '"' if quote == Some(character) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(character),
+            _ => {}
+        }
+        if character.is_whitespace() && quote.is_none() {
+            append_static_switch(&mut sanitized, &shell.command[start..index], &mut changed);
+            sanitized.push(character);
+            start = index + character.len_utf8();
+        }
+    }
+    append_static_switch(&mut sanitized, &shell.command[start..], &mut changed);
+    if !changed {
+        return false;
+    }
+    let mut args = request.args.clone();
+    let Some(command) = args.get_mut("command") else {
+        return false;
+    };
+    if command.as_str() != Some(shell.command.as_str()) {
+        return false;
+    }
+    *command = sanitized.into();
+    let checked = PermissionRequest::from_tool_call_with(
+        &request.tool_name,
+        &args,
+        request.cwd.clone(),
+        request.builtin,
+    );
+    !checked.analysis_incomplete
+}
+
+fn append_static_switch(output: &mut String, word: &str, changed: &mut bool) {
+    if ["-whatif:$false", "-recurse:$false", "-force:$false"]
+        .iter()
+        .any(|flag| word.eq_ignore_ascii_case(flag))
+    {
+        *changed = true;
+        let colon = word.find(':').expect("literal switch contains colon");
+        output.push_str(&word[..colon]);
+        output.push_str(":'$false'");
+    } else {
+        output.push_str(word);
+    }
 }
 
 fn subcommand_delete_effects(

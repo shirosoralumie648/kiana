@@ -219,6 +219,31 @@ fn xlsx_shared_formulas_shift_references_but_preserve_literals() {
     assert!(text.contains("Qtr!J3: （共享公式无法还原） => 7"), "{text}");
 }
 
+#[test]
+fn xlsx_shared_formula_stops_at_structured_reference_boundary() {
+    for (formula, expected) in [
+        (
+            r#"SUM(Sales[[#Headers],[Col]],A2)&"]]""#,
+            r#"SUM(Sales[[#Headers],[Col]],A3)&"]]""#,
+        ),
+        ("SUM(Sales[[Item'[Code]],A2)", "SUM(Sales[[Item'[Code]],A3)"),
+        ("[Book.xlsx]Sheet1!A2", "[Book.xlsx]Sheet1!A3"),
+        (
+            "SUM(Table1[[#Headers],[Q1]]A1]],A2)",
+            "SUM(Table1[[#Headers],[Q1]]A1]],A3)",
+        ),
+    ] {
+        assert_eq!(
+            super::xlsx::translate_formula(formula, 1, 0).as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        super::xlsx::translate_formula("SUM(A1:ABC_Name)", 1, 1).as_deref(),
+        Some("SUM(B2:ABC_Name)")
+    );
+}
+
 const XLSX_SHARED_FORMULA_EDGE_SHEET: &str = r#"<worksheet><sheetData>
   <row r="2">
     <c r="A2"><f t="shared" ref="A2:B2" si="10">SUM(A:A)</f><v>1</v></c>

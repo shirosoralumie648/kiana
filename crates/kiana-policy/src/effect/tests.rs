@@ -249,6 +249,30 @@ fn powershell_whatif_false_and_value_parameters() {
 }
 
 #[test]
+fn powershell_false_switch_keeps_unknowns_and_authorization_incomplete() {
+    let request = powershell("Remove-Item -WhatIf:$false a");
+    assert!(request.analysis_incomplete);
+    assert_eq!(
+        effects_for_request(&powershell("Remove-Item -WhatIf:$false 'a b'")),
+        vec![delete("a b", false)]
+    );
+    assert_eq!(effects_for_request(&request), vec![delete("a", false)]);
+    for command in [
+        "Remove-Item -WhatIf a",
+        "Remove-Item -WhatIf:$true a",
+        "Remove-Item -WhatIf:$false $target",
+        "Remove-Item -WhatIf:$false a; Remove-Item $target",
+        "Remove-Item -WhatIf:$false a # comment",
+        "Remove-Item -WhatIf:$falsehood a",
+    ] {
+        assert!(
+            effects_for_request(&powershell(command)).is_empty(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn mcp_tokens_are_matched_whole() {
     for tool in [
         "mcp__x__delta_query",

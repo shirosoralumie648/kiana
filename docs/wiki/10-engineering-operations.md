@@ -348,6 +348,16 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 | 公共模型目录 | `python3 -B scripts/catalog_refresh/tool.py verify`、目录生成对照和离线发布契约，见 [模型目录更新与发布](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
 
+### 检查整套测试后的终端进程
+
+Linux 上可用下面的命令跑整套 Rust 测试并检查 Kiana 进程残留。
+
+```bash
+python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
+```
+
+脚本为该命令在 `/tmp` 下创建一个独占的短 `TMPDIR`。例如 U3 和规划恢复的 PTY 用例会把项目建在里面。测试结束后，脚本给正常退出留出最多 5 秒，只检查当前用户可读、可执行文件名为 `kiana`、工作目录在本轮临时目录内的进程。若发现残留，脚本报告 PID 并保留目录，由调用者决定如何处理。测试命令本身失败时保留其退出码，只有检测到残留且测试原本成功时才另返回 1。工作目录在临时目录外、进程信息不可读或已经退出而尚未回收的记录不在覆盖范围内。
+
 ### CI 中的门禁
 
 提到 `next` 的 PR 只跑 [`next.yml`](../../.github/workflows/next.yml)，一台机器，[只编译，编过就合](#合进-next)。下面说的都是推送到 `dev`，和提到 `dev` 的 PR。
