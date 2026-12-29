@@ -330,7 +330,7 @@ async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
     assert_eq!(awaiting.wrapping_up.len(), 1);
     assert_eq!(awaiting.stop_entry.task_ids, vec![first_id.clone()]);
     assert!(awaiting.notice.contains("仍在运行"));
-    assert!(awaiting.notice.contains("已开始的调用在收尾"));
+    assert!(awaiting.notice.contains("可能产生费用的任务：1 个"));
     assert!(
         awaiting
             .notice
