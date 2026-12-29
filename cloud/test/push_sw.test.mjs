@@ -159,7 +159,7 @@ test('测试通知单独显示，不落入旧的单类别通知',async()=>{
   await service.push();
   assert.equal(service.shown.length,1);
   assert.equal(service.shown[0].tag,'kiana-work-test');
-  assert.equal(service.shown[0].body,'测试通知：锁屏只显示类别，点开后查看具体事项。');
+  assert.equal(service.shown[0].body,'测试通知：点开可检查通知设置。');
   assert.deepEqual(service.shown[0].data,{tab:'chat',test:true});
 
   const both=loadService({
@@ -238,6 +238,29 @@ test('点开通知直达对应工单，重新登录后回到处理页',async()=>
   assert.equal(service.opened.at(-1),'/notices');
   await service.click({quota:true});
   assert.equal(service.opened.at(-1),'/usage');
+});
+
+test('点开测试通知通知已打开的管家窗口并聚焦',async()=>{
+  const calls=[];
+  const page={
+    url:'https://kiana.example/pm#needs',
+    postMessage:message=>{calls.push(['message',message]);},
+    focus:async()=>{calls.push(['focus']);}
+  };
+  const ignored=[
+    {url:'https://other.example/pm',postMessage:()=>calls.push(['foreign']),focus:async()=>{}},
+    {url:'https://kiana.example/usage',postMessage:()=>calls.push(['usage']),focus:async()=>{}}
+  ];
+  const service=loadService({notices:disabled,quota:disabled,pages:[...ignored,page]});
+  await service.click({tab:'chat',test:true});
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ['message',{type:'work-notification-settings'}],['focus']
+  ]);
+  assert.deepEqual(service.opened,[]);
+
+  const cold=loadService({notices:disabled,quota:disabled});
+  await cold.click({tab:'chat',test:true});
+  assert.deepEqual(cold.opened,['/pm#settings']);
 });
 
 test('点开非法或缺失工单时退回家管页面并通知已打开的页面',async()=>{
