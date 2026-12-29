@@ -251,9 +251,10 @@ impl CatalogMetadata {
     pub(super) fn clear_fallback(&self, model: &mut AnyModel) {
         if self.estimated_context_window.is_some() {
             match model {
-                AnyModel::Chat(model) | AnyModel::Image(model) | AnyModel::Classifier(model) => {
-                    model.context_window = None
-                }
+                AnyModel::Chat(model)
+                | AnyModel::Image(model)
+                | AnyModel::Classifier(model)
+                | AnyModel::Remote { model, .. } => model.context_window = None,
             }
         }
     }

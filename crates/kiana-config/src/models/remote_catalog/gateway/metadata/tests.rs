@@ -238,3 +238,25 @@ fn listing_preserves_explicit_evidence_and_keeps_estimates_out_of_model() {
         None
     );
 }
+
+#[test]
+fn estimated_remote_clears_projected_fallback_without_changing_raw_data() {
+    let meta = CatalogMetadata {
+        estimated_context_window: Some(1_000_000),
+        ..Default::default()
+    };
+    let raw = json!({"id": "gpt-4.1-2025-04-14", "extension": {"kept": true}});
+    let mut remote = AnyModel::Remote {
+        model: Model {
+            context_window: Some(8192),
+            ..Model::default()
+        },
+        json: raw.clone(),
+    };
+    meta.clear_fallback(&mut remote);
+    assert_eq!(remote.model().context_window, None);
+    match remote {
+        AnyModel::Remote { json, .. } => assert_eq!(json, raw),
+        _ => panic!("expected remote model"),
+    }
+}
