@@ -96,7 +96,7 @@ impl FileCronStore {
                 history::confirm_revisions(&mut job, fixed.unwrap_or_else(now_secs)).then_some(job)
             });
         if let Err(error) = result {
-            tracing::warn!(job_id = id, %error, "could not confirm schedule history; interval remains unknown");
+            kiana_core::tracing::warn!(job_id = id, %error, "could not confirm schedule history; interval remains unknown");
         }
     }
 
