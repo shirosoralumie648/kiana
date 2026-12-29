@@ -69,6 +69,8 @@ where
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CeilingPatch {
+    expected_account_id: String,
+    expected_unit: Unit,
     #[serde(default, deserialize_with = "deserialize_ceiling_update")]
     five_hour: CeilingUpdate,
     #[serde(default, deserialize_with = "deserialize_ceiling_update")]
@@ -219,7 +221,7 @@ pub(super) async fn windows(
 pub(super) async fn status(db: &D1Database, env: &Env, account: &str) -> Api {
     let at = now();
     let Some(policy) = windows(db, env, account, at, false).await? else {
-        return json(json!({"unit":null,"windows":[],"timezone":"UTC"}));
+        return json(json!({"accountId":account,"unit":null,"windows":[],"timezone":"UTC"}));
     };
     let used = balances(db, account, &policy).await?;
     let windows = policy
@@ -362,6 +364,9 @@ pub(super) async fn patch_soft(
 ) -> Api {
     let settings = config(env)?.ok_or(NOT_FOUND)?;
     let update: CeilingPatch = body(req, 1024).await?;
+    if update.expected_account_id != account || update.expected_unit != settings.unit {
+        return Err(Fault(409, "quota_context_changed"));
+    }
     if update
         .values()
         .into_iter()
