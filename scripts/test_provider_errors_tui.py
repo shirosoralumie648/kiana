@@ -169,6 +169,9 @@ class Errors(agent.Terminal):
         data = json.loads(settings.read_text())
         data["retry"] = {"maxRetries": 1, "baseDelayMs": 480, "provider": {"maxRetries": 0}}
         settings.write_text(json.dumps(data))
+        if self._testMethodName == "test_write_path":
+            self.env["KIANA_CONTINUITY"] = "1"
+            self.env["KIANA_CONTINUITY_BACKGROUND"] = "1"
         if self._testMethodName == "test_session_file":
             self.args = ["--app", "agent", "--permission-mode", "default"]
         if self._testMethodName != "test_connect_timeout":
@@ -283,7 +286,7 @@ class Errors(agent.Terminal):
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
         try:
-            self.approve("1", "不允许写入目录")
+            retry_card = self.approve("1", "不允许写入目录")
         except AssertionError as failure:
             # The last screen rows omit tool output. The fake provider receives
             # the command result for this isolated fixture after the tool ends.
@@ -297,9 +300,17 @@ class Errors(agent.Terminal):
                 None,
             )
             raise AssertionError(f"{failure}\nFixture tool result: {latest_result!r}") from None
+        self.assertIn(f"不允许写入目录 {folder}。", retry_card)
         self.assertFalse(self.server.target.exists())
         self.finished("1", 1)
         self.assertTrue(self.server.target.exists())
+
+        # The first retry grants no permission for the next command in the directory.
+        self.server.target = folder / "declined"
+        self.send("再次写入", "仅允许这一次")
+        self.approve("1", "不允许写入目录")
+        self.key("\x1b", "描述任务")
+        self.assertFalse(self.server.target.exists())
         self.quit()
 
 
