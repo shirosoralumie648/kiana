@@ -529,7 +529,8 @@ function ticket(task,opened) {
   const availableCount=task.approvals.filter(card=>approvalState(card,view)==='active').length;
   const pendingCount=new Set([...(task.pendingApprovals||[]).map(p=>p.requestId),...(task.uncertainApprovals||[])]).size;
   const label=availableCount?pmText("待审批","Waiting for approval"):
-    pendingCount?pmText("审批状态未知","Approval status unknown"):states[task.state];
+    pendingCount?pmText("审批状态未知","Approval status unknown"):
+    task.state==='queued'&&task.attention==='device_unavailable'?pmText("需要换设备","Choose another device"):states[task.state];
   top.append(node('span',task.project||pmText("待选项目","Select a project"),'alias'),node('span',
     label, 'state '+(availableCount||pendingCount?'queued':task.state)));
   const time=new Date(task.updatedAt).toLocaleString(document.documentElement.lang,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});

@@ -182,6 +182,72 @@ test('live card refresh, tab switch and breakpoint preserve typed acceptance cri
   assert.deepEqual([...action.acceptanceCriteria],['file:README.md exists','file:README.md non-empty']);
 });
 
+test('device rejection is visible on a collapsed row and clears after reselection',()=>{
+  const deviceTicket=ticket({taskId:'rejected',attention:null,choices:[]});
+  const criteriaTicket=ticket({taskId:'criteria',attention:'needs_criteria'});
+  const ordinaryTicket=ticket({taskId:'ordinary',attention:null,choices:[]});
+  const {context,briefs}=sandbox({...snapshot(),tickets:[deviceTicket,criteriaTicket,ordinaryTicket]});
+  context.tab='active';
+  const render=()=>vm.runInContext('renderCards()',context);
+  const row=id=>briefs.querySelectorAll('details[data-task]').find(el=>el.dataset.task===id);
+  const label=id=>row(id).children[0].children[0].children[1].textContent;
+  render();
+  assert.equal(row('rejected').open,false,'an ordinary queue row starts collapsed');
+  const area=briefs.querySelectorAll('textarea')[0];
+  area.value='file:README.md exists';area.oninput?.();
+  context.view={...context.view,revision:2,tickets:[
+    {...deviceTicket,attention:'device_unavailable'},criteriaTicket,ordinaryTicket,
+  ]};
+  render();
+  assert.equal(label('rejected'),'需要换设备');
+  assert.equal(label('ordinary'),'待接单');
+  assert.equal(row('rejected').open,false,'a live update preserves the user’s collapsed choice');
+  assert.equal(briefs.querySelectorAll('textarea')[0].value,'file:README.md exists');
+  row('rejected').children[0].focus();
+  context.view={...context.view,revision:3};
+  render();
+  assert.equal(context.document.activeElement,row('rejected').children[0],'repeated refresh keeps focus on the same ticket');
+  context.view={...context.view,revision:4,tickets:[deviceTicket,criteriaTicket,ordinaryTicket]};
+  render();
+  assert.equal(label('rejected'),'待接单','reselection removes the old warning');
+
+  context.view={...context.view,revision:5,tickets:[
+    {...deviceTicket,approvals:[approvalCard({requestId:'approval',expiresAt:Date.now()+60000})],attention:'device_unavailable'},criteriaTicket,
+  ]};
+  render();
+  assert.equal(label('rejected'),'待审批','approval status keeps precedence');
+  const pendingApproval=approvalCard({requestId:'pending',expiresAt:Date.now()+60000});
+  context.view={...context.view,revision:6,tickets:[
+    {...deviceTicket,approvals:[pendingApproval],pendingApprovals:[{requestId:'pending'}],attention:'device_unavailable'},
+  ]};
+  render();
+  assert.equal(label('rejected'),'审批状态未知','unconfirmed approval keeps precedence over device warning');
+  context.view={...context.view,revision:7,tickets:[
+    {...deviceTicket,approvals:[approvalCard({requestId:'expired',expiresAt:Date.now()-1})],attention:'device_unavailable'},
+  ]};
+  render();
+  assert.equal(label('rejected'),'需要换设备','expired approval does not hide device warning');
+  context.tab='history';
+  context.view={...context.view,revision:8,tickets:[
+    {...deviceTicket,state:'accepted',attention:'device_unavailable'},
+    {...deviceTicket,taskId:'cancelled',state:'cancelled',attention:'device_unavailable'},
+  ]};
+  briefs.replaceChildren();
+  render();
+  assert.equal(label('rejected'),'已验收','stale attention does not hide a completed state');
+  assert.equal(label('cancelled'),'已取消','stale attention does not hide a cancelled state');
+
+  context.tab='active';
+  context.pmText=(_zh,en)=>en;
+  context.view={...context.view,revision:9,tickets:[
+    {...deviceTicket,attention:'device_unavailable'},criteriaTicket,ordinaryTicket,
+  ]};
+  briefs.replaceChildren();
+  render();
+  assert.equal(label('rejected'),'Choose another device');
+  assert.equal(row('rejected').open,true,'a freshly shown attention row opens to its recovery choices');
+});
+
 test('criteria drafts are discarded when dispatch no longer needs them or the session ends',()=>{
   const {context,briefs}=sandbox(snapshot());
   const render=()=>vm.runInContext('renderCards()',context);
