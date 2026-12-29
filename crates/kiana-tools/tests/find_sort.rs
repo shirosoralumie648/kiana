@@ -118,7 +118,7 @@ async fn find_sort_mtime_sorts_before_limit_and_omits_fd_max_results() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn find_sort_path_uses_lexical_order_and_passes_fd_max_results() {
+async fn find_sort_path_uses_lexical_order_and_omits_fd_max_results() {
     let (sort, diagnostic) = parse_find_sort(Some("path"));
     assert_eq!(sort, FindSortOrder::Path);
     assert!(diagnostic.is_none());
@@ -132,10 +132,7 @@ async fn find_sort_path_uses_lexical_order_and_passes_fd_max_results() {
     )
     .await;
     assert_eq!(text, "a-old.txt\nb-new.txt\nz-new.txt");
-    assert!(
-        argv.windows(2)
-            .any(|args| args == ["--max-results", "1000"])
-    );
+    assert!(!argv.iter().any(|arg| arg == "--max-results"));
 }
 
 #[cfg(unix)]
