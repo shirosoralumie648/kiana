@@ -241,7 +241,9 @@ class Blocks(BlocksTerminal):
         self.key("c", "已复制当前内容")
         payload = base64.b64encode("开头的可见内容\n最后一行".encode())
         self.assertIn(b"\x1b]52;c;" + payload + b"\x07", self.output)
-        self.key("\x1b", "描述任务")
+        # End leaves transcript focus with a complete escape sequence, so
+        # the following Ctrl+D cannot be combined with a standalone Escape.
+        self.key("\x1b[F", "描述任务")
         self.quit()
 
     def test_scroll_is_anchored_until_end(self):
