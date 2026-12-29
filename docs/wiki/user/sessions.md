@@ -183,6 +183,8 @@ Fork this session into current directory? [y/N]
 - 交互终端会先说明「这个会话正在另一个窗口使用」，再提供「在这里接手」「从这里另开一份」「继续只看」「取消」；`--continue` 则先说明最近的对话被占用，让用户选择「打开这个对话（只看）」「打开上一个对话」或「取消」。
 - 非交互终端（例如管道或脚本）不猜测，直接输出中文说明和下一步，退出码为 `1`，不再出现英文 `Session file is busy` 或会话文件路径。
 
+旧版 RPC 的 `switch_session` 成功进入只读跟随时返回 `success: true` 和 `data: {"cancelled": false, "readOnly": true}`。成功切到可写会话时仍返回 `data: {"cancelled": false}`，扩展取消时仍返回 `data: {"cancelled": true}`。旧服务端也可能省略 `readOnly`，客户端可把 `true` 用作只读提示，省略时无法从该字段确认写权。Rust 的旧版 RPC 客户端可用 `RpcClient::switch_session_with_access` 读取该字段。
+
 只读打开 v1/v2 旧会话时不会重写原文件，迁移只在内存中进行；真正接手并写入时才按上文备份原文件并迁移到 v3。终端和编辑器打开的是同一个会话文件时使用同一套写租约和只读跟随规则。
 
 ## 会话树、分支与摘要
