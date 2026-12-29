@@ -554,7 +554,13 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
     let output = ops_support::run(&mut pty);
     code(&output, 0);
     let continuity = w.agent.join("continuity");
-    for dir in ["executions", "background", "work", "acceptance"] {
+    for dir in [
+        "executions",
+        "checkpoints",
+        "background",
+        "work",
+        "acceptance",
+    ] {
         assert!(!continuity.join(dir).exists());
     }
 }
