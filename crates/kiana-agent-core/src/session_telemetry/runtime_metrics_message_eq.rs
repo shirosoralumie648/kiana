@@ -4,8 +4,8 @@ use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, NestedToolCalls, SystemMessage, Tool,
     ToolCall, ToolResultMessage, UserMessage,
 };
+use kiana_json::js_object::equal_in_insertion_order;
 use serde::Serialize;
-use serde_json::Value;
 
 pub(super) fn same_message(left: &Message, right: &Message) -> bool {
     match (left, right) {
@@ -49,7 +49,7 @@ fn same_tool(left: &Tool, right: &Tool) -> bool {
     } = left;
     name == &right.name
         && description == &right.description
-        && ordered_json_eq(parameters, &right.parameters)
+        && equal_in_insertion_order(parameters, &right.parameters)
         && same_optional(
             constrained_sampling,
             &right.constrained_sampling,
@@ -140,7 +140,7 @@ fn same_call(left: &ToolCall, right: &ToolCall) -> bool {
         && arguments.len() == right.arguments.len()
         && arguments.iter().zip(&right.arguments).all(
             |((left_key, left_value), (right_key, right_value))| {
-                left_key == right_key && ordered_json_eq(left_value, right_value)
+                left_key == right_key && equal_in_insertion_order(left_value, right_value)
             },
         )
 }
@@ -166,13 +166,13 @@ fn same_result(left: &ToolResultMessage, right: &ToolResultMessage) -> bool {
         && content == &right.content
         && usage == &right.usage
         && is_error == &right.is_error
-        && same_optional(details, &right.details, ordered_json_eq)
+        && same_optional(details, &right.details, equal_in_insertion_order)
         && same_optional(nested_calls, &right.nested_calls, same_nested_calls)
 }
 
 fn same_nested_calls(left: &NestedToolCalls, right: &NestedToolCalls) -> bool {
     let NestedToolCalls { calls, complete } = left;
-    complete == &right.complete && same_slice(calls, &right.calls, ordered_json_eq)
+    complete == &right.complete && same_slice(calls, &right.calls, equal_in_insertion_order)
 }
 
 fn same_optional<T>(
@@ -199,39 +199,5 @@ fn same_serialized<T: Serialize>(left: &T, right: &T) -> bool {
     let (Ok(left), Ok(right)) = (serde_json::to_value(left), serde_json::to_value(right)) else {
         return false;
     };
-    ordered_json_eq(&left, &right)
-}
-
-// Keep the walk iterative for deeply nested tool arguments and details. Scalar
-// comparisons (e.g. a file path) need no heap allocation.
-fn ordered_json_eq(mut left: &Value, mut right: &Value) -> bool {
-    let mut pending = Vec::new();
-    loop {
-        match (left, right) {
-            (Value::Object(a), Value::Object(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-                for ((ka, va), (kb, vb)) in a.iter().zip(b) {
-                    if ka != kb {
-                        return false;
-                    }
-                    pending.push((va, vb));
-                }
-            }
-            (Value::Array(a), Value::Array(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-                pending.extend(a.iter().zip(b));
-            }
-            (a, b) if a == b => {}
-            _ => return false,
-        }
-        let Some((next_left, next_right)) = pending.pop() else {
-            return true;
-        };
-        left = next_left;
-        right = next_right;
-    }
+    equal_in_insertion_order(&left, &right)
 }

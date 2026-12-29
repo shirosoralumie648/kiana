@@ -24,23 +24,25 @@ impl SessionManager {
         &mut self,
         entry: SessionEntry,
     ) -> Result<String, SessionManagerError> {
-        self.invalidate_projection();
         let id = entry.id().to_string();
+        let extends_projection = matches!(&entry, SessionEntry::Message(_))
+            && matches!(&self.leaf_id, LeafPointer::Id(parent)
+                if !parent.is_empty() && entry.parent_id() == Some(parent.as_str())
+                    && self.by_id.contains_key(parent))
+            && !self.by_id.contains_key(&id);
         // TS `parentId: this.leafId`：leaf 为 `undefined` 时该键被 `JSON.stringify` 省略，
         // `null` 时写 `"parentId":null`。typed 视图两者都是 `None`，因此 undefined 情形
         // 保存一份去掉 `parentId` 的原始对象用于落盘。
-        let stored = match (
-            matches!(self.leaf_id, LeafPointer::Undefined | LeafPointer::Other(_)),
-            serde_json::to_value(&entry),
-        ) {
-            (true, Ok(JsonValue::Object(mut map))) => {
-                map.shift_remove("parentId");
-                StoredFileEntry {
-                    entry: FileEntry::Entry(entry.clone()),
-                    raw: Some(kiana_ai::utils::json_parse::json_object_from_map(map)),
-                }
+        let stored = if matches!(self.leaf_id, LeafPointer::Undefined | LeafPointer::Other(_))
+            && let Ok(JsonValue::Object(mut map)) = serde_json::to_value(&entry)
+        {
+            map.shift_remove("parentId");
+            StoredFileEntry {
+                entry: FileEntry::Entry(entry.clone()),
+                raw: Some(kiana_ai::utils::json_parse::json_object_from_map(map)),
             }
-            _ => StoredFileEntry::new(FileEntry::Entry(entry.clone())),
+        } else {
+            StoredFileEntry::new(FileEntry::Entry(entry.clone()))
         };
         let previous_leaf = self.leaf_id.clone();
         self.file_entries.push(stored);
@@ -50,8 +52,10 @@ impl SessionManager {
             self.by_id.shift_remove(&id);
             self.file_entries.pop();
             self.leaf_id = previous_leaf;
+            self.invalidate_projection();
             return Err(error);
         }
+        self.update_projection_after_append(extends_projection.then_some(id.as_str()));
         self.leaf_selected = false;
         Ok(id)
     }

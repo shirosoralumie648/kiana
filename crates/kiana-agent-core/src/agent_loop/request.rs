@@ -8,7 +8,7 @@ use kiana_ai::types::{
     StopReason, ToolChoice, TranscriptContext, UserContent, UserMessage, UserRole,
 };
 use kiana_ai::utils::identity::merge_client_identity;
-use kiana_ai::utils::transcript::normalize_context;
+use kiana_ai::utils::transcript::normalize_owned_context;
 use tokio_util::sync::CancellationToken;
 
 use super::run_control::RunControl;
@@ -97,7 +97,7 @@ async fn project_request_context(
     if let Some(transform) = &config.transform_context {
         messages = transform(messages, signal).await;
     }
-    normalize_context(&Context {
+    normalize_owned_context(Context {
         system_prompt: None,
         messages: (config.convert_to_llm)(messages),
         tools: None,

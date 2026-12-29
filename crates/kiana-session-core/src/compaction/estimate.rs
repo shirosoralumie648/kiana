@@ -47,6 +47,9 @@ pub fn estimate_plain_text_tokens(text: &str) -> u64 {
 /// legacy ASCII estimate, but use a typical CJK cost for retention
 /// instead of the deliberately conservative transport safety margin.
 pub(super) fn text_units(text: &str) -> u64 {
+    if text.is_ascii() {
+        return text.len() as u64;
+    }
     text.chars()
         .map(|c| match c {
             '\u{1100}'..='\u{11ff}'

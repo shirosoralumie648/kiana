@@ -424,6 +424,28 @@ fn project_session_path(path: Vec<&SessionEntry>) -> SessionProjection {
     }
 }
 
+/// Extend a unique cached projection by one message on the same branch.
+pub(super) fn append_projected_message(projection: &mut SessionProjection, entry: &SessionEntry) {
+    // A loaded edit can target a message whose ID was not in the file yet.
+    let edit = projection
+        .entries
+        .iter()
+        .rev()
+        .find_map(|prior| match &prior.source_entry {
+            SessionEntry::ContextEdit(edit) if edit.target_id == entry.id() => Some(edit),
+            _ => None,
+        });
+    let messages = project_context_entry(entry, edit);
+    projection.messages.extend(messages.iter().cloned());
+    projection.entries.push(ProjectedSessionEntry {
+        source_entry: entry.clone(),
+        messages,
+    });
+    if let Some((provider, model_id)) = entry.message().and_then(assistant_model_ref) {
+        projection.model = Some(ModelRef { provider, model_id });
+    }
+}
+
 /// `buildSessionContext(entries, leafId?, byId?)`。
 ///
 /// 等价于调用 [`build_session_projection`] 后只取 `messages`/`thinking_level`/`model`；
