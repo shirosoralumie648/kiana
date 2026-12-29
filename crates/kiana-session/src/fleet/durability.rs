@@ -19,7 +19,7 @@ pub(super) struct Durability {
     store: WorkflowCheckpointStore,
     run_id: String,
     revision: u64,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pub(super) lease: Rc<WorkLease>,
 }
 

@@ -166,8 +166,11 @@ impl WorkflowRun {
                 let (output, inputs) = {
                     let state = self.0.state.borrow();
                     let node = find_node(&state.definition.document.nodes, &record.node_id)?;
-                    let output = check_schema(&node.output_schema, output)
-                        .map_err(|error| crate::workflow::execute::failure(node, error))?;
+                    let Ok(output) = check_schema(&node.output_schema, output) else {
+                        // A terminal worker can have an invalid result after exhausting
+                        // its live retries. Preserve the existing failure and replay guard.
+                        return Ok(());
+                    };
                     let inputs = resolve_inputs(node, &state.context(&self.0.inputs))?;
                     (output, inputs)
                 };

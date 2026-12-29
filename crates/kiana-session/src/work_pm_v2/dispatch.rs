@@ -1,7 +1,8 @@
 //! Work packages delegate execution to AF-S2 Fleet with an AF-S1 charter.
 
 use crate::fleet::{
-    AgentId, AgentSnapshot, AgentStatus, CancelPolicy, Fleet, FleetRead, SpawnRequest, scope,
+    AgentId, AgentSnapshot, AgentStatus, CancelPolicy, Fleet, FleetRead, SpawnRequest,
+    WorkflowOutputRetry, scope,
 };
 use crate::role_charter::RoleCharter;
 use crate::subagent::IsolationMode;
@@ -103,6 +104,7 @@ impl WorkProject {
                 .as_ref()
                 .and_then(|value| value.get("change_request"))
         {
+            crate::workflow::mark_workflow_may_write();
             let request: ChangeRequest = serde_json::from_value(report.clone())
                 .map_err(|error| invalid(format!("worker change request: {error}")))?;
             self.request_worker_change(id, request)?;
@@ -117,12 +119,34 @@ impl WorkProject {
         actor: WorkActor,
         packages: Vec<WorkPackage>,
     ) -> Result<Vec<AgentId>, WorkProjectError> {
+        self.dispatch_batch_inner(actor, packages, None).await
+    }
+
+    pub(super) async fn dispatch_workflow_batch(
+        &self,
+        packages: Vec<WorkPackage>,
+        outputs: Vec<WorkflowOutputRetry>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<AgentId>, WorkProjectError> {
+        self.dispatch_batch_inner(WorkActor::MasterPm, packages, Some((outputs, cancel)))
+            .await
+    }
+
+    async fn dispatch_batch_inner(
+        &self,
+        actor: WorkActor,
+        packages: Vec<WorkPackage>,
+        workflow: Option<(
+            Vec<WorkflowOutputRetry>,
+            &tokio_util::sync::CancellationToken,
+        )>,
+    ) -> Result<Vec<AgentId>, WorkProjectError> {
         let revision = self.dispatch_revision()?;
         let limits: Vec<_> = packages
             .iter()
             .map(|package| package.max_budget_usd)
             .collect();
-        let requests = packages
+        let mut requests = packages
             .iter()
             .map(|package| self.prepare_request(actor, revision, package))
             .collect::<Result<Vec<_>, _>>()?;
@@ -133,8 +157,34 @@ impl WorkProject {
             .collect::<Result<Vec<_>, WorkProjectError>>()?;
         let hold = self.hold_budget(revision, &limits)?;
         // AF-S2 admits every member before launch. No Work-owned worker loop.
-        let ids = self.0.fleet.spawn_many(requests).await?;
-        self.register_workers(revision, hold, &ids, charters)?;
+        let ids = if let Some((outputs, cancel)) = workflow {
+            let retries = outputs
+                .iter()
+                .map(|output| output.remaining)
+                .min()
+                .unwrap_or(0);
+            for (request, output) in requests.iter_mut().zip(outputs) {
+                request.workflow_output = Some(output);
+            }
+            let ids = self
+                .0
+                .fleet
+                .spawn_workflow(requests, retries, cancel)
+                .await?;
+            if ids
+                .iter()
+                .any(|id| !self.0.fleet.workflow_agent_is_read_only(*id))
+            {
+                crate::workflow::mark_workflow_may_write();
+            }
+            ids
+        } else {
+            self.0.fleet.spawn_many(requests).await?
+        };
+        if let Err(error) = self.register_workers(revision, hold, &ids, charters) {
+            crate::workflow::mark_workflow_may_write();
+            return Err(error);
+        }
         Ok(ids)
     }
 

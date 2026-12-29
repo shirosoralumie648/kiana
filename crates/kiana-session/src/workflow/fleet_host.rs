@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_session::{AgentSession, ExecuteBashOptions};
-use crate::fleet::{AgentId, AgentStatus, CancelPolicy, Fleet, SpawnRequest};
+use crate::fleet::{AgentId, AgentStatus, CancelPolicy, Fleet, SpawnRequest, WorkflowOutputRetry};
 
 use super::host::{
     AgentInvocation, AgentRecovery, CANCEL_DRAIN_TIMEOUT, CANCELLED_MESSAGE, CommandInvocation,
-    CommandOutput, WorkflowHost, check_schema, with_timeout_and_cancel,
+    CommandOutput, WorkflowHost, check_schema, mark_workflow_may_write, with_timeout_and_cancel,
 };
 
 type CommandAuthorization = dyn Fn(&CommandInvocation) -> Result<PathBuf, String>;
@@ -95,6 +95,10 @@ impl FleetWorkflowHost {
         request.overrides.thinking.clone_from(&invocation.thinking);
         request.overrides.write_scope = Some(invocation.write_scope.clone());
         request.isolation = invocation.isolation;
+        request.workflow_output = Some(WorkflowOutputRetry {
+            schema: invocation.output_schema.clone(),
+            remaining: invocation.retries,
+        });
         if let CommandHost::Session { session, owner, .. } = &self.commands {
             check_owner(session, owner)?;
             session
@@ -102,6 +106,39 @@ impl FleetWorkflowHost {
                 .prepare_agent_workflow_node(&mut request)?;
         }
         Ok(request)
+    }
+
+    /// Approximate retry eligibility without launching an agent. Live admission
+    /// repeats the checks with the resolved request and actual Fleet.
+    pub(crate) fn preview_agent_retry(
+        &self,
+        role: &str,
+        isolation: Option<crate::subagent::IsolationMode>,
+        write_scope: &[String],
+    ) -> Option<bool> {
+        let invocation = AgentInvocation {
+            role: role.into(),
+            isolation,
+            write_scope: write_scope.to_vec(),
+            model: None,
+            thinking: None,
+            inputs: Value::Null,
+            output_schema: Value::Null,
+            prompt: String::new(),
+            timeout_ms: None,
+            retries: 0,
+        };
+        self.fleet
+            .preview_workflow_read_only(self.request(&invocation).ok()?)
+    }
+
+    fn record_effects(&self, ids: &[AgentId]) {
+        if ids
+            .iter()
+            .any(|id| !self.fleet.workflow_agent_is_read_only(*id))
+        {
+            mark_workflow_may_write();
+        }
     }
 
     async fn finish(&self, id: AgentId) -> Result<Value, String> {
@@ -142,6 +179,17 @@ impl FleetWorkflowHost {
 
 #[async_trait::async_trait(?Send)]
 impl WorkflowHost for FleetWorkflowHost {
+    fn tracks_agent_effects(&self) -> bool {
+        true
+    }
+
+    fn workflow_uses_english(&self) -> bool {
+        match &self.commands {
+            CommandHost::Session { session, .. } => session.ui_uses_english(),
+            CommandHost::Authorized(_) => true,
+        }
+    }
+
     async fn recover_agent(
         &self,
         run_id: &str,
@@ -188,11 +236,13 @@ impl WorkflowHost for FleetWorkflowHost {
         if cancel.is_cancelled() {
             return Err(CANCELLED_MESSAGE.into());
         }
-        let id = self
+        let mut ids = self
             .fleet
-            .spawn(self.request(&invocation)?)
+            .spawn_workflow(vec![self.request(&invocation)?], invocation.retries, cancel)
             .await
             .map_err(|error| error.to_string())?;
+        self.record_effects(&ids);
+        let id = ids.remove(0);
         let active = ActiveAgents::new(&self.fleet, [id]);
         let result = with_timeout_and_cancel(invocation.timeout_ms, cancel, self.finish(id)).await;
         if result.is_err() {
@@ -238,11 +288,17 @@ impl WorkflowHost for FleetWorkflowHost {
             .iter()
             .map(|member| self.request(member))
             .collect::<Result<_, _>>()?;
+        let retries = members
+            .iter()
+            .map(|member| member.retries)
+            .min()
+            .unwrap_or(0);
         let ids = self
             .fleet
-            .spawn_many(requests)
+            .spawn_workflow(requests, retries, cancel)
             .await
             .map_err(|error| error.to_string())?;
+        self.record_effects(&ids);
         let active = ActiveAgents::new(&self.fleet, ids.iter().copied());
         if cancel.is_cancelled() {
             active.cancel_remaining().await;

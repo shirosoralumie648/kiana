@@ -1,5 +1,6 @@
 //! 会话内串行执行 hook 事件，并把运行状态和通知投递到会话订阅者。
 
+mod configured;
 mod prompt_executor;
 
 use super::*;
@@ -152,20 +153,6 @@ impl HookRuntime {
             rewake_pauses: Default::default(),
             startup_warned: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    pub(super) fn has_tool_hooks(&self) -> bool {
-        lock(&self.hook_runner).as_ref().is_some_and(|configured| {
-            configured.configs.iter().any(|config| {
-                [
-                    HookEvent::PreToolUse,
-                    HookEvent::PostToolUse,
-                    HookEvent::PostToolUseFailure,
-                ]
-                .iter()
-                .any(|event| !config.event_groups(*event).is_empty())
-            })
-        })
     }
 
     pub(super) async fn run_event(

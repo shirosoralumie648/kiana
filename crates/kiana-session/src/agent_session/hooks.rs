@@ -17,6 +17,10 @@ impl AgentSession {
         self.core.hook_listing_snapshot()
     }
 
+    pub(crate) fn workflow_has_hooks(&self) -> bool {
+        self.core.hook_runtime.has_configured_hooks()
+    }
+
     /// Atomically approve a currently pending hook in user settings.
     pub fn approve_hook_hash(&self, hash: &str) -> Result<(), SettingsValueError> {
         let mut runner = lock(&self.core.hook_runner);

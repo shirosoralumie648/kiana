@@ -50,6 +50,9 @@ pub struct SpawnRequest {
     /// In-process only; never accepts evidence supplied by a model or serialized input.
     #[serde(skip)]
     pub(crate) batch_evidence: Option<std::sync::Arc<crate::fleet::batch_read::ReadEvidence>>,
+    /// Set by the workflow host and admitted only for the native executor.
+    #[serde(skip)]
+    pub(crate) workflow_output: Option<WorkflowOutputRetry>,
     #[serde(default, with = "uuid_wire::optional")]
     pub parent_id: Option<AgentId>,
     pub role: String,
@@ -67,6 +70,7 @@ impl SpawnRequest {
             work_uid: None,
             batch_read_required: false,
             batch_evidence: None,
+            workflow_output: None,
             role: role.into(),
             task: task.into(),
             overrides: AgentPatch::default(),
@@ -74,6 +78,13 @@ impl SpawnRequest {
             charter: None,
         }
     }
+}
+
+/// Live-only output validation and retry allowance for a single Fleet worker.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowOutputRetry {
+    pub(crate) schema: Value,
+    pub(crate) remaining: u32,
 }
 
 /// Effective role configuration after authority and overrides are applied.

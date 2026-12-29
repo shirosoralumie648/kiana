@@ -111,9 +111,12 @@ impl WorkflowRun {
             }
             Err(error) => return Err(error),
         }
-        let result = self
-            .dispatch_step(&step, &record.operation_id, cancel, &begin_dispatch)
-            .await;
+        let english = self.0.host.workflow_uses_english();
+        let (result, may_write) = super::super::host::capture_effects(
+            english,
+            self.dispatch_step(&step, &record.operation_id, cancel, &begin_dispatch),
+        )
+        .await;
         match result {
             Ok(evaluation) => {
                 record.state = self.completed_record(&node.id, inputs.clone(), evaluation)?;
@@ -124,8 +127,16 @@ impl WorkflowRun {
             }
             Err(error) => {
                 let detail = stored_detail(&error);
-                let message = if dispatched.get() {
-                    format!("{detail}; {}", reconciliation_message(&record.operation_id))
+                let message = if dispatched.get() && may_write {
+                    let guidance = if english {
+                        reconciliation_message(&record.operation_id)
+                    } else {
+                        format!(
+                            "操作 {} 可能已产生外部影响，请核对后再显式重跑",
+                            record.operation_id
+                        )
+                    };
+                    format!("{detail}; {guidance}")
                 } else {
                     detail
                 };

@@ -32,6 +32,10 @@ use crate::fleet::{AgentConfiguration, scope};
 use crate::subagent::runtime::remap_unreadable_path;
 use crate::subagent::{SubagentParentContext, ToolPool};
 
+pub(super) fn is_read_tool(name: &str) -> bool {
+    matches!(name, "read" | "grep" | "find" | "ls")
+}
+
 pub(super) async fn scoped_pool(
     parent: &SubagentParentContext,
     source: &Path,
@@ -39,9 +43,11 @@ pub(super) async fn scoped_pool(
     parent_policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
     batch: Option<Arc<ReadEvidence>>,
+    workflow_read_only: bool,
 ) -> ToolPool {
     let policy = scoped_policy(parent_policy, source, root, vec![root.into()]);
-    let writable = configuration.permission_mode != PermissionMode::ReadOnly
+    let writable = !workflow_read_only
+        && configuration.permission_mode != PermissionMode::ReadOnly
         && parent.permission_mode != PermissionMode::ReadOnly
         && !policy.writable_roots().is_empty()
         && !configuration.write_scope.is_empty();
