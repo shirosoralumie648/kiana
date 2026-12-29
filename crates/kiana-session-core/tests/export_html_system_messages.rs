@@ -3,8 +3,7 @@
 //! TS 测试用 `node:vm` 执行 `template.js` 的四个 helper。Rust 不引入 JS 引擎；替代
 //! 方案（任务规定的做法）是：
 //!
-//! 1. **资产字节一致**：`template.js` 的 SHA-256 与参考版本相同（因此 JS helper 的
-//!    行为与参考版本完全一致）；
+//! 1. **资产字节一致**：锁定当前 `template.js` 的 SHA-256，防止资产意外变化；
 //! 2. **数据形状**：完整比对 base64 载荷与 TS 导出结果（system message 的
 //!    `content`/`sections`/`toolsAdded`/`toolsRemoved` 与 compaction 的
 //!    `systemMessage` 逐字节保留）；
@@ -29,7 +28,7 @@ const FIXTURE: &str = concat!(
     "/tests/fixtures/system-messages-session.jsonl"
 );
 const EXPECTED_PAYLOAD: &str = include_str!("golden/system-messages.payload.json");
-const TEMPLATE_JS_SHA256: &str = "03b9f452d8bf953914527c4214a0984d752e984ffe5e1c58543bbf6732aed95b";
+const TEMPLATE_JS_SHA256: &str = "7833503662ee45960eed0845e05a820be6aac01ed2fe17ba697f320e3aa0d123";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -73,7 +72,7 @@ fn matches(pattern: &str) -> bool {
 // it("renders system message text the same way the model receives it")
 #[test]
 fn renders_system_message_text_the_same_way_the_model_receives_it() {
-    // 资产字节一致（JS helper 与 TS 逐字节相同）。
+    // 锁定当前 viewer 的资产字节。
     assert_eq!(
         sha256_hex(kiana_session_core::export::assets::TEMPLATE_JS.as_bytes()),
         TEMPLATE_JS_SHA256

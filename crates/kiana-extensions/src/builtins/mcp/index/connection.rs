@@ -11,6 +11,7 @@ use kiana_ext_api::ui::NotifyKind;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::builtins::mcp::approval::ProjectApprovalStatus;
 use crate::builtins::mcp::runtime::{
     McpServerConnection, McpServerConnectionOptions, ProviderTokenFn, ServerState,
     create_default_transport_with_settings_env,
@@ -20,7 +21,8 @@ use super::connection_auth::{apply_connection_change, drop_tokens_at_sign_in};
 use super::server_section::has_direct_tools;
 use super::server_status::describe_state;
 use super::state_helpers::{
-    credentials_for, emit_change, new_ready, server_log_for, start_is_current, wait_ready,
+    credentials_for, emit_change, find_server, new_ready, server_log_for, start_is_current,
+    wait_ready,
 };
 use super::tool_catalog::sort_servers;
 use super::tool_registration::{register_tools, register_tools_if_ready};
@@ -62,6 +64,12 @@ fn create_connection(
         .entry
         .clone();
     let connection = prepare(local, state, options, entry, attempt);
+    if connection.entry.scope == Some(super::McpServerScope::Project) {
+        let cwd = lock(state).session_cwd.clone();
+        connection
+            .protect_project_requests(&kiana_core::config::get_agent_dir(), &cwd)
+            .ok()?;
+    }
     let mut guard = lock(state);
     let server = guard
         .servers
@@ -221,6 +229,39 @@ pub(super) fn start_connection(
                 return;
             }
             let policy = current_policy(&state);
+            let Some(candidate) = find_server(&state, &server_name) else {
+                return;
+            };
+            let approval = candidate.project_approval.as_ref().map(|_| {
+                let cwd = lock(&state).session_cwd.clone();
+                let agent_dir = kiana_core::config::get_agent_dir();
+                let status = ProjectApprovalStatus::evaluate(
+                    &candidate.entry,
+                    policy.as_ref().ok().and_then(|p| p.as_deref()),
+                    &agent_dir,
+                    &cwd,
+                );
+                if status != ProjectApprovalStatus::Approved || options.load_config.is_some() {
+                    return status;
+                }
+                let fresh = crate::builtins::mcp::config::load_mcp_config(
+                    crate::builtins::mcp::config::LoadMcpConfigOptions {
+                        agent_dir,
+                        cwd,
+                        project_trusted: true,
+                    },
+                );
+                if fresh.servers.iter().any(|entry| {
+                    entry.scope == candidate.entry.scope
+                        && entry.name == candidate.entry.name
+                        && crate::builtins::mcp::approval::fingerprint(entry)
+                            == crate::builtins::mcp::approval::fingerprint(&candidate.entry)
+                }) {
+                    status
+                } else {
+                    ProjectApprovalStatus::Pending
+                }
+            });
             let blocked = {
                 let mut guard = lock(&state);
                 guard.servers.iter_mut().any(|server| {
@@ -228,7 +269,8 @@ pub(super) fn start_connection(
                         return false;
                     }
                     server.blocked_by = policy_block_reason(&policy, &server.entry);
-                    server.blocked_by.is_some()
+                    server.project_approval = approval.clone();
+                    !server.is_available()
                 })
             };
             if blocked {

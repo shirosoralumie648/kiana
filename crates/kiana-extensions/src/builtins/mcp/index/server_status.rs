@@ -10,7 +10,6 @@ use kiana_ext_api::ui::NotifyKind;
 #[cfg(any(test, feature = "tui"))]
 use serde_json::Value;
 
-#[cfg(any(test, feature = "tui"))]
 use crate::builtins::mcp::approval::ProjectApprovalStatus;
 #[cfg(feature = "tui")]
 use crate::builtins::mcp::config::McpServerScope;
@@ -29,6 +28,14 @@ use super::{McpServer, SharedState, lock};
 /// `with_error` 只影响 `failed`：列表项用 `true` 直接显示原因，详情用 `false` 以免与单独的
 /// `error` 文本重复。没有连接时一律是 `starting`（禁用的服务器优先显示 `disabled`）。
 pub(super) fn describe_state(server: &McpServer, with_error: bool) -> String {
+    if server.blocked_by.is_some()
+        || server.project_approval == Some(ProjectApprovalStatus::PolicyDenied)
+    {
+        return "管理员策略禁止连接".into();
+    }
+    if server.project_approval == Some(ProjectApprovalStatus::Pending) {
+        return "等待你批准".into();
+    }
     if let Some(status) = server.governance_status_text() {
         return status;
     }
@@ -42,10 +49,9 @@ pub(super) fn describe_state(server: &McpServer, with_error: bool) -> String {
         ServerState::NeedsAuth => "needs sign-in".to_string(),
         ServerState::Failed => {
             if with_error {
-                format!(
-                    "failed: {}",
-                    first_line(connection.error().as_deref().unwrap_or("unknown error"))
-                )
+                let error = connection.error().unwrap_or_else(|| "unknown error".into());
+                let error = crate::builtins::mcp::diagnostic::safe_diagnostic(&server.entry, error);
+                format!("failed: {}", first_line(&error))
             } else {
                 "failed".to_string()
             }
@@ -105,6 +111,9 @@ pub(super) fn attention_rank(server: &McpServer) -> u8 {
 /// （测试 `describe_transport_reads_a_stray_url_like_typescript` 钉住了这一行为）。
 #[cfg(any(test, feature = "tui"))]
 pub(super) fn describe_transport(entry: &McpServerEntry) -> String {
+    if entry.scope == Some(crate::builtins::mcp::config::McpServerScope::Project) {
+        return crate::builtins::mcp::diagnostic::review_transport(entry);
+    }
     let config = config_to_value(&entry.config);
     if let Some(url) = config.get("url") {
         return match url {
@@ -288,3 +297,16 @@ pub(super) fn uses_oauth(server: &McpServer) -> bool {
 /// `oauthPick` 的提示文案。
 pub(super) const OAUTH_NONE: &str =
     "No enabled MCP server uses OAuth. Only HTTP servers without an Authorization header do.";
+
+#[cfg(feature = "tui")]
+pub(super) fn saved_label(entry: &McpServerEntry) -> String {
+    if entry.scope == Some(McpServerScope::Extension) {
+        "for this session".to_string()
+    } else if entry.override_.is_some() {
+        "saved to the project mcp.json".to_string()
+    } else if let Some(scope) = entry.scope {
+        format!("saved to the {} mcp.json", scope_str(scope))
+    } else {
+        "saved to mcp.json".to_string()
+    }
+}

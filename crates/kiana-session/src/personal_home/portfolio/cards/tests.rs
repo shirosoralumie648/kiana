@@ -112,44 +112,80 @@ fn failure_acknowledgement_and_retry_never_rewrite_the_original_verdict() {
     assert_eq!(view()["reports"][0]["read"], true);
     let card = DispatchCard::existing(root, &id, Some("Try again")).unwrap();
     let card_json = serde_json::to_value(&card).unwrap();
-    assert_eq!(card_json["ticket"], id);
-    assert!(card_json["parent"].is_null());
-    assert_eq!(card_json["objective"], original.objective);
+    assert!(card_json["ticket"].is_null());
+    assert_eq!(card_json["parent"], id);
+    assert!(
+        card_json["objective"]
+            .as_str()
+            .unwrap()
+            .contains("Try again")
+    );
     assert_eq!(card_json["origin"][0]["source"], "follow-up");
     assert_eq!(card_json["origin"][0]["text"], "Try again");
     assert!(card_json["origin"][0]["atMs"].as_u64().unwrap() > 0);
     assert!(card_json["origin"][0].get("excerpt").is_none());
-    assert!(
-        card_json["coverage"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["requirement"] == "Try again")
-    );
     assert_eq!(projection::snapshot(root).unwrap().tickets.len(), 1);
     let retry = card.confirm(root, None, false).unwrap();
-    assert_eq!(retry.id, id);
+    assert_ne!(retry.id, id);
     assert!(retry.review_key.is_some());
     assert!(retry.parallel_ids.is_empty());
     let state = projection::snapshot(root).unwrap();
-    assert_eq!(state.tickets.len(), 1);
-    let ticket = &state.tickets[0];
+    assert_eq!(state.tickets.len(), 2);
+    assert_eq!(state.tickets[0], original);
+    let ticket = &state.tickets[1];
     assert_eq!(ticket.state, State::Queued);
-    assert_eq!(ticket.objective, original.objective);
     assert_eq!(ticket.acceptance_criteria, original.acceptance_criteria);
-    assert_eq!(ticket.origin.len(), 1);
-    assert_eq!(ticket.origin[0].source, "follow-up");
     assert_eq!(ticket.origin[0].text, "Try again");
-    assert!(ticket.receipt.is_none());
-    assert!(ticket.site_check.is_none());
-    assert!(ticket.reserved_run_id.is_none());
-    assert!(state.activity[&id].parent.is_none());
+    assert_eq!(state.activity[&retry.id].parent.as_ref(), Some(&id));
     let activity = view();
     assert_eq!(
         activity["reports"],
         json!([{"state":"failed","read":true,"atMs":original.updated_at_ms}])
     );
     assert!(activity.get("confirmRequested").is_none());
+}
+
+#[test]
+fn completed_rework_preserves_each_original_until_confirmation() {
+    for status in [State::Accepted, State::NeedsReview, State::Failed] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = home.path();
+        link(root, project.path(), "photos").unwrap();
+        let id = enqueue(
+            root,
+            "photos",
+            "Check",
+            vec!["file:index.txt exists".into()],
+        )
+        .unwrap();
+        update(root, |state| {
+            state.tickets[0].state = status;
+            state.tickets[0].device = Some(DeviceScope {
+                write: false,
+                execute: false,
+                network: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let original = projection::snapshot(root).unwrap().tickets[0].clone();
+        let discarded = DispatchCard::existing(root, &id, Some("Try again")).unwrap();
+        drop(discarded);
+        assert_eq!(
+            projection::snapshot(root).unwrap().tickets,
+            vec![original.clone()]
+        );
+        let card = DispatchCard::existing(root, &id, Some("Try again")).unwrap();
+        let duplicate = DispatchCard::existing(root, &id, Some("Try again")).unwrap();
+        let retry = card.confirm(root, None, false).unwrap();
+        assert!(duplicate.confirm(root, None, false).is_err());
+        let state = projection::snapshot(root).unwrap();
+        assert_eq!(state.tickets.len(), 2);
+        assert_eq!(state.tickets[0], original);
+        assert_eq!(state.tickets[1].device, original.device);
+        assert_eq!(state.activity[&retry.id].parent.as_ref(), Some(&id));
+    }
 }
 
 #[test]
@@ -391,24 +427,23 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
         projection::snapshot(root).unwrap().tickets[0].origin.len(),
         2
     );
-    // Accepted/NeedsReview 分支：回到 Queued 也不重复添加。
+    // 旧卡在工单结束后不能把结果重新排队。
     update(root, |state| {
         state.tickets[0].state = State::NeedsReview;
         Ok(())
     })
     .unwrap();
-    assert!(matches!(
+    assert!(
         update(root, |state| apply_follow_up(
             state,
             &id,
             0,
             quote(5, "运行中追加要求")
         ))
-        .unwrap(),
-        FollowUp::Appended
-    ));
+        .is_err()
+    );
     let state = projection::snapshot(root).unwrap();
-    assert_eq!(state.tickets[0].state, State::Queued);
+    assert_eq!(state.tickets[0].state, State::NeedsReview);
     assert_eq!(state.tickets[0].origin.len(), 2);
 }
 

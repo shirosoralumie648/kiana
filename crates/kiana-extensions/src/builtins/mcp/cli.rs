@@ -37,20 +37,20 @@
 //! - `list`/`login` 会真实启动 stdio 子进程或发 HTTP 请求，两条路径都用 `close()` 释放连接；
 //! - `login` 在 stdin 不是终端时不会提示粘贴回调 URL，只能等浏览器回调或超时。
 
+mod governance;
+
+use governance::ReportGovernance;
 use std::collections::HashMap;
 use std::io::{BufRead as _, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::diagnostic::{describe_transport, display_config, redact_connection_error};
+use super::diagnostic::{display_config, redact_connection_error};
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use kiana_config::trust::manager::ProjectTrustStore;
-use kiana_config::{
-    ConfigLayers, ManagedPolicy, McpApprovalState, McpGovernance, McpGovernancePaths,
-    McpServerDecision,
-};
+use kiana_config::{McpGovernance, McpGovernancePaths, McpServerDecision};
 use kiana_core::artifact_store::redact_secrets;
 use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME};
 use kiana_core::mcp_servers::{get_mcp_tool_exposure, mcp_namespace};
@@ -59,6 +59,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::builtins::mcp::approval::ProjectApprovalStatus;
 use crate::builtins::mcp::config::{
     LoadMcpConfigOptions, LoadedMcpConfig, McpServerEntry, McpServerScope, add_mcp_server_config,
     config_to_value, load_mcp_config, remove_local_server, remove_mcp_server_config,
@@ -776,7 +777,8 @@ pub async fn run_mcp_command_with_governance_paths(
                 ));
                 return 1;
             }
-            let Some(governance) = ReportGovernance::load(&loaded, &options.cwd, paths, &error)
+            let Some(governance) =
+                ReportGovernance::load(&loaded, &options.cwd, &options.agent_dir, paths, &error)
             else {
                 return 1;
             };
@@ -852,8 +854,13 @@ pub async fn run_mcp_command_with_governance_paths(
                 return 1;
             };
             if command == "get" {
-                let Some(governance) = ReportGovernance::load(&loaded, &options.cwd, paths, &error)
-                else {
+                let Some(governance) = ReportGovernance::load(
+                    &loaded,
+                    &options.cwd,
+                    &options.agent_dir,
+                    paths,
+                    &error,
+                ) else {
                     return 1;
                 };
                 let report = governance.report(entry, &config_to_value(&entry.config));
@@ -869,16 +876,22 @@ pub async fn run_mcp_command_with_governance_paths(
                 let Ok(governance) = governance() else {
                     return 1;
                 };
-                let decision = governance_decision(&governance, entry);
-                if decision.policy == McpServerDecision::Denied {
-                    let message = blocked_by_policy(policy_reason_label(decision.reason.as_ref()));
-                    error(&format!("MCP server \"{name}\": {message}"));
+                if let Some(message) = governance::login_denial(&governance, entry, &options) {
+                    error(&message);
                     return 1;
                 }
             }
             let credentials = command_credentials(&options);
             let entry = entry.clone();
             let connection = create_connection(&entry, &options, &credentials);
+            if command == "login"
+                && connection
+                    .protect_project_requests(&options.agent_dir, &options.cwd)
+                    .is_err()
+            {
+                error("Could not read the project MCP approval record.");
+                return 1;
+            }
             let Some(url) = connection.oauth_url().map(str::to_string) else {
                 error(&format!(
                     "MCP server \"{name}\" does not use OAuth. Only HTTP servers without an Authorization header do."
@@ -1286,114 +1299,6 @@ fn command_credentials(options: &McpCommandOptions) -> Arc<McpOAuthCredentialSto
         .unwrap_or_else(|| Arc::new(McpOAuthCredentialStore::new(None, None)))
 }
 
-struct ReportGovernance {
-    governance: McpGovernance,
-    show_policy: bool,
-    diagnostics: Vec<String>,
-}
-
-impl ReportGovernance {
-    fn load(
-        loaded: &LoadedMcpConfig,
-        cwd: &Path,
-        paths: &McpGovernancePaths,
-        error: &McpCommandCallback,
-    ) -> Option<Self> {
-        let (layers, load_errors) = ConfigLayers::with_paths(cwd, paths);
-        let governance = match McpGovernance::from_layers(&layers) {
-            Ok(governance) => governance,
-            Err(load_error) => {
-                error(&format!("Could not load MCP governance: {load_error}"));
-                return None;
-            }
-        };
-        // Preserve the JSON shape of legacy global-only configurations without governance rules.
-        let show_policy = loaded.servers.iter().any(|entry| {
-            entry.override_.is_some()
-                || matches!(
-                    entry.scope,
-                    Some(McpServerScope::Project | McpServerScope::Local)
-                )
-        }) || layers.layers().iter().any(|layer| {
-            let policy = ManagedPolicy::from_value(&layer.value);
-            policy.deny_all_mcp_servers
-                || !policy.denied_mcp_servers.is_empty()
-                || (layer.source.is_policy_source() && policy.allowed_mcp_servers.is_some())
-        });
-        let diagnostics = governance
-            .diagnostics()
-            .iter()
-            .map(|line| redact_secrets(line).0)
-            .chain(
-                load_errors
-                    .iter()
-                    .map(|error| redact_secrets(&error.to_string()).0),
-            )
-            .collect();
-        Some(Self {
-            governance,
-            show_policy,
-            diagnostics,
-        })
-    }
-
-    fn report(&self, entry: &McpServerEntry, config: &Map<String, Value>) -> ServerReport {
-        let decision = governance_decision(&self.governance, entry);
-        let approval =
-            (entry.scope == Some(McpServerScope::Project)).then_some(match decision.approval {
-                McpApprovalState::Approved => "allowed",
-                McpApprovalState::Rejected => "denied",
-                McpApprovalState::Pending => "pending",
-            });
-        let display = display_config(config);
-        let enabled = entry.config.base().enabled != Some(false);
-        let (state, blocked_by) = match (decision.policy, approval, enabled) {
-            (McpServerDecision::Denied, _, _) => (
-                "blocked",
-                Some(redact_connection_error(
-                    policy_reason_label(decision.reason.as_ref()).to_owned(),
-                    entry,
-                    config,
-                    &display,
-                )),
-            ),
-            (_, Some("denied"), _) => ("rejected", Some("project approval".to_string())),
-            (_, _, false) => ("disabled", None),
-            (_, Some("pending"), true) => ("pending approval", None),
-            _ => ("configured", None),
-        };
-        ServerReport {
-            name: entry.name.clone(),
-            scope: scope_string(entry),
-            source: entry.source.clone(),
-            override_: entry.override_.clone(),
-            enabled,
-            exposure: entry
-                .config
-                .base()
-                .exposure
-                .unwrap_or(kiana_core::mcp_servers::McpExposure::Codemode)
-                .as_str()
-                .to_string(),
-            transport: describe_transport(entry, config),
-            config: display,
-            state,
-            approval,
-            policy: (self.show_policy || decision.policy != McpServerDecision::Unspecified)
-                .then_some(match decision.policy {
-                    McpServerDecision::Allowed => "allowed",
-                    McpServerDecision::Denied => "denied",
-                    McpServerDecision::Unspecified => "unspecified",
-                }),
-            blocked_by,
-            tools: Vec::new(),
-            tool_exposure: None,
-            resources: None,
-            error: None,
-        }
-    }
-}
-
 /// 并发检查启用且通过治理检查的条目，按规范化的服务器和工具名排序。
 async fn list(
     loaded: &LoadedMcpConfig,
@@ -1413,9 +1318,24 @@ async fn list(
                 return report;
             }
             let connection = create_connection(entry, options, &credentials);
-            // 忽略 `get_client` 的错误是有意的：单个服务器连不上不应中断整张列表；失败原因
-            // 已经写入连接的 state/error，下面照常采集。返回的客户端不被使用。
-            let _ = connection.get_client().await;
+            if connection
+                .protect_project_requests(&options.agent_dir, &options.cwd)
+                .is_err()
+            {
+                report.state = "blocked";
+                report.blocked_by = Some("approval settings unavailable".into());
+                return report;
+            }
+            if let Err(error) = connection.get_client().await
+                && error.name() == super::runtime::PROJECT_APPROVAL_CHANGED
+            {
+                report.state = "blocked";
+                report.approval = Some("pending");
+                report.blocked_by = Some("project approval".into());
+                report.error = Some(error.to_string());
+                connection.close().await;
+                return report;
+            }
             report.state = connection.state().as_str();
             let mut tools = connection.tools();
             tools.sort_by_cached_key(|tool| {

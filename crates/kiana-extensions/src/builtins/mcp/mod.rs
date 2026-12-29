@@ -45,6 +45,7 @@ use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME};
 
 // --- 子模块 ---
 pub mod approval;
+mod approval_store;
 pub mod cli;
 pub mod config;
 pub(crate) mod contract;
