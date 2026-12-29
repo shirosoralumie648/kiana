@@ -52,7 +52,7 @@ pub(super) async fn wait_for_worker(
         loop {
             tokio::time::sleep(POLL).await;
             if let Some(lock) = try_lock(dir, WORKER)? {
-                return Ok(lock);
+                return Ok::<_, String>(lock);
             }
         }
     };
