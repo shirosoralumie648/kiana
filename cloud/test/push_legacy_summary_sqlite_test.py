@@ -203,7 +203,7 @@ class SummaryTest(unittest.TestCase):
         self.body.update(items=[], event=None, test=False, notice=True, quota=False)
         self.raw = json.dumps(self.body, separators=(",", ":"))
         self.seed("pm_push_device", "trusted", 1)
-        select = string("SELECT inflight_body FROM {}").replace("{}", "pm_push_device")
+        select = string("SELECT inflight_body FROM {}").replace("{}", "pm_push_device", 1).replace("{{}}", "{}")
         self.assertIsNotNone(self.db.execute(select, ("trusted", "desk", "claim", 200, "version")).fetchone())
         self.assertEqual(self.split("pm_push_device", "trusted"), [("trusted",)])
 

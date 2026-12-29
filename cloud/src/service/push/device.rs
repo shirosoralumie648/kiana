@@ -202,7 +202,7 @@ pub(super) async fn advance_legacy_summary(
         OR coalesce(json_extract(inflight_body,'$.quota'),0)=1
         OR (json_extract(inflight_body,'$.event') IS NOT NULL AND json_extract(inflight_body,'$.event')<>'accepted'))
       AND (coalesce(json_extract(inflight_body,'$.pauseLegacySummary'),0)=1 OR EXISTS
-        (SELECT 1 FROM json_each(coalesce(json_extract(inflight_body,'$.pauseSummary'),'{}'))))",
+        (SELECT 1 FROM json_each(coalesce(json_extract(inflight_body,'$.pauseSummary'),'{{}}'))))",
         selection.table.name()
     );
     let row: Option<Body> = one(
