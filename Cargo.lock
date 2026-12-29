@@ -3385,6 +3385,7 @@ dependencies = [
  "kiana-json",
  "kiana-resources",
  "kiana-session-core",
+ "kiana-test-support",
  "kiana-tui",
  "regex",
  "serde_json",

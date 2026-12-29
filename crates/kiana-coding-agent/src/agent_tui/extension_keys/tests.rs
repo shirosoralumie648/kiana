@@ -135,8 +135,9 @@ async fn registered_alt_y_fires_handler_and_conflict_is_reported() {
             // alt+y 默认绑在非保留内建动作上：扩展保留它并给出冲突提示。
             assert!(keys.notice().contains("alt+y"));
             assert!(keys.notice().contains("tui.editor.yankPop"));
-            // ctrl+c 是保留内建键：扩展快捷键被丢弃，同样给出提示。
-            assert!(keys.notice().contains("ctrl+c"));
+            // 两条冲突只展示首条并标出总数，避免启动提示过长。
+            assert!(keys.notice().contains("（共 2 条）"));
+            assert!(!keys.notice().contains("ctrl+c"));
             assert!(keys.notice().contains("keybindings.json"));
             assert!(keys.handler("\x03").is_none());
 
