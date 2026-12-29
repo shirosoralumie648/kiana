@@ -966,6 +966,30 @@ async fn legacy_disabled_job_is_classified_as_paused_without_notice() {
 }
 
 #[tokio::test]
+async fn legacy_invalid_one_shot_is_skipped_without_blocking_other_jobs() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let invalid = job(
+        "bad-at",
+        ScheduleSpec::at("2026-11-07T09:30:00.garbageZ"),
+        base,
+    );
+    store.insert_legacy_job(&invalid);
+    store
+        .save_job(&job("good", ScheduleSpec::duration("1h"), base))
+        .expect("save valid job");
+    let scheduler = fixed_scheduler(store, dispatcher.clone(), base);
+
+    let report = scheduler.tick(base).await.expect("tick continues");
+    assert_eq!(report.dispatched, vec!["good"]);
+    assert_eq!(report.skipped.len(), 1);
+    assert!(report.skipped[0].contains("bad-at"));
+    assert!(report.skipped[0].contains("invalid fractional seconds"));
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
+}
+
+#[tokio::test]
 async fn legacy_job_json_without_new_fields_loads_and_runs() {
     let base = at("2026-11-07T10:00:00Z");
     let temp = tempfile::tempdir().expect("tempdir");

@@ -45,6 +45,7 @@ mod file;
 mod history;
 mod local;
 mod settlement;
+mod validation;
 pub use error::CronError;
 pub use file::FileCronStore;
 pub use history::{
@@ -52,6 +53,9 @@ pub use history::{
 };
 pub use local::LocalScheduleV1;
 pub use settlement::ExecutionSettlement;
+pub(super) use validation::{
+    schedule_changed, schedule_needs_validation, validate_schedule_for_store,
+};
 
 /// store 错误。
 #[derive(Debug, Error)]

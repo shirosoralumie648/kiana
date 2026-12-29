@@ -62,6 +62,112 @@ fn file_store_rejects_path_like_ids() {
 }
 
 #[test]
+fn file_store_rejects_invalid_one_shot_on_create_and_schedule_update_without_writing() {
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-cron-invalid-at-");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let malformed = [
+        "2026-11-07T09:30:00.garbageZ",
+        "2026-11-07T09:30:00.Z",
+        "2026-11-07T09:30.5Z",
+    ];
+
+    for (index, timestamp) in malformed.iter().enumerate() {
+        let mut candidate = CronJob::new(
+            format!("invalid-{index}"),
+            "do work",
+            ScheduleSpec::at(*timestamp),
+        );
+        let error = store.save_job(&candidate).expect_err("invalid create");
+        assert!(error.to_string().contains(timestamp), "{error}");
+        assert!(store.get_job(&candidate.id).expect("get").is_none());
+        assert!(
+            !dir.path()
+                .join("jobs")
+                .join(format!("{}.json", candidate.id))
+                .exists()
+        );
+
+        candidate.schedule = ScheduleSpec::at("2026-11-07T09:30:00Z");
+        store.save_job(&candidate).expect("create valid job");
+        let mut update = store.get_job(&candidate.id).expect("get").expect("saved");
+        update.schedule = ScheduleSpec::at(*timestamp);
+        let version = update.version;
+        let error = store
+            .compare_and_swap_job(version, &update)
+            .expect_err("invalid schedule update");
+        assert!(error.to_string().contains(timestamp), "{error}");
+        let unchanged = store.get_job(&candidate.id).expect("get").expect("saved");
+        assert_eq!(unchanged.version, version);
+        assert_eq!(unchanged.schedule, ScheduleSpec::at("2026-11-07T09:30:00Z"));
+    }
+}
+
+#[test]
+fn legacy_invalid_one_shot_can_be_disabled_and_corrected() {
+    let store = MemoryCronStore::new();
+    let mut legacy = CronJob::new(
+        "legacy-invalid",
+        "do work",
+        ScheduleSpec::at("2026-11-07T09:30:00.garbageZ"),
+    );
+    store.insert_legacy_job(&legacy);
+
+    legacy.enabled = false;
+    store.save_job(&legacy).expect("disable legacy task");
+    let disabled = store.get_job(&legacy.id).expect("get").expect("saved");
+    assert!(!disabled.enabled);
+
+    legacy = disabled;
+    legacy.enabled = true;
+    let error = store
+        .save_job(&legacy)
+        .expect_err("reject invalid re-enable");
+    assert!(error.to_string().contains("invalid fractional seconds"));
+    let still_disabled = store.get_job(&legacy.id).expect("get").expect("saved");
+    assert!(!still_disabled.enabled);
+    assert_eq!(still_disabled.version, legacy.version);
+
+    legacy = still_disabled;
+    legacy.schedule = ScheduleSpec::at("2099-11-08T09:30:00.123Z");
+    store.save_job(&legacy).expect("correct schedule");
+    legacy = store.get_job(&legacy.id).expect("get").expect("saved");
+    legacy.enabled = true;
+    store.save_job(&legacy).expect("re-enable corrected task");
+    let corrected = store.get_job(&legacy.id).expect("get").expect("saved");
+    assert!(corrected.enabled);
+    assert_eq!(
+        corrected.next_run_at,
+        Some(super::super::time::parse_iso8601("2099-11-08T09:30:00Z").expect("expected run time"))
+    );
+}
+
+#[test]
+fn reenabling_valid_pending_one_shot_keeps_existing_store_behavior() {
+    let store = MemoryCronStore::new();
+    let slot = super::super::time::parse_iso8601("2099-11-08T09:30:00Z").expect("slot");
+    let mut pending = CronJob::new(
+        "pending-one-shot",
+        "do work",
+        ScheduleSpec::at("2099-11-08T09:30:00Z"),
+    );
+    pending.enabled = false;
+    pending.next_run_at = Some(slot);
+    pending.pending_slot = Some(slot);
+    pending.pending_owner = Some(ProcessFingerprint::current());
+    store.save_job(&pending).expect("save pending job");
+
+    pending.enabled = true;
+    store
+        .save_job(&pending)
+        .expect("re-enable valid pending schedule");
+    let saved = store.get_job(&pending.id).expect("get").expect("saved");
+    assert!(saved.enabled);
+    assert_eq!(saved.pending_slot, None);
+    assert_eq!(saved.pending_owner, None);
+    assert_eq!(saved.next_run_at, Some(slot));
+}
+
+#[test]
 fn file_store_delivery_is_claimed_at_most_once() {
     let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-cron-store-delivery-");
     let store = FileCronStore::new(dir.path()).expect("store");

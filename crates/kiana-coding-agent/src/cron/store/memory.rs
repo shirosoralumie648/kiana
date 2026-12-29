@@ -35,8 +35,18 @@ impl CronStore for MemoryCronStore {
 
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
         let mut jobs = self.jobs.lock().expect("jobs");
-        let saved = prepare_saved_job(job, jobs.get(&job.id), now_secs())
-            .ok_or_else(|| stale_job_error(&job.id))?;
+        let previous = jobs.get(&job.id);
+        if previous.is_some_and(|old| {
+            old.version != job.version
+                || (old.pending_slot.is_some() && schedule_changed(job, Some(old)))
+        }) {
+            return Err(stale_job_error(&job.id));
+        }
+        if schedule_needs_validation(job, previous) {
+            validate_schedule_for_store(job)?;
+        }
+        let saved =
+            prepare_saved_job(job, previous, now_secs()).ok_or_else(|| stale_job_error(&job.id))?;
         jobs.insert(job.id.clone(), saved);
         if let Some(current) = jobs.get_mut(&job.id) {
             history::confirm_revisions(current, now_secs());
@@ -49,6 +59,14 @@ impl CronStore for MemoryCronStore {
         let Some(previous) = jobs.get(&job.id) else {
             return Ok(false);
         };
+        if previous.version != expected
+            || (previous.pending_slot.is_some() && schedule_changed(job, Some(previous)))
+        {
+            return Ok(false);
+        }
+        if schedule_needs_validation(job, Some(previous)) {
+            validate_schedule_for_store(job)?;
+        }
         let mut candidate = job.clone();
         candidate.version = expected;
         let Some(updated) = prepare_saved_job(&candidate, Some(previous), now_secs()) else {

@@ -75,6 +75,9 @@ mod dry_run;
 mod job_state;
 pub mod runner;
 pub mod schedule;
+#[cfg(test)]
+#[path = "schedule_one_shot_tests.rs"]
+mod schedule_one_shot_tests;
 pub mod scheduler;
 mod script_protocol;
 mod script_sandbox;

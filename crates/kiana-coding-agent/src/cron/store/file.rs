@@ -44,11 +44,27 @@ impl FileCronStore {
     }
 
     fn save_job_with_clock(&self, job: &CronJob, fixed: Option<i64>) -> Result<(), CronStoreError> {
+        let mut invalid_schedule = None;
         let written = self
             .records
             .upsert("jobs", &job.id, |previous: Option<CronJob>| {
+                if previous.as_ref().is_some_and(|old| {
+                    old.version != job.version
+                        || (old.pending_slot.is_some() && schedule_changed(job, Some(old)))
+                }) {
+                    return None;
+                }
+                if schedule_needs_validation(job, previous.as_ref())
+                    && let Err(error) = validate_schedule_for_store(job)
+                {
+                    invalid_schedule = Some(error);
+                    return None;
+                }
                 prepare_saved_job(job, previous.as_ref(), fixed.unwrap_or_else(now_secs))
             })?;
+        if let Some(error) = invalid_schedule {
+            return Err(error);
+        }
         if !written {
             return Err(stale_job_error(&job.id));
         }
@@ -74,12 +90,28 @@ impl FileCronStore {
     ) -> Result<bool, CronStoreError> {
         let mut candidate = job.clone();
         candidate.version = expected;
+        let mut invalid_schedule = None;
         let written = self
             .records
             .upsert("jobs", &job.id, |previous: Option<CronJob>| {
                 let previous = previous?;
+                if previous.version != expected
+                    || (previous.pending_slot.is_some()
+                        && schedule_changed(&candidate, Some(&previous)))
+                {
+                    return None;
+                }
+                if schedule_needs_validation(&candidate, Some(&previous))
+                    && let Err(error) = validate_schedule_for_store(&candidate)
+                {
+                    invalid_schedule = Some(error);
+                    return None;
+                }
                 prepare_saved_job(&candidate, Some(&previous), fixed.unwrap_or_else(now_secs))
             })?;
+        if let Some(error) = invalid_schedule {
+            return Err(error);
+        }
         if written {
             self.confirm_after_write(&job.id, fixed);
         }
