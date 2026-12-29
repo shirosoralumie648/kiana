@@ -61,7 +61,7 @@ test('GitHub login, browser consent, live Mesh, isolation and revocation',{timeo
   const nonce=randomBytes(12);
   const cipher=createCipheriv('chacha20-poly1305',randomBytes(32),nonce);
   const ciphertext=Buffer.concat([cipher.update(hidden),cipher.final(),cipher.getAuthTag()]);
-  const envelope={algorithm:'x25519-chacha20poly1305-v2',ephemeral_pub_b64:randomBytes(32).toString('base64'),
+  const envelope={algorithm:'x25519-chacha20poly1305-v1',ephemeral_pub_b64:randomBytes(32).toString('base64'),
     nonce_b64:nonce.toString('base64'),ciphertext_b64:ciphertext.toString('base64'),aad_seq:1};
   encrypted.envelope=envelope;
   x.send(encrypted);
