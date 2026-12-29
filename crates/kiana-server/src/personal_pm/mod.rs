@@ -197,7 +197,7 @@ impl Desk {
         }
         .map_err(|err| match err {
             core::Error::Unavailable => 503u16,
-            core::Error::Invalid => 400,
+            core::Error::Invalid | core::Error::ReworkObjectiveTooLong => 400,
             _ => 409,
         })?;
         deliver(sender.as_ref(), jobs)?;

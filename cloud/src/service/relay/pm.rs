@@ -309,6 +309,7 @@ async fn infer(
 fn fault(e: core::Error) -> Fault {
     match e {
         core::Error::Invalid => INVALID,
+        core::Error::ReworkObjectiveTooLong => Fault(400, "pm_rework_objective_too_long"),
         core::Error::Conflict => Fault(409, "pm_state_changed"),
         core::Error::Unavailable => Fault(503, "pm_unavailable"),
         core::Error::Full => Fault(409, "pm_inbox_full"),

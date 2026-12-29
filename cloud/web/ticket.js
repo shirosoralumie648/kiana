@@ -5,7 +5,7 @@ import {failure,summary,time} from './console-data-page.js';
 const id=new URLSearchParams(location.search).get('id')??'';
 const state=document.getElementById('state');
 const host=document.getElementById('ticket');
-let current,loading=false,socket,owner='',timer,draft;
+let current,loading=false,socket,owner='',timer,draft,reworkUncertain=false;
 const labels={
   queued:'排队',running:'运行中',accepted:'通过验收',accepted_manual:'已验收（人工）',
   needs_review:'待核对',reworked:'已退回返工',
@@ -107,13 +107,18 @@ function reviewControls(next){
       void send(current,{type:'review',taskId:id,decision:'accept',confirmed:true});
   });
   const rework=control('退回返工',()=>openRework(next));
+  if(reworkUncertain){
+    accept.disabled=true;rework.disabled=true;
+    hint.textContent='返工提交结果尚未确认，请刷新核对原单。';
+  }
   actions.append(accept,rework);
   section.append(heading('人工验收'),hint,actions);
   return section;
 }
 
 function openRework(target){
-  const dialog=document.createElement('dialog');
+  if(reworkUncertain)return;
+  const dialog=document.createElement('dialog');dialog.dataset.reworkDraft='true';
   const form=document.createElement('form');
   form.method='dialog';
   const title=document.createElement('h2');title.textContent='退回返工';
@@ -128,9 +133,17 @@ function openRework(target){
     const text=reason.value.trim();
     if(!text){note.textContent='请先写一句返工要求。';return;}
     if(new TextEncoder().encode(text).length>512){note.textContent='返工要求不能超过 512 字节。';return;}
-    dialog.close('confirm');
-    if(current&&current.revision===target.revision)
-      await send(current,{type:'review',taskId:id,decision:'rework',reason:text,confirmed:true});
+    if(!current||current.revision!==target.revision){note.textContent='工单状态已变化，请刷新核对；返工要求仍可复制。';return;}
+    confirm.disabled=true;
+    const sent=await send(current,{type:'review',taskId:id,decision:'rework',reason:text,confirmed:true});
+    const uncertain=sent!==true&&(!sent?.status||sent.status>=500||sent.status===409);
+    if(uncertain){reworkUncertain=true;await load();if(current)draw(current);}
+    confirm.disabled=uncertain;
+    if(sent===true)dialog.close('confirm');
+    else if(current?.ticket.state==='reworked')note.textContent='原单已显示退回，请核对人工验收记录和返工单；输入仍可复制。';
+    else if(sent?.code==='pm_rework_objective_too_long')note.textContent='返工交接材料超过目标 4096 字节上限，请缩短返工要求或核对原单交接记录；文字仍可修改或复制。';
+    else if(uncertain)note.textContent='提交结果尚未确认，请刷新核对原单；输入仍可复制。';
+    else note.textContent='未能退回；请核对工单状态和返工要求，文字仍可修改或复制。';
   });
   form.append(title,label,reason,note,cancel,confirm);
   dialog.append(form);
@@ -142,7 +155,7 @@ function openRework(target){
 
 async function send(next,action){
   if(!current||current.revision!==next.revision){
-    showState(state,'error','工单或账号状态已变化，请重新核对。',()=>void load());return;
+    showState(state,'error','工单或账号状态已变化，请重新核对。',()=>void load());return false;
   }
   try{
     const result=await request('/api/pm',{method:'POST',headers:{
@@ -154,9 +167,12 @@ async function send(next,action){
       const newest=current?.redispatchedTo?.find(row=>!previous.has(row.taskId));
       if(newest)location.assign(link(newest.taskId,'').href);
     }else if(result)await load();
+    return true;
   }catch(error){
+    if([401,403,404].includes(error?.status))clearView();
     if(error?.status===409)showState(state,'error','该工单已处理或状态已变化，请刷新核对。',()=>void load());
     else failure(state,error,()=>void load());
+    return {code:error?.code,status:error?.status};
   }
 }
 
@@ -235,7 +251,7 @@ function rerun(next){
 }
 
 function clearView(){
-  draft=undefined;current=undefined;owner='';
+  draft=undefined;current=undefined;owner='';reworkUncertain=false;
   host.replaceChildren();
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close('cancel');
   const active=socket;socket=undefined;active?.close();
@@ -255,10 +271,17 @@ async function load(allowRelogin=true){
     if(activeOwner===owner){
       showState(state,'ready','');
       if(current&&(rerunBasis(current)!==rerunBasis(next)||redispatchable(current.ticket)!==redispatchable(next.ticket))){
-        for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close('cancel');
+        for(const dialog of document.querySelectorAll('dialog[open]'))
+          if(dialog.dataset.reworkDraft!=='true')dialog.close('cancel');
       }
       if(!current||JSON.stringify(current)!==JSON.stringify(next)){current=next;draw(next);}
       else current=next;
+      if(next.ticket.state==='reworked'){
+        for(const dialog of document.querySelectorAll('dialog[open]')){
+          if(dialog.dataset.reworkDraft==='true')
+            dialog.querySelector('[role="status"]').textContent='原单已显示退回，请核对人工验收记录和返工单；输入仍可复制。';
+        }
+      }
       if(!socket)watch();
     }else relogin=true;
   }catch(error){
