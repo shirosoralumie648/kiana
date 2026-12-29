@@ -13,6 +13,7 @@ use kiana_ai::providers::faux::{
     faux_text, faux_thinking, faux_tool_call_with,
 };
 use kiana_ai::types::{AnyModel, AssistantContentBlock, Message, StopReason};
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::fallback_models::strip_signature_blocks;
 use kiana_session::agent_session::{AgentSession, AgentSessionEvent, PromptOptions};
 use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
@@ -50,6 +51,15 @@ impl Fixture {
         extra: Value,
         customize: impl FnOnce(&mut Vec<FauxModelDefinition>),
     ) -> Self {
+        Self::new_with_tools(references, extra, customize, &["read"]).await
+    }
+
+    async fn new_with_tools(
+        references: &[&str],
+        extra: Value,
+        customize: impl FnOnce(&mut Vec<FauxModelDefinition>),
+        tools: &[&str],
+    ) -> Self {
         let mut config = json!({
             "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 1},
             "compaction": {"enabled": false},
@@ -86,7 +96,7 @@ impl Fixture {
         let manager = SessionManager::create(&sdk.cwd, Some(&sdk.agent_dir), None).unwrap();
         let mut options = session_options(&sdk, manager);
         options.model = core.get_model(Some("primary")).cloned();
-        options.tools = Some(vec!["read".to_owned()]);
+        options.tools = Some(tools.iter().map(|tool| (*tool).to_owned()).collect());
         let session = create_agent_session(options).await.unwrap().session;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&calls);
@@ -447,6 +457,75 @@ async fn drops_partial_turn_state_on_fallback() {
         let stored = std::fs::read_to_string(path).unwrap();
         assert!(stored.contains("partial-tool-call"));
         assert!(!stored.contains("partial from primary"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn network_fallback_preserves_completed_command_and_allows_later_repeat() {
+    run(async {
+        let f = Fixture::new_with_tools(&[BACKUP], json!({}), |_| {}, &["bash"]).await;
+        f.session
+            .set_permission_mode(PermissionMode::BypassPermissions);
+        let command = || {
+            FauxResponseStep::Message(faux_assistant_message(
+                faux_tool_call_with(
+                    "bash",
+                    [("command".to_owned(), json!("printf x >> effects.txt"))]
+                        .into_iter()
+                        .collect(),
+                    FauxToolCallOptions {
+                        id: Some("append-once".to_owned()),
+                    },
+                ),
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            ))
+        };
+        let mut steps = vec![command()];
+        steps.extend(vec![
+            error(
+                "partial from primary",
+                "connection reset by peer"
+            );
+            3
+        ]);
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        let effect = std::path::Path::new(&f.sdk.cwd).join("effects.txt");
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), "x");
+        assert_eq!(
+            f.models(),
+            ["primary", "primary", "primary", "primary", "backup"]
+        );
+        let calls = lock(&f.calls);
+        let fallback = &calls.last().unwrap().messages;
+        assert_eq!(fallback.iter().filter(|message| matches!(message,
+            Message::ToolResult(result) if result.tool_call_id == "append-once" && !result.is_error
+        )).count(), 1);
+        assert!(!kiana_json::stringify_native(&json!(fallback)).contains("partial from primary"));
+        drop(calls);
+        let stored = std::fs::read_to_string(f.session.session_file().unwrap()).unwrap();
+        assert!(!stored.contains("partial from primary"));
+        assert_eq!(f.switches()[0]["reason"], "network_error");
+        assert_eq!(f.switches()[0]["to"], BACKUP);
+        assert_eq!(
+            f.switches()[0]["warning"],
+            "主模型连不上，这次由备用模型回答"
+        );
+
+        f.faux.set_responses(vec![command(), done()]);
+        f.session
+            .prompt(
+                "Please run the same command again".to_owned(),
+                PromptOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(effect).unwrap(), "xx");
     })
     .await;
 }
