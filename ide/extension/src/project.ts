@@ -1,4 +1,4 @@
-import { workProjection } from './work_projection';
+import { hasUnreadFailure, workProjection } from './work_projection';
 import { buildRecordView, emptyRecord, lastAssistantText, type RecordView } from './record';
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
@@ -1807,6 +1807,21 @@ export class Project {
     if (this.selected && ok === '确认') await work.decide(choice);
   }
 
+  focusWorkTicket(taskId: string) {
+    const ticket = this.work?.tickets.find((item) => item.taskId === taskId);
+    if (!ticket) return;
+    this.mode = 'work';
+    this.recordOpen = false;
+    this.view?.show?.(true);
+    this.work?.show(true);
+    this.render();
+    void this.view?.webview.postMessage({
+      action: 'focusWorkTicket',
+      scope: this.scope,
+      id: taskId,
+    });
+  }
+
   private async chooseModel(level = false) {
     const host = this.host;
     if (!host?.ready || this.busy || this.submitting) return;
@@ -2916,11 +2931,21 @@ export class Project {
       ...(work?.busy ? [{ icon: 'sync~spin', label: 'Work', detail: '管家正在处理' }] : []),
       ...(work?.activity ?? []).map((t) => {
         const info = workProjection(t);
+        const unreadFailure = hasUnreadFailure(t);
         return {
           icon: 'tasklist',
-          label: t.objective,
-          detail: `${t.state} · ${info.route} · ${info.result}`,
+          label: unreadFailure ? `失败 · ${t.objective}` : t.objective,
+          detail: `${unreadFailure ? '查看工单 · ' : ''}${t.state} · ${info.route} · ${info.result}`,
           tooltip: `${info.routeDetail}\n${info.resultDetail}`,
+          ...(unreadFailure
+            ? {
+                command: {
+                  title: '在 Work 中查看失败工单',
+                  command: 'kiana.workTicket',
+                  arguments: [t.taskId],
+                },
+              }
+            : {}),
         };
       }),
       ...(work && !work.activity.length
