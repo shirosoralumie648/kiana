@@ -274,6 +274,7 @@ class Agent(Terminal):
         self.key("请检查 @do", "项目 说明.md")
         self.key("\x14", "docs/")
         self.key("\r", "项目 说明.md")
+        self.key("项目", "项目 说明.md")
         self.key("\r", '@"docs/项目 说明.md"')
         self.assertFalse(self.requests)
         self.assertNotIn(b"BEFORE_SEND_BODY", self.output)

@@ -351,6 +351,15 @@ fn narrow_approval(provider: &str, language: Language) {
         25,
         19,
         language,
+        &["本轮已停止"],
+    );
+    command(&mut terminal, "Render the geometry response");
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
         &["Geometry complete."],
     );
     terminal.quit();
@@ -397,7 +406,12 @@ fn agent_command(fixture: &Sandbox) -> std::process::Command {
 fn mock(request: &Request) -> ResponseTemplate {
     let data: Value = request.body_json().expect("terminal fixture request");
     let messages = data["messages"].as_array().unwrap();
-    if messages.iter().any(|msg| msg["role"] == "tool") {
+    if messages.iter().any(|msg| {
+        msg["role"] == "user"
+            && msg["content"]
+                .to_string()
+                .contains("Render the geometry response")
+    }) {
         return crate::u3_terminal::completion_chunk(
             json!({"content": format!("{TABLE}\n\nGeometry complete.")}),
             "stop",
@@ -419,6 +433,8 @@ fn run_case(provider: &str, width: u16, language: Language) {
     approval.find("must-not-run.txt");
     terminal.output.clear();
     terminal.send("\x1b");
+    Frame::wait(&mut terminal, Surface::Agent, width, language, "本轮已停止");
+    command(&mut terminal, "Render the geometry response");
     Frame::sized(
         &mut terminal,
         Surface::Agent,
