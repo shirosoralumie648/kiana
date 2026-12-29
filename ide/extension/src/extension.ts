@@ -26,6 +26,7 @@ export class Panel implements vscode.WebviewViewProvider {
   view: vscode.WebviewView | undefined;
   readonly activity = new Activity();
   current!: Project;
+  selectionRevision = 0;
   private roots = new Map<string, Project>();
   private media: vscode.Uri;
   constructor(readonly context: vscode.ExtensionContext) {
@@ -48,6 +49,7 @@ export class Panel implements vscode.WebviewViewProvider {
       register('newConversation', (p) => p.newConversation()),
       register('activityView', () => command('kiana.activity.focus')),
       register('refresh', (p) => p.reconnect()),
+      register('gitStatus', (p) => p.gitStatus()),
       register('approvals', (p) => p.openApprovals()),
       register('settings', async () => {
         await focus();
@@ -139,7 +141,10 @@ export class Panel implements vscode.WebviewViewProvider {
   private select(project: Project) {
     const previous = this.current;
     this.current = project;
-    if (project !== previous) previous?.visible(false);
+    if (project !== previous) {
+      this.selectionRevision += 1;
+      previous?.visible(false);
+    }
     if (project.root) void this.context.workspaceState.update('selectedProject', project.storageKey);
     project.render();
     void project.safe(async () => {

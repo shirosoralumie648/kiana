@@ -1637,6 +1637,53 @@ export class Project {
     return paths;
   }
 
+  async gitStatus() {
+    const host = this.host;
+    if (!host || !this.selected) return;
+    const selection = this.panel.selectionRevision;
+    const live = () => this.selected && this.host === host && this.panel.selectionRevision === selection;
+    const status = await host.project<{
+      changelists: { label: string; files: { path: string; status: string }[] }[];
+      submodules?: {
+        path: string;
+        pointer_changed: boolean;
+        tracked_modified: boolean;
+        untracked: boolean;
+        scope: string;
+      }[];
+    }>('git/status?submodules=1');
+    if (!live()) return;
+    const subpaths = new Set((status.submodules ?? []).map((sub) => sub.path));
+    const items = status.changelists.flatMap((group) =>
+      group.files.map((file) => ({
+        label: file.path,
+        description: `${group.label} · ${file.status}`,
+        path: file.path,
+      })),
+    );
+    for (const sub of status.submodules ?? []) {
+      const flags = [
+        sub.pointer_changed && '指针变更',
+        sub.tracked_modified && '内部修改',
+        sub.untracked && '内部未跟踪',
+      ].filter(Boolean);
+      const contents = flags.join('、') || (sub.scope === 'checked' ? '内部干净' : '无已报告变更');
+      const scope = sub.scope === 'checked' ? '已检查' : '内部检查范围未知';
+      items.push({ label: sub.path, description: `子模块 · ${contents} · ${scope}`, path: sub.path });
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title: `Git 状态（只读） · ${this.name}`,
+      placeHolder: items.length ? '选择文件或打开子模块' : '没有已报告的变更',
+    });
+    if (!picked || !live()) return;
+    const target = vscode.Uri.file(join(this.root, picked.path));
+    await vscode.commands.executeCommand(
+      subpaths.has(picked.path) ? 'vscode.openFolder' : 'vscode.open',
+      target,
+      ...(subpaths.has(picked.path) ? [true] : []),
+    );
+  }
+
   private async candidates(m: Record<string, unknown>): Promise<void> {
     if (this.mode !== 'agent') return;
     const seq = typeof m.seq === 'number' ? m.seq : 0;
