@@ -15,7 +15,7 @@ use crate::agent_session::{
 };
 
 #[derive(Clone, PartialEq)]
-struct TakeoverSelection {
+pub(super) struct TakeoverSelection {
     reference: Option<ModelRef>,
     model: Option<Model>,
     thinking: ModelThinkingLevel,
