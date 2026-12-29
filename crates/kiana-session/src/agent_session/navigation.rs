@@ -29,12 +29,7 @@ impl AgentSession {
         target_id: String,
         options: NavigateTreeOptions,
     ) -> Result<TreeNavigationResult, AgentSessionError> {
-        if self.core.is_streaming_active() {
-            return Err(AgentSessionError::TreeWhileStreaming);
-        }
-        if self.core.is_compacting() {
-            return Err(AgentSessionError::TreeWhileCompacting);
-        }
+        self.check_navigation_access(&options)?;
         let old_leaf_id = self
             .core
             .with_session(|manager| manager.get_leaf_id().map(str::to_string));
@@ -112,6 +107,7 @@ impl AgentSession {
                 }
             }
 
+            self.check_navigation_label(&label)?;
             let mut summary_text: Option<String> = None;
             let mut summary_details: Option<serde_json::Value> = None;
             let mut summary_usage: Option<Usage> = None;
@@ -194,9 +190,7 @@ impl AgentSession {
                         .map_err(|error| AgentSessionError::other(error.to_string()))?;
                 }
             } else {
-                self.core
-                    .with_session_mut(|manager| manager.select_branch_durable(new_leaf_id.as_deref()))
-                    .map_err(|error| AgentSessionError::other(error.to_string()))?;
+                self.select_navigation_branch(new_leaf_id.as_deref())?;
             }
             if let (Some(label), None) = (&label, &summary_entry) {
                 self.core

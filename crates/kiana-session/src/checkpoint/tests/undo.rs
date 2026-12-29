@@ -660,13 +660,15 @@ fn unledgered_rename_does_not_pair_edited_snapshot_file() {
 fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
     let fx = fixture(1);
     let commit = fx.snapshot();
-    fs::write(fx.workdir.join("src/a.py"), "agent edit\n").unwrap();
+    fs::write(fx.workdir.join("src/a.py"), "agent edit a\n").unwrap();
+    fs::write(fx.workdir.join("src/b.py"), "agent edit b\n").unwrap();
     fs::remove_file(fx.workdir.join("check.py")).unwrap();
     let mut ledger = fx.ledger();
     observe(
         &mut ledger,
         &[
             (FileChangeKind::Modify, "src/a.py", None),
+            (FileChangeKind::Modify, "src/b.py", None),
             (FileChangeKind::Delete, "check.py", None),
         ],
     );
@@ -674,35 +676,48 @@ fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
         .manager
         .restore(&fx.workdir, Some(&commit), &ledger)
         .unwrap();
-    assert_eq!(
-        report.restored,
-        vec!["check.py".to_string(), "src/a.py".to_string()]
-    );
     let mut undo_files = report.into_undo_files();
     let paths: Vec<&str> = undo_files.iter().map(|file| file.path.as_str()).collect();
-    assert_eq!(paths, vec!["check.py", "src/a.py"]);
+    assert_eq!(paths, vec!["check.py", "src/a.py", "src/b.py"]);
 
-    // Inject an fsync failure while undoing the second file.
-    let error = apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
-        Err(std::io::Error::other("injected fsync failure"))
+    // #759 writes before deleting: fail the second write after the first succeeds.
+    let calls = std::cell::Cell::new(0);
+    let error = apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |file| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            Err(std::io::Error::other("injected fsync failure"))
+        } else {
+            file.sync_all()
+        }
     })
     .unwrap_err();
     assert!(error.to_string().contains("io error"), "{error}");
-    assert!(!fx.workdir.join("check.py").exists());
+    assert_eq!(calls.get(), 2);
+    assert!(fx.workdir.join("check.py").exists());
     assert_eq!(
         fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
-        "a=1\n"
+        "agent edit a\n"
     );
-    assert_eq!(undo_files.len(), 1);
-    assert_eq!(undo_files[0].path, "src/a.py");
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/b.py")).unwrap(),
+        "b=2\n"
+    );
+    let remaining: Vec<&str> = undo_files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(remaining, vec!["src/b.py", "check.py"]);
 
-    // Retrying only undoes the remaining file.
     let restored = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
-    assert_eq!(restored, vec!["src/a.py".to_string()]);
+    assert_eq!(
+        restored,
+        vec!["src/b.py".to_string(), "check.py".to_string()]
+    );
     assert!(undo_files.is_empty());
     assert_eq!(
         fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
-        "agent edit\n"
+        "agent edit a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join("src/b.py")).unwrap(),
+        "agent edit b\n"
     );
     assert!(!fx.workdir.join("check.py").exists());
 }

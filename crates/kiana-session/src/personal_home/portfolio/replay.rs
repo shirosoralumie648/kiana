@@ -59,7 +59,12 @@ fn a_received_offer_outlives_ticket_rotation_and_profile_reopen() {
         );
         assert_eq!(fs::read(&file).unwrap(), rotated);
         let mut broken: serde_json::Value = serde_json::from_slice(&rotated).unwrap();
-        assert_eq!(broken["version"], VERSION);
+        let expected_version = if version == VERSION {
+            VERSION
+        } else {
+            origin::VERSION
+        };
+        assert_eq!(broken["version"], expected_version);
         broken.as_object_mut().unwrap().remove("consumed_offers");
         fs::write(&file, kiana_json::stringify(&broken)).unwrap();
         assert!(inspect(root).is_err());

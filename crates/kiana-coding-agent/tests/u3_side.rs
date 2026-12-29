@@ -416,9 +416,32 @@ async fn side_exit_leaves_no_extra_session_files_or_side_text() {
     let status = terminal.wait_exit(Duration::from_secs(15));
     assert!(status.success(), "terminal did not exit cleanly: {status}");
     let after = snapshot(sessions.path());
+    // Closing the main session releases its writer lease and removes its two
+    // per-session sidecars. The directory coordination lock remains in place.
+    let session_files: Vec<_> = before
+        .keys()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert_eq!(session_files.len(), 1, "exactly one main session");
+    let session = session_files[0];
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(session.file_name().expect("session filename"));
+    lock_name.push(".lock");
+    let lock_path = session.with_file_name(&lock_name);
+    lock_name.push(".owner.json");
+    let owner_path = session.with_file_name(&lock_name);
+    let mut expected_after = before.clone();
+    assert!(
+        expected_after.remove(&lock_path).is_some(),
+        "main writer lock exists before exit"
+    );
+    assert!(
+        expected_after.remove(&owner_path).is_some(),
+        "main writer owner exists before exit"
+    );
     assert_eq!(
-        after, before,
-        "exiting after a side answer leaves the session files untouched"
+        after, expected_after,
+        "exit removes only the main writer sidecars; session data and other files stay unchanged"
     );
 
     for (name, bytes) in &after {
