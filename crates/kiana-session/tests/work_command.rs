@@ -401,7 +401,7 @@ async fn usage_feedback_command_records_once_and_does_not_overwrite_another_requ
         assert_eq!(after.control.last_change.unwrap().command_id, operation);
 
         let feedback_id = upgraded["feedback"]["id"].as_str().unwrap();
-        let mut later = request(1, "make a revised table");
+        let mut later = self::request(1, "make a revised table");
         later.run_id = RunId::new("run-followup");
         store.begin_run(WorkRecord::new(later.clone(), session_id.clone(), None, None, 3)).await.unwrap();
         let mut later_result = WorkResult::failure(&later, "unused", 3, 4);
@@ -425,7 +425,7 @@ async fn usage_feedback_command_records_once_and_does_not_overwrite_another_requ
         let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(saved["evidence"]["runId"], "run-followup");
         assert_eq!(saved["evidence"]["userConfirmed"], true);
-        let mut later_again = request(1, "another run");
+        let mut later_again = self::request(1, "another run");
         later_again.run_id = RunId::new("run-later");
         store.begin_run(WorkRecord::new(later_again.clone(), session_id.clone(), None, None, 5)).await.unwrap();
         let later_again_result = WorkResult::failure(&later_again, "unused", 5, 6);

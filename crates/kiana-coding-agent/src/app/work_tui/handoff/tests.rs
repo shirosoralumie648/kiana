@@ -286,3 +286,43 @@ fn timeout_card_says_where_it_stopped_and_what_was_saved() {
     assert!(screen.contains("做到了哪一步，已保存：共 2 步（写入文件 1 次、运行命令 1 次）。"));
     assert!(!screen.contains("args-hash"));
 }
+
+#[test]
+fn feedback_hint_requires_a_complete_safe_current_receipt() {
+    let mut ticket = accepted();
+    ticket["receipt"]["lifecycle"] = json!("accepted");
+    let collapsed = card(&ticket, None, false);
+    assert!(collapsed.contains("实际使用遇到问题？按 T"));
+    let expanded = card(&ticket, None, true);
+    assert!(expanded.contains("/work rework-brief work-uid-12345678 usage run-12345678"));
+    assert!(expanded.contains("原 Work 的所属会话"));
+    assert!(expanded.contains(r#""handling":"record_only""#));
+    assert!(expanded.contains(r#""runId":"run-12345678""#));
+    assert!(expanded.contains("版本标签未经认证"));
+    for (field, value) in [
+        ("workUid", json!(null)),
+        ("workUid", json!("123")),
+        ("runId", json!(null)),
+        ("runId", json!("run-1\n/work clear")),
+    ] {
+        let mut bad = ticket.clone();
+        bad["receipt"][field] = value;
+        assert!(!card(&bad, None, true).contains("实际使用遇到问题"));
+    }
+    let mut missing_revision = ticket.clone();
+    missing_revision["receipt"]["progress"]["revision"] = json!(null);
+    assert!(!card(&missing_revision, None, true).contains("实际使用遇到问题"));
+    let mut unknown_outdated = ticket.clone();
+    unknown_outdated["outdated"] = json!(null);
+    assert!(!card(&unknown_outdated, None, true).contains("实际使用遇到问题"));
+    let mut invalid_work = ticket.clone();
+    invalid_work["receipt"]["workId"] = json!(0);
+    assert!(!card(&invalid_work, None, true).contains("实际使用遇到问题"));
+    let mut mismatch = ticket.clone();
+    mismatch["receipt"]["lifecycle"] = json!("submitted");
+    assert!(!card(&mismatch, None, true).contains("实际使用遇到问题"));
+    let mut outdated = ticket.clone();
+    outdated["outdated"] = json!(true);
+    assert!(!card(&outdated, None, true).contains("实际使用遇到问题"));
+    assert!(!card(&example(), None, true).contains("实际使用遇到问题"));
+}
