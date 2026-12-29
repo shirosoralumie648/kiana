@@ -126,9 +126,7 @@ class RuntimePerformance(unittest.TestCase):
         self.project = root / "kiana-project"
         self.project.mkdir()
         for step in range(1, STEPS + 1):
-            (self.project / f"read-{step:03d}.txt").write_text(
-                "LOCAL_READ_RESULT\n", encoding="utf-8"
-            )
+            (self.project / f"read-{step:03d}.txt").write_text("LOCAL_READ_RESULT\n", encoding="utf-8")
 
         self.server = server = ThreadingHTTPServer(("127.0.0.1", 0), MockModel)
         self.requests = server.requests = []
