@@ -7,7 +7,7 @@ pub(super) struct ReportGovernance {
     cwd: PathBuf,
     agent_dir: PathBuf,
     governance: McpGovernance,
-    show_policy: bool,
+    pub(super) show_policy: bool,
     pub(super) diagnostics: Vec<String>,
 }
 

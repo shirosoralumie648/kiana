@@ -470,23 +470,16 @@ fn project_approval_controls_mcp_menu_actions() {
     entry.scope = Some(McpServerScope::Project);
     lock(&shared).servers.push(McpServer::new(entry));
 
-    for (status, description, actions) in [
-        (Pending, "等待你批准", &[][..]),
-        (Rejected, "rejected", &[][..]),
-        (PolicyDenied, "管理员策略禁止连接", &[][..]),
+    for (status, description) in [
+        (Pending, "等待你批准"),
+        (Rejected, "rejected"),
+        (PolicyDenied, "管理员策略禁止连接"),
     ] {
         lock(&shared).servers[0].project_approval = Some(status);
         let server = find_server(&shared, "x").unwrap();
         assert!(!server.is_available());
         assert_eq!(describe_state(&server, true), description);
-        let menu = server_menu(&shared, "x");
-        assert_eq!(
-            menu.items
-                .iter()
-                .map(|item| item.value.as_str())
-                .collect::<Vec<_>>(),
-            actions,
-        );
+        assert!(server_menu(&shared, "x").items.is_empty());
     }
 }
 
