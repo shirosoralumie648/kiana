@@ -111,7 +111,8 @@
     <form id="pm-history-form">
       <label>搜索<input id="pm-history-search" maxlength="200" type="search"></label>
       <label>项目<input id="pm-history-project" maxlength="128"></label>
-      <label>起始日期<input id="pm-history-from" type="date"></label>
+      <p>日期按浏览器本地时区计算；消息按发送时间，工单按最后更新时间筛选。</p>
+<label>起始日期<input id="pm-history-from" type="date"></label>
       <label>结束日期<input id="pm-history-to" type="date"></label>
       <label>设备编号<input id="pm-history-device" maxlength="36"></label>
       <label>工单状态<select id="pm-history-state"><option value="">全部</option><option value="queued">排队</option><option value="running">运行中</option><option value="accepted">已验收</option><option value="accepted_manual">已验收（人工）</option><option value="needs_review">待核对</option><option value="reworked">已退回返工</option><option value="cancelled">已取消</option><option value="failed">失败</option></select></label>

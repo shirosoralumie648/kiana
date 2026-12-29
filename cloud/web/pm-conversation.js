@@ -5,6 +5,7 @@ let archivedTickets=[];
 let historyRevision=0;
 let exportAbort=null;
 let archiveCursor=null;
+let archiveFilters=null;
 let historyGeneration=0;
 let draftOwner='';
 const draftMode='kiana.pm.draft.enabled';
@@ -117,15 +118,22 @@ async function readHistory(reset=false){
   if(!usable())return;
   const generation=++historyGeneration;
   const host=document.getElementById('pm-history-output');
-  const q=document.getElementById('pm-history-search').value.trim();
-  const project=document.getElementById('pm-history-project').value.trim();
-  const state=document.getElementById('pm-history-state').value;
-  const device=document.getElementById('pm-history-device').value.trim();
+  if(reset||!archiveFilters){
+    const q=document.getElementById('pm-history-search').value.trim();
+    const project=document.getElementById('pm-history-project').value.trim();
+    const state=document.getElementById('pm-history-state').value;
+    const device=document.getElementById('pm-history-device').value.trim();
+    const date=document.getElementById('pm-history-from').value;
+    const end=document.getElementById('pm-history-to').value;
+    const start=date?new Date(date+'T00:00:00'):null;
+    const next=end?new Date(end+'T00:00:00'):null;
+    if(next)next.setDate(next.getDate()+1);
+    archiveFilters={q,project,state,device,from:start?.getTime(),to:next?next.getTime()-1:undefined};
+  }
+  const {q,project,state,device,from,to}=archiveFilters;
   const params=new URLSearchParams({q,project,state,device});
-  const date=document.getElementById('pm-history-from').value;
-  const end=document.getElementById('pm-history-to').value;
-  if(date)params.set('from',String(Date.parse(date+'T00:00:00Z')));
-  if(end)params.set('to',String(Date.parse(end+'T23:59:59.999Z')));
+  if(from!=null)params.set('from',String(from));
+  if(to!=null)params.set('to',String(to));
   if(!reset&&archiveCursor!=null)params.set('before',String(archiveCursor));
   try{
     const response=await fetch('/api/pm/history?'+params,{headers:accountHeaders(),signal:AbortSignal.timeout(8000),cache:'no-store'});
