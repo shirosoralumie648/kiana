@@ -471,9 +471,9 @@ fn project_approval_controls_mcp_menu_actions() {
     lock(&shared).servers.push(McpServer::new(entry));
 
     for (status, description, actions) in [
-        (Pending, "pending approval", &["approve"][..]),
+        (Pending, "等待你批准", &[][..]),
         (Rejected, "rejected", &[][..]),
-        (PolicyDenied, "blocked by policy", &[][..]),
+        (PolicyDenied, "管理员策略禁止连接", &[][..]),
     ] {
         lock(&shared).servers[0].project_approval = Some(status);
         let server = find_server(&shared, "x").unwrap();

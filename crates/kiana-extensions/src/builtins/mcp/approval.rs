@@ -1,64 +1,89 @@
-//! Approval of project-defined MCP servers and persistence of the user's choice.
+//! Project MCP review. The approved identity comes from the effective configuration.
 
-use std::fs;
+use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
-use kiana_config::atomic_file::{AtomicWriteMode, acquire_lock_sync_with_retry, write_atomic};
-use kiana_config::settings::permissions::local_settings_path;
-use kiana_config::{McpApprovalState, McpGovernance, McpGovernancePaths, McpServerDecision};
-use kiana_ext_api::LocalBoxFuture;
-use kiana_ext_api::types::ExtensionContextApi;
-use kiana_ext_api::ui::ExtensionUIDialogOptions;
+use kiana_config::{McpApprovalState, McpGovernance, McpServerDecision};
 use serde_json::{Value, json};
 
-use super::config::{McpServerConfig, McpServerEntry, McpServerScope};
+use super::approval_store::{ApprovalStore, StoredDecision};
+use super::config::{McpServerEntry, config_to_value};
+use super::index::governance_decision;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProjectApprovalChoice {
-    Approve,
-    ApproveAll,
-    Reject,
-    Dismiss,
-}
+pub(super) type Fingerprint = BTreeMap<String, String>;
 
-pub(super) const APPROVAL_OPTIONS: [(&str, ProjectApprovalChoice); 3] = [
-    ("Approve", ProjectApprovalChoice::Approve),
-    ("Approve all", ProjectApprovalChoice::ApproveAll),
-    ("Reject", ProjectApprovalChoice::Reject),
-];
-
-pub(super) fn approval_choice(label: Option<&str>) -> ProjectApprovalChoice {
-    APPROVAL_OPTIONS
+pub(super) fn fingerprint(entry: &McpServerEntry) -> Fingerprint {
+    const FIELDS: &[&str] = &[
+        "type",
+        "command",
+        "args",
+        "cwd",
+        "url",
+        "env",
+        "headers",
+        "oauth",
+        "auth",
+        "enabled",
+        "exposure",
+        "toolExposure",
+        "writeContracts",
+    ];
+    let mut config = config_to_value(&entry.config);
+    let mut fields: Fingerprint = FIELDS
         .iter()
-        .find_map(|&(text, choice)| (label == Some(text)).then_some(choice))
-        .unwrap_or(ProjectApprovalChoice::Dismiss)
+        .filter_map(|field| {
+            config
+                .remove(*field)
+                .map(|value| ((*field).to_owned(), digest(&value)))
+        })
+        .collect();
+    if !config.is_empty() {
+        fields.insert("other".into(), digest(&Value::Object(config)));
+    }
+    fields.insert(
+        "source".into(),
+        digest(&json!([entry.source, entry.override_])),
+    );
+    fields
 }
 
-pub trait ApprovalPrompt {
-    fn has_ui(&self) -> bool;
-    fn ask(&mut self, server: &str) -> LocalBoxFuture<'_, ProjectApprovalChoice>;
+fn digest(value: &Value) -> String {
+    kiana_ai::model_catalog::sha256_hex(&kiana_json::stringify_canonical_lexical(value))
 }
 
-pub struct ContextApprovalPrompt(pub Arc<dyn ExtensionContextApi>);
+pub(super) fn stored_decision(
+    entry: &McpServerEntry,
+    agent_dir: &Path,
+    cwd: &Path,
+) -> io::Result<StoredDecision> {
+    ApprovalStore::new(agent_dir, cwd)?.decision(&entry.name, &fingerprint(entry))
+}
 
-impl ApprovalPrompt for ContextApprovalPrompt {
-    fn has_ui(&self) -> bool {
-        self.0.has_ui()
+/// Retained by live project connections so another session's revocation blocks new requests.
+pub(super) struct ProjectAccess {
+    cwd: PathBuf,
+    store: ApprovalStore,
+    fingerprint: Fingerprint,
+}
+
+impl ProjectAccess {
+    pub(super) fn new(entry: &McpServerEntry, agent_dir: &Path, cwd: &Path) -> io::Result<Self> {
+        Ok(Self {
+            cwd: cwd.to_owned(),
+            store: ApprovalStore::new(agent_dir, cwd)?,
+            fingerprint: fingerprint(entry),
+        })
     }
 
-    fn ask(&mut self, server: &str) -> LocalBoxFuture<'_, ProjectApprovalChoice> {
-        let title = format!("Allow project MCP server \"{server}\" to connect?");
-        Box::pin(async move {
-            let options = APPROVAL_OPTIONS.map(|(text, _)| text.to_owned());
-            let opts = ExtensionUIDialogOptions {
-                signal: self.0.signal(),
-                ..Default::default()
-            };
-            let selection = self.0.ui().select(&title, &options, Some(opts)).await;
-            approval_choice(selection.as_deref())
-        })
+    pub(super) fn allowed(&self, name: &str) -> bool {
+        self.cwd
+            .canonicalize()
+            .is_ok_and(|project| project == self.store.project())
+            && self
+                .store
+                .decision(name, &self.fingerprint)
+                .is_ok_and(|decision| decision.approved)
     }
 }
 
@@ -73,28 +98,26 @@ pub enum ProjectApprovalStatus {
 }
 
 impl ProjectApprovalStatus {
-    pub fn from_governance(entry: &McpServerEntry, governance: Option<&McpGovernance>) -> Self {
+    pub(super) fn evaluate(
+        entry: &McpServerEntry,
+        governance: Option<&McpGovernance>,
+        agent_dir: &Path,
+        cwd: &Path,
+    ) -> Self {
         let Some(governance) = governance else {
             return Self::GovernanceUnavailable;
         };
-        let decision = match &entry.config {
-            McpServerConfig::Stdio(config) => {
-                let command: Vec<_> = std::iter::once(config.command.clone())
-                    .chain(config.args.iter().flatten().cloned())
-                    .collect();
-                governance.decision(&entry.name, Some(&command), None)
-            }
-            McpServerConfig::Http(config) => {
-                governance.decision(&entry.name, None, Some(&config.url))
-            }
-        };
+        let decision = governance_decision(governance, entry);
         if decision.policy == McpServerDecision::Denied {
             return Self::PolicyDenied;
         }
-        match decision.approval {
-            McpApprovalState::Approved => Self::Approved,
-            McpApprovalState::Pending => Self::Pending,
-            McpApprovalState::Rejected => Self::Rejected,
+        if decision.approval == McpApprovalState::Rejected {
+            return Self::Rejected;
+        }
+        match stored_decision(entry, agent_dir, cwd) {
+            Ok(decision) if decision.approved => Self::Approved,
+            Ok(_) => Self::Pending,
+            Err(_) => Self::GovernanceUnavailable,
         }
     }
 
@@ -110,119 +133,116 @@ impl ProjectApprovalStatus {
     }
 }
 
-/// Visit pending project servers in order. Reload governance after each saved choice so an
-/// approval applies only if it is effective, and Approve all skips the remaining prompts.
-pub async fn run_project_approvals(
-    prompt: &mut dyn ApprovalPrompt,
-    cwd: &Path,
-    paths: &McpGovernancePaths,
-    governance: &mut McpGovernance,
-    servers: &[McpServerEntry],
-    mut log: impl FnMut(&str),
-) -> Result<(), String> {
-    let has_ui = prompt.has_ui();
-    for server in servers {
-        if server.scope != Some(McpServerScope::Project)
-            || ProjectApprovalStatus::from_governance(server, Some(governance))
-                != ProjectApprovalStatus::Pending
-        {
-            continue;
-        }
-        if !has_ui {
-            log(&format!(
-                "mcp: server \"{}\" pending approval (non-interactive)",
-                server.name
-            ));
-            continue;
-        }
-        let choice = prompt.ask(&server.name).await;
-        if choice != ProjectApprovalChoice::Dismiss {
-            let path = local_settings_path(cwd);
-            write_project_approval(&path, &server.name, choice)
-                .map_err(|error| format!("Could not update {}: {error}", path.display()))?;
-            *governance = McpGovernance::load_with_paths(cwd, paths)
-                .map_err(|error| format!("Could not reload MCP governance: {error}"))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::mcp::approval_store::StoreChoice;
+    use crate::builtins::mcp::config::McpServerScope;
+    use crate::builtins::mcp::diagnostic::review_transport;
+    use kiana_config::McpGovernancePaths;
+    use kiana_core::mcp_servers::validate_mcp_server_config;
+    use std::fs;
+
+    fn entry(raw: Value) -> McpServerEntry {
+        McpServerEntry {
+            name: "probe".into(),
+            config: validate_mcp_server_config("probe", &raw).unwrap(),
+            source: ".kiana/mcp.json".into(),
+            scope: Some(McpServerScope::Project),
+            override_: None,
         }
     }
-    Ok(())
-}
 
-pub(super) fn write_project_approval(
-    path: &Path,
-    server: &str,
-    choice: ProjectApprovalChoice,
-) -> io::Result<()> {
-    let key = match choice {
-        ProjectApprovalChoice::Approve => "enabledMcpjsonServers",
-        ProjectApprovalChoice::ApproveAll => "enableAllProjectMcpServers",
-        ProjectApprovalChoice::Reject => "disabledMcpjsonServers",
-        ProjectApprovalChoice::Dismiss => return Ok(()),
-    };
-    // Use the same lock as other settings writers. The general permissions writer forces
-    // 0600 on existing local files, so use the atomic writer's preserve-or-private mode here.
-    let parent = path
-        .parent()
-        .expect("local settings have a parent directory");
-    check_settings_path(parent, true)?;
-    fs::create_dir_all(parent)?;
-    let _lock = acquire_lock_sync_with_retry(path).map_err(io::Error::other)?;
-    check_settings_path(parent, true)?;
-    check_settings_path(path, false)?;
-    let mut root: Value = match fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
-        Ok(_) => json!({}),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error),
-    };
-    let permissions = root
-        .as_object_mut()
-        .ok_or_else(|| invalid_settings("settings must be a JSON object"))?
-        .entry("permissions")
-        .or_insert(Value::Null);
-    if permissions.is_null() {
-        *permissions = json!({});
+    #[test]
+    fn approvals_bind_project_and_effective_configuration_without_importing_legacy_grants() {
+        use ProjectApprovalStatus::{Approved, Pending, PolicyDenied, Rejected};
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        let sibling = root.path().join("sibling");
+        let agent = root.path().join("agent");
+        let system = root.path().join("system");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::create_dir(&agent).unwrap();
+        fs::create_dir(&system).unwrap();
+        let paths = McpGovernancePaths {
+            system_dir: system.clone(),
+            managed_settings: system.join("managed-settings.json"),
+            enterprise_settings: system.join("enterprise-settings.json"),
+            user_settings: agent.join("settings.json"),
+        };
+        let legacy = br#"{"permissions":{"enabledMcpjsonServers":["probe"],"enableAllProjectMcpServers":true}}"#;
+        fs::write(&paths.user_settings, legacy).unwrap();
+        let first =
+            entry(json!({"command":"test-probe","args":["one"],"env":{"MY_PASSWORD":"fixture-a"}}));
+        let changed =
+            entry(json!({"command":"test-probe","args":["two"],"env":{"MY_PASSWORD":"fixture-b"}}));
+        let evaluate = |entry: &McpServerEntry, project: &Path| {
+            let policy = McpGovernance::load_with_paths(project, &paths).unwrap();
+            ProjectApprovalStatus::evaluate(entry, Some(&policy), &agent, project)
+        };
+
+        assert_eq!(evaluate(&first, &cwd), Pending);
+        let store = ApprovalStore::new(&agent, &cwd).unwrap();
+        store
+            .record("probe", &fingerprint(&first), StoreChoice::Approve)
+            .unwrap();
+        assert_eq!(fs::read(&paths.user_settings).unwrap(), legacy.as_slice());
+        assert_eq!(evaluate(&first, &cwd), Approved);
+        let live_connection = ProjectAccess::new(&first, &agent, &cwd).unwrap();
+        assert!(live_connection.allowed("probe"));
+        assert_eq!(evaluate(&first, &sibling), Pending);
+        assert_eq!(evaluate(&changed, &cwd), Pending);
+        let decision = stored_decision(&changed, &agent, &cwd).unwrap();
+        assert_eq!(decision.changed_fields, ["args", "env"]);
+
+        fs::write(
+            &paths.user_settings,
+            br#"{"permissions":{"disabledMcpjsonServers":["probe"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(evaluate(&first, &cwd), Rejected);
+        fs::write(
+            &paths.managed_settings,
+            br#"{"deniedMcpServers":[{"serverName":"probe"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(evaluate(&first, &cwd), PolicyDenied);
+        fs::remove_file(&paths.managed_settings).unwrap();
+        fs::write(&paths.user_settings, legacy).unwrap();
+
+        store
+            .record("probe", &fingerprint(&first), StoreChoice::Revoke)
+            .unwrap();
+        assert!(!live_connection.allowed("probe"));
+        assert_eq!(evaluate(&first, &cwd), Pending);
+        store
+            .record("probe", &fingerprint(&changed), StoreChoice::Suppress)
+            .unwrap();
+        assert_eq!(evaluate(&changed, &cwd), Pending);
+        assert!(stored_decision(&changed, &agent, &cwd).unwrap().suppressed);
+        assert!(!stored_decision(&first, &agent, &cwd).unwrap().suppressed);
     }
-    let permissions = permissions
-        .as_object_mut()
-        .ok_or_else(|| invalid_settings("permissions must be a JSON object"))?;
-    if choice == ProjectApprovalChoice::ApproveAll {
-        if permissions.get(key) == Some(&Value::Bool(true)) {
-            return Ok(());
-        }
-        permissions.insert(key.to_owned(), Value::Bool(true));
-    } else {
-        let names = permissions.entry(key).or_insert(Value::Null);
-        if names.is_null() {
-            *names = json!([]);
-        }
-        let names = names
-            .as_array_mut()
-            .ok_or_else(|| invalid_settings(format!("permissions.{key} must be an array")))?;
-        if names.iter().any(|name| name.as_str() == Some(server)) {
-            return Ok(());
-        }
-        names.push(Value::String(server.to_owned()));
-    }
-    let text = kiana_json::js_object::stringify_pretty(&root, 2);
-    kiana_config::settings::watch::mark_internal_write(path);
-    write_atomic(path, text.as_bytes(), AtomicWriteMode::PreserveOrPrivate)
-}
 
-fn invalid_settings(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
-fn check_settings_path(path: &Path, directory: bool) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if directory && metadata.is_dir() => Ok(()),
-        Ok(metadata) if !directory && metadata.is_file() && !metadata.permissions().readonly() => {
-            Ok(())
-        }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Refusing to edit local settings through {}", path.display()),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    #[test]
+    fn project_review_preserves_argument_boundaries_and_redacts_url_credentials() {
+        let entry = entry(json!({"command":"fixture","args":[
+            "value with spaces",
+            "--endpoint=https://alice:plainpass@example.test/mcp?key=plainvalue#private-fragment",
+            "https://bob:secondpass@example.test/other?secret=secondvalue",
+            "--token", "fixture-token"
+        ]}));
+        let rendered: Vec<String> = serde_json::from_str(&review_transport(&entry)).unwrap();
+        assert_eq!(
+            rendered,
+            [
+                "fixture",
+                "value with spaces",
+                "--endpoint=https://example.test/mcp",
+                "https://example.test/other",
+                "--token",
+                "***",
+            ]
+        );
     }
 }

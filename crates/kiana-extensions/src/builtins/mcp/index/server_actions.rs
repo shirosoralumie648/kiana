@@ -109,6 +109,13 @@ fn save_config(
         .iter_mut()
         .find(|server| server.entry.name == name)
     {
+        if entry != server.entry
+            && server.project_approval
+                == Some(crate::builtins::mcp::approval::ProjectApprovalStatus::Approved)
+        {
+            server.project_approval =
+                Some(crate::builtins::mcp::approval::ProjectApprovalStatus::Pending);
+        }
         server.entry = entry;
     }
     None
@@ -145,6 +152,27 @@ fn combine_tokens(
     combined
 }
 
+fn can_use_connection(state: &SharedState, server: &super::McpServer) -> bool {
+    if !server.is_available() {
+        return false;
+    }
+    let policy = super::current_policy(state);
+    if super::policy_block_reason(&policy, &server.entry).is_some() {
+        return false;
+    }
+    if server.project_approval.is_none() {
+        return true;
+    }
+    let cwd = lock(state).session_cwd.clone();
+    use crate::builtins::mcp::approval::ProjectApprovalStatus;
+    ProjectApprovalStatus::evaluate(
+        &server.entry,
+        policy.as_ref().ok().and_then(|p| p.as_deref()),
+        &kiana_core::config::get_agent_dir(),
+        &cwd,
+    ) == ProjectApprovalStatus::Approved
+}
+
 /// 登录，然后重连。返回错误消息。TS: `signIn`。
 ///
 /// 顺序：取连接与 `oauthUrl`（缺失时返回 `"MCP server \"{name}\" does not use OAuth."`）→
@@ -162,8 +190,8 @@ pub(super) async fn sign_in(
     prompt: Arc<dyn McpSignInPrompt>,
     cancel: Option<CancellationToken>,
 ) -> Option<String> {
-    let connection = find_server(state, name).and_then(|server| server.connection);
-    let Some(connection) = connection else {
+    let server = find_server(state, name).filter(|server| can_use_connection(state, server));
+    let Some(connection) = server.and_then(|server| server.connection) else {
         return Some(format!("MCP server \"{name}\" does not use OAuth."));
     };
     let Some(url) = connection.oauth_url().map(str::to_string) else {
@@ -175,6 +203,7 @@ pub(super) async fn sign_in(
     };
     let session = lock(state).session.clone();
     let signal = combine_tokens(&session, cancel.as_ref());
+    let signal = combine_tokens(&signal, Some(&connection.shutdown_signal()));
     let credentials = credentials_for(state);
     let store: Arc<dyn McpOAuthStateStore> =
         Arc::new(credentials.for_server_with_stored_issuer(name, &url));
@@ -195,6 +224,15 @@ pub(super) async fn sign_in(
         }
         Err(McpSignInError::Cancelled(_)) => return Some("Sign-in cancelled.".to_string()),
         Err(error) => return Some(format!("Sign-in failed: {error}")),
+    }
+    if !find_server(state, name).is_some_and(|server| {
+        server
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+            && can_use_connection(state, &server)
+    }) {
+        return Some("MCP approval or configuration changed during sign-in.".into());
     }
     *connection
         .challenge
@@ -235,7 +273,8 @@ pub(super) async fn reconnect(
     state: &SharedState,
     name: &str,
 ) -> Option<String> {
-    let Some(server) = find_server(state, name) else {
+    let Some(server) = find_server(state, name).filter(|server| can_use_connection(state, server))
+    else {
         return Some(format!("MCP server \"{name}\" is disabled."));
     };
     let Some(connection) = server.connection else {
@@ -253,6 +292,16 @@ pub(super) async fn reconnect(
     }
     if let Some(previous) = previous_ready {
         wait_ready(&previous).await;
+    }
+    if !find_server(state, name).is_some_and(|server| {
+        server
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+            && can_use_connection(state, &server)
+    }) {
+        let _ = ready_sender.send(true);
+        return Some("MCP approval or configuration changed before reconnecting.".into());
     }
     let result = connection.reconnect().await;
     let _ = ready_sender.send(true);
@@ -395,6 +444,24 @@ pub(super) fn set_exposure(
     );
     if failed.is_some() {
         return failed;
+    }
+    let detached = {
+        let mut guard = lock(state);
+        guard
+            .servers
+            .iter_mut()
+            .find(|server| server.entry.name == name && !server.is_available())
+            .and_then(|server| {
+                server.attempt = None;
+                server.ready = None;
+                server.connection.take()
+            })
+    };
+    if let Some(connection) = detached {
+        drop(track(
+            local,
+            Box::pin(async move { connection.close().await }),
+        ));
     }
     register_tools(&local.api(), state);
     emit_change(local);

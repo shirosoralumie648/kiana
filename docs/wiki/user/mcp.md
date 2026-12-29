@@ -22,7 +22,7 @@ kiana mcp login example
 
 ## 会话里的服务器面板
 
-输入 `/mcp`，或者点底栏的「MCP 1 个失败」。每行都标出来源、连接状态和工具数。用 ↑↓ 选中服务器，按 Enter 查看工具名称和最近一次错误。修好配置依赖后选「重连」。选「本会话停用」会断开连接并撤下工具，选「恢复连接」即可恢复。停用状态不写入配置。未信任的项目只提示已跳过，面板不会解析清单或启动其中的进程。
+输入 `/mcp`，或者点底栏的 MCP 状态。每行都标出来源、连接状态和工具数。用 ↑↓ 选中服务器，按 Enter 查看工具名称和最近一次错误。修好配置依赖后选「重连」。选「本会话停用」会断开连接并撤下工具，选「恢复连接」即可恢复。停用状态不写入配置。未信任的项目只提示已跳过，面板不会解析清单或启动其中的进程。
 
 选「添加服务器」后输入名称，再输入 HTTP(S) 地址或本地命令。程序和参数按空白分隔，不经过 shell。路径带空格时可输入 JSON 数组，如 `["node","/opt/my tools/server.js"]`。不要把凭据放进命令或地址。需要自定义请求头时请使用下方的配置方式。
 
@@ -71,20 +71,17 @@ MCP 配置按 `user` → `project` → `local` 的顺序合并。
 
 ### 项目服务器批准
 
-**在做**（#290，最后核对 2026-12-29）
+受信任项目的共享服务器还需单独批准。普通 Agent 终端首次发现待审批的连接时，会逐个显示配置文件、命令及参数，或 HTTP 地址。敏感参数和地址中的凭据会遮盖。底栏和 `/mcp` 列表显示「等待你批准」。请选择以下操作。
 
-普通 Agent 终端初次发现待审批的项目连接时，逐个显示来源和启动命令及参数，或 HTTP 地址，供用户选择「允许」「这次不用」「不再询问」。底栏和服务器列表单独显示等待状态。管理员禁止的连接标明原因，且没有批准入口。
+- 「允许」保存当前项目这份配置的批准，立即连接并刷新工具。服务要求 OAuth 时，终端进入现有登录流程。
+- 「这次不用」跳过本次会话的这份配置。
+- 「不再询问」保存对这份配置的决定。它保持断开，也可以随时在 `/mcp` 主动批准。
 
-在 `/mcp` 中可以批准和撤销项目连接。批准绑定项目与完整配置。有效配置变化后重新询问，并显示发生变化的字段。批准后立即刷新工具，需要 OAuth 时进入现有登录流程。凭据配置仅用于本地连接，通用状态接口不携带凭据。
+打开 `/mcp` 可以重新检查、批准或撤销。撤销会断开本会话的连接并撤下工具。已打开的其他会话会在下一次请求前复核审批。重新打开面板或重新启动会话时，程序重读项目配置。有效配置改动后，旧批准失效，核对页面显示发生变化的字段。若文件刚好在确认过程中发生变化，面板要求重新核对。
 
+审批保存在 `<agentDir>/mcp-project-approvals.json`，其中只有版本、项目路径、服务器名、决定和配置摘要。旧版 `permissions.enabledMcpjsonServers` 和 `permissions.enableAllProjectMcpServers` 保留原样，但新版会请用户重新批准，因为旧设置没有记录用户核对过的配置。`permissions.disabledMcpjsonServers` 和管理员策略仍然优先。项目提供的设置文件不能自行授予批准。
 
-受信任项目的共享服务器还需单独批准。当前终端没有项目服务器审批面板。
-
-批准只读取 User 层的 `<agentDir>/settings.json` 与 Local 层的 `.kiana/settings.local.json`。仓库提供的 `.kiana/settings.json` 无权批准自身的 MCP 服务器。三项批准设置都位于 `permissions` 下。
-
-- `disabledMcpjsonServers` 中的拒绝优先于所有批准。
-- `enabledMcpjsonServers` 批准列出的服务器。`enableAllProjectMcpServers: true` 批准当前项目的全部共享服务器，仍受显式拒绝与管理员策略约束。需要通过 `kiana config set` 或编辑 Local settings 保存这些设置。
-- 其余服务器保持 `pending approval`。非交互会话继续运行并跳过这些服务器，`mcp list` 也只报告待批准状态。
+非交互会话和 `kiana mcp list/login` 不会连接尚未批准的项目服务器。通用 Host 状态只报告连接状态，不包含审批页的命令、参数、地址或凭据。
 
 ### 管理员策略
 
@@ -482,7 +479,7 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | 登录超时 | 默认 300 秒；浏览器无法访问回环回调地址、回调端口被占用或授权未完成都会超时 |
 | 回调端口报 `EADDRINUSE` | 换 `oauth.callbackPort`，或去掉固定端口让系统分配 |
 | 项目服务器被忽略 | 项目未受信任。用 `--approve` 信任本次运行，或在普通交互启动时通过项目信任选择器保存决定；在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源 |
-| 项目服务器显示 `pending approval` | 在 User 或 Local settings 中检查 `permissions.enabledMcpjsonServers`、`permissions.disabledMcpjsonServers` 与 `permissions.enableAllProjectMcpServers` |
+| 项目服务器等待审批 | 在 Agent 终端打开 `/mcp` 核对并批准。若服务器被本机设置拒绝，请检查 `permissions.disabledMcpjsonServers` |
 | 服务器显示 `blocked by policy` | 查看 `mcp list` 中的规则标签和冲突诊断 |
 | `config error: server "..." ...` | JSON 形状或字段校验失败；按本页“校验规则”修正 |
 | MCP 工具调用报 `has been updated` | 服务器通过 `notifications/tools/list_changed` 更新了参数或返回约定；按刷新后的工具定义重新准备调用，不要自动重放写操作 |

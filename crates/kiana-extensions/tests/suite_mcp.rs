@@ -5,7 +5,6 @@ mod builtin_registry;
 mod codemode_store;
 mod codemode_worker_admission;
 mod llama_extension;
-mod mcp_approval;
 mod mcp_command;
 mod mcp_config;
 mod mcp_connections;

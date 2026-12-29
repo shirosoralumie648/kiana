@@ -25,9 +25,7 @@ use crate::logging::timestamp_now;
 mod internal_writes;
 use internal_writes::SuppressedWrite;
 pub(super) use internal_writes::replace_with_internal_mark;
-pub use internal_writes::{
-    InternalWrites, armed_internal_writes, global_internal_writes, mark_internal_write,
-};
+pub use internal_writes::{InternalWrites, armed_internal_writes, global_internal_writes};
 
 pub const DEBOUNCE_MS: u64 = 250;
 pub const DELETION_GRACE_MS: u64 = 1700;

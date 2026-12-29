@@ -140,6 +140,69 @@ class TrustedProject(ResourceFixture):
         self.quit()
 
 
+class SharedProjectApprovals(ResourceFixture):
+    args = ["--app", "agent", "--approve"]
+    width = 140
+    height = 40
+
+    def setup_resources(self):
+        self.shared = self.project / ".kiana" / "mcp.json"
+        self.shared.parent.mkdir()
+        self.lab = self.project / "lab-fixture"
+        self.later = self.project / "later-fixture"
+        self.lab.mkdir()
+        self.later.mkdir()
+        self.lab_config = {**self.config, "args": [
+            str(self.peer), str(self.lab), "--token=fixture-approval-secret",
+        ]}
+        self.later_config = {**self.config, "args": [str(self.peer), str(self.later)]}
+        self.write_project_mcp()
+
+    def write_project_mcp(self):
+        self.shared.write_text(json.dumps(dict(mcpServers={
+            "lab": self.lab_config,
+            "later": self.later_config,
+        })))
+
+    def test_project_review_blocks_spawn_then_rechecks_changed_configuration_and_revokes(self):
+        def wait_for_review(name):
+            marker = f"{name} · 来源"
+            if marker not in "".join(self.rows().values()):
+                self.expect(marker)
+
+        wait_for_review("lab")
+        handshakes = self.lab / "handshakes"
+        self.assertFalse(handshakes.exists())
+        self.assertFalse((self.later / "handshakes").exists())
+        self.key(DOWN + "\r", "lab · 操作完成")
+        self.assertEqual(handshakes.read_text().splitlines(), ["initialize"])
+
+        wait_for_review("later")
+        self.key(DOWN + DOWN + "\r", "later · 操作完成")
+        self.assertFalse((self.later / "handshakes").exists())
+
+        self.lab_config["args"].append("changed-fixture-parameter")
+        self.write_project_mcp()
+        self.send("/mcp", "等待你批准")
+        self.point("lab", "核对并批准")
+        refreshed = self.point("核对并批准", "已更改：args")
+        self.assertIn("changed-fixture-parameter", refreshed)
+        self.assertEqual(handshakes.read_text().splitlines(), ["initialize"])
+        self.key(DOWN + "\r", "lab · 操作完成")
+        self.assertEqual(handshakes.read_text().splitlines(), ["initialize", "initialize"])
+
+        self.point("撤销批准", "等待你批准")
+        self.assertEqual(handshakes.read_text().splitlines(), ["initialize", "initialize"])
+        self.assertFalse((self.later / "handshakes").exists())
+        self.key(ESC, "MCP 服务器")
+        self.key(ESC, "Ctrl+P 命令")
+        self.send("Check the available tools", "确认完成")
+        for name in (tool["function"]["name"] for tool in self.requests[-1].get("tools", [])):
+            self.assertNotEqual(name, "mcp__lab__echo")
+        self.assertNotIn(b"fixture-approval-secret", self.output)
+        self.quit()
+
+
 class Startup(ResourceFixture):
     def setup_resources(self):
         self.file.write_text(json.dumps(dict(mcpServers=dict(lab=self.config))))

@@ -2,7 +2,10 @@
 use super::*;
 use crate::terminal_ui::{clean, style::*};
 use kiana_core::source_info::SourceScope;
+use kiana_extensions::builtins::mcp::index::panel::ApprovalDetails;
 use kiana_session::resource_panels::{self as host, Action, ServerRow, SkillRow};
+use std::cell::Cell;
+use std::collections::HashSet;
 
 mod actions;
 mod login;
@@ -18,6 +21,7 @@ enum Page {
     Confirm,
     Install,
     ConfirmInstall,
+    Approval,
 }
 
 #[derive(Default)]
@@ -32,6 +36,13 @@ pub(super) struct Manager {
     job: Option<tokio::task::JoinHandle<Result<String, String>>>,
     last: Option<Instant>,
     pub(super) failures: usize,
+    review: Option<ApprovalDetails>,
+    reviewed: HashSet<String>,
+    review_offset: usize,
+    review_history: Vec<usize>,
+    review_visible: Cell<usize>,
+    automatic: bool,
+    login_after_approval: bool,
 }
 
 impl Drop for Manager {
@@ -48,6 +59,9 @@ fn state(s: &ServerRow) -> String {
         "connecting" => "连接中",
         "needs_auth" => "需要登录",
         "disabled" => "已停用",
+        "pending-approval" => "等待你批准",
+        "rejected" => "已拒绝",
+        "policy-denied" => "管理员规定禁止",
         _ => "失败",
     };
     let scope = match s.source.as_str() {
@@ -88,6 +102,7 @@ impl Manager {
             Page::Confirm => "连接测试前确认",
             Page::Install => "输入技能包来源",
             Page::ConfirmInstall => "确认安装到用户目录",
+            Page::Approval => "项目 MCP · 核对后决定",
         }
     }
     pub(super) fn form(&self) -> bool {
@@ -95,6 +110,19 @@ impl Manager {
     }
     fn server_actions(s: &ServerRow) -> Vec<Choice> {
         let mut items = Vec::new();
+        if s.state == "policy-denied" {
+            return items;
+        }
+        if s.state == "rejected" {
+            return items;
+        }
+        if s.state == "pending-approval" {
+            items.push(Choice::new("review", "核对并批准", "查看来源和连接内容"));
+            return items;
+        }
+        if s.source == "project" {
+            items.push(Choice::new("revoke", "撤销批准", "断开并移除工具"));
+        }
         if s.paused {
             items.push(Choice::new("resume", "恢复连接", "仅本会话"));
         } else if s.state != "disabled" {
@@ -149,6 +177,13 @@ impl Manager {
                 }
                 items.push(Choice::new("back", "返回服务器列表", "Esc"));
             }
+            Page::Approval => {
+                items.push(Choice::new("later", "这次不用", "本次会话不再询问"));
+                items.push(Choice::new("allow", "允许", "批准当前显示的连接"));
+                items.push(Choice::new("deny", "不再询问", "拒绝此连接"));
+                items.push(Choice::new("previous", "上一段", "核对完整内容"));
+                items.push(Choice::new("next", "下一段", "核对完整内容"));
+            }
             Page::Scope => {
                 items.push(Choice::new("user", "用户", "所有工作目录"));
                 items.push(Choice::new(
@@ -174,6 +209,22 @@ impl Manager {
             _ => {}
         }
         items
+    }
+
+    fn review_text(&self) -> String {
+        self.review
+            .as_ref()
+            .map(|review| {
+                let mut text = format!(
+                    "{} · 来源：{} · 连接：{}",
+                    review.name, review.source, review.launch
+                );
+                if !review.changed_fields.is_empty() {
+                    text.push_str(&format!(" · 已更改：{}", review.changed_fields.join("、")));
+                }
+                clean(&text)
+            })
+            .unwrap_or_default()
     }
 
     fn details(&self) -> Vec<String> {
@@ -221,7 +272,47 @@ impl Manager {
     }
 }
 
+// Advance only by characters actually displayed, even after a terminal resize.
+fn review_page(text: &str, offset: usize, width: usize, capacity: usize) -> (Vec<String>, usize) {
+    if width == 0 || capacity == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    let mut line_width = 0;
+    for ch in text.chars().skip(offset) {
+        let char_width = kiana_tui::text::visible_width(&ch.to_string());
+        if line_width + char_width > width {
+            if line.is_empty() {
+                break;
+            }
+            lines.push(std::mem::take(&mut line));
+            if lines.len() == capacity {
+                break;
+            }
+            line_width = 0;
+            if char_width > width {
+                break;
+            }
+        }
+        line.push(ch);
+        line_width += char_width;
+        used += 1;
+    }
+    if !line.is_empty() && lines.len() < capacity {
+        lines.push(line);
+    }
+    (lines, used)
+}
+
 impl Ui {
+    pub(super) fn hide_resource_details(&self) {
+        if self.manager.page == Page::Approval {
+            self.manager.review_visible.set(0);
+        }
+    }
+
     pub(super) fn skill_rows(&mut self) -> Vec<Choice> {
         self.manager.data = host::inventory(&self.session);
         let data = &self.manager.data;
@@ -266,7 +357,22 @@ impl Ui {
         let t = self.theme;
         let items = self.choices();
         let mut lines = vec![t.ink(Hint, &clip(title, w))];
-        let detail = if self.manager.job.is_some() || self.picker == Some(Picker::Resources) {
+        if self.manager.page == Page::Approval && self.manager.job.is_none() {
+            let text = self.manager.review_text();
+            let (page, consumed) = review_page(
+                &text,
+                self.manager.review_offset,
+                w,
+                cap.saturating_sub(2).min(6),
+            );
+            self.manager.review_visible.set(consumed);
+            for line in page {
+                lines.push(t.ink(Text, &line));
+            }
+        }
+        let detail = if self.manager.page == Page::Approval && self.manager.job.is_none() {
+            Vec::new()
+        } else if self.manager.job.is_some() || self.picker == Some(Picker::Resources) {
             self.manager.details()
         } else {
             items
@@ -308,98 +414,4 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kiana_ai::providers::faux::faux_provider;
-    use kiana_config::auth::storage::AuthStorage;
-    use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
-    use kiana_config::settings::SettingsManager;
-    use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
-    use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
-    use kiana_session_core::session_manager::SessionManager;
-    use std::sync::Arc;
-    use tokio::task::LocalSet;
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn skill_rows_show_unsupported_items() {
-        let dir = tempfile::tempdir().unwrap();
-        LocalSet::new()
-            .run_until(async {
-                let cwd = dir.path().join("ws");
-                let agent_dir = dir.path().join("agent");
-                let skill_dir = agent_dir.join("skills").join("panel-bad");
-                std::fs::create_dir_all(&cwd).unwrap();
-                std::fs::create_dir_all(&skill_dir).unwrap();
-                std::fs::write(
-                    skill_dir.join("SKILL.md"),
-                    "---\nname: panel-bad\ndescription: x\nmodel: ghost-model\nargument-hint: \"<file>\"\nauthor: someone\n---\n\nBody\n",
-                )
-                .unwrap();
-                let cwd_str = cwd.to_string_lossy().into_owned();
-                let agent_dir_str = agent_dir.to_string_lossy().into_owned();
-                let settings = SettingsManager::in_memory(Default::default());
-                #[allow(
-                    clippy::arc_with_non_send_sync,
-                    reason = "thread-local resource loader"
-                )]
-                let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
-                    cwd: cwd_str.clone(),
-                    agent_dir: agent_dir_str.clone(),
-                    settings_manager: Some(settings.clone()),
-                    ..Default::default()
-                }));
-                loader.reload(None).await.unwrap();
-                let faux = faux_provider();
-                let mut runtime_options = CreateModelRuntimeOptions::with_credentials(Arc::new(
-                    AuthStorage::in_memory(Default::default()),
-                ));
-                runtime_options.refresh_on_create = Some(false);
-                let model_runtime = ModelRuntime::create(runtime_options).await.unwrap();
-                model_runtime
-                    .register_native_provider(faux.provider.clone())
-                    .unwrap();
-                let session = create_agent_session(CreateAgentSessionOptions {
-                    cwd: Some(cwd_str.clone()),
-                    agent_dir: Some(agent_dir_str),
-                    model: faux.get_model(None).cloned(),
-                    model_runtime: Some(model_runtime),
-                    resource_loader: Some(loader),
-                    session_manager: Some(SessionManager::in_memory(&cwd_str, None, None).unwrap()),
-                    settings_manager: Some(settings),
-                    no_tools: Some(NoTools::All),
-                    memory_enabled_override: Some(false),
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .session;
-                session.bind_extensions(Default::default()).await;
-                let mut ui = Ui::new(
-                    session.clone(),
-                    Launch {
-                        cwd: session.session_cwd(),
-                        work: false,
-                        local_project: true,
-                        messages: Vec::new(),
-                        images: Vec::new(),
-                        benchmark: false,
-                        inline: false,
-                    },
-                    false,
-                );
-                let rows = ui.skill_rows();
-                let row = rows
-                    .iter()
-                    .find(|choice| choice.label == "/skill:panel-bad")
-                    .expect("skill row");
-                assert!(row.hint.contains("未生效 3 项"), "{}", row.hint);
-                assert!(
-                    row.hint.contains("model：找不到模型 `ghost-model`"),
-                    "{}",
-                    row.hint
-                );
-                session.dispose();
-            })
-            .await;
-    }
-}
+mod tests;

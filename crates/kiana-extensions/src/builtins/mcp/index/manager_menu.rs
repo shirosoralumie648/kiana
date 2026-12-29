@@ -15,8 +15,8 @@ use super::super::ui::{McpMenu, McpMenuBuilder, McpUi};
 use super::server_actions::set_exposure;
 use super::server_section::{exposure_of, is_enabled_entry};
 use super::server_status::{
-    attention_rank, describe_state, describe_transport, no_servers_message, scope_or_config,
-    scope_str,
+    attention_rank, describe_state, describe_transport, no_servers_message, saved_label,
+    scope_or_config, scope_str,
 };
 use super::text::first_line;
 use super::{LocalOnly, McpExtensionOptions, McpServer, SharedState, State, lock};
@@ -126,15 +126,7 @@ pub(super) fn server_menu(state: &SharedState, name: &str) -> McpMenu {
         };
     };
     let entry = &server.entry;
-    let saved = if entry.scope == Some(McpServerScope::Extension) {
-        "for this session".to_string()
-    } else if entry.override_.is_some() {
-        "saved to the project mcp.json".to_string()
-    } else if let Some(scope) = entry.scope {
-        format!("saved to the {} mcp.json", scope_str(scope))
-    } else {
-        "saved to mcp.json".to_string()
-    };
+    let saved = saved_label(entry);
     let in_project = entry.scope == Some(McpServerScope::Global)
         && entry.override_.is_none()
         && guard.project_config.is_some();
@@ -144,14 +136,10 @@ pub(super) fn server_menu(state: &SharedState, name: &str) -> McpMenu {
         .as_ref()
         .map(|connection| connection.state());
     let mut items: Vec<SelectItem> = Vec::new();
-    if server.blocked_by.is_none()
-        && server.project_approval == Some(ProjectApprovalStatus::Pending)
-    {
-        items.push(
-            SelectItem::with_label("approve", "Approve")
-                .with_description("saved to local settings"),
-        );
-    } else if server.governance_status_text().is_some() {
+    if server.project_approval == Some(ProjectApprovalStatus::Approved) {
+        items.push(SelectItem::with_label("revoke-approval", "撤销批准"));
+    }
+    if server.governance_status_text().is_some() {
         // Rejection or policy restrictions leave no connection actions available.
     } else if !is_enabled_entry(entry) {
         items.push(SelectItem::with_label("enable", "Enable").with_description(saved.clone()));
@@ -213,6 +201,9 @@ pub(super) fn server_menu(state: &SharedState, name: &str) -> McpMenu {
         details.push(format!("project override: {override_}"));
     }
     details.push(format!("State: {}", describe_state(server, false)));
+    if server.project_approval == Some(ProjectApprovalStatus::Pending) {
+        details.push("请在 Agent 终端打开 /mcp 核对并批准。".into());
+    }
     let connection_error = match &server.connection {
         Some(connection) if connection.state() != ServerState::Connected => connection.error(),
         _ => None,
