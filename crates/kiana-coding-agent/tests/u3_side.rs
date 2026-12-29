@@ -416,9 +416,28 @@ async fn side_exit_leaves_no_extra_session_files_or_side_text() {
     let status = terminal.wait_exit(Duration::from_secs(15));
     assert!(status.success(), "terminal did not exit cleanly: {status}");
     let after = snapshot(sessions.path());
+    // Only the main session's own writer lease files are removed on exit.
+    let session_files: Vec<_> = before
+        .keys()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert_eq!(session_files.len(), 1, "one main session");
+    let session_path = session_files[0];
+    let session_name = session_path.file_name().unwrap().to_string_lossy();
+    let lease = session_path.with_file_name(format!(".{session_name}.lock"));
+    let owner = session_path.with_file_name(format!(".{session_name}.lock.owner.json"));
+    let mut expected = before.clone();
+    assert!(
+        expected.remove(&lease).is_some(),
+        "main writer lease exists before exit"
+    );
+    assert!(
+        expected.remove(&owner).is_some(),
+        "main writer owner exists before exit"
+    );
     assert_eq!(
-        after, before,
-        "exiting after a side answer leaves the session files untouched"
+        after, expected,
+        "exit releases the main writer lease and leaves all other files untouched"
     );
 
     for (name, bytes) in &after {

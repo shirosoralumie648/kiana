@@ -11,7 +11,9 @@ use kiana_ai::providers::faux::{
     faux_assistant_message,
 };
 use kiana_config::auth::storage::AuthStorage;
-use kiana_config::models::composer::ProviderConfigInput;
+use kiana_config::models::composer::{
+    ProviderChatModelConfig, ProviderConfigInput, ProviderModelConfig, ProviderModelConfigBase,
+};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
 use kiana_ext_api::types::{ForkOptions, NewSessionOptions, SwitchSessionOptions};
@@ -143,6 +145,17 @@ impl Fixture {
                     base_url: Some(model.base_url.clone()),
                     api: Some(faux.api().into()),
                     api_key: Some("fixture-key".into()),
+                    models: Some(vec![ProviderModelConfig::Chat(ProviderChatModelConfig {
+                        base: ProviderModelConfigBase {
+                            id: model.id.clone(),
+                            name: model.name.clone(),
+                            input: model.input.clone(),
+                            ..Default::default()
+                        },
+                        context_window: model.context_window.unwrap_or(128000) as f64,
+                        max_tokens: model.max_tokens.unwrap_or(4096) as f64,
+                        ..Default::default()
+                    })]),
                     stream_simple: Some(Arc::new(move |model, context, options| {
                         streams.stream_simple(model, context, options)
                     })),

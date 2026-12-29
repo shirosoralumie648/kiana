@@ -81,6 +81,23 @@ fn side_render_sanitizes_control_characters_from_transcripts() {
         "messages": [["user", "问题\u{7}一\u{1b}[31m段"], ["assistant", "答案\u{8}二"]],
     }));
     let frame = side.render(Theme::Plain, 80, 24, "", 0);
+    let mut safe_side = Side::default();
+    safe_side.apply_state(&json!({
+        "open": true,
+        "messages": [["user", "问题一段"], ["assistant", "答案二"]],
+    }));
+    assert_eq!(frame, safe_side.render(Theme::Plain, 80, 24, "", 0));
+    // The frame itself controls cursor visibility and synchronized updates; the
+    // generic stripper does not recognize these private-mode sequences.
+    let frame = frame
+        .replace("\x1b[?2026h", "")
+        .replace("\x1b[?2026l", "")
+        .replace("\x1b[?25h", "")
+        .replace("\x1b[?25l", "");
+    assert!(
+        !frame.contains("\x1b[31m"),
+        "transcript must not inject SGR"
+    );
     let text = strip_terminal_sequences(&frame);
     assert!(text.contains("问题"));
     assert!(text.contains("答案"));
