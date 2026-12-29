@@ -271,7 +271,7 @@ impl DispatchCard {
                         if let FollowUp::Running {
                             origin_len,
                             duplicate,
-                        } = apply_follow_up(state, &id, index, quote)?
+                        } = apply_follow_up(state, index, quote)?
                         {
                             return Ok(ConfirmedDispatch {
                                 id,
@@ -399,12 +399,7 @@ fn has_follow_up(origin: &[Quote], quote: &Quote) -> bool {
         .any(|existing| same_follow_up(existing, quote))
 }
 
-fn apply_follow_up(
-    state: &mut Portfolio,
-    id: &str,
-    index: usize,
-    quote: Quote,
-) -> Result<FollowUp> {
+fn apply_follow_up(state: &mut Portfolio, index: usize, quote: Quote) -> Result<FollowUp> {
     match state.tickets[index].state {
         State::Cancelled => Err("已取消的工单不能追加要求，请重新派工。".into()),
         State::Running => {
