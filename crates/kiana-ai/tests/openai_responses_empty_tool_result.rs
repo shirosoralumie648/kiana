@@ -64,3 +64,67 @@ fn uses_no_tool_output_placeholder_for_whitespace_only_tool_results() {
         assert_eq!(output, "(no tool output)", "{text:?}");
     }
 }
+
+#[test]
+fn preserves_interleaved_tool_result_blocks() {
+    use kiana_ai::types::{ImageContent, ModelInputModality, TextContent, UserContentBlock};
+    let mut model = mock_http::catalog_model("openai", "gpt-4o-mini");
+    model.input = vec![ModelInputModality::Text, ModelInputModality::Image];
+    let assistant = AssistantMessage {
+        content: vec![AssistantContentBlock::ToolCall(ToolCall {
+            id: "tool-1".into(),
+            name: "read".into(),
+            ..Default::default()
+        })],
+        api: model.api.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        stop_reason: kiana_ai::types::StopReason::ToolUse,
+        ..Default::default()
+    };
+    let mut result = empty_tool_result("tool-1", 2, "");
+    result.content = vec![
+        UserContentBlock::Image(ImageContent {
+            data: "QQ==".into(),
+            mime_type: "image/png".into(),
+            ..Default::default()
+        }),
+        UserContentBlock::Text(TextContent {
+            text: "caption-one".into(),
+            ..Default::default()
+        }),
+        UserContentBlock::Text(TextContent {
+            text: String::new(),
+            ..Default::default()
+        }),
+        UserContentBlock::Image(ImageContent {
+            data: "Qg==".into(),
+            mime_type: "image/png".into(),
+            ..Default::default()
+        }),
+        UserContentBlock::Text(TextContent {
+            text: "caption-two".into(),
+            ..Default::default()
+        }),
+    ];
+    let context = mock_http::context(vec![
+        mock_http::user("read"),
+        Message::Assistant(assistant),
+        Message::ToolResult(result),
+    ]);
+    let input = convert_responses_messages(&model, &context, &["openai", "openai-codex"], None)
+        .expect("convert");
+    let output = &input
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"];
+    assert_eq!(
+        output,
+        &json!([
+            {"type":"input_image", "detail":"auto", "image_url":"data:image/png;base64,QQ=="},
+            {"type":"input_text", "text":"caption-one"},
+            {"type":"input_image", "detail":"auto", "image_url":"data:image/png;base64,Qg=="},
+            {"type":"input_text", "text":"caption-two"}
+        ])
+    );
+}

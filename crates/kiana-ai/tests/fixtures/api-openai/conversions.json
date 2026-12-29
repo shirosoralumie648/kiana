@@ -300,7 +300,7 @@
       },
       {
         "role": "tool",
-        "content": "text result",
+        "content": "text result\n[Image: tool result 1, block 2]",
         "tool_call_id": "call_1",
         "name": "read"
       },
@@ -320,6 +320,10 @@
           {
             "type": "text",
             "text": "Attached image(s) from tool result:"
+          },
+          {
+            "type": "text",
+            "text": "[Image: tool result 1, block 2]"
           },
           {
             "type": "image_url",

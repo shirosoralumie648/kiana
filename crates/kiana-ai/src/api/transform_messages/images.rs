@@ -44,6 +44,30 @@ pub fn replace_images_with_placeholder(
     result
 }
 
+pub(super) fn error_result_content(
+    content: &[UserContentBlock],
+    image_count: usize,
+) -> Vec<TextContent> {
+    if image_count <= 1 {
+        return replace_images_with_placeholder(content, ERROR_TOOL_IMAGE_PLACEHOLDER);
+    }
+    let mut number = 0;
+    content
+        .iter()
+        .map(|block| match block {
+            UserContentBlock::Text(text) => text.clone(),
+            UserContentBlock::Image(_) => {
+                number += 1;
+                TextContent {
+                    kind_text: TextKind::Text,
+                    text: format!("[Error image {number}]"),
+                    text_signature: None,
+                }
+            }
+        })
+        .collect()
+}
+
 fn blocks_from_text(content: Vec<TextContent>) -> Vec<UserContentBlock> {
     content.into_iter().map(UserContentBlock::Text).collect()
 }

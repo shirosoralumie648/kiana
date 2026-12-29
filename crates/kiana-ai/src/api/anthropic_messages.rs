@@ -3062,12 +3062,13 @@ fn convert_content_blocks(content: &[UserContentBlock]) -> Value {
     }
     let mut blocks: Vec<Value> = content
         .iter()
-        .map(|block| match block {
-            UserContentBlock::Text(text) => json!({
+        .filter_map(|block| match block {
+            UserContentBlock::Text(text) if text.text.is_empty() => None,
+            UserContentBlock::Text(text) => Some(json!({
                 "type": "text",
                 "text": sanitize_surrogates(&text.text),
-            }),
-            UserContentBlock::Image(image) => convert_image_block(image),
+            })),
+            UserContentBlock::Image(image) => Some(convert_image_block(image)),
         })
         .collect();
     let has_text = blocks
@@ -3314,7 +3315,10 @@ fn convert_messages(
                             tool_results
                                 .push(convert_tool_result(tool_message, Some(&split_blocks)));
                             error_images.push(json!({ "type": "text", "text": split.caption }));
-                            for image in &split.images {
+                            for (number, image) in split.images.iter().enumerate() {
+                                if split.images.len() > 1 {
+                                    error_images.push(json!({ "type": "text", "text": format!("[Error image {}]", number + 1) }));
+                                }
                                 error_images.push(convert_image_block(image));
                             }
                         }
@@ -3953,6 +3957,10 @@ fn map_stop_reason(
 // ---------------------------------------------------------------------------
 // 单元测试
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "anthropic_messages/ordered_tool_result_tests.rs"]
+mod ordered_tool_result_tests;
 
 #[cfg(test)]
 mod tests {

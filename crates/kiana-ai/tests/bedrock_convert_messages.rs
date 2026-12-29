@@ -436,3 +436,45 @@ fn tool_result(
 fn _convert(model: &Model, context: &kiana_ai::types::TranscriptContext) {
     let _ = convert_messages(context, model, CacheRetention::None, None);
 }
+
+#[test]
+fn error_images_keep_position_references() {
+    let model = base_model();
+    let context = Context {
+        messages: vec![
+            assistant_message(
+                &model,
+                vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    ..Default::default()
+                })],
+            ),
+            tool_result(
+                "call-1",
+                "read",
+                vec![
+                    image_block("AAAA"),
+                    text_block("one"),
+                    image_block("BBBB"),
+                    text_block("two"),
+                ],
+                true,
+            ),
+        ],
+        ..Context::default()
+    };
+    let payload = payload_for(context, &model);
+    let content = &payload["messages"][1]["content"];
+    assert_eq!(
+        content[0]["toolResult"]["content"],
+        json!([
+            {"text": "[Error image 1]"}, {"text": "one"},
+            {"text": "[Error image 2]"}, {"text": "two"}
+        ])
+    );
+    assert_eq!(content[2]["text"], "[Error image 1]");
+    assert_eq!(content[3]["image"]["source"]["bytes"], "AAAA");
+    assert_eq!(content[4]["text"], "[Error image 2]");
+    assert_eq!(content[5]["image"]["source"]["bytes"], "BBBB");
+}
