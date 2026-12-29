@@ -205,18 +205,6 @@ impl Core {
         })
     }
 
-    /// `setModel(model, options)`。
-    pub(super) async fn set_model_impl(
-        &self,
-        model: Model,
-        explicit_thinking: Option<ModelThinkingLevel>,
-        options: ModelMutationOptions,
-    ) -> Result<(), AgentSessionError> {
-        self.update_model(model, explicit_thinking, options, false)
-            .await
-            .map(drop)
-    }
-
     pub(super) async fn update_model(
         &self,
         model: Model,
@@ -224,6 +212,8 @@ impl Core {
         options: ModelMutationOptions,
         unconfigured_only: bool,
     ) -> Result<bool, AgentSessionError> {
+        let _activity = self.follower_activity();
+        self.prepare_takeover_tools().await?;
         let check = self
             .model_runtime
             .check_auth(&model.provider, Default::default())
@@ -241,6 +231,11 @@ impl Core {
                 "No API key for {}/{}",
                 model.provider, model.id
             )));
+        }
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "只读跟随时不能更改模型，请先接手。",
+            ));
         }
         let previous_model = self.current_model();
         let thinking_level = self.thinking_level_for_model_switch(Some(&model), explicit_thinking);
@@ -369,6 +364,12 @@ impl Core {
         level: ModelThinkingLevel,
         options: ModelMutationOptions,
     ) -> Result<(), AgentSessionError> {
+        let _activity = self.follower_activity();
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "只读跟随时不能更改思考强度，请先接手。",
+            ));
+        }
         let available = self.available_thinking_levels();
         let effective = if available.contains(&level) {
             level

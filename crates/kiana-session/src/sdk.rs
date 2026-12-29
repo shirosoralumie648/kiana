@@ -114,6 +114,7 @@ use crate::agent_session::{
 use crate::continuity::{CheckpointRetentionSettings, ContinuityOptions};
 
 mod extension_bridge;
+mod initial_overrides;
 use extension_bridge::SdkExtensionBridge;
 
 // ============================================================================
@@ -334,12 +335,13 @@ pub async fn create_agent_session(
     options: CreateAgentSessionOptions,
 ) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
     // Keep the session assembly future off the caller's stack.
-    Box::pin(create_agent_session_with_env(options, None)).await
+    Box::pin(create_agent_session_with_env(options, None, None)).await
 }
 
 pub(crate) async fn create_agent_session_with_env(
     options: CreateAgentSessionOptions,
     services_env: Option<Arc<EffectiveEnv>>,
+    takeover_source: Option<(bool, bool)>,
 ) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
     ensure_default_stream_fn();
 
@@ -485,6 +487,8 @@ pub(crate) async fn create_agent_session_with_env(
         settings.model_thinking_levels = Some(settings_manager.get_all_model_thinking_levels());
     }
 
+    let takeover_overrides =
+        takeover_source.unwrap_or((explicit_model.is_some(), explicit_thinking_level.is_some()));
     let mut model = explicit_model;
     let mut model_fallback_message: Option<String> = None;
     let mut discovered_thinking = None;
@@ -860,39 +864,23 @@ pub(crate) async fn create_agent_session_with_env(
         warn_prebuilt_runtime,
         remote_tools,
         true,
+        takeover_overrides,
     )
     .await
     .map_err(CreateAgentSessionError::Other)?;
-    if !cli_agent_definitions.is_empty() {
-        session.set_cli_agent_definitions(cli_agent_definitions);
-    }
-    if ide_runtime.is_some() {
-        session.set_ide_runtime(ide_runtime);
-    }
-    if git_status_snapshot.is_some() {
-        session.set_git_status_snapshot(git_status_snapshot);
-    }
+    initial_overrides::apply(
+        &session,
+        cli_agent_definitions,
+        ide_runtime,
+        git_status_snapshot,
+    );
 
-    // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
-    // lease + execution claim；元数据写入不能在 claim 之前发生，否则被拒绝的进程仍会改
-    // 别人的会话文件。冷打开已有会话不补 thinking 条目（推迟到第一次真正 run 开始前），
-    // 全新会话先记 model 再记 thinking level。写入失败仍使创建失败。
-    if session.execution_refusal().is_none() {
-        let thinking_level_name = thinking_level_name(thinking_level);
-        let metadata_result: Result<(), kiana_session_core::session_manager::SessionManagerError> =
-            session.with_session_manager_mut(|manager| {
-                if has_existing_session {
-                    Ok(())
-                } else {
-                    if let Some(found) = &model {
-                        manager.append_model_change(&found.provider, &found.id)?;
-                    }
-                    manager.append_thinking_level_change(thinking_level_name)?;
-                    Ok(())
-                }
-            });
-        metadata_result?;
-    }
+    initial_overrides::persist_new_session_metadata(
+        &session,
+        has_existing_session,
+        model.as_ref(),
+        thinking_level,
+    )?;
 
     // 第 11 周后半：连续性启用时在启动阶段 sweep 后台任务（默认关闭时是 no-op）。
     // Phase 1a：接管本会话崩溃遗留的 Work Running 记录（默认 Fail 落定为 interrupted）。

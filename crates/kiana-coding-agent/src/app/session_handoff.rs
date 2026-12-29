@@ -7,10 +7,10 @@ use super::session_selection::report_session_error;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use crate::cli::startup_ui::{StartupSelectorOption, show_startup_selector};
 use kiana_config::settings::SettingsManager;
-use kiana_session_core::session_manager::{SessionListError, SessionManager, SessionSelection};
-use kiana_session_core::session_writer_lease::{
-    DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, is_busy_with_owner,
+use kiana_session_core::session_manager::{
+    SessionListError, SessionManager, SessionManagerError, SessionSelection,
 };
+use kiana_session_core::session_writer_lease::{SessionLeaseOwner, is_busy_with_owner};
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -99,6 +99,47 @@ pub(super) async fn choose_handoff(
     Ok(selected.unwrap_or(HandoffChoice::Cancel))
 }
 
+fn mark_startup_takeover(
+    mut manager: SessionManager,
+) -> Result<SessionManager, SessionManagerError> {
+    manager.request_startup_bound_takeover()?;
+    Ok(manager)
+}
+
+fn prepare_path_takeover(
+    path: &str,
+    session_dir: Option<&str>,
+) -> Result<SessionManager, SessionManagerError> {
+    SessionManager::open_read_only(path, session_dir, None).and_then(mark_startup_takeover)
+}
+
+fn prepare_selected_takeover(
+    selected: &SessionSelection,
+    session_dir: Option<&str>,
+) -> Result<SessionManager, SessionManagerError> {
+    SessionManager::open_selected(selected, session_dir, true).and_then(mark_startup_takeover)
+}
+
+/// Complete a startup choice only after the session has resolved its model.
+pub(super) async fn finish_startup_takeover(
+    session: &kiana_session::agent_session::AgentSession,
+    requested: bool,
+) -> Result<(), kiana_session::agent_session_runtime::AgentSessionRuntimeError> {
+    if requested {
+        session
+            .upgrade_to_writer_checked(
+                kiana_session_core::session_writer_lease::DEFAULT_TAKEOVER_TIMEOUT,
+            )
+            .await
+            .map_err(|error| {
+                kiana_session::agent_session_runtime::AgentSessionRuntimeError::Other(
+                    error.to_string(),
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// 已确认会话被占用后，按用户选择打开它。
 pub(super) async fn open_busy_with_handoff(
     path: &str,
@@ -110,19 +151,8 @@ pub(super) async fn open_busy_with_handoff(
     let owner = is_busy_with_owner(Path::new(path));
     let choice = choose_handoff(settings_manager, owner.as_ref(), output).await?;
     match choice {
-        HandoffChoice::Takeover => match SessionManager::open_with_takeover(
-            path,
-            session_dir,
-            None,
-            DEFAULT_TAKEOVER_TIMEOUT,
-        ) {
-            Ok(manager) => Ok(manager),
-            Err(error) if error.is_session_busy() => Err(print_error(
-                output,
-                "原窗口没有在 5 秒内释放这个会话，暂时无法接手。可以先继续只看，或关闭原窗口后重试。",
-            )),
-            Err(error) => Err(report_session_error(output, &error)),
-        },
+        HandoffChoice::Takeover => prepare_path_takeover(path, session_dir)
+            .map_err(|error| report_session_error(output, &error)),
         HandoffChoice::ForkCopy => SessionManager::fork_from(path, cwd, session_dir, None)
             .map_err(|error| report_session_error(output, &error)),
         HandoffChoice::ReadOnly => SessionManager::open_read_only(path, session_dir, None)
@@ -272,12 +302,8 @@ pub(super) async fn open_selected_with_handoff(
         Err(error) if error.is_session_busy() => {
             let owner = is_busy_with_owner(Path::new(&selected.path));
             match choose_handoff(settings_manager, owner.as_ref(), output).await? {
-                HandoffChoice::Takeover => SessionManager::open_selected_with_takeover(
-                    selected,
-                    session_dir,
-                    DEFAULT_TAKEOVER_TIMEOUT,
-                )
-                .map_err(|error| report_session_error(output, &error)),
+                HandoffChoice::Takeover => prepare_selected_takeover(selected, session_dir)
+                    .map_err(|error| report_session_error(output, &error)),
                 HandoffChoice::ReadOnly => {
                     SessionManager::open_selected(selected, session_dir, true)
                         .map_err(|error| report_session_error(output, &error))
@@ -302,103 +328,5 @@ fn report_list_error(output: &Output, error: &SessionListError) -> CliExit {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn owner(pid: u32) -> SessionLeaseOwner {
-        SessionLeaseOwner {
-            pid,
-            process_start_token: None,
-            session_id: None,
-            acquired_at: String::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn selected_previous_replaced_before_open_is_rejected() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_str().unwrap();
-        let path = temp.path().join("selected.jsonl");
-        let header = format!(
-            "{{\"type\":\"session\",\"version\":3,\"id\":\"selected\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
-        );
-        std::fs::write(&path, &header).unwrap();
-        let sessions = SessionManager::list_selected(dir, Some(dir), None, None)
-            .await
-            .unwrap();
-        let selected = sessions.first().expect("session listed");
-        std::fs::rename(&path, temp.path().join("original.bak")).unwrap();
-        std::fs::write(&path, &header).unwrap();
-        let output = Output::capture();
-        let settings = SettingsManager::in_memory(Default::default());
-        assert!(
-            open_selected_with_handoff(selected, dir, Some(dir), &settings, &output)
-                .await
-                .is_err()
-        );
-        assert!(!output.captured_stderr().is_empty());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), header);
-    }
-
-    #[tokio::test]
-    async fn continue_busy_notice_and_open_target_share_sorted_candidate() {
-        use kiana_session_core::session_writer_lease::SessionWriterLease;
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_str().unwrap();
-        let a = temp.path().join("a.jsonl");
-        let b = temp.path().join("b.jsonl");
-        for (path, id, timestamp) in [(&a, "recent", 2000), (&b, "older", 1000)] {
-            let header = format!(
-                "{{\"type\":\"session\",\"version\":4,\"id\":\"{id}\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
-            );
-            let message = format!(
-                "{{\"type\":\"message\",\"id\":\"m\",\"message\":{{\"role\":\"user\",\"content\":\"{id}\",\"timestamp\":{timestamp}}}}}\n"
-            );
-            std::fs::write(path, format!("{header}{message}")).unwrap();
-        }
-        let settings = SettingsManager::in_memory(Default::default());
-        let output = Output::capture();
-        let lease = SessionWriterLease::acquire_for_session(&a, Some("recent")).unwrap();
-        assert!(
-            continue_with_handoff(dir, Some(dir), &settings, &output)
-                .await
-                .is_err()
-        );
-        assert!(output.captured_stderr().contains("recent"));
-        drop(lease);
-        let lease = SessionWriterLease::acquire_for_session(&b, Some("older")).unwrap();
-        let sessions = SessionManager::list_selected(dir, Some(dir), None, None)
-            .await
-            .unwrap();
-        let error = SessionManager::open_selected(&sessions[1], Some(dir), false)
-            .err()
-            .unwrap();
-        assert!(error.is_session_busy());
-        let output = Output::capture();
-        let manager = continue_with_handoff(dir, Some(dir), &settings, &output)
-            .await
-            .unwrap();
-        assert_eq!(manager.get_session_file(), a.to_str());
-        assert!(output.captured_stderr().is_empty());
-        drop(lease);
-    }
-
-    #[test]
-    fn owner_notice_states_the_other_window_without_exposing_a_path() {
-        assert_eq!(owner_notice(None), "这个会话正在另一个窗口使用。");
-        assert_eq!(
-            owner_notice(Some(&owner(0))),
-            "这个会话正在另一个窗口使用。"
-        );
-        let notice = owner_notice(Some(&owner(4321)));
-        assert_eq!(notice, "这个会话正在另一个窗口使用（进程 4321）。");
-        assert!(!notice.contains('/'));
-        assert!(!notice.contains(".jsonl"));
-    }
-
-    #[test]
-    fn session_title_falls_back_and_strips_control_characters() {
-        assert_eq!(sanitize_title("   "), "未命名对话");
-        assert_eq!(sanitize_title(" 修复\t登录\n问题 "), "修复 登录 问题");
-    }
-}
+#[path = "session_handoff_tests.rs"]
+mod tests;

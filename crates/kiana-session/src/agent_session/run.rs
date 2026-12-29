@@ -600,6 +600,12 @@ impl Core {
                 "会话正在只读跟随，不能发送消息。请先接手这个会话。",
             ));
         }
+        self.prepare_takeover_tools().await?;
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "会话正在只读跟随，不能发送消息。请先接手这个会话。",
+            ));
+        }
         if let Some(refusal) = &self.execution_refusal {
             return Err(AgentSessionError::other(format!(
                 "Cannot start a run: {refusal}"
