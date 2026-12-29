@@ -425,7 +425,25 @@ fn run_case(provider: &str, width: u16, language: Language) {
     let mut terminal = Terminal::spawn(agent_command(&fixture), width, ROWS);
     let agent = Frame::capture(&mut terminal, Surface::Agent, width, language);
     agent.last_hint(language.choose("Enter 发送", "Enter Send"));
-    agent.find(MODEL);
+    // The footer reserves the send and command shortcuts and the permission
+    // badge before the model. At 60 columns the English labels do not all fit.
+    let permission = language.choose("? 改文件先问", "? Ask before edits");
+    let (_, permission_row) = agent.find(permission);
+    agent.check(
+        permission_row == agent.rows.len() - 1,
+        permission_row,
+        "permission badge is not in the footer",
+    );
+    if width == 60 && matches!(language, Language::En) {
+        agent.check(
+            agent.positions(MODEL).is_empty(),
+            permission_row,
+            "model should be omitted when the footer cannot fit it",
+        );
+        agent.find("Shift+Drag Select text");
+    } else {
+        agent.find(MODEL);
+    }
 
     command(&mut terminal, "Render the geometry fixture");
     let approval = Frame::capture(&mut terminal, Surface::Approval, width, language);
