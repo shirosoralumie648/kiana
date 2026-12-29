@@ -350,30 +350,48 @@ fn find_bracketed_formula_segment_end(chars: &[char], start: usize) -> Option<us
         index: usize,
         depth: usize,
         failed: &mut HashSet<(usize, usize)>,
+        structured: bool,
     ) -> Option<usize> {
         if index >= chars.len() || !failed.insert((index, depth)) {
             return None;
         }
         match chars[index] {
-            '[' => find_end(chars, index + 1, depth + 1, failed),
+            '\'' if depth > 0
+                && matches!(chars.get(index + 1), Some('[' | ']' | '\'' | '#' | '@')) =>
+            {
+                find_end(chars, index + 2, depth, failed, structured)
+            }
+            '[' => find_end(chars, index + 1, depth + 1, failed, structured),
             ']' if depth == 1 => {
                 if chars.get(index + 1) == Some(&']') {
-                    find_end(chars, index + 2, depth, failed)
+                    find_end(chars, index + 2, depth, failed, structured)
+                } else if structured
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|c| is_reference_boundary(*c))
+                {
+                    None
                 } else {
                     Some(index + 1)
                 }
             }
             ']' if depth > 1 && chars.get(index + 1) == Some(&']') => {
-                find_end(chars, index + 2, depth, failed)
-                    .or_else(|| find_end(chars, index + 1, depth - 1, failed))
+                find_end(chars, index + 1, depth - 1, failed, structured)
+                    .or_else(|| find_end(chars, index + 2, depth, failed, structured))
             }
-            ']' if depth > 1 => find_end(chars, index + 1, depth - 1, failed),
-            _ if depth > 0 => find_end(chars, index + 1, depth, failed),
+            ']' if depth > 1 => find_end(chars, index + 1, depth - 1, failed, structured),
+            _ if depth > 0 => find_end(chars, index + 1, depth, failed, structured),
             _ => None,
         }
     }
 
-    find_end(chars, start, 0, &mut HashSet::new())
+    find_end(
+        chars,
+        start,
+        0,
+        &mut HashSet::new(),
+        start > 0 && is_reference_boundary(chars[start - 1]),
+    )
 }
 
 fn is_reference_boundary(character: char) -> bool {
@@ -453,6 +471,7 @@ fn translate_reference_at(
             chars.get(i) == Some(&':') || (start > 0 && chars[start - 1] == ':');
         if !row_abs && is_range_endpoint {
             if (chars.get(i) == Some(&':') && has_three_dimensional_sheet_range(chars, i))
+                || chars.get(i).is_some_and(|c| is_reference_boundary(*c))
                 || chars.get(i) == Some(&'!')
             {
                 return Ok(None);
