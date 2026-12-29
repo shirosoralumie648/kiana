@@ -1,6 +1,7 @@
 //! Request-level coverage for read-range recovery after compaction (#796).
 use crate::common;
 use crate::common::{faux_text_response, run, settings_from_json};
+use kiana_agent_core::types::AgentMessage;
 use kiana_ai::auth::types::{
     ApiKeyAuth, ApiKeyAuthInput, AuthError, AuthResult, ModelAuth, ProviderAuth,
 };
@@ -9,7 +10,7 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxCore, FauxResponseStep, RegisterFauxProviderOptions,
     create_faux_core, faux_assistant_message, faux_tool_call,
 };
-use kiana_ai::types::StopReason;
+use kiana_ai::types::{Message, StopReason};
 use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
@@ -66,7 +67,7 @@ fn read_step(offset: usize) -> FauxResponseStep {
     ))
 }
 
-async fn read_lines(harness: &RangeHarness, offsets: &[usize]) {
+async fn read_lines(harness: &RangeHarness, offsets: &[usize]) -> Vec<AgentMessage> {
     let previous = harness.session.session_manager().get_entries().len();
     let mut steps = offsets.iter().copied().map(read_step).collect::<Vec<_>>();
     steps.push(faux_text_response("read complete"));
@@ -76,20 +77,22 @@ async fn read_lines(harness: &RangeHarness, offsets: &[usize]) {
         .prompt("read selected lines".to_string(), PromptOptions::default())
         .await
         .unwrap();
-    let results = harness
+    let messages = harness
         .session
         .session_manager()
         .get_entries()
         .into_iter()
         .skip(previous)
         .filter_map(|entry| match entry {
-            kiana_session_core::session_manager::SessionEntry::Message(entry)
-                if entry.message.role() == "toolResult" =>
-            {
+            kiana_session_core::session_manager::SessionEntry::Message(entry) => {
                 Some(entry.message)
             }
             _ => None,
         })
+        .collect::<Vec<_>>();
+    let results = messages
+        .iter()
+        .filter(|message| message.role() == "toolResult")
         .collect::<Vec<_>>();
     assert_eq!(results.len(), offsets.len());
     for (result, offset) in results.iter().zip(offsets) {
@@ -110,6 +113,81 @@ async fn read_lines(harness: &RangeHarness, offsets: &[usize]) {
         };
         assert!(!messages.contains(other), "read returned the other range");
     }
+    messages
+}
+
+// Recreate a historical Work transcript from an actual Agent read. The current
+// Work PM cannot call read; replay never grants it that capability.
+async fn replay_work_read(harness: &RangeHarness, work: WorkId, offset: usize) {
+    harness.session.set_work_legacy(true);
+    assert_eq!(
+        harness.session.prompt_mode(),
+        kiana_resources::system_prompt::PromptMode::AgentPrecision
+    );
+    let messages = read_lines(harness, &[offset]).await;
+    harness.session.set_active_work(Some(work));
+    assert_eq!(
+        harness.session.prompt_mode(),
+        kiana_resources::system_prompt::PromptMode::WorkMasterPm
+    );
+    harness.session.with_session_manager_mut(|manager| {
+        for message in messages {
+            manager
+                .append_message(message)
+                .expect("replay real read history");
+        }
+    });
+    harness.session.refresh_context();
+    let previous = harness.session.session_manager().get_entries().len();
+    std::fs::write(harness.temp_dir.path().join("denied.txt"), "PM_SENTINEL").unwrap();
+    harness.set_responses(vec![
+        FauxResponseStep::Message(faux_assistant_message(
+            faux_tool_call(
+                "read",
+                serde_json::from_value(json!({"path":"denied.txt", "offset":1, "limit":1}))
+                    .unwrap(),
+            ),
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        faux_text_response("PM read attempted"),
+    ]);
+    harness
+        .session
+        .prompt("attempt direct read".to_string(), PromptOptions::default())
+        .await
+        .unwrap();
+    let denied = harness
+        .session
+        .session_manager()
+        .get_entries()
+        .into_iter()
+        .skip(previous)
+        .filter_map(|entry| match entry {
+            kiana_session_core::session_manager::SessionEntry::Message(entry) => {
+                match entry.message {
+                    AgentMessage::Standard(Message::ToolResult(result)) => Some(result),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(denied.len(), 1);
+    assert!(
+        denied[0].is_error,
+        "Work PM must not be granted direct read"
+    );
+    let denial = common::json_text(&denied[0]).unwrap();
+    assert!(
+        denial.contains("Tool 'read' not found")
+            || denial.contains("PM role cannot execute read")
+            || denial.contains("Personal PM desk cannot execute read"),
+        "expected the Work PM read restriction"
+    );
+    assert!(!denial.contains("PM_SENTINEL"));
 }
 
 fn capture(sink: Arc<Mutex<Vec<String>>>) -> FauxResponseStep {
@@ -396,10 +474,8 @@ async fn recovery_request_omits_changed_or_deleted_files_for_manual_and_auto_com
 async fn recovery_attachment_does_not_cross_work_boundaries() {
     run(async {
         let harness = setup().await;
-        harness.session.set_active_work(Some(WorkId(2)));
-        read_lines(&harness, &[1]).await;
-        harness.session.set_active_work(Some(WorkId(1)));
-        read_lines(&harness, &[100]).await;
+        replay_work_read(&harness, WorkId(2), 1).await;
+        replay_work_read(&harness, WorkId(1), 100).await;
         compact(&harness, false, Change::None).await;
         harness.session.set_active_work(Some(WorkId(2)));
         let requests = requests_after(&harness).await;
@@ -436,8 +512,7 @@ async fn work_recovery_does_not_attribute_another_works_range() {
                 } else {
                     [(2, 1), (1, 100)]
                 } {
-                    harness.session.set_active_work(Some(WorkId(work)));
-                    read_lines(&harness, &[offset]).await;
+                    replay_work_read(&harness, WorkId(work), offset).await;
                 }
                 harness.session.set_active_work(Some(WorkId(1)));
                 compact(&harness, automatic, Change::None).await;
