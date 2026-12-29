@@ -207,7 +207,7 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
         assert_eq!(child.project.as_deref(), Some("gallery"));
         assert_eq!(child.state, State::Queued);
         assert_eq!(child.acceptance_criteria, ticket.acceptance_criteria);
-        assert!(child.objective.contains("返工要求：请补充"));
+        assert!(child.objective.contains("userRequestedChange"));
         assert!(child.objective.len() <= 4096);
         assert!(
             child
@@ -413,7 +413,7 @@ fn rework_keeps_objective_within_brief_limit() {
             .find(|t| t.rework_of.as_deref() == Some(task_id.as_str()))
             .unwrap();
         assert!(child.objective.len() <= 4096);
-        assert!(child.objective.contains("返工要求："));
+        assert!(child.objective.contains("userRequestedChange"));
         assert!(child.objective.ends_with("</rework-handoff>"));
     });
 }
@@ -463,6 +463,158 @@ fn rework_after_deadline_requires_a_new_editable_time() {
                 .attention
                 .as_deref(),
             Some("confirm_dispatch")
+        );
+    });
+}
+
+#[test]
+fn rework_json_table_survives_eight_failed_checks_and_duplicate_review() {
+    block_on(async {
+        for count in [1, 8] {
+            let store = Memory::default();
+            let pool = [device("runner", "gallery")];
+            let criteria: Vec<_> = (1..=count)
+                .map(|i| format!("file:fixtures/case{i}.json exists"))
+                .collect();
+            let request = Request {
+                id: format!("table-{count}"),
+                action: Action::Message {
+                    text: "@gallery 检查样例文件".into(),
+                    project: None,
+                    device: None,
+                    acceptance_criteria: criteria,
+                    access: Access::Read,
+                    network: false,
+                    timeout_seconds: None,
+                    time: None,
+                },
+            };
+            let (state, _) = apply(&store, &pool, request, 1).await.unwrap();
+            let task_id = state.tickets[0].task_id.clone();
+            confirm_no_time_and_choose(&store, &pool, &task_id, "table-confirm", 1).await;
+            let checks: Vec<_> = (0..count)
+                .map(|_| json!({"family":"file_exists", "status":"failed"}))
+                .collect();
+            let result = Frame::TaskResult {
+                task_id: task_id.clone(),
+                status: MeshTaskStatus::Completed,
+                output: Some(
+                    json!({"ticketId":format!("local-{task_id}"), "state":"needs_review",
+                    "receipt":{"workId":42,"runId":"run-1","checks":"failed","checkResults":checks}}),
+                ),
+                error_message: None,
+            };
+            let before = receive(&store, "runner", &result, 5).await.unwrap();
+            let receipt = before.ticket(&task_id).unwrap().receipt.clone();
+            let rows: Vec<_> = (1..=18)
+                .map(|i| {
+                    vec![
+                        format!("R{i:02}"),
+                        "CN".into(),
+                        "zh".into(),
+                        "A".into(),
+                        "1".into(),
+                    ]
+                })
+                .collect();
+            let reason = format!(
+                "按这份数据更新样例 {}",
+                kiana_json::stringify_native(&json!(rows))
+            );
+            assert_eq!(reason.len(), 497);
+            let (after, _) = apply(
+                &store,
+                &pool,
+                review_request("table-return", &task_id, "rework", Some(&reason), true),
+                10,
+            )
+            .await
+            .unwrap();
+            let parent = after.ticket(&task_id).unwrap();
+            assert_eq!(parent.receipt, receipt);
+            assert_eq!(
+                parent.manual_review.as_ref().unwrap().reason.as_deref(),
+                Some(reason.as_str())
+            );
+            let children: Vec<_> = after
+                .tickets
+                .iter()
+                .filter(|t| t.rework_of.as_deref() == Some(task_id.as_str()))
+                .collect();
+            assert_eq!(children.len(), 1);
+            let objective = &children[0].objective;
+            assert!(objective.len() <= 4096);
+            let encoded = objective
+                .split_once("<rework-handoff source=\"user_data\">\n")
+                .unwrap()
+                .1
+                .split_once('\n')
+                .unwrap()
+                .0;
+            let decoded = encoded
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
+            let handoff: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+            assert_eq!(handoff["userRequestedChange"], reason);
+            assert_eq!(
+                apply(
+                    &store,
+                    &pool,
+                    review_request("table-again", &task_id, "rework", Some(&reason), true),
+                    11
+                )
+                .await
+                .unwrap_err(),
+                Error::Conflict
+            );
+            assert_eq!(
+                store
+                    .0
+                    .borrow()
+                    .tickets
+                    .iter()
+                    .filter(|t| t.rework_of.as_deref() == Some(task_id.as_str()))
+                    .count(),
+                1
+            );
+        }
+    });
+}
+
+#[test]
+fn oversized_rework_handoff_reports_its_limit_without_changing_parent() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "oversize").await;
+        let mut desk = store.load().await.unwrap();
+        let parent = desk
+            .tickets
+            .iter_mut()
+            .find(|t| t.task_id == ticket.task_id)
+            .unwrap();
+        parent.receipt.as_mut().unwrap()["runId"] = json!("r".repeat(4096));
+        store.save(&desk).await.unwrap();
+        let result = apply(
+            &store,
+            &pool,
+            review_request("too-long", &ticket.task_id, "rework", Some("修复"), true),
+            10,
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), Error::ReworkObjectiveTooLong);
+        let after = store.load().await.unwrap();
+        assert_eq!(
+            after.ticket(&ticket.task_id).unwrap().state,
+            State::NeedsReview
+        );
+        assert_eq!(after.tickets.len(), 1);
+        assert_eq!(
+            after.ticket(&ticket.task_id).unwrap().receipt,
+            desk.ticket(&ticket.task_id).unwrap().receipt
         );
     });
 }

@@ -105,6 +105,7 @@ pub fn validate_brief(objective: &str, checks: &[String]) -> Result<(), String> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    ReworkObjectiveTooLong,
     Conflict,
     Full,
     Unavailable,
