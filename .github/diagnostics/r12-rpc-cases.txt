@@ -1,0 +1,1 @@
+kiana-server::suite_rpc rpc_client_commands::live_rpc_mode::should_handle_manual_compaction
