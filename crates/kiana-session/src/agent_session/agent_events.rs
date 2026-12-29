@@ -1095,19 +1095,22 @@ impl Core {
         message: kiana_agent_core::AgentMessage,
         entry_id: String,
     ) -> Result<(), AgentSessionError> {
+        let _follower_activity = self.follower_activity();
         let text = agent_message_text(&message);
         let key = message_key(&message);
-        *lock(&self.replay_seed) = Some(RecoveryReplaySeed {
-            entry_id,
-            message_key: key,
-            message,
-        });
-        self.start_run(
+        self.start_run_with_input(
             BeforeAgentStartTrigger::User {
                 prompt: text,
                 images: None,
             },
             None,
+            None,
+            None,
+            Some(RecoveryReplaySeed {
+                entry_id,
+                message_key: key,
+                message,
+            }),
         )
         .await
     }

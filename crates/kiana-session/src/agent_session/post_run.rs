@@ -339,6 +339,9 @@ impl Core {
     pub(super) async fn run_before_settle_boundary(&self) -> bool {
         let should_continue = self.before_settle_decision().await;
         if !should_continue {
+            // The decision above was the last read of the queue. A prompt
+            // submitted while Notification runs belongs to a subsequent run.
+            self.prompt_queue_handoff.close();
             let input = self.hook_input(HookEvent::Notification).with_notification(
                 "idle_prompt",
                 "The session is idle.",

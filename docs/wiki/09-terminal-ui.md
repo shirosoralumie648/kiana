@@ -43,7 +43,7 @@ kiana --app work / kiana work --classic → 独立会话视图
 
 命令面板里，如果输入的已是完整命令、完整 `/skill:<name>` 或完整扩展命令且不需要参数，按一次 Enter 直接执行；需要参数的命令仍先补参数。`/skills` 面板显示每个技能未生效的 frontmatter 项。技能附带的 hooks 在 `/hooks` 面板按 Enter 同意后才会运行，行内展示脚本内容。
 
-[发送逻辑](../../crates/kiana-coding-agent/src/agent_tui/composer.rs)区分当前任务的补充和下一轮请求。新消息使用 `prompt`，运行中按 `Enter` 时附带 `streamingBehavior=steer`。如果消息抵达时旧任务已经结束，按服务返回的 `started` 开始跟踪新回合。最后一段正文到达后还可能有工具、重试和收尾工作。队列要等回合成功结束、追加请求得到响应、审批卡和交互面板关闭后再发送下一条。
+[发送逻辑](../../crates/kiana-coding-agent/src/agent_tui/composer.rs)区分当前任务的补充和下一轮请求。新消息使用 `prompt`，运行中按 `Enter` 时附带 `streamingBehavior=steer`。服务在输入准备完成后重新确认能否投递。当前回合还在启动或已经停止取队列时，补充内容会等到能投递或能开启下一轮。终端按服务返回的 `started` 开始跟踪新回合。最后一段正文到达后还可能有工具、重试和收尾工作。队列要等回合成功结束、追加请求得到响应、审批卡和交互面板关闭后再发送下一条。
 
 [会话选择](../../crates/kiana-coding-agent/src/agent_tui/sessions.rs)按当前项目列出会话，允许在任务运行时浏览。切换前重新核对本项目的会话编号，等待任务和审批结束。由 RPC 运行时创建、恢复或分支，然后重新读取会话句柄、命令、历史和模型目录。未发送的输入、暂存、图片和暂停的队列按会话编号及工作焦点分别留在内存中。分支从历史提问之前开始，待编辑的原问题不会自动发送，项目文件保持原状。
 
