@@ -316,7 +316,8 @@ mod tests {
             "退款 1.5 万元未验证，先不要发。{}",
             "补充上下文。".repeat(30)
         );
-        let answer = format!("{first}\n\n{}", "其他资料。".repeat(40));
+        let answer = format!("{first}\n\n{}", "其他资料。".repeat(90));
+        assert!(answer.chars().count() > 400);
         let brief = render(&answer, "brief").unwrap();
         assert!(brief.contains("退款 1.5 万元未验证，先不要发。"));
     }
