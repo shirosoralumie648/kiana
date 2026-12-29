@@ -79,6 +79,7 @@ impl SessionManager {
             read_only,
             needs_migration: false,
             projection_cache: std::sync::Mutex::new(None),
+            active_branch_cache: std::sync::Mutex::new(None),
         };
         if manager.persist
             && !read_only

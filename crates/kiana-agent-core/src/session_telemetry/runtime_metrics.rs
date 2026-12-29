@@ -175,11 +175,10 @@ impl SessionTelemetry {
     }
 }
 
-/// 按消息前缀缓存规范 JSON 片段，避免每步重新序列化整段 transcript。
+/// 缓存规范 JSON 中每个消息前缀的 SHA-256 状态，追加时只处理新消息。
 #[derive(Debug, Default)]
 struct WireDigestCache {
-    messages: Vec<Message>,
-    fragments: Vec<String>,
+    prefixes: Vec<(Message, Sha256)>,
     tools: Vec<String>,
     tools_json: String,
     digest: Option<String>,
@@ -188,24 +187,31 @@ struct WireDigestCache {
 impl WireDigestCache {
     fn digest(&mut self, messages: &[Message]) -> String {
         let common = self
-            .messages
+            .prefixes
             .iter()
-            .zip(messages.iter())
-            .take_while(|(cached, current)| cached == current)
+            .zip(messages)
+            .take_while(|((cached, _), current)| cached == *current)
             .count();
-        if common < self.messages.len() {
-            self.messages.truncate(common);
-            self.fragments.truncate(common);
+        if common != self.prefixes.len() || common != messages.len() {
+            self.prefixes.truncate(common);
             self.digest = None;
         }
+        let mut hasher = match self.prefixes.last() {
+            Some((_, prefix)) => prefix.clone(),
+            None => {
+                let mut hasher = Sha256::new();
+                hasher.update(b"{\"messages\":[");
+                hasher
+            }
+        };
         for message in &messages[common..] {
             let value = serde_json::to_value(message).unwrap_or(Value::Null);
             let text = kiana_json::stringify(&kiana_json::normalize_numbers(value));
-            self.messages.push(message.clone());
-            self.fragments.push(text);
-            // A longer message prefix has a different wire payload. Clear the
-            // previous digest before the cached value can be returned below.
-            self.digest = None;
+            if !self.prefixes.is_empty() {
+                hasher.update(b",");
+            }
+            hasher.update(text.as_bytes());
+            self.prefixes.push((message.clone(), hasher.clone()));
         }
         let tools = current_tool_names(messages);
         if tools != self.tools || self.tools_json.is_empty() {
@@ -217,23 +223,10 @@ impl WireDigestCache {
         if let Some(digest) = &self.digest {
             return digest.clone();
         }
-        let mut text = String::with_capacity(
-            self.fragments.iter().map(String::len).sum::<usize>()
-                + self.tools_json.len()
-                + 24
-                + self.fragments.len(),
-        );
-        text.push_str("{\"messages\":[");
-        for (index, fragment) in self.fragments.iter().enumerate() {
-            if index > 0 {
-                text.push(',');
-            }
-            text.push_str(fragment);
-        }
-        text.push_str("],\"tools\":");
-        text.push_str(&self.tools_json);
-        text.push('}');
-        let digest = sha256_hex(text.as_bytes());
+        hasher.update(b"],\"tools\":");
+        hasher.update(self.tools_json.as_bytes());
+        hasher.update(b"}");
+        let digest = hex::encode(hasher.finalize());
         self.digest = Some(digest.clone());
         digest
     }
@@ -263,16 +256,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// 无缓存的 wire digest，供一次性调用与等价性测试使用。
 pub fn wire_digest_uncached(messages: &[Message]) -> String {
-    WireDigestCache::default().digest(messages)
+    let payload = serde_json::json!({
+        "messages": messages,
+        "tools": current_tool_names(messages),
+    });
+    let text = kiana_json::stringify(&kiana_json::normalize_numbers(payload));
+    sha256_hex(text.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiana_ai::types::{
-        AssistantMessage, AssistantRole, Message, SystemContent, SystemMessage, SystemRole, Tool,
-        ToolReference, UserContent, UserMessage, UserRole,
-    };
+    use kiana_ai::types::{AssistantMessage, AssistantRole};
 
     fn assistant() -> AgentMessage {
         AgentMessage::Standard(Message::Assistant(AssistantMessage {
@@ -356,61 +351,8 @@ mod tests {
         state.request_sent_at(base + Duration::from_millis(50));
         assert_eq!(state.snapshot().own_time_samples, 0);
     }
-
-    #[test]
-    fn wire_digest_matches_old_serialization_shape() {
-        let system = Message::System(SystemMessage {
-            role: SystemRole::System,
-            content: SystemContent::Text("sys".into()),
-            sections: None,
-            tools_added: Some(vec![
-                Tool {
-                    name: "read".into(),
-                    description: "d".into(),
-                    parameters: serde_json::json!({"type": "object"}),
-                    constrained_sampling: None,
-                },
-                Tool {
-                    name: "bash".into(),
-                    description: "d".into(),
-                    parameters: serde_json::json!({"type": "object"}),
-                    constrained_sampling: None,
-                },
-            ]),
-            tools_removed: None,
-            timestamp: 0,
-        });
-        let user = Message::User(UserMessage {
-            role: UserRole::User,
-            content: UserContent::Text("hello 9007199254740993".into()),
-            timestamp: 1,
-        });
-        let messages = vec![system, user];
-        let old_tools: Vec<String> = kiana_ai::utils::transcript::get_current_tools(&messages)
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect();
-        let payload = serde_json::json!({"messages": messages, "tools": old_tools});
-        let text = kiana_json::stringify(&kiana_json::normalize_numbers(payload));
-        let old = sha256_hex(text.as_bytes());
-        assert_eq!(wire_digest_uncached(&messages), old);
-        let mut cache = WireDigestCache::default();
-        assert_eq!(cache.digest(&messages), old);
-        let mut extended = messages.clone();
-        extended.push(Message::User(UserMessage {
-            role: UserRole::User,
-            content: UserContent::Text("next".into()),
-            timestamp: 2,
-        }));
-        assert_ne!(cache.digest(&extended), old);
-        assert_eq!(cache.digest(&extended), wire_digest_uncached(&extended));
-        // 工具移除与重新加入保持首次插入序之外的重排语义。
-        let mut removed = messages.clone();
-        if let Message::System(system) = &mut removed[0] {
-            system.tools_removed = Some(vec![ToolReference {
-                name: "read".into(),
-            }]);
-        }
-        assert_eq!(cache.digest(&removed), wire_digest_uncached(&removed));
-    }
 }
+
+#[cfg(test)]
+#[path = "runtime_metrics_digest_tests.rs"]
+mod digest_tests;

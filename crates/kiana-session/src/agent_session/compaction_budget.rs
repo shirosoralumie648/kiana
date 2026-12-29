@@ -434,7 +434,7 @@ impl Core {
             return false;
         }
         let settings = self.compaction_settings(Some(model));
-        let branch = self.branch();
+        let branch = self.with_session(SessionManager::current_branch_shared);
         // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
         let (tokens, in_chain) = match self.resolve_scope_sync(projection) {
             Ok(mut scope) if scope.status.is_filtered() => {
@@ -466,7 +466,7 @@ impl Core {
             return false;
         }
         let settings = self.compaction_settings(Some(model));
-        let branch = self.branch();
+        let branch = self.with_session(SessionManager::current_branch_shared);
         let (tokens, in_chain) = if scoped.status.is_filtered() {
             (
                 self.scoped_token_count(scoped, &branch),
