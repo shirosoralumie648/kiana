@@ -43,22 +43,20 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
             true,
         );
     } else if !policy.is_object() {
-        section(
-            "本次没有可用的项目目录",
-            "在项目目录重新执行 kiana work link，或用 --project-dir 指定项目。跨项目还须提供上游目录。",
-            true,
-        );
+        let (heading, message) = unavailable_reason(&view);
+        section(heading, message, true);
     } else {
         if let Some(warning) = view["permissionWarning"].as_str() {
             section("请核对项目权限", warning, true);
         }
+        section("接单会话模型", &model_text(&view), false);
         let mode = policy["mode"].as_str().unwrap_or_default();
         let route = policy["engagement"].as_str().unwrap_or_default();
         let budget = policy["budget"].as_str().unwrap_or_default();
         section(
             "执行权限与预算",
             &format!(
-                "{mode} · {budget} · 路由 {route}\n走项目 PM 时，规划和执行共享 {} token 上限。",
+                "{mode} · 会话上限 {budget} · 路由 {route}\n走项目 PM 时，规划和执行共享 {} token 上限。",
                 policy["projectPmBudget"]
             ),
             view["permissionWarning"].is_string(),
@@ -122,6 +120,27 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         section("禁止事项", &strings(&card["charter"]["mustNot"]), true);
     }
     lines
+}
+
+fn unavailable_reason(view: &Value) -> (&'static str, &'static str) {
+    if view["modelBindingUnavailable"] == true {
+        ("无法开始", "当前执行器不支持绑定所选模型，可仅入队。")
+    } else if view["model"].is_null() {
+        ("尚未选择模型", "请先用 /model 选择模型，再打开派工卡。")
+    } else {
+        (
+            "本次没有可用的项目目录",
+            "在项目目录重新执行 kiana work link，或用 --project-dir 指定项目。跨项目还须提供上游目录。",
+        )
+    }
+}
+
+fn model_text(view: &Value) -> String {
+    format!(
+        "{} / {}",
+        view["model"]["provider"].as_str().unwrap_or_default(),
+        view["model"]["id"].as_str().unwrap_or_default()
+    )
 }
 
 fn opinion_text(card: &Value) -> String {

@@ -240,10 +240,22 @@ fn take_process(
     agent: &Path,
     custom: Option<&Path>,
     no_config: bool,
+    model: Option<&kiana_server::daemon::DispatchModel>,
 ) -> tokio::process::Command {
     let mut child = project_process(&job.path, exe, agent, custom, no_config, false);
     child.args(["work", "take", job.id, "--pm-expect", &job.step.review_key]);
-    for arg in default_model_args(job, agent, no_config) {
+    let model_args = model.map_or_else(
+        || default_model_args(job, agent, no_config),
+        |model| {
+            vec![
+                "--provider".into(),
+                model.provider.clone(),
+                "--model".into(),
+                model.id.clone(),
+            ]
+        },
+    );
+    for arg in model_args {
         child.arg(arg);
     }
     for source in &job.sources {
@@ -450,7 +462,7 @@ async fn take(
     desk: bool,
     root: &Path,
 ) -> Outcome {
-    let mut child = take_process(job, exe, agent, custom, no_config);
+    let mut child = take_process(job, exe, agent, custom, no_config, None);
     if desk {
         detach(&mut child);
     }
@@ -526,4 +538,60 @@ fn report(
         lines.join("\n")
     };
     (report, if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod dispatch_model_tests {
+    use super::*;
+    use kiana_server::daemon::DispatchModel;
+
+    #[test]
+    fn reviewed_model_is_sent_to_take_even_without_project_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            id: "ticket-1",
+            path: dir.path().to_owned(),
+            sources: Vec::new(),
+            step: BatchStep {
+                review_key: "review-key".into(),
+                project: "demo".into(),
+                source_projects: Vec::new(),
+                wave: 1,
+                predecessors: Vec::new(),
+            },
+        };
+        for (provider, id) in [("openai", "gpt-6-luna"), ("example", "other/model")] {
+            let model = DispatchModel {
+                provider: provider.into(),
+                id: id.into(),
+            };
+            let cmd = take_process(
+                &job,
+                Path::new("kiana"),
+                dir.path(),
+                None,
+                false,
+                Some(&model),
+            );
+            let args = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                args,
+                [
+                    "work",
+                    "take",
+                    "ticket-1",
+                    "--pm-expect",
+                    "review-key",
+                    "--provider",
+                    provider,
+                    "--model",
+                    id
+                ]
+            );
+        }
+    }
 }

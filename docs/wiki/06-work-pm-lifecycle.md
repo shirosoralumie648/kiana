@@ -29,6 +29,8 @@ Personal PM 的任务路由已经有一条确定性观测路径。`task_tool::en
 Project PM 当前阶段规划，规划回执通过后才启动原 Worker。路由事件仍保留“待交接”状态，
 Project PM 规划完成后追加 project_pm_planned 事件，避免把建议误报成已执行。
 
+子助手有独立 token 上限时，在剩余量不超过此前每轮平均用量的两倍时提示尽快收尾；提醒不增加预算，也不保证有足够 token 完成结论。
+
 Project PM 回执使用 kiana.work.project-pm.v1，包含 owner、Work UID、稳定
 projectPmId、leadSessionId、workerSessionId、revision、phase 和 milestones。Worker
 结束后会追加同一项目的 worker_result 回执，带 Run、终态和 workerSucceeded。后台路径会先追加
@@ -64,6 +66,8 @@ PM 的固定提示在 [templates.rs](../../crates/kiana-resources/src/system_pro
 ### 独立工作台的执行边界
 
 项目的长期约定保存在[章程](../../crates/kiana-session/src/personal_home/portfolio/charter.rs)。版本随委派冻结到接收项目的 Work 合约。章程变更时，旧委派以及依赖它的工作按建立顺序标记为过期。历史验收仍然可读。已过期的派工不能继续认领、放行下游或通过对账继承另一份交付。
+
+**在做**（#1136，最后核对 2026-12-29）：派工卡展示当前 Work 的接单会话模型，开始时传递并核对渠道与模型；模型变化时重新核对。项目的委派配置仍可能为执行助手选择其他模型，此时不能将接单会话模型视为最终执行模型。
 
 交互式工作台的 `dispatch_project` 先生成[派工卡](user/agent-and-work.md#在项目中登记并接单)。普通本机卡的“开始”确认当前工单和已显示的权限、预算。主机在项目组合锁内写入工单并计算预期 `review_key`，再用 `review_batch` 复核，在项目目录后台执行 `kiana work take <ID> --pm-expect <review_key>`。有前置工单时首次只入队，上游通过后在“进行中”另行确认。使用个人事实或指定远程设备时只允许原有的核对草稿流程。
 
@@ -146,6 +150,8 @@ stateDiagram-v2
 Work v3 的 `BeginTopLevelRun` 与 `FinishTopLevelRun` 将活动 Run 和终态摘要写进账本。兼容 Header 的 `runs` 保存更详细的请求、执行者、结果、时间、用量与证据。当前 `:work runs <id>` 展示可用的运行明细。运行结果是否成功与 Work 是否 Accepted 是两个独立事实。
 
 ## 个人 PM 派工
+
+派工工具向管家说明可自动核验的条件格式和项目根目录相对路径，目前模型仍会看到 `acceptanceCriteria` 和兼容名 `acceptance_criteria`，只能填写其中一个。请求跑测试时，工具说明要求管家填写 `tests_passed:` 和命令，实际仍须由执行记录核验。路径别名及自然语言条件在派工前的自动检查尚未实现（#1138）。
 
 ### 普通 Worker 路径
 

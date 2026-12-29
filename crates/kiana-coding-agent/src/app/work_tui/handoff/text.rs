@@ -94,15 +94,9 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
         return stop_reason_reason(&stop);
     }
     let o = ops(t);
-    if state == "failed"
-        && extra.is_none_or(|extra| extra.steps.is_empty() && extra.files.is_empty())
-        && o.writes + o.edits + o.commands == 0
-    {
-        return "派工失败，助手没有开始执行或没有留下结果".into();
-    }
     if no_changes(t, extra) {
         return if o.commands == 0 {
-            "助手说改好了，但没有改任何文件，测试也没跑".into()
+            "没有发现文件改动，也没有记录到命令".into()
         } else {
             format!("助手运行了 {} 条命令，但没有改任何文件", o.commands)
         };
@@ -131,51 +125,17 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
 }
 
 pub(super) fn changed_text(t: &Value, extra: Option<&Extra>) -> Vec<String> {
-    let o = ops(t);
     let state = state(t);
     let mut lines = Vec::new();
     match extra {
-        Some(extra) if extra.files_known => {
-            if extra.files.is_empty() {
-                if o.writes + o.edits == 0 {
-                    lines.push("没有改任何文件".into());
-                } else {
-                    lines.push(format!(
-                        "没有保存文件清单（助手写入 {} 次、编辑 {} 次）。",
-                        o.writes, o.edits
-                    ));
-                }
-            } else {
-                lines.extend(extra.files.iter().map(file_line));
-            }
+        Some(extra) if extra.files_known && !extra.files.is_empty() => {
+            lines.extend(extra.files.iter().map(file_line));
         }
-        Some(extra) => {
-            if o.writes + o.edits == 0 {
-                lines.push("没有改任何文件".into());
-            } else if extra.files_error {
-                lines.push(format!(
-                    "没有保存文件清单（读取工作区改动失败；助手写入 {} 次、编辑 {} 次）。",
-                    o.writes, o.edits
-                ));
-            } else {
-                lines.push(format!(
-                    "没有保存文件清单（助手写入 {} 次、编辑 {} 次）。",
-                    o.writes, o.edits
-                ));
-            }
+        Some(extra) if extra.files_known && no_changes(t, Some(extra)) => {
+            lines.push("没有发现文件改动".into());
         }
-        None => {
-            if o.writes + o.edits == 0 {
-                lines.push("没有改任何文件".into());
-            } else if state == "running" {
-                lines.push("还在改，文件清单尚未保存。".into());
-            } else {
-                lines.push(format!(
-                    "还没有读到文件清单（助手写入 {} 次、编辑 {} 次）。",
-                    o.writes, o.edits
-                ));
-            }
-        }
+        _ if state == "running" => lines.push("还在执行，文件清单尚未确认。".into()),
+        _ => lines.push("文件改动尚无法确认，请查看记录。".into()),
     }
     if let Some(extra) = extra {
         if !extra.steps.is_empty() {
@@ -346,7 +306,6 @@ pub(super) fn risks(t: &Value, extra: Option<&Extra>) -> Vec<String> {
 
 pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> String {
     let state = state(t);
-    let o = ops(t);
     let assignment = t["assignment"]["run"].is_string();
     match state {
         "queued" => {
@@ -371,15 +330,16 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
                 "先前约定已经失效。按 Enter 重新核对派工卡；不需要继续可按 D 标成完成。\n管家推荐：先重新核对派工卡。".into()
             } else if assignment {
                 "这张工单由团队分工执行。按 R 回到原团队分工处理（会重新执行该步骤，不会只补没做的部分），按 S 也可回到原分工换人；按 L 看记录，按 D 标成完成。\n管家推荐：按 R 回到原分工处理。".into()
+            } else if state == "failed"
+                || t["receipt"]["progress"]["workerStatus"] == "failed"
+                || extra
+                    .and_then(|e| e.terminal.as_ref())
+                    .is_some_and(|terminal| terminal.status == "failed")
+                || t["receipt"]["progress"]["toolCalls"].as_u64() == Some(0)
+            {
+                "按 L 看记录，按 R 重试或按 S 换人；如模型不可用，请先换模型。重试会新开派工卡，从原目标重新执行，已经做好的部分也会重做，已有改动不会自动撤销，请先核对可能重复的操作。\n管家推荐：检查原因后按 R 重试。".into()
             } else if no_changes(t, extra) {
-                let lead = if o.commands == 0 {
-                    "助手没有改文件也没有跑测试。".to_owned()
-                } else {
-                    format!("助手没有改任何文件，只运行了 {} 条命令。", o.commands)
-                };
-                format!(
-                    "{lead}按 D 标成完成并收起；要让它重做，按 R 重试或按 S 换人。按 R 重试会新开一张派工卡，从原目标重新执行，已经做好的部分也会重做，工作区里已有的改动不会自动撤销。\n管家推荐：按 D 标成完成。"
-                )
+                "先按 L 核对记录，确认助手做过什么；需要重做按 R 重试或按 S 换人。重试会从原目标重新执行，已有改动不会自动撤销，请先核对可能重复的操作。\n管家推荐：先按 L 看记录。".into()
             } else if !uncovered(t).is_empty()
                 || first_failed_check(t).is_some()
                 || !risks.is_empty()

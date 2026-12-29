@@ -173,10 +173,13 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       $('#dispatch-status').textContent = '尚未启动 · 本次核对两分钟内有效';
       field('项目',card.project);
       if (!card.linked) field('尚未登记','先在项目目录运行 kiana work link ' + card.project + '，然后重新提出要求。');
+      else if (data.modelBindingUnavailable) field('无法开始','当前执行器不支持绑定所选模型，可仅入队。');
+      else if (!data.model) field('尚未选择模型','请先选择模型，再打开派工卡。');
       else if (!policy) field('未授权执行','请在终端用 --project-dir 指定接单项目，并按需提供上游目录。');
       else {
         if (data.permissionWarning) body.append(node('p',data.permissionWarning,'dispatch-warning'));
-        field('执行权限与预算',policy.mode + ' · ' + policy.budget + ' · 路由 ' + policy.engagement +
+        if (data.model) field('接单会话模型',data.model.provider + ' / ' + data.model.id);
+        field('执行权限与预算',policy.mode + ' · 会话上限 ' + policy.budget + ' · 路由 ' + policy.engagement +
           '\n走项目 PM 时，规划和执行共享 ' + policy.projectPmBudget + ' token 上限。');
       }
       if (card.assignment) field('团队分工',card.assignment.member + ' · 仅限工具 ' + card.assignment.tools.join('、'));
