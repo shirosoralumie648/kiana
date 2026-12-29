@@ -216,9 +216,20 @@ impl DispatchCard {
             let task = task_text(&t.objective, &t.acceptance_criteria);
             let quote = origin::capture(timestamp(), "follow-up", note, &task)
                 .ok_or("请填写有效的追加要求。")?;
-            card.ticket = Some(id.to_owned());
-            card.origin.push(quote.clone());
-            card.follow_up = Some(quote);
+            match t.state {
+                State::Accepted | State::NeedsReview | State::Failed => {
+                    card.parent = Some(id.to_owned());
+                    card.objective = format!("{}\n\n追加要求：{}", t.objective, quote.text);
+                    validate_brief(&card.objective, &card.checks)?;
+                    card.origin.push(quote);
+                }
+                State::Queued | State::Running => {
+                    card.ticket = Some(id.to_owned());
+                    card.origin.push(quote.clone());
+                    card.follow_up = Some(quote);
+                }
+                _ => return Err("此工单不能在这里追加要求。".into()),
+            }
             dispatch_target(state, &t.project, &t.after, None)?;
         } else {
             if t.state != State::Queued || !dependencies::waiting_for(state, t).is_empty() {
@@ -278,10 +289,11 @@ impl DispatchCard {
                 None => {
                     let prior: BTreeSet<_> = state.tickets.iter().map(|t| t.id.clone()).collect();
                     let origin = self.origin.clone();
+                    let device = parent_device(state, self.parent.as_deref());
                     let id = queue::enqueue_locked(
                         state,
                         Request {
-                            device: None,
+                            device,
                             alias: &self.project,
                             objective: &self.objective,
                             delivery: self.delivery,
@@ -294,10 +306,7 @@ impl DispatchCard {
                         },
                     )?;
                     if let Some(parent) = self.parent {
-                        if prior.contains(&id) {
-                            return Err("已有同样的委托，请查看原工单。".into());
-                        }
-                        state.activity.entry(id.clone()).or_default().parent = Some(parent);
+                        link_rework(state, &prior, &id, parent)?;
                     }
                     id
                 }
@@ -354,6 +363,26 @@ impl DispatchCard {
     }
 }
 
+fn link_rework(
+    state: &mut Portfolio,
+    prior: &BTreeSet<String>,
+    id: &str,
+    parent: String,
+) -> Result<()> {
+    if !state.tickets.iter().any(|ticket| ticket.id == parent) {
+        return Err("工单清单已满，无法保留原工单。".into());
+    }
+    if prior.contains(id) {
+        return Err("已有同样的委托，请查看原工单。".into());
+    }
+    state.activity.entry(id.to_owned()).or_default().parent = Some(parent);
+    Ok(())
+}
+
+fn parent_device(state: &Portfolio, parent: Option<&str>) -> Option<DeviceScope> {
+    parent.and_then(|id| state.tickets.iter().find(|ticket| ticket.id == id)?.device)
+}
+
 enum FollowUp {
     Appended,
     Running { origin_len: usize, duplicate: bool },
@@ -397,23 +426,7 @@ fn apply_follow_up(
             Err("已人工验收或退回返工的工单不能在这里追加要求。".into())
         }
         State::Accepted | State::NeedsReview | State::Failed => {
-            let now = timestamp();
-            {
-                let ticket = &mut state.tickets[index];
-                ticket.state = State::Queued;
-                ticket.receipt = None;
-                ticket.site_check = None;
-                ticket.reserved_run_id = None;
-                ticket.updated_at_ms = now;
-                if !has_follow_up(&ticket.origin, &quote) {
-                    ticket.origin.push(quote);
-                }
-            }
-            state.version = state.version.max(origin::VERSION);
-            if let Some(activity) = state.activity.get_mut(id) {
-                activity.confirm_requested = false;
-            }
-            Ok(FollowUp::Appended)
+            Err("工单已结束，请重新核对返工卡。".into())
         }
         State::Queued => {
             {
