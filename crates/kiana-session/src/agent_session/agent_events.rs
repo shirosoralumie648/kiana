@@ -209,19 +209,6 @@ impl Core {
         self.observe_run_telemetry_impl(event).await;
     }
 
-    async fn observe_original_event(&self, event: &AgentEvent) {
-        if let AgentEvent::MessageEnd { message } = event {
-            // Only the original response is evidence. Extensions may replace the public message.
-            if let Some(assistant) = message.as_assistant()
-                && let Some(model) = self.model_for_message(assistant)
-            {
-                self.model_runtime.observe_model_response(&model, assistant);
-            }
-        } else {
-            self.observe_run_telemetry(event).await;
-        }
-    }
-
     fn apply_nested_tool_call_replacements(&self, event: &mut AgentEvent) {
         if lock(&self.nested_tool_calls).is_none() {
             return;
@@ -295,6 +282,9 @@ impl Core {
             }
             other => other,
         };
+        if !self.confirm_prompt_note_before_event(&event) {
+            return;
+        }
         self.observe_original_event(&event).await;
         match &event {
             AgentEvent::ToolExecutionStart {

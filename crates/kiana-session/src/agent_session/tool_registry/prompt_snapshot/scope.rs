@@ -4,7 +4,7 @@ use kiana_session_core::session_manager::SessionEntry;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PromptScope {
+pub(super) enum PromptScope {
     Agent,
     Home,
     WorkId(crate::subagent::WorkId),
@@ -32,7 +32,7 @@ fn decode_snapshot(data: Option<&Value>) -> Result<PromptSnapshot, String> {
         .get("schemaVersion")
         .and_then(Value::as_u64)
         .ok_or_else(invalid)?;
-    if version != u64::from(SCHEMA_VERSION) {
+    if version != 1 && version != u64::from(SCHEMA_VERSION) {
         return Err(format!("unsupported schemaVersion {version}"));
     }
     let snapshot = PromptSnapshot::deserialize(data).map_err(|_| invalid())?;
@@ -40,6 +40,52 @@ fn decode_snapshot(data: Option<&Value>) -> Result<PromptSnapshot, String> {
         return Err(invalid());
     }
     Ok(snapshot)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BranchGuard {
+    scope: PromptScope,
+    anchor: Option<String>,
+}
+
+pub(super) fn branch_guard(entries: &[SessionEntry]) -> BranchGuard {
+    BranchGuard {
+        scope: entries
+            .iter()
+            .filter_map(scope_at_marker)
+            .next_back()
+            .unwrap_or(PromptScope::Agent),
+        anchor: entries.last().map(|entry| entry.id().to_owned()),
+    }
+}
+
+pub(super) fn guard_matches(entries: &[SessionEntry], guard: &BranchGuard) -> bool {
+    let current = branch_guard(entries);
+    current.scope == guard.scope
+        && guard
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| entries.iter().any(|entry| entry.id() == anchor.as_str()))
+}
+
+pub(super) fn guard_commit_ok(entries: &[SessionEntry], guard: &BranchGuard) -> bool {
+    if !guard_matches(entries, guard) {
+        return false;
+    }
+    let start = match &guard.anchor {
+        Some(anchor) => match entries
+            .iter()
+            .position(|entry| entry.id() == anchor.as_str())
+        {
+            Some(index) => index + 1,
+            None => return false,
+        },
+        None => 0,
+    };
+    entries[start..].iter().all(|entry| {
+        matches!(entry, SessionEntry::Custom(custom)
+        if scope_at_marker(entry).is_none() && !custom.custom_type.starts_with("kiana."))
+    })
 }
 
 pub(super) fn select_snapshot(entries: &[SessionEntry]) -> Option<PromptSnapshot> {
@@ -58,17 +104,26 @@ pub(super) fn select_snapshot(entries: &[SessionEntry]) -> Option<PromptSnapshot
         if scope != target {
             continue;
         }
-        let SessionEntry::Custom(custom) = entry else {
+        let data = match entry {
+            SessionEntry::Custom(custom) if custom.custom_type == PROMPT_SNAPSHOT_ENTRY => {
+                custom.data.as_ref()
+            }
+            SessionEntry::CustomMessage(note) if note.custom_type == "kiana.prompt.note.v1" => note
+                .details
+                .as_ref()
+                .and_then(|details| details.get("snapshot"))
+                .filter(|value| !value.is_null()),
+            _ => None,
+        };
+        let Some(data) = data else {
             continue;
         };
-        if custom.custom_type != PROMPT_SNAPSHOT_ENTRY {
-            continue;
-        }
-        match decode_snapshot(custom.data.as_ref()) {
+        match decode_snapshot(Some(data)) {
             Ok(snapshot)
-                if best
-                    .as_ref()
-                    .is_none_or(|current| snapshot.revision >= current.revision) =>
+                if best.as_ref().is_none_or(|current| {
+                    (snapshot.revision, snapshot.schema_version)
+                        >= (current.revision, current.schema_version)
+                }) =>
             {
                 best = Some(snapshot);
             }
@@ -105,6 +160,19 @@ mod tests {
                     "sections": [{"name": "mode_contract", "content": name}]})),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn guard_accepts_non_context_extension_records_but_not_scope_changes() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None).unwrap();
+        snapshot(&mut manager, 1, "first");
+        let guard = branch_guard(&manager.get_branch(None));
+        manager
+            .append_custom_entry("extension.example", Some(json!({"updated": true})))
+            .unwrap();
+        assert!(guard_commit_ok(&manager.get_branch(None), &guard));
+        focus(&mut manager, Some(WorkId(1)));
+        assert!(!guard_commit_ok(&manager.get_branch(None), &guard));
     }
 
     #[test]
