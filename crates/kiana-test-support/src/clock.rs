@@ -57,7 +57,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pause_keeps_time_still_without_advance() {
-        pause();
         let start = now();
         tokio::task::yield_now().await;
         assert_eq!(now(), start);
