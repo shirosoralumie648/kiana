@@ -611,3 +611,85 @@ async fn schedules_cache_warming_after_a_completed_session_request() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn changes_search_stays_disabled_across_session_requests() {
+    run(async move {
+        let _engine = session_support::install_engine();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let mut model = capture_model("openai-responses");
+        model.provider = "openai".into();
+        model.compat = Some(json!({
+            "supportsMidConvoSystemMessages": true,
+            "supportsAdditionalTools": true
+        }));
+        let settings_manager = SettingsManager::in_memory(settings(json!({"cacheWarming": "off"})));
+        let auth = AuthStorage::in_memory(auth_data_from_value(json!({
+            "openai": {"type": "api_key", "key": "test-api-key"}
+        })));
+        let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+            credentials: Some(Arc::new(auth)),
+            models_path: ModelsPathOption::Disabled,
+            allow_model_network: false,
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("runtime");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&calls);
+        runtime
+            .register_provider(
+                "openai",
+                kiana_config::models::composer::ProviderConfigInput {
+                    api: Some(model.api.clone()),
+                    base_url: Some(model.base_url.clone()),
+                    stream_simple: Some(Arc::new(move |model, context, options| {
+                        lock(&capture).push((
+                            context.as_context().messages.clone(),
+                            options.base.extra.get("webSearch").cloned(),
+                        ));
+                        let stream = create_assistant_message_event_stream();
+                        let mut response = faux_assistant_message("ok", Default::default());
+                        response.api = model.api.clone();
+                        response.provider = model.provider.clone();
+                        response.model = model.id.clone();
+                        response.stop_reason = StopReason::Stop;
+                        stream.end(response);
+                        stream
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect("register provider");
+        let manager = SessionManager::in_memory(&cwd, None, None).expect("session");
+        let session = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.clone()),
+            agent_dir: Some(cwd),
+            model: Some(model),
+            model_runtime: Some(runtime),
+            settings_manager: Some(settings_manager),
+            session_manager: Some(manager),
+            ..Default::default()
+        })
+        .await
+        .expect("create session")
+        .session;
+        session
+            .prompt("first".into(), PromptOptions::default())
+            .await
+            .expect("first prompt");
+        session
+            .prompt("second".into(), PromptOptions::default())
+            .await
+            .expect("second prompt");
+        let requests = lock(&calls);
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|(_, web_search)| web_search.is_none()));
+        assert!(requests[1].0.starts_with(&requests[0].0));
+        drop(requests);
+        session.dispose();
+    })
+    .await;
+}

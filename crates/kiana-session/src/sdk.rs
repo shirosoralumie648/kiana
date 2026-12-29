@@ -114,6 +114,7 @@ use crate::agent_session::{
 use crate::continuity::{CheckpointRetentionSettings, ContinuityOptions};
 
 mod extension_bridge;
+mod search;
 use extension_bridge::SdkExtensionBridge;
 
 // ============================================================================
@@ -718,25 +719,27 @@ pub(crate) async fn create_agent_session_with_env(
     //    判定语义见 cache_context_is_current；
     // 2. 无论是否预热，最终都交给 model_runtime.stream_simple（TS 的 streamSimple）。
     let session_id = session_manager.get_session_id().to_string();
-    let stream_extensions = extensions;
-    let stream_settings = settings_manager.clone();
+    let (stream_extensions, stream_settings) = (extensions, settings_manager.clone());
     let stream_model_runtime = model_runtime.clone();
     let stream_cache_warmer = cache_warmer.clone();
     let stream_agent_ref = Arc::clone(&agent_ref);
     let stream_session_id = session_id.clone();
     let stream_fn: StreamFn = Arc::new(move |model, context, options| {
-        let request_session_id = options
+        let session_matches = options
             .as_ref()
-            .and_then(|options| options.base.session_id.as_deref());
-        let session_matches = request_session_id == Some(stream_session_id.as_str());
+            .and_then(|options| options.base.session_id.as_deref())
+            == Some(stream_session_id.as_str());
         let extensions = stream_extensions.clone();
         let settings_manager = stream_settings.clone();
         let model_runtime = stream_model_runtime.clone();
         let cache_warmer = stream_cache_warmer.clone();
         let agent_ref = Arc::clone(&stream_agent_ref);
         Box::pin(async move {
-            let request_options =
-                build_request_options(&settings_manager, &extensions, &model, options)?;
+            let request_options = search::request_options(
+                (&settings_manager, &extensions, &model),
+                context.as_context(),
+                options,
+            )?;
             if session_matches && settings_manager.get_cache_warming_mode() != CacheWarmingMode::Off
             {
                 let agent = agent_ref
@@ -1228,22 +1231,6 @@ fn cache_context_is_current(
             .all(|(index, message)| current_messages.get(index) == Some(message))
 }
 
-/// 是否在 `web.search` 里配置了 Kiana 本地搜索引擎的凭据（Brave、Bing 或成对的 Google CSE）。
-fn local_web_search_configured(settings_manager: &SettingsManager) -> bool {
-    let Some(search) = settings_manager
-        .get_settings()
-        .web
-        .and_then(|web| web.search)
-    else {
-        return false;
-    };
-    let non_empty =
-        |value: &Option<String>| value.as_deref().is_some_and(|text| !text.trim().is_empty());
-    non_empty(&search.brave_api_key)
-        || non_empty(&search.bing_api_key)
-        || (non_empty(&search.google_cse_api_key) && non_empty(&search.google_cse_cx))
-}
-
 /// `buildRequestOptions(options = {})`。
 ///
 /// TS: `sdk.ts#buildRequestOptions`。`getClientIdentity` **每次请求**读取（telemetry 立即生效）。
@@ -1310,7 +1297,7 @@ fn build_request_options(
     // `webSearch` / `webSearchMaxUses` 优先于设置。
     if !base.base.extra.contains_key("webSearch")
         && matches!(model.provider.as_str(), "anthropic" | "openai")
-        && !local_web_search_configured(settings_manager)
+        && search::allow_auto_search(model, settings_manager)
     {
         base.base
             .extra
