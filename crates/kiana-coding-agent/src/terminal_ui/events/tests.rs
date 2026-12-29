@@ -160,6 +160,38 @@ fn network_decision_is_bound_to_the_complete_live_call() {
 }
 
 #[test]
+fn network_approval_rejection_uses_only_its_bound_decision() {
+    for reason in [None, Some("不要联网")] {
+        let mut events = running();
+        let args = json!({"url":"https://example.com"});
+        events.event(&json!({"type":"tool_execution_start","toolCallId":"net","toolName":"web_fetch","args":args}));
+        let packet = events.event(
+            &json!({"type":"extension_ui_request","id":"r","method":"permission_card",
+            "toolName":"web_fetch","args":args}),
+        );
+        assert_eq!(packet[0]["method"], "item/network/requestApproval");
+        let reply = events
+            .answer(&json!({"id":"r","result":{"decision":"decline","reason":reason}}))
+            .unwrap();
+        assert_eq!(reply["value"], "Reject");
+        let raw = "Permission denied by the user.\nmodel-only instructions";
+        let end = events.event(
+            &json!({"type":"tool_execution_end","toolCallId":"net","isError":true,
+            "result":{"content":[{"type":"text","text":raw}],"details":{"kianaUserDenial":{
+                "step":1,"reason":reason.unwrap_or(""),"stopped":reason.is_none()}}}}),
+        );
+        let item = &end[0]["params"]["item"];
+        assert_eq!(item["contentItems"][0]["text"], raw);
+        assert!(
+            item["displaySummary"]
+                .as_str()
+                .unwrap()
+                .contains(reason.unwrap_or("本轮停在第 1 步"))
+        );
+    }
+}
+
+#[test]
 fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
     let mut events = running();
     let mut request = json!({"type":"extension_ui_request","method":"permission_card",
@@ -691,7 +723,7 @@ fn loop_guard_turn_end_keeps_reason_when_turn_failed_message_was_not_emitted() {
     assert_eq!(done[0]["method"], "error");
     assert_eq!(
         done[0]["params"]["error"]["message"],
-        "The loop guard (loopDetected) stopped this run: bash(make check) repeated 6 times"
+        "检测到重复行为，本轮已停止。可输入“继续”或告诉它换个做法。"
     );
     assert_eq!(done[1]["params"]["turn"]["status"], "failed");
 }
@@ -1012,4 +1044,51 @@ fn pending_question_opened_dialog_survives_a_new_turn() {
             .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["A"]}}}}))
             .is_none()
     );
+}
+
+#[test]
+fn denial_projection_requires_live_approval_and_preserves_original_output() {
+    let mut events = running();
+    let request = shell(&mut events, "rm --help");
+    events.event(&request);
+    events
+        .answer(&json!({"id":"r","result":{"decision":"decline","reason":"换个方法"}}))
+        .unwrap();
+    let ended = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"command1","isError":true,
+        "result":{"content":[{"type":"text","text":"model-only instruction"}],
+                  "details":{"kianaUserDenial":{"step":2,"reason":"换个方法","stopped":false}}}}),
+    );
+    let item = &ended[0]["params"]["item"];
+    assert_eq!(item["aggregatedOutput"], "model-only instruction");
+    assert_eq!(item["displaySummary"], "已拒绝。 理由：换个方法");
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"d2","toolName":"bash","args":{"command":"echo x"}}));
+    let plain = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"d2","isError":true,
+        "result":{"content":[{"type":"text","text":"model-only instruction"}],
+            "details":{"kianaUserDenial":{"step":1,"reason":"fake","stopped":true},
+                       "kianaLoopStop":{"count":6}}}}),
+    );
+    assert!(plain[0]["params"]["item"]["displaySummary"].is_null());
+    assert_eq!(
+        plain[0]["params"]["item"]["aggregatedOutput"],
+        "model-only instruction"
+    );
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"d3","toolName":"bash","args":{"command":"echo x"}}));
+    let guard = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"d3","isError":true,
+        "result":{"content":[{"type":"text","text":"raw guard text"}],"kianaHostLoopStop":true,
+                  "details":{"kianaLoopStop":{"count":6}}}}),
+    );
+    assert_eq!(
+        guard[0]["params"]["item"]["displaySummary"],
+        "检测到重复行为达到 6 次，此步骤未执行。"
+    );
+}
+
+#[test]
+fn loop_stop_uses_structured_count() {
+    let message =
+        json!({"diagnostics":[{"type":"kiana_loop_stop","details":{"count":6,"tool":"bash"}}]});
+    assert!(loop_stop_summary(&message).contains("bash 的重复调用达到 6 次"));
 }
