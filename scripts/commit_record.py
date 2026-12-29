@@ -177,7 +177,10 @@ def born_with_rules(commit, root):
 def check_commit(commit, root=devloop.ROOT):
     if not born_with_rules(commit, root):
         return []
-    show = lambda *how: devloop.git("show", "--format=", *how, commit, root=root)
+
+    def show(*how):
+        return devloop.git("show", "--format=", *how, commit, root=root)
+
     message = devloop.git("log", "-1", "--format=%B", commit, root=root)
     files = [f for f in devloop.git("show", "--format=", "--name-only", "--no-renames", commit, root=root).splitlines() if f]
     tree = devloop.git("rev-parse", f"{commit}^{{tree}}", root=root).strip()
@@ -195,7 +198,10 @@ def main():
     message = "\n".join(line for line in text.splitlines() if not re.match(r"#(?:\s|$)", line)).strip()
     if not message:
         return 0
-    staged = lambda *how: devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
+
+    def staged(*how):
+        return devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
+
     tree = devloop.git("write-tree", root=Path.cwd()).strip()
     wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0")),
                      files=[f for f in staged("--name-only").splitlines() if f],

@@ -21,7 +21,8 @@ function loadService(options={}){
     fetch:async url=>{
       const path=String(url);
       calls.push(path);
-      return {ok:true,json:async()=>replies[path]};
+      const reply=Array.isArray(replies[path])?replies[path].shift():replies[path];
+      return {ok:true,json:async()=>reply};
     },
     self:{
       addEventListener:(type,handler)=>{listeners[type]=handler;},
@@ -160,6 +161,25 @@ test('测试通知单独显示，不落入旧的单类别通知',async()=>{
   });
   await both.push();
   assert.deepEqual(both.shown.map(n=>n.tag),['kiana-work-test','kiana-work-approval-task-1-ask-1']);
+});
+
+test('两次唤醒共享已领取批次时不重复提醒，旧批次仍有一次兜底',async()=>{
+  const service=loadService({notices:disabled,quota:disabled,push:[
+    {enabled:true,wakeClaimed:true,event:'accepted',items:[
+      {kind:'accepted',ticketId:'A'},{kind:'accepted',ticketId:'B'}]},
+    {enabled:true,wakeClaimed:false,event:null,items:[]}
+  ]});
+  await service.push();
+  await service.push();
+  assert.deepEqual(service.shown.map(n=>n.data.ticket),['A','B']);
+  const legacy=loadService({notices:disabled,quota:disabled,push:[
+    {enabled:true,wakeClaimed:true,event:'accepted',deliveryCount:2,items:[]},
+    {enabled:true,wakeClaimed:false,event:null,items:[]}
+  ]});
+  await legacy.push();
+  await legacy.push();
+  assert.equal(legacy.shown.length,1);
+  assert.equal(legacy.shown[0].tag,'kiana-work-accepted');
 });
 
 test('旧格式没有逐条事项时保留单类别通知和落地工单',async()=>{

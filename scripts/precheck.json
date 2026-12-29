@@ -12,7 +12,7 @@
     {"name": "IDE 原生格式", "tier": "快", "paths": ["ide/native/**/*.rs"],
      "run": ["cargo", "fmt", "--manifest-path", "ide/native/Cargo.toml", "--", "--check"], "fix": "cargo fmt --manifest-path ide/native/Cargo.toml"},
     {"name": "Python 常见错误", "tier": "快", "paths": ["scripts/**/*.py", "pyproject.toml"],
-     "run": ["ruff", "check", "scripts"], "fix": "ruff check --fix scripts"},
+     "run": ["ruff", "check", "--config", "include = [\"scripts/**/*.py\"]", "scripts"], "fix": "ruff check --config 'include = [\"scripts/**/*.py\"]' --fix scripts"},
     {"name": "Python 格式", "tier": "快", "paths": ["scripts/**/*.py", "pyproject.toml"],
      "run": ["ruff", "format", "--check", "scripts"], "fix": "ruff format scripts"},
     {"name": "Python 类型", "tier": "快", "paths": ["scripts/check_*.py", "scripts/release*.py", "scripts/auto_release.py", "scripts/rust_lex.py", "scripts/symbolize_crash.py", "pyproject.toml"],
@@ -70,6 +70,8 @@
     {"name": "工作流文件检查", "tier": "快", "paths": [".github/workflows/*", ".github/zizmor.yml"],
      "run": ["python3", "-B", "scripts/check_workflows.py"]},
 
+    {"name": "工作树编译复用测试", "tier": "编译", "paths": ["scripts/lane.py", "scripts/devloop.py", "scripts/test_lane_compile.py", "scripts/precheck.json", ".github/workflows/gate-check.yml"],
+     "run": ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_lane_compile.py"]},
     {"name": "Clippy", "tier": "编译", "paths": ["crates/*/src/**/*.rs", "crates/*/Cargo.toml"],
      "run": ["cargo", "clippy", "--locked", "{crates}", "--lib", "--bins", "--no-deps", "--", "-D", "warnings"]},
     {"name": "测试能编译", "tier": "编译", "paths": ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs"],

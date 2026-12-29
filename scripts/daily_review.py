@@ -238,7 +238,7 @@ def ablation(root, coder, lessons):
     """Rules that only live on paper. A stronger model may no longer need them."""
     results = replay_results(root, coder)
     soft = [(r.id, r.text, False) for r in devloop.read_rules(root) if devloop.BY_HAND in r.guards]
-    soft += [(l.id, l.rule, True) for l in lessons if l.active and l.fields.get("检查", "").startswith("还没有")]
+    soft += [(lesson.id, lesson.rule, True) for lesson in lessons if lesson.active and lesson.fields.get("检查", "").startswith("还没有")]
     return [dict(id=i, rule=text, example=example, result=results.get(i)) for i, text, example in soft]
 
 
@@ -267,10 +267,10 @@ def collect(root, since=None, coder=None):
         days = sorted(set(lesson.days) | set(seen.get(lesson.id, {})))
         if lesson.active and len(days) >= devloop.PROMOTE_AFTER_DAYS:
             promote.append(dict(id=lesson.id, rule=lesson.rule, days=days))
-    relapsed = [dict(id=l.id, rule=l.rule, days=sorted(seen[l.id])) for l in lessons if l.id in seen and not l.active]
+    relapsed = [dict(id=old.id, rule=old.rule, days=sorted(seen[old.id])) for old in lessons if old.id in seen and not old.active]
     limit = datetime.now(timezone.utc).date() - timedelta(days=devloop.ARCHIVE_AFTER_DAYS)
-    stale = [dict(id=l.id, rule=l.rule, last=l.days[-1]) for l in lessons
-             if l.status != "归档" and l.id not in seen and l.days and devloop.valid_day(l.days[-1]) < limit]
+    stale = [dict(id=old.id, rule=old.rule, last=old.days[-1]) for old in lessons
+             if old.status != "归档" and old.id not in seen and old.days and devloop.valid_day(old.days[-1]) < limit]
     changed = coder and progress.get("coder") and coder != progress["coder"]
     return dict(coder=coder, coder_before=progress.get("coder"), stale=stale,
                 ablation=ablation(root, coder, lessons) if changed else [],
@@ -284,7 +284,10 @@ def collect(root, since=None, coder=None):
 def numbers(facts):
     runs, found = facts["runs"], facts["commits"]
     hours, still = red_hours(runs or [])
-    share = lambda part: f"{part}/{len(found)}" if found else "没有提交"
+
+    def share(part):
+        return f"{part}/{len(found)}" if found else "没有提交"
+
     return dict(
         绿的比例="没有拿到" if runs is None else f"{sum(r['green'] for r in runs)}/{len(runs)}" if runs else "没有跑完的",
         从红到绿="没有拿到" if runs is None else (f"中位 {median(hours):.1f} 小时" if hours else "没有修绿过")

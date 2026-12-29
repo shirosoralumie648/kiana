@@ -394,7 +394,6 @@ impl Core {
             diagnostics: config_diagnostics,
         };
         startup.phase("hooks");
-        let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
         startup.phase("session");
         startup.finish();
@@ -415,8 +414,8 @@ impl Core {
             settings_manager,
             model_runtime,
             cache_warmer,
+            shell_cwd: Arc::new(ShellCwdState::new(cwd.as_str())),
             cwd,
-            shell_cwd,
             scoped_models: Mutex::new(scoped_models),
             initial_active_tool_names,
             uses_default_tools: uses_default_tools.unwrap_or(false),

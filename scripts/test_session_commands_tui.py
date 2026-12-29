@@ -2,7 +2,6 @@
 """Drive actual branch changes, restoration and credential input through a PTY."""
 import json
 import subprocess
-import time
 import unittest
 
 import test_agent_tui as agent

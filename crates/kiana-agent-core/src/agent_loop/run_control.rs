@@ -19,7 +19,7 @@ use super::is_aborted;
 
 pub(super) struct RunControl {
     pub(super) signal: Option<CancellationToken>,
-    deadline: Option<Instant>,
+    pub(super) deadline: Option<Instant>,
 }
 
 impl RunControl {

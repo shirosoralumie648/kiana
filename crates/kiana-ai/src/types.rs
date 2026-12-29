@@ -1703,8 +1703,8 @@ pub struct StreamOptions {
     pub extra: JsonObject,
 
     // --- non-serializable carriers (skip) ----------------------------------
-    /// Replaces `AbortSignal`.
-    ///
+    /// Monotonic deadline for retrying a rate-limited request.
+    pub retry_deadline: Option<crate::utils::provider_retry::RetryDeadline>,
     /// 适配器在阶段边界检查 `is_cancelled()` 并返回 aborted 错误；令牌本身不携带取消原因
     /// （原因由更上层的 `signal_reason` 保存），因此不能从它区分「用户取消」与「超时」。
     pub signal: Option<CancellationToken>,

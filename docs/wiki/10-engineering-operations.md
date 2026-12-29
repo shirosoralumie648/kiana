@@ -87,6 +87,8 @@ git push origin origin/dev:refs/heads/master
 
 推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”，超过 300 行或碰到权限、沙箱、数据格式、计费的还要写 `审过：<提交号>`（由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，改过要重看）；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
 
+快档运行不编译的检查脚本测试；工作树编译复用的真实工程测试属于编译档，由 GitHub gate 显式运行。
+
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
 `gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
@@ -369,6 +371,7 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - 工作流文件由 `gate-contract` 里的 actionlint、zizmor 和推送前的 `scripts/check_workflows.py` 检查，工具固定版本；规则见[规则表](maintainer/rules.md) R30。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。Windows 和 macOS 的检查也跑与 Linux 相同的 workspace clippy（`cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings`）。
+- Linux 检查在编译和测试程序构建成功后继续收集独立测试结果；严格 Clippy 失败后补采分组诊断，保留失败状态。只有全部通过才写 G0 记录。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
@@ -405,7 +408,7 @@ python3 -m unittest discover -s evals/tools -p 'test_*.py'
 
 PR 上还有两条，让 Agent 开很多 PR 时也不用排半天队（2026-12-26 用户同意）：
 
-- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着查格式、跑 clippy、编译全部代码和测试。有一步不过，后面的测试、Windows、Mac 和安装包任务都不启动。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
+- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着编译全部代码和测试。编不过，后面的测试、Windows、Mac 和安装包任务都不启动。格式和 clippy 不过不拦测试，和测试结果在同一轮里报出来。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
 - **Mac 和 Windows 安装包看改动再跑**：账号同时只能用 5 台 Mac，一个 PR 全跑要占 78 分钟。
 
 | 任务 | PR 改到什么才跑 |

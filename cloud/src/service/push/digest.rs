@@ -141,10 +141,10 @@ pub(super) async fn queue(batch: Queue<'_>) -> Api<()> {
     let deadline = at + interval(env, WINDOW_MS);
     let patch = kiana_json::stringify_native(ids);
     let mut changed = 0;
+    // Quiet hours constrain this batch, not the device's explicit Later preference.
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET pending=json_patch(pending,?),
-            hold_until=max(hold_until,?),
             due_at=max(coalesce(due_at,max(hold_until,?)),?),
             revision=CASE WHEN ?=1 THEN revision ELSE ? END
             WHERE desk=? AND expires_at>? AND revision<? AND (combine=1 OR hold_until>? OR ?>?)",
@@ -155,7 +155,6 @@ pub(super) async fn queue(batch: Queue<'_>) -> Api<()> {
             &sql,
             &[
                 patch.as_str().into(),
-                ms(hold),
                 ms(deadline),
                 ms(hold),
                 ms(if has_urgent { 1 } else { 0 }),

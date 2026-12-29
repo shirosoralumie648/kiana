@@ -503,13 +503,13 @@ class PushDigestSqlTest(unittest.TestCase):
         patch = '{"h1":"task-1"}'
 
         # combine=0 且没有 hold：不排队（保持立即提醒语义）。
-        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        conn.execute(sql, (patch, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
         row = conn.execute("SELECT pending,due_at,revision FROM pm_push").fetchone()
         self.assertEqual((row["pending"], row["due_at"], row["revision"]), ("{}", None, 0))
 
         # combine=1：合并 pending，更新 revision。
         conn.execute("UPDATE pm_push SET combine=1")
-        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        conn.execute(sql, (patch, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
         row = conn.execute("SELECT pending,due_at,revision FROM pm_push").fetchone()
         self.assertEqual(eval_json(row["pending"]), {"h1": "task-1"})
         self.assertEqual(row["due_at"], 120)
@@ -517,7 +517,7 @@ class PushDigestSqlTest(unittest.TestCase):
 
         # 再来一个任务：json_patch 合并，due_at 保持原截止时间。
         patch2 = '{"h2":"task-2"}'
-        conn.execute(sql, (patch2, 0, 150, 0, 0, 2, "desk-a", 110, 2, 110, 0, 110))
+        conn.execute(sql, (patch2, 150, 0, 0, 2, "desk-a", 110, 2, 110, 0, 110))
         row = conn.execute("SELECT pending,due_at,revision FROM pm_push").fetchone()
         self.assertEqual(eval_json(row["pending"]), {"h1": "task-1", "h2": "task-2"})
         self.assertEqual(row["due_at"], 120)
@@ -525,26 +525,71 @@ class PushDigestSqlTest(unittest.TestCase):
 
         # hold 大于当前时间（免打扰）：即使 combine=0 也排队并至少延到 hold。
         conn.execute("UPDATE pm_push SET combine=0,hold_until=0,pending='{}',due_at=NULL,revision=0")
-        conn.execute(sql, (patch, 500, 120, 500, 0, 1, "desk-a", 100, 1, 100, 500, 100))
+        conn.execute(sql, (patch, 120, 500, 0, 1, "desk-a", 100, 1, 100, 500, 100))
         row = conn.execute("SELECT pending,hold_until,due_at,revision FROM pm_push").fetchone()
         self.assertEqual(eval_json(row["pending"]), {"h1": "task-1"})
-        self.assertEqual(row["hold_until"], 500)
+        self.assertEqual(row["hold_until"], 0)
         self.assertEqual(row["due_at"], 500)
         self.assertEqual(row["revision"], 1)
 
         # 同一 revision 已有加急审批时，不提前改写 revision。
         conn.execute("UPDATE pm_push SET combine=0,hold_until=0,pending='{}',due_at=NULL,revision=0")
-        conn.execute(sql, (patch, 500, 120, 500, 1, 1, "desk-a", 100, 1, 100, 500, 100))
+        conn.execute(sql, (patch, 120, 500, 1, 1, "desk-a", 100, 1, 100, 500, 100))
         row = conn.execute("SELECT revision,due_at FROM pm_push").fetchone()
         self.assertEqual((row["revision"], row["due_at"]), (0, 500))
 
         # 旧 revision 或过期设备不更新。
         conn.execute("UPDATE pm_push SET revision=1,combine=1,due_at=NULL,pending='{}'")
-        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        conn.execute(sql, (patch, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
         self.assertEqual(conn.execute("SELECT pending FROM pm_push").fetchone()["pending"], "{}")
         conn.execute("UPDATE pm_push SET revision=0,expires_at=50")
-        conn.execute(sql, (patch, 0, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
+        conn.execute(sql, (patch, 120, 0, 0, 1, "desk-a", 100, 1, 100, 0, 100))
         self.assertEqual(conn.execute("SELECT pending FROM pm_push").fetchone()["pending"], "{}")
+
+    def test_quiet_batch_does_not_delay_later_immediate_delivery(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_legacy(conn, "legacy", "desk-a", "https://push.example/legacy", 1000)
+        for sid, desk, account, combine, hold in (
+            ("phone", "desk-a", "acct-a", 0, 0),
+            ("digest", "desk-a", "acct-a", 1, 0),
+            ("later", "desk-a", "acct-a", 0, 700),
+            ("other", "desk-b", "acct-b", 0, 0),
+        ):
+            add_device(conn, sid, sid, account, desk, "https://push.example/" + sid,
+                       1000, combine=combine, hold_until=hold)
+
+        queue_template = sql_of(PUSH / "digest.rs", "UPDATE {} SET pending=json_patch")
+        immediate_template = sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?")
+        flush_template = sql_of(PUSH / "digest.rs", "UPDATE {name} SET event='accepted',due_at=NULL")
+        for table, trusted in (("pm_push", "0"), ("pm_push_device", "1")):
+            queue = fill(queue_template, table)
+            immediate = fill(immediate_template, table, trusted, waiting=fragment("waiting_items"))
+            flush = fill(flush_template, trusted, name=table)
+            # A enters during quiet hours. The user's Later value is preserved.
+            conn.execute(queue, ('{"a":"A"}', 120, 500, 0, 1, "desk-a", 100, 1, 100, 500, 100))
+            # Quiet is now disabled: B wakes immediate devices; digest/later stay queued.
+            conn.execute(queue, ('{"b":"B"}', 150, 0, 0, 2, "desk-a", 110, 2, 110, 0, 110))
+            wakes = conn.execute(immediate, (2, 1, '[{"kind":"accepted","ticketId":"B"}]',
+                                            "B", "desk-a", 110, 2, 110)).fetchall()
+            self.assertEqual({row["session_digest"] for row in wakes},
+                             {"legacy"} if table == "pm_push" else {"phone"})
+            # The old batch is still due only once, and immediate B is not in it.
+            due = conn.execute(flush, ("desk-a", 500, 500)).fetchall()
+            self.assertEqual({row["session_digest"] for row in due},
+                             {"legacy"} if table == "pm_push" else {"phone", "digest"})
+            self.assertEqual(conn.execute(flush, ("desk-a", 500, 500)).fetchall(), [])
+            if table == "pm_push_device":
+                rows = {row["session_digest"]: row for row in conn.execute(
+                    "SELECT session_digest,pending,items,hold_until FROM pm_push_device")}
+                self.assertEqual(eval_json(rows["phone"]["pending"]), {})
+                self.assertEqual({x["ticketId"] for x in eval_json(rows["phone"]["items"])}, {"A", "B"})
+                self.assertEqual(eval_json(rows["later"]["pending"]), {"a": "A", "b": "B"})
+                self.assertEqual(rows["later"]["hold_until"], 700)
+                self.assertEqual(eval_json(rows["other"]["pending"]), {})
+                self.assertEqual(len(conn.execute(flush, ("desk-a", 700, 700)).fetchall()), 1)
+                self.assertEqual(conn.execute(flush, ("desk-a", 700, 700)).fetchall(), [])
 
     def test_flush_merges_deferred_and_pending(self):
         conn = database()
@@ -953,10 +998,35 @@ class PushRouteSqlTest(unittest.TestCase):
         # 内容未被并发改写时清空 items。
         ack = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET items='[]'"), "pm_push_device")
         stale = '[{"kind":"review","ticketId":"task-9"}]'
-        self.assertEqual(conn.execute(ack, ("sid", "desk-a", stale)).rowcount, 0)
+        self.assertEqual(conn.execute(ack, ("sid", "desk-a", 100, 0, stale, None)).rowcount, 0)
         self.assertEqual(conn.execute("SELECT items FROM pm_push_device").fetchone()["items"], items)
-        self.assertEqual(conn.execute(ack, ("sid", "desk-a", items)).rowcount, 1)
+        self.assertEqual(conn.execute(ack, ("sid", "desk-a", 100, 0, items, None)).rowcount, 1)
         self.assertEqual(conn.execute("SELECT items FROM pm_push_device").fetchone()["items"], "[]")
+
+    def test_wake_claim_has_one_winner_and_retries_changed_snapshot(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "sid", "device", "acct-a", "desk-a", "https://push.example/a", 1000,
+                   revision=1, event="accepted", items='[{"kind":"accepted","ticketId":"B"}]')
+        claim = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET items='[]',event=NULL"), "pm_push_device")
+        before = conn.execute("SELECT revision,items,event FROM pm_push_device").fetchone()
+        # A arrives while an earlier wake is reading B: the stale claim cannot erase A.
+        merged = '[{"kind":"accepted","ticketId":"A"},{"kind":"accepted","ticketId":"B"}]'
+        conn.execute("UPDATE pm_push_device SET items=? WHERE session_digest='sid'", (merged,))
+        args = ("sid", "desk-a", 100, before["revision"], before["items"], before["event"])
+        self.assertEqual(conn.execute(claim, args).rowcount, 0)
+        current = conn.execute("SELECT revision,items,event FROM pm_push_device").fetchone()
+        args = ("sid", "desk-a", 100, current["revision"], current["items"], current["event"])
+        self.assertEqual(conn.execute(claim, args).rowcount, 1)
+        self.assertEqual(conn.execute(claim, args).rowcount, 0)
+        row = conn.execute("SELECT items,event FROM pm_push_device").fetchone()
+        self.assertEqual((row["items"], row["event"]), ("[]", None))
+        self.assertEqual({v["ticketId"] for v in eval_json(current["items"])}, {"A", "B"})
+        # Upgraded legacy batches with only category data can also be claimed once.
+        conn.execute("UPDATE pm_push_device SET event='accepted',items='[]'")
+        legacy = ("sid", "desk-a", 100, 1, "[]", "accepted")
+        self.assertEqual(conn.execute(claim, legacy).rowcount, 1)
+        self.assertEqual(conn.execute(claim, legacy).rowcount, 0)
 
     def test_test_endpoint_lookup_and_test_pending(self):
         conn = database()

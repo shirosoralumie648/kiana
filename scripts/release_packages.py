@@ -897,7 +897,6 @@ def submit_winget(tag: str, manifest_dir: Path | str) -> int:
             if not isinstance(user, dict) or not isinstance(user.get("login"), str) or not LOGIN_RE.fullmatch(user["login"]):
                 raise GitHubApiError(200, "unexpected /user payload")
             login = user["login"]
-            login_q = urllib_parse.quote(login, safe="")
             _, up_repo = _http_json("GET", f"{API}/repos/{upstream}", token=token)
             raw_base_branch = up_repo.get("default_branch") if isinstance(up_repo, dict) else None
             base_branch = raw_base_branch if isinstance(raw_base_branch, str) and raw_base_branch else "master"

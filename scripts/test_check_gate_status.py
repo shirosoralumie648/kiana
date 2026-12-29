@@ -67,7 +67,10 @@ class RetriedThreshold(unittest.TestCase):
         two = dict(name="kiana-tools::windows_probe path_handling", runs=2, first="bbbbbbbb", tests=[],
                    days=["2026-12-21", "2026-12-22"])
         text = daily_review.summary(self.facts([three, two]))
-        line = lambda word: next(row for row in text.splitlines() if word in row)
+
+        def line(word):
+            return next(row for row in text.splitlines() if word in row)
+
         self.assertIn("要修", line("streaming_json"))
         self.assertNotIn("要修", line("windows_probe"))
 
