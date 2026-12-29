@@ -110,6 +110,7 @@ function sandbox(view){
   const context=vm.createContext({
     document,
     mobile:{matches:false},
+    setInterval:()=>1,
     mobileTab:'chat',
     tab:'needs',
     view,
@@ -364,6 +365,98 @@ test('unconfirmed decisions stay visible and do not block a different card',()=>
   assert.match(textOf(briefs),/状态未知/u);
 });
 
+test('refresh preserves only the same ticket, approval request and decision action',()=>{
+  const now=Date.now();
+  const task=(taskId,card)=>approvalTask({taskId,approvals:[card]});
+  const a=approvalCard({requestId:'req-a',ticketId:'ticket-a',expiresAt:now+120000});
+  const b=approvalCard({requestId:'req-b',ticketId:'ticket-b',expiresAt:now+30000});
+  const c=approvalCard({requestId:'req-c',ticketId:'ticket-c',expiresAt:now+60000});
+  const {context,briefs,calls}=sandbox(approvalView(task('ticket-a',a),task('ticket-b',b),task('ticket-c',c)));
+  context.tab='active';
+  const render=()=>vm.runInContext('renderCards()',context);
+  render();
+  const allow=briefs.querySelectorAll('button').find(button=>button.textContent==='允许一次');
+  assert.ok(allow);
+  allow.focus();
+  context.view=approvalView(task('ticket-c',c),task('ticket-b',b));
+  render();
+  const restored=briefs.querySelectorAll('button').find(button=>button.textContent==='允许一次');
+  assert.equal(context.document.activeElement,restored,'same request and action retain focus after another ticket disappears');
+  restored.onclick();
+  assert.equal(calls.review[0][0].taskId,'ticket-b');
+  assert.equal(calls.review[0][1].requestId,'req-b');
+  assert.equal(calls.review[0][1].decision,'once');
+
+  // The request is still present, but the focused action is no longer offered.
+  const changed=approvalCard({requestId:'req-b',ticketId:'ticket-b',expiresAt:now+60000,allowOnce:false});
+  context.view=approvalView(task('ticket-b',changed),task('ticket-c',c));
+  render();
+  assert.equal(context.document.activeElement.dataset.focusKey,JSON.stringify(['ticket-b','','ticket-title']),
+    'changed options return focus to that ticket title');
+  assert.equal(calls.review.length,1,'focus recovery does not submit another ticket decision');
+
+  // A vanished request must not transfer focus to the next request's same label.
+  context.view=approvalView(approvalTask({taskId:'ticket-b',approvals:[]}),task('ticket-c',c));
+  render();
+  assert.equal(context.document.activeElement.dataset.focusKey,JSON.stringify(['ticket-b','','ticket-title']),
+    'a missing request returns focus to its ticket title, not the next request');
+  assert.equal(calls.review.length,1);
+});
+
+test('hidden ticket focus falls back to its title while the current tab excludes it',()=>{
+  const now=Date.now();
+  const b=approvalCard({requestId:'req-b',ticketId:'ticket-b',expiresAt:now+30000});
+  const c=approvalCard({requestId:'req-c',ticketId:'ticket-c',expiresAt:now+60000});
+  const task=(taskId,card)=>approvalTask({taskId,state:'running',approvals:[card]});
+  const {context,briefs,calls}=sandbox(approvalView(task('ticket-b',b),task('ticket-c',c)));
+  context.tab='active';
+  const render=()=>vm.runInContext('renderCards()',context);
+  render();
+  briefs.querySelectorAll('button').find(button=>button.textContent==='允许一次').focus();
+
+  // The user switches tabs while B stays live, so history no longer renders B's ticket row.
+  context.tab='history';
+  const changed=approvalCard({requestId:'req-b',ticketId:'ticket-b',expiresAt:now+30000,allowOnce:false});
+  context.view=approvalView(task('ticket-b',changed),task('ticket-c',c));
+  render();
+  let fallback=briefs.querySelectorAll('[data-focus-key]')
+    .find(el=>el.dataset.focusKey===JSON.stringify(['ticket-b','','ticket-title']));
+  assert.ok(fallback);
+  assert.equal(fallback.tagName,'P');
+  assert.equal(fallback.tabIndex,-1);
+  assert.match(fallback.getAttribute('aria-label'),/ticket-b/u);
+  assert.equal(context.document.activeElement,fallback,'an unavailable action focuses the hidden ticket title anchor');
+
+  // Removing B leaves C's identically named controls in the approval queue.
+  context.view=approvalView(approvalTask({taskId:'ticket-b',state:'running',approvals:[]}),task('ticket-c',c));
+  render();
+  fallback=briefs.querySelectorAll('[data-focus-key]')
+    .find(el=>el.dataset.focusKey===JSON.stringify(['ticket-b','','ticket-title']));
+  assert.equal(context.document.activeElement,fallback,'a disappeared request never transfers focus to C');
+  assert.equal(calls.review.length,0,'focus fallback submits no decision');
+});
+
+test('a replacement approval instance does not inherit the old instance focus',()=>{
+  const now=Date.now();
+  const original=approvalCard({requestId:'same-request',ticketId:'ticket-a',instanceId:'instance-old',expiresAt:now+60000});
+  const replacement=approvalCard({requestId:'same-request',ticketId:'ticket-a',instanceId:'instance-new',expiresAt:now+60000});
+  const task=(card)=>approvalTask({taskId:'ticket-a',state:'running',approvals:[card]});
+  const {context,briefs}=sandbox(approvalView(task(original)));
+  context.tab='active';
+  const render=()=>vm.runInContext('renderCards()',context);
+  render();
+  const allow=briefs.querySelectorAll('button').find(button=>button.textContent==='允许一次');
+  allow.focus();
+  assert.ok(allow.dataset.focusKey.includes('instance-old'));
+  context.view=approvalView(task(replacement));
+  render();
+  const title=briefs.querySelectorAll('[data-focus-key]')
+    .find(el=>el.dataset.focusKey===JSON.stringify(['ticket-a','','ticket-title']));
+  assert.equal(context.document.activeElement,title,'a new approval instance returns focus to the original ticket title');
+  assert.notEqual(context.document.activeElement,
+    briefs.querySelectorAll('button').find(button=>button.textContent==='允许一次'));
+});
+
 test('risk levels follow the requested permission and hidden parameters',()=>{
   const {context}=sandbox(snapshot());
   const risk=(task,card)=>callJson(context,'approvalRisk',card,task);
@@ -570,6 +663,94 @@ test('clarifying a deadline sends only the chosen structured value for review',(
   const end=briefs.querySelectorAll('input').find(el=>el.getAttribute('aria-label')==='最迟要交给我');end.value='2099-01-02T08:00';
   briefs.querySelectorAll('button').find(b=>b.textContent==='核对时间要求').onclick();
   const action=calls.review.at(-1)[1];assert.equal(action.time.earliestStart,null);assert.equal(action.time.deadline,new Date('2099-01-02T08:00').getTime());assert.ok(action.time.timezone);assert.equal(action.confirmed,true);
+});
+
+test('time drafts and focus stay with their ticket across refreshes and tabs',()=>{
+  const first=ticket({taskId:'time-first',attention:'choose_time'});
+  const second=ticket({taskId:'time-second',attention:'choose_time'});
+  const {context,briefs}=sandbox({...snapshot(),tickets:[first,second]});
+  context.tab='needs';
+  const render=()=>vm.runInContext('renderCards()',context);
+  const row=id=>briefs.querySelectorAll('details[data-task]').find(el=>el.dataset.task===id);
+  const select=id=>row(id).querySelector('select');
+  const input=(id,label)=>row(id).querySelectorAll('input').find(el=>el.getAttribute('aria-label')===label);
+  const setDraft=(id,meaning,startValue,endValue)=>{
+    const choice=select(id);choice.value=meaning;choice.onchange();
+    const start=input(id,'最早能动手'),end=input(id,'最迟要交给我');
+    if(startValue){start.value=startValue;start.oninput();}
+    if(endValue){end.value=endValue;end.oninput();}
+    return {start,end};
+  };
+  render();
+  let firstFields=setDraft('time-first','both','2099-01-01T08:00','2099-01-01T09:00');
+  firstFields.start.focus();
+  context.view={...context.view,revision:2};
+  render();
+  firstFields={start:input('time-first','最早能动手'),end:input('time-first','最迟要交给我')};
+  assert.equal(select('time-first').value,'both');
+  assert.equal(firstFields.start.value,'2099-01-01T08:00');
+  assert.equal(firstFields.end.value,'2099-01-01T09:00');
+  assert.equal(context.document.activeElement,firstFields.start,'refresh keeps focus on the same time control');
+
+  let secondFields=setDraft('time-second','deadline','','2099-02-02T10:00');
+  secondFields.end.focus();
+  context.view={...context.view,revision:3};
+  render();
+  secondFields={start:input('time-second','最早能动手'),end:input('time-second','最迟要交给我')};
+  assert.equal(select('time-second').value,'deadline');
+  assert.equal(secondFields.end.value,'2099-02-02T10:00');
+  assert.equal(context.document.activeElement,secondFields.end,'focus stays on the second ticket’s deadline');
+  assert.equal(firstFields.start.value,'2099-01-01T08:00','editing a second ticket does not replace the first draft');
+
+  context.tab='history';render();
+  assert.equal(context.document.activeElement.dataset.focusKey,JSON.stringify(['time-second','','ticket-title']),
+    'hiding the queued ticket focuses its own title fallback');
+  context.tab='needs';render();
+  assert.equal(input('time-second','最迟要交给我').value,'2099-02-02T10:00','returning to the tab restores that ticket’s draft');
+  assert.equal(input('time-first','最早能动手').value,'2099-01-01T08:00');
+
+  context.view={...context.view,revision:4,tickets:[first,{...second,attention:'confirm_dispatch'}]};
+  render();
+  context.view={...context.view,revision:5,tickets:[first,second]};
+  render();
+  assert.equal(select('time-second').value,'','a draft is discarded when its time editor closes');
+  assert.equal(select('time-first').value,'both','the other ticket draft remains');
+  vm.runInContext('clearCriteriaDrafts()',context);
+  context.view={...context.view,revision:6};render();
+  assert.equal(select('time-first').value,'','session cleanup clears time drafts too');
+});
+
+test('time drafts are bound to their original device time zone',()=>{
+  let currentZone='America/New_York';
+  const {context,briefs,calls}=sandbox(snapshot({attention:'choose_time'}));
+  context.Intl={DateTimeFormat:()=>({resolvedOptions:()=>({timeZone:currentZone})})};
+  vm.runInContext('renderCards()',context);
+  const select=briefs.querySelector('select');select.value='start';select.onchange();
+  const start=briefs.querySelectorAll('input')[0];start.value='2099-01-01T08:00';start.oninput();
+  currentZone='America/Los_Angeles';
+  briefs.querySelectorAll('button').find(button=>button.textContent==='核对时间要求').onclick();
+  assert.match(calls.warn.at(-1),/时区已改变/u);
+  assert.equal(calls.review.length,0,'a time entered in the old zone is not submitted under the new zone');
+  context.view={...context.view,revision:2};
+  vm.runInContext('renderCards()',context);
+  assert.equal(briefs.querySelector('select').value,'','refresh clears the old time meaning');
+  assert.equal(briefs.querySelectorAll('input')[0].value,'','refresh clears the old local time');
+  assert.ok(textOf(briefs).includes('旧时间输入已清空'),'the user is told why the draft disappeared');
+});
+
+test('an unknown time zone draft is cleared when the device zone becomes known',()=>{
+  let currentZone='';
+  const {context,briefs}=sandbox(snapshot({attention:'choose_time'}));
+  context.Intl={DateTimeFormat:()=>({resolvedOptions:()=>({timeZone:currentZone})})};
+  vm.runInContext('renderCards()',context);
+  const select=briefs.querySelector('select');select.value='start';select.onchange();
+  const start=briefs.querySelectorAll('input')[0];start.value='2099-01-01T08:00';start.oninput();
+  currentZone='Europe/Paris';
+  context.view={...context.view,revision:2};
+  vm.runInContext('renderCards()',context);
+  assert.equal(briefs.querySelector('select').value,'');
+  assert.equal(briefs.querySelectorAll('input')[0].value,'');
+  assert.ok(textOf(briefs).includes('旧时间输入已清空'));
 });
 
 test('unverifiable time zone blocks dispatch and permits correcting time',()=>{
