@@ -41,6 +41,7 @@ pub async fn collect_git_diff(
     let mut args = vec![
         "-c",
         "core.fsmonitor=false",
+        "--literal-pathspecs",
         "diff",
         "--patch",
         "--no-color",

@@ -331,7 +331,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - 交互模式（`SubagentApprovalMode::Interactive`）遇到 `Ask` 时，[运行时](../../../crates/kiana-session/src/subagent/runtime.rs)通过审批代理等待决定。批准只对发起请求的那次工具调用有效。执行前会再次核对参数摘要、授权范围和策略。缺少审批代理或有效绑定时不会执行。
 - 隔离模式下，权限策略的 `workspace_roots` 会被替换为子代理工作区；相对路径规则按子代理 cwd 重新解析，依赖绝对路径的规则不受影响。
 - 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只收紧、不放行；显式 deny 规则优先于任何 hint。
-- 子代理调用 `git_status`/`git_diff` 时，只有确认来自内置 `git-tools` 扩展的工具才获得临时 `Allow`。结果范围限定在子代理当前工作目录内（Git 只输出该目录的改动），并检查覆盖该范围的路径 Deny/Ask 规则；`git_diff` 的 `path` 必须是工作目录内的字面相对路径，不接受通配符、`..` 或绝对路径。SDK 或其它扩展注册的同名工具按普通 `Other` 工具处理；父策略显式 Deny/Ask 规则仍优先，headless 下 `Ask` 仍转 `Deny`。
+- 子代理调用 `git_status`/`git_diff` 时，临时 `Allow` 只适用于工具池里最终生效的宿主 Git 执行器，以及授权目录内当前工作目录下的普通 Git 管理目录。Git 链接工作树、从仓库子目录发现的上级仓库以及使用外部对象目录的仓库先按普通权限判断；原判断允许但管理目录无法确认时拒绝。路径 Deny/Ask 规则检查已识别的 Git 管理目录和可能包含在结果中的路径；无法识别的管理目录不在该范围检查内，Git 配置和环境也可能引入其他读取；`git_diff` 的 `path` 必须是工作目录内的字面相对路径，不接受通配符、`..` 或绝对路径。SDK 或其它扩展注册的同名工具按普通 `Other` 工具处理；父策略显式 Deny/Ask 规则仍优先，headless 下 `Ask` 仍转 `Deny`。
 - 扩展在子代理中通过 `ctx.executeTool` 或 `ctx.tools[i].execute` 发起嵌套调用时，[嵌套调用检查](../../../crates/kiana-session/src/subagent/nested_scope/execute.rs)仍使用该子代理的工具范围和权限。即使父会话能执行某个工具，子代理也可能被拒绝。
 
 ## 并发、取消与队列

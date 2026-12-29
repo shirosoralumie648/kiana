@@ -367,9 +367,13 @@ impl GitRunner for ReviewGit {
         let stdout = match args {
             ["-c", "core.fsmonitor=false", "status", ..] => " M file.txt\n",
             ["rev-parse", "--verify", "--quiet", "HEAD"] => "123abcd\n",
-            ["-c", "core.fsmonitor=false", "diff", ..] => {
-                "diff --git a/file.txt b/file.txt\n-old\n+new\n"
-            }
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "--literal-pathspecs",
+                "diff",
+                ..,
+            ] => "diff --git a/file.txt b/file.txt\n-old\n+new\n",
             _ => panic!("Unexpected Git arguments: {args:?}"),
         };
         Ok(GitOutput {

@@ -280,7 +280,14 @@ fn workspace_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let workspace = root.join("allowed");
-    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(workspace.join(".git/refs")).unwrap();
+    std::fs::create_dir_all(workspace.join(".git/objects")).unwrap();
+    kiana_core::atomic_file::write_atomic(
+        &workspace.join(".git/HEAD"),
+        b"ref: refs/heads/main\n",
+        kiana_core::atomic_file::AtomicWriteMode::Private,
+    )
+    .unwrap();
     (temp, root, workspace)
 }
 
@@ -326,6 +333,30 @@ fn bundled_git_inspection_requires_bundled_provenance() {
     let decision = unverified_default.evaluate(&diff);
     assert!(decision.is_deny(), "{decision:?}");
     assert!(decision.reason().contains("headless"), "{decision:?}");
+}
+
+#[test]
+fn bundled_git_inspection_rejects_unknown_scope_even_with_explicit_allow() {
+    let (_temp, root, workspace) = workspace_fixture();
+    std::fs::remove_file(workspace.join(".git/HEAD")).unwrap();
+    let policy = PermissionPolicy::new(PermissionMode::Default, workspace.clone()).with_rules([
+        PermissionRule::tool("git_diff", RuleDecision::Allow),
+        PermissionRule::path(root.join("private"), RuleDecision::Deny),
+    ]);
+    let context = bundled_git_context(
+        &policy,
+        PermissionMode::Default,
+        Some(PermissionMode::ReadOnly),
+        &workspace,
+        SubagentApprovalMode::Interactive,
+        &["git_diff"],
+    );
+    let decision = context.evaluate(&git_request("git_diff", json!({}), &workspace));
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(
+        decision.reason().contains("administration scope"),
+        "{decision:?}"
+    );
 }
 
 #[test]

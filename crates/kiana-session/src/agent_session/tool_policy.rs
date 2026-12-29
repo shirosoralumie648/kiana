@@ -245,7 +245,7 @@ impl Core {
             return false;
         }
         if tool_name == "internal_docs" {
-            return lock(&self.bundled_extension_tools).contains(tool_name);
+            return lock(&self.bundled_extension_tools).contains_key(tool_name);
         }
         !lock(&self.custom_tool_names).contains(tool_name)
     }
@@ -280,7 +280,9 @@ impl Core {
             }
             return request.with_remote();
         }
-        let cwd = self.permission_request_cwd(tool_name, builtin, &args);
+        let cwd = self
+            .native_git_cwd(tool_name)
+            .unwrap_or_else(|| self.permission_request_cwd(tool_name, builtin, &args));
         PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
     }
 
@@ -786,6 +788,20 @@ impl Core {
                 decision,
                 explicit_deny,
             ))
+        } else {
+            decision
+        };
+        let decision = if !decision.is_deny() && self.native_git_cwd(&request.tool_name).is_some() {
+            use crate::integrations::git::inspection::{
+                git_inspection_restriction, primary_git_dir, require_known_git_scope,
+            };
+
+            let workspace = self.permission_project_root();
+            let git_dir = primary_git_dir(&request.cwd, &workspace);
+            let known = git_dir.is_some();
+            let decision = git_inspection_restriction(engine, request, &workspace, git_dir)
+                .unwrap_or(decision);
+            require_known_git_scope(request, known, decision)
         } else {
             decision
         };
