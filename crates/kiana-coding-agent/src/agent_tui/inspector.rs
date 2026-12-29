@@ -74,15 +74,11 @@ impl Ui {
             format!("全局配置   {}", display_path(&global)),
             format!("项目配置   {}", display_path(&project)),
             format!("会话编号   {}", stats.session_id),
-            stats.tokens.cache_hit_rate().map_or_else(
-                || "缓存命中   暂无数据".to_owned(),
-                |rate| {
-                    format!(
-                        "缓存命中 {rate:.0}%   ·   本会话累计读取 {:.0} token",
-                        stats.tokens.cache_read
-                    )
-                },
-            ),
+            if self.locale == Locale::English {
+                format!("Cache hit   {}", stats.tokens.cache_hit_summary_en())
+            } else {
+                format!("缓存命中   {}", stats.tokens.cache_hit_summary())
+            },
         ];
         if let Some(summary) = readonly_commands::cache_miss_summary(&self.session) {
             lines.push(summary);
@@ -124,7 +120,13 @@ impl Ui {
         );
         let last =
             kiana_session_core::virtual_models::find_latest_response(&self.session.messages())
-                .map(|message| format!("{} token", message.usage.cache_read))
+                .map(|message| match message.usage.cache_read_evidence {
+                    Some(evidence) if evidence.reported_requests > 0 => {
+                        format!("{} token", evidence.reported_read)
+                    }
+                    Some(evidence) if evidence.unreported_requests > 0 => "未报告".to_owned(),
+                    _ => "未知".to_owned(),
+                })
                 .unwrap_or_else(|| "暂无数据".to_owned());
         let history = kiana_session::context_command::tool_history(&report)
             .map(|line| format!("\n{line}"))

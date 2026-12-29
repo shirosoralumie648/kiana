@@ -140,11 +140,12 @@ pub use projection_messages::session_entry_to_context_messages;
 /// 当前会话文件版本。
 ///
 /// 版本史：v1 没有 id/parentId 树结构；v2 补齐 id/parentId 并把 `firstKeptEntryIndex`
-/// 换成 id；v3 把 `hookMessage` role 改名为 `custom`。`header.version >= 3` 的文件不再
+/// 换成 id；v3 把 `hookMessage` role 改名为 `custom`；v4 增加可选缓存读取证据。
+/// 旧记录缺少证据时保持未知，不从零值推断。`header.version >= 4` 的文件不再
 /// 迁移（见 `migrate_stored_to_current_version`）。
 ///
 /// TS: `session-manager.ts#CURRENT_SESSION_VERSION`
-pub const CURRENT_SESSION_VERSION: f64 = 3.0;
+pub const CURRENT_SESSION_VERSION: f64 = 4.0;
 
 /// `SessionEntryBase.type` 的取值集合（TS 是 string；Rust 侧保留开放字符串语义）。
 ///

@@ -61,7 +61,27 @@ impl Run {
             lines.push("任务已暂停安排，已启动的执行可能仍在继续。".into());
         }
         if self.cancelled {
-            lines.push("任务已停止。".into());
+            lines.push("团队不再安排后续步骤。".into());
+            if let Some(ids) = self.events.iter().rev().find_map(|event| {
+                event
+                    .note
+                    .strip_prefix("你已停止团队后续工作。已接单的项目须在现场停止 · ")
+            }) {
+                let ids = ids.split('、').collect::<Vec<_>>();
+                lines.push(format!(
+                    "停止时已有 {} 张单被接走，请到项目现场核对；尚未确认停止。",
+                    ids.len()
+                ));
+                for (step, stage) in self.flow.steps.iter().zip(&self.stages) {
+                    if stage.ticket.as_deref().is_some_and(|id| ids.contains(&id)) {
+                        lines.push(format!(
+                            "项目 {} · 工单 {} · 请在项目工单中查看状态",
+                            step.project,
+                            stage.ticket.as_deref().unwrap_or_default()
+                        ));
+                    }
+                }
+            }
         }
         if current.review {
             lines.push("本项需用户确认。".into());

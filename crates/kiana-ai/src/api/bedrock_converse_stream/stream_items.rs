@@ -1,5 +1,10 @@
 //! 按内容块索引拼接文本、推理和工具参数增量，把 Bedrock 停止原因映射为统一的消息状态。
 
+#[path = "metadata.rs"]
+mod metadata;
+pub(super) use metadata::ReceiptState;
+use metadata::handle_metadata;
+
 use super::failure::BedrockFailure;
 use crate::event_stream::AssistantMessageEventStream;
 use crate::models::calculate_cost;
@@ -85,6 +90,51 @@ pub fn handle_stream_item(
     open_blocks: &mut OpenBlocks,
     item: &Value,
 ) -> Result<(), BedrockFailure> {
+    let previous_total = output.usage.total_tokens;
+    let result = handle_stream_item_with_receipt(
+        model,
+        output,
+        stream,
+        open_blocks,
+        item,
+        &mut ReceiptState::default(),
+    );
+    if let Some(usage) = item
+        .get("metadata")
+        .and_then(|v| v.get("usage"))
+        .filter(|v| v.is_object())
+    {
+        let input = usage
+            .get("inputTokens")
+            .and_then(crate::api::usage_token_count);
+        let read = usage
+            .get("cacheReadInputTokens")
+            .and_then(crate::api::usage_token_count);
+        if input.is_none() || read.is_none() {
+            if usage
+                .get("totalTokens")
+                .and_then(crate::api::usage_token_count)
+                .is_none()
+            {
+                output.usage.total_tokens = previous_total;
+            }
+            output.usage.cache_read_evidence = Some(crate::types::CacheReadEvidence {
+                legacy_unknown: true,
+                ..Default::default()
+            });
+        }
+    }
+    result
+}
+
+pub(super) fn handle_stream_item_with_receipt(
+    model: &Model,
+    output: &mut AssistantMessage,
+    stream: &AssistantMessageEventStream,
+    open_blocks: &mut OpenBlocks,
+    item: &Value,
+    receipt: &mut ReceiptState,
+) -> Result<(), BedrockFailure> {
     let object = item.as_object();
     let get = |key: &str| object.and_then(|object| object.get(key));
 
@@ -115,7 +165,7 @@ pub fn handle_stream_item(
             output.error_message = Some(error_message);
         }
     } else if let Some(metadata) = get("metadata") {
-        handle_metadata(metadata, model, output);
+        handle_metadata(metadata, model, output, receipt);
     } else if let Some(exception) = get("internalServerException") {
         // 流内 modeled 异常以裸对象出现；TS 直接 throw 该对象，message 取 stringify。
         return Err(bare_exception_failure(exception));
@@ -480,56 +530,6 @@ pub(super) fn flush_open_blocks(open_blocks: &mut OpenBlocks, output: &mut Assis
     open_blocks.clear();
 }
 
-/// 处理 `metadata`：把 usage 写进消息并计算费用。
-///
-/// 缺失或非有限数的字段按 0 处理。`totalTokens` 缺失/为 0 时用 input+output 估算。
-/// `cacheDetails` 里 `ttl == "1h"` 的条目累加成 `cache_write1h`（计费时按 2 倍 input，
-/// 见 `calculate_cost`）。
-///
-/// 副作用：直接覆盖 `output.usage` 的相关字段并调用 `calculate_cost`。
-fn handle_metadata(event: &Value, model: &Model, output: &mut AssistantMessage) {
-    let Some(usage) = event.get("usage") else {
-        return;
-    };
-    let number = |key: &str| {
-        usage
-            .get(key)
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0)
-    };
-    output.usage.input = number("inputTokens") as u64;
-    output.usage.output = number("outputTokens") as u64;
-    output.usage.cache_read = number("cacheReadInputTokens") as u64;
-    output.usage.cache_write = number("cacheWriteInputTokens") as u64;
-    // 1h 缓存写入量按明细里的 ttl 统计；没有 cacheDetails 时保持 None。
-    output.usage.cache_write1h =
-        usage
-            .get("cacheDetails")
-            .and_then(Value::as_array)
-            .map(|details| {
-                details
-                    .iter()
-                    .filter(|detail| detail.get("ttl").and_then(Value::as_str) == Some("1h"))
-                    .map(|detail| {
-                        detail
-                            .get("inputTokens")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as u64
-                    })
-                    .sum()
-            });
-    let total = number("totalTokens");
-    // TS 的 `totalTokens || input + output`：0 与缺失都走求和。
-    output.usage.total_tokens = if total != 0.0 {
-        total as u64
-    } else {
-        output.usage.input + output.usage.output
-    };
-    // 费用依赖 cache_write1h，必须在 usage 全部写完后计算。
-    calculate_cost(model, &mut output.usage);
-}
-
 /// 解析 `redactedContent` 的两种编码。
 ///
 /// JSON 数组按 byte[] 处理：逐元素用 `as u8` 的饱和转换（NaN → 0，越界钳到 0/255）；
@@ -546,5 +546,103 @@ fn bytes_from_json(value: &Value) -> Option<Vec<u8>> {
         ),
         Value::String(text) => base64::engine::general_purpose::STANDARD.decode(text).ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cache_evidence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn metadata_fragments_preserve_read_and_allow_zero() {
+        let model = Model::default();
+        let mut output = AssistantMessage::default();
+        let mut receipt = ReceiptState::default();
+        handle_metadata(
+            &json!({"usage": {"inputTokens": 100, "cacheReadInputTokens": 800, "cacheWriteInputTokens": 100, "cacheDetails": [{"ttl": "1h", "inputTokens": 100}]}}),
+            &model,
+            &mut output,
+            &mut receipt,
+        );
+        handle_metadata(
+            &json!({"usage": {"outputTokens": 20}}),
+            &model,
+            &mut output,
+            &mut receipt,
+        );
+        assert_eq!(output.usage.cache_write1h, Some(100));
+        let evidence = output.usage.cache_read_evidence.as_ref().unwrap();
+        assert_eq!(
+            (
+                evidence.reported_read,
+                evidence.reported_prompt,
+                evidence.reported_requests
+            ),
+            (800, 1000, 1)
+        );
+        handle_metadata(
+            &json!({"usage": {"cacheReadInputTokens": 0}}),
+            &model,
+            &mut output,
+            &mut receipt,
+        );
+        assert_eq!(output.usage.cache_read_evidence.unwrap().reported_read, 0);
+    }
+    #[test]
+    fn read_before_input_is_recovered() {
+        let model = Model::default();
+        let mut output = AssistantMessage::default();
+        let mut receipt = ReceiptState::default();
+        handle_metadata(
+            &json!({"usage": {"cacheReadInputTokens": 800}}),
+            &model,
+            &mut output,
+            &mut receipt,
+        );
+        assert!(
+            output
+                .usage
+                .cache_read_evidence
+                .as_ref()
+                .unwrap()
+                .legacy_unknown
+        );
+        handle_metadata(
+            &json!({"usage": {"inputTokens": 200}}),
+            &model,
+            &mut output,
+            &mut receipt,
+        );
+        let evidence = output.usage.cache_read_evidence.unwrap();
+        assert_eq!(
+            (evidence.reported_read, evidence.reported_prompt),
+            (800, 1000)
+        );
+    }
+    #[test]
+    fn public_wrapper_keeps_partial_receipt_unknown() {
+        let model = Model::default();
+        let mut output = AssistantMessage::default();
+        let stream = AssistantMessageEventStream::new();
+        let mut blocks = OpenBlocks::default();
+        handle_stream_item(&model, &mut output, &stream, &mut blocks, &json!({"metadata": {"usage": {"inputTokens": 200, "cacheReadInputTokens": 800, "totalTokens": 1000}}})).unwrap();
+        handle_stream_item(
+            &model,
+            &mut output,
+            &stream,
+            &mut blocks,
+            &json!({"metadata": {"usage": {"outputTokens": 20}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.cache_read,
+                output.usage.total_tokens
+            ),
+            (200, 800, 1000)
+        );
+        assert!(output.usage.cache_read_evidence.unwrap().legacy_unknown);
     }
 }

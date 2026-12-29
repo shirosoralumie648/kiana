@@ -14,6 +14,7 @@ fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Usage {
         reasoning: None,
         total_tokens: input + output + cache_read + cache_write,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }

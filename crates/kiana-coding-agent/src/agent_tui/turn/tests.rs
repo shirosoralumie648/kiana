@@ -233,3 +233,234 @@ async fn action_picker_preserves_resource_command_arguments() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_steers_restore_their_own_attachments_without_overwriting_a_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new().run_until(async {
+        let session = turn_session(dir.path(), Some(vec![ModelInputModality::Text, ModelInputModality::Image])).await;
+        std::fs::write(dir.path().join("ws/pic.png"), PNG_1X1).unwrap();
+        let runtime = turn_runtime(&session, dir.path());
+        let (mut rpc, mut reader) = Rpc::duplex_for_test(runtime);
+        let mut ui = Ui::new(session.clone(), launch_for(session.session_cwd().as_str()), false);
+        ui.events.start(&session.session_id(), "running");
+
+        ui.attach("pic.png").await.unwrap();
+        let a_images = ui.images.clone();
+        ui.draft = Editor::new("  A 原文  ");
+        ui.key(&mut rpc, "\r", 24).await.unwrap();
+        let mut buf = vec![0; 64 * 1024];
+        let n = reader.read(&mut buf).await.unwrap();
+        let a: Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(a["message"], "  A 原文  ");
+        assert_eq!(a["images"], json!(a_images));
+        assert_eq!(a["streamingBehavior"], "steer");
+        assert!(ui.images.is_empty());
+        assert_eq!(ui.steering.len(), 1); // no receipt means unknown, not retryable
+        assert!(!ui.retry.ready);
+        ui.receive(&mut rpc, json!({"type":"response","command":"other","id":a["id"],"success":false})).await.unwrap();
+        ui.receive(&mut rpc, json!({"type":"response","command":"prompt","id":a["id"]})).await.unwrap();
+        assert_eq!(ui.steering.len(), 1);
+        assert!(ui.rejected_steering.is_empty());
+
+        ui.attach("pic.png").await.unwrap();
+        ui.attach("pic.png").await.unwrap();
+        let b_images = ui.images.clone();
+        ui.draft = Editor::new("B 原文");
+        ui.key(&mut rpc, "\r", 24).await.unwrap();
+        let n = reader.read(&mut buf).await.unwrap();
+        let b: Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(b["images"], json!(b_images));
+        assert_ne!(a["id"], b["id"]);
+        std::fs::remove_file(dir.path().join("ws/pic.png")).unwrap();
+
+        ui.draft = Editor::new("新草稿");
+        ui.receive(&mut rpc, json!({"type":"response","command":"prompt","id":b["id"],"success":false,"error":"B rejected"})).await.unwrap();
+        ui.receive(&mut rpc, json!({"type":"response","command":"prompt","id":a["id"],"success":false,"error":"A rejected"})).await.unwrap();
+        assert_eq!(ui.draft.text, "新草稿");
+        assert!(ui.key(&mut rpc, "\x1b[A", 24).await.is_err());
+        assert_eq!(ui.draft.text, "新草稿");
+        ui.draft = Editor::default();
+        ui.key(&mut rpc, "\x1b[A", 24).await.unwrap();
+        assert_eq!(ui.draft.text, "  A 原文  ");
+        assert_eq!(ui.images, a_images);
+        ui.draft = Editor::default();
+        ui.images.clear();
+        ui.key(&mut rpc, "\x1b[A", 24).await.unwrap();
+        assert_eq!(ui.draft.text, "B 原文");
+        assert_eq!(ui.images, b_images);
+        assert!(ui.rejected_steering.is_empty());
+        assert!(ui.steering.is_empty());
+        session.dispose();
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_success_discards_snapshot_and_path_images_require_reattachment() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let session = turn_session(
+                dir.path(),
+                Some(vec![ModelInputModality::Text, ModelInputModality::Image]),
+            )
+            .await;
+            std::fs::write(dir.path().join("ws/pic.png"), PNG_1X1).unwrap();
+            let runtime = turn_runtime(&session, dir.path());
+            let (mut rpc, mut reader) = Rpc::duplex_for_test(runtime);
+            let mut ui = Ui::new(
+                session.clone(),
+                launch_for(session.session_cwd().as_str()),
+                false,
+            );
+            ui.events.start(&session.session_id(), "running");
+            ui.attach("pic.png").await.unwrap();
+            ui.draft = Editor::new("accepted");
+            ui.key(&mut rpc, "\r", 24).await.unwrap();
+            let mut buf = vec![0; 64 * 1024];
+            let n = reader.read(&mut buf).await.unwrap();
+            let accepted: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            ui.receive(
+                &mut rpc,
+                json!({"type":"response","command":"prompt","id":accepted["id"],"success":true}),
+            )
+            .await
+            .unwrap();
+            assert!(ui.steering.is_empty());
+            assert!(ui.rejected_steering.is_empty());
+            assert!(ui.images.is_empty());
+
+            ui.attach("pic.png").await.unwrap();
+            ui.draft = Editor::new("看 @pic.png");
+            ui.key(&mut rpc, "\r", 24).await.unwrap();
+            let n = reader.read(&mut buf).await.unwrap();
+            let path: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(path["images"].as_array().unwrap().len(), 2);
+            ui.receive(
+                &mut rpc,
+                json!({"type":"response","command":"prompt","id":path["id"],"success":false}),
+            )
+            .await
+            .unwrap();
+            ui.key(&mut rpc, "\x1b[A", 24).await.unwrap();
+            assert_eq!(ui.draft.text, "看 @pic.png");
+            assert!(ui.notice.contains("重新附图"));
+            assert!(
+                ui.key(&mut rpc, "\r", 24)
+                    .await
+                    .unwrap_err()
+                    .contains("重新附图")
+            );
+            assert!(futures::FutureExt::now_or_never(reader.read(&mut buf)).is_none());
+            session.dispose();
+        })
+        .await;
+}
+
+#[test]
+fn steer_budget_is_bounded_in_count_and_encoded_bytes() {
+    assert!(fits_steer_budget(
+        MAX_STEER_SNAPSHOTS - 1,
+        MAX_STEER_BYTES - 1,
+        1
+    ));
+    assert!(!fits_steer_budget(MAX_STEER_SNAPSHOTS, 0, 0));
+    assert!(!fits_steer_budget(0, MAX_STEER_BYTES, 1));
+    assert!(!fits_steer_budget(0, usize::MAX, 1));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn full_steer_budget_preserves_the_unsent_draft_and_can_be_freed() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let session = turn_session(
+                dir.path(),
+                Some(vec![ModelInputModality::Text, ModelInputModality::Image]),
+            )
+            .await;
+            std::fs::write(dir.path().join("ws/pic.png"), PNG_1X1).unwrap();
+            let runtime = turn_runtime(&session, dir.path());
+            let (mut rpc, mut reader) = Rpc::duplex_for_test(runtime);
+            let mut ui = Ui::new(
+                session.clone(),
+                launch_for(session.session_cwd().as_str()),
+                false,
+            );
+            ui.events.start(&session.session_id(), "running");
+            for _ in 0..MAX_STEER_SNAPSHOTS {
+                ui.rejected_steering.push_back(SteerDraft {
+                    text: "旧消息".into(),
+                    images: vec![],
+                    path_images: false,
+                });
+            }
+            ui.attach("pic.png").await.unwrap();
+            let images = ui.images.clone();
+            ui.draft = Editor::new("保留新输入");
+            assert!(
+                ui.key(&mut rpc, "\r", 24)
+                    .await
+                    .unwrap_err()
+                    .contains("空间已满")
+            );
+            assert_eq!(ui.draft.text, "保留新输入");
+            assert_eq!(ui.images, images);
+            let mut buf = vec![0; 64 * 1024];
+            assert!(futures::FutureExt::now_or_never(reader.read(&mut buf)).is_none());
+            // Clearing the current draft and deliberately discarding one rejected item
+            // frees exactly one slot; no pending request is retried automatically.
+            ui.key(&mut rpc, "\x03", 24).await.unwrap();
+            ui.key(&mut rpc, "\x03", 24).await.unwrap();
+            assert_eq!(ui.rejected_steering.len(), MAX_STEER_SNAPSHOTS - 1);
+            assert!(ui.notice.contains("放弃"));
+            assert!(futures::FutureExt::now_or_never(reader.read(&mut buf)).is_none());
+            ui.attach("pic.png").await.unwrap();
+            ui.draft = Editor::new("重新输入");
+            ui.key(&mut rpc, "\r", 24).await.unwrap();
+            let n = reader.read(&mut buf).await.unwrap();
+            let request: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(request["message"], "重新输入");
+            assert_eq!(ui.steering.len(), 1);
+            session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_snapshots_stay_in_their_session_and_count_against_global_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let a = turn_session(&dir.path().join("a"), Some(vec![ModelInputModality::Text])).await;
+            let b = turn_session(&dir.path().join("b"), Some(vec![ModelInputModality::Text])).await;
+            let mut ui = Ui::new(a.clone(), launch_for(a.session_cwd().as_str()), false);
+            let old_a = ui.scope();
+            ui.rejected_steering.push_back(SteerDraft {
+                text: "A private".into(),
+                images: vec![json!({"type":"image","data":"AQID","mimeType":"image/png"})],
+                path_images: false,
+            });
+            for _ in 1..MAX_STEER_SNAPSHOTS {
+                ui.rejected_steering.push_back(SteerDraft {
+                    text: "other".into(),
+                    images: Vec::new(),
+                    path_images: false,
+                });
+            }
+            ui.session = b.clone();
+            ui.reset_conversation(old_a);
+            assert!(ui.rejected_steering.is_empty());
+            assert_eq!(ui.sessions.steer_usage(), (MAX_STEER_SNAPSHOTS, 4));
+            assert!(!ui.steer_budget_available(&[], 0));
+            let old_b = ui.scope();
+            ui.session = a.clone();
+            ui.reset_conversation(old_b);
+            assert_eq!(ui.rejected_steering.len(), MAX_STEER_SNAPSHOTS);
+            assert_eq!(ui.rejected_steering[0].text, "A private");
+            assert_eq!(ui.sessions.steer_usage(), (0, 0));
+            a.dispose();
+            b.dispose();
+        })
+        .await;
+}

@@ -241,6 +241,7 @@ impl PrintSession for ScriptedSession {
                 cache_read: 7.0 * turns,
                 cache_write: 11.0 * turns,
                 total: 26.0 * turns,
+                cache_read_evidence: None,
             },
             cost: state.cost,
             context_usage: None,

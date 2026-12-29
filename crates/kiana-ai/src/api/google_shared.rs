@@ -73,6 +73,11 @@
 //! [`read_google_events`] / [`handle_google_chunk`]（流式状态机）。`build_wire_body` 及
 //! 其 `t_*` / `*_to_wire` 辅助函数是 SDK 序列化器的逐条复刻，只在排查请求体差异时细读。
 
+#[path = "google_usage_tests_module.rs"]
+mod usage_tests_module;
+pub(crate) use usage_tests_module::GoogleUsageState;
+pub use usage_tests_module::handle_google_chunk;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -3855,11 +3860,12 @@ pub enum GoogleBlockKind {
 ///
 /// 未知 `finishReason` 由 [`map_stop_reason`] 返回 `AiError`，适配器会把它转成错误事件
 /// 并终止流。`stream.push` 的错误被 `let _ =` 丢弃，本函数不会因此中止。
-pub fn handle_google_chunk(
+pub(crate) fn handle_google_chunk_with_usage_state(
     model: &Model,
     output: &mut crate::types::AssistantMessage,
     stream: &crate::event_stream::AssistantMessageEventStream,
     state: &mut GoogleStreamState,
+    usage_state: &mut GoogleUsageState,
     chunk: &Value,
 ) -> Result<(), AiError> {
     use crate::types::{
@@ -4050,10 +4056,36 @@ pub fn handle_google_chunk(
 
     // usageMetadata 是累计值，直接覆盖；非对象（null、数组）忽略。
     if let Some(usage) = chunk.get("usageMetadata").filter(|value| value.is_object()) {
-        let prompt = json_number(usage.get("promptTokenCount"));
-        let cached = json_number(usage.get("cachedContentTokenCount"));
-        let candidates = json_number(usage.get("candidatesTokenCount"));
-        let thoughts = json_number(usage.get("thoughtsTokenCount"));
+        let previous = &output.usage;
+        let previous_reported = usage_state.cache_read_reported;
+        let reported = usage
+            .get("cachedContentTokenCount")
+            .and_then(crate::api::usage_token_count);
+        if let Some(prompt) = usage
+            .get("promptTokenCount")
+            .and_then(crate::api::usage_token_count)
+        {
+            usage_state.cache_prompt = Some(prompt);
+        }
+        let prompt = usage_state.cache_prompt.unwrap_or(0) as f64;
+        usage_state.cache_read_reported |= reported.is_some();
+        let cached = reported.unwrap_or(if previous_reported {
+            previous.cache_read
+        } else {
+            0
+        }) as f64;
+        let thoughts = usage
+            .get("thoughtsTokenCount")
+            .and_then(crate::api::usage_token_count)
+            .unwrap_or(previous.reasoning.unwrap_or(0)) as f64;
+        let candidates = usage
+            .get("candidatesTokenCount")
+            .and_then(crate::api::usage_token_count)
+            .unwrap_or_else(|| {
+                previous
+                    .output
+                    .saturating_sub(previous.reasoning.unwrap_or(0))
+            }) as f64;
         // TS 保留原始 JS 数字：`input = (promptTokenCount || 0) - (cachedContentTokenCount || 0)`
         // 可以是负数或小数。`Usage.input` 是冻死的 `u64`（ARCHITECTURE §4.9），因此负值饱和到
         // 0、小数被截断（f64→u64 的 `as` 是饱和转换，不会 panic）。这是类型层面的被迫偏差。
@@ -4062,23 +4094,27 @@ pub fn handle_google_chunk(
             output: (candidates + thoughts) as u64,
             cache_read: cached as u64,
             reasoning: Some(thoughts as u64),
-            total_tokens: json_number(usage.get("totalTokenCount")) as u64,
+            total_tokens: usage
+                .get("totalTokenCount")
+                .and_then(crate::api::usage_token_count)
+                .unwrap_or(previous.total_tokens),
             ..crate::types::Usage::default()
         };
+        if usage_state.cache_prompt.is_none()
+            || (usage_state.cache_read_reported && cached > prompt)
+        {
+            output.usage.cache_read_evidence = Some(crate::types::CacheReadEvidence {
+                legacy_unknown: true,
+                ..Default::default()
+            });
+        } else {
+            output
+                .usage
+                .set_cache_read_evidence(usage_state.cache_read_reported);
+        }
         crate::models::calculate_cost(model, &mut output.usage);
     }
     Ok(())
-}
-
-/// `json_number`（TS 的 `|| 0`）。
-///
-/// 缺失、`null`、非数字、`NaN`、`Infinity` 都返回 0；负数原样保留（JS 里负数是真值），
-/// 后续转 `u64` 时按饱和转换变成 0。
-fn json_number(value: Option<&Value>) -> f64 {
-    match value.and_then(Value::as_f64) {
-        Some(number) if number.is_finite() => number,
-        _ => 0.0,
-    }
 }
 
 /// 结束当前块并 push 对应的 end 事件。

@@ -414,7 +414,7 @@ impl Core {
             if let Some(error) = fit_error {
                 *lock(&self.pending_stream_error) = Some(error);
             } else {
-                self.attach_request_contexts(&mut context, &model, &scoped)
+                self.attach_checked_contexts(&mut context, &model, &scoped)
                     .await;
             }
             if on_fallback {
@@ -525,7 +525,7 @@ impl Core {
         if let Some(error) = fit_error {
             *lock(&self.pending_stream_error) = Some(error);
         } else {
-            self.attach_request_contexts(&mut context, &route.model, &scoped)
+            self.attach_checked_contexts(&mut context, &route.model, &scoped)
                 .await;
         }
         self.record_context_revision(&scoped, &context);

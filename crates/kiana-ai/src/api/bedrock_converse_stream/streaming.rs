@@ -11,7 +11,9 @@ use super::model::resolve_cache_retention;
 use super::options::BedrockOptions;
 use super::request::build_command_input;
 use super::retry::{FirstEvent, bedrock_max_attempts, send_with_retry};
-use super::stream_items::{OpenBlocks, flush_open_blocks, handle_stream_item};
+use super::stream_items::{
+    OpenBlocks, ReceiptState, flush_open_blocks, handle_stream_item_with_receipt,
+};
 use crate::api::lazy::lazy_stream_error;
 use crate::api::lazy::spawn_forward;
 use crate::api::upstream_gateway::unsupported_adapter_error;
@@ -128,6 +130,7 @@ pub fn stream_with_items(
             ..AssistantMessage::default()
         };
         let mut open_blocks: OpenBlocks = IndexMap::new();
+        let mut receipt = ReceiptState::default();
         let request_id = response_request_id;
         let signal = options.base.signal.clone();
 
@@ -138,12 +141,13 @@ pub fn stream_with_items(
                     if let Some(callback) = &options.base.on_provider_stream_event {
                         callback(item.clone(), &model);
                     }
-                    if let Err(error) = handle_stream_item(
+                    if let Err(error) = handle_stream_item_with_receipt(
                         &model,
                         &mut output,
                         &stream_for_task,
                         &mut open_blocks,
                         &item,
+                        &mut receipt,
                     ) {
                         failure = Some(error);
                         break;
@@ -396,6 +400,7 @@ async fn process_response_items(
         decoder,
     } = first_event;
     let mut finished = false;
+    let mut receipt = ReceiptState::default();
     loop {
         // 一次只处理一条消息：同一 chunk 里的后续错误必须排在前面的正常事件之后。
         let decoded = if let Some(item) = pending_item.take() {
@@ -428,7 +433,14 @@ async fn process_response_items(
                 if let Some(callback) = &options.base.on_provider_stream_event {
                     callback(item.clone(), model);
                 }
-                handle_stream_item(model, output, event_stream, open_blocks, &item)?;
+                handle_stream_item_with_receipt(
+                    model,
+                    output,
+                    event_stream,
+                    open_blocks,
+                    &item,
+                    &mut receipt,
+                )?;
             }
             DecodedEventStreamItem::Skip => {}
             DecodedEventStreamItem::Exception(failure) | DecodedEventStreamItem::Error(failure) => {

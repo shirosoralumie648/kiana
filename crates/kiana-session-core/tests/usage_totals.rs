@@ -130,3 +130,46 @@ fn combine_usage_adds_web_search_requests() {
         2
     );
 }
+
+#[test]
+fn cache_read_evidence_keeps_covered_denominator_and_unknown_history() {
+    use kiana_ai::types::CacheReadEvidence;
+
+    let mut first = usage(0.0, None);
+    first.cache_read_evidence = Some(CacheReadEvidence::reported(200, 800, 0));
+    let mut zero = usage(0.0, None);
+    zero.cache_read_evidence = Some(CacheReadEvidence::reported(100, 0, 0));
+    let mut missing = usage(0.0, None);
+    missing.cache_read_evidence = Some(CacheReadEvidence::unreported());
+    let combined = combine_usage(&combine_usage(&first, &zero), &missing);
+    let evidence = combined.cache_read_evidence.unwrap();
+    assert_eq!(
+        (evidence.reported_read, evidence.reported_prompt),
+        (800, 1100)
+    );
+    assert_eq!(
+        (evidence.reported_requests, evidence.unreported_requests),
+        (2, 1)
+    );
+    assert!(!evidence.legacy_unknown);
+    let old = usage(0.0, None);
+    let evidence = combine_usage(&old, &combined).cache_read_evidence.unwrap();
+    assert!(evidence.legacy_unknown);
+    assert_eq!(evidence.reported_prompt, 1100);
+    assert_eq!(combine_usage(&old, &old).cache_read_evidence, None);
+    let mut malformed = old.clone();
+    malformed.cache_read_evidence = Some(CacheReadEvidence {
+        reported_read: 9,
+        reported_prompt: 1,
+        reported_requests: 1,
+        ..Default::default()
+    });
+    let checked = combine_usage(&malformed, &first)
+        .cache_read_evidence
+        .unwrap();
+    assert!(checked.legacy_unknown);
+    assert_eq!(
+        (checked.reported_read, checked.reported_prompt),
+        (800, 1000)
+    );
+}

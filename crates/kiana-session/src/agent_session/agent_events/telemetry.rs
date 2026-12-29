@@ -6,6 +6,40 @@ use super::*;
 use kiana_agent_core::run_collector::{tool_status_error_type, tool_status_from_event};
 
 impl Core {
+    pub(super) async fn observe_original_event(&self, event: &AgentEvent) {
+        if let AgentEvent::MessageEnd { message } = event {
+            // Only the original response is evidence. Extensions may replace the public message.
+            if let Some(assistant) = message.as_assistant()
+                && let Some(model) = self.model_for_message(assistant)
+            {
+                self.model_runtime.observe_model_response(&model, assistant);
+            }
+        } else {
+            self.observe_run_telemetry(event).await;
+        }
+    }
+
+    pub(super) fn confirm_prompt_note_before_event(&self, event: &AgentEvent) -> bool {
+        let AgentEvent::MessageEnd { message } = event else {
+            return true;
+        };
+        if as_assistant(message).is_some_and(|assistant| {
+            matches!(
+                assistant.stop_reason,
+                StopReason::Stop | StopReason::Length | StopReason::ToolUse
+            )
+        }) {
+            if !self.confirm_prompt_note() {
+                self.record_persistence_error("could not persist confirmed prompt note");
+                self.agent.abort();
+                return false;
+            }
+        } else if as_assistant(message).is_some() {
+            self.reject_prompt_note_request();
+        }
+        true
+    }
+
     pub(super) async fn observe_run_telemetry_impl(&self, event: &AgentEvent) {
         self.telemetry.record_runtime_event(event);
         if matches!(event, AgentEvent::AgentStart) {

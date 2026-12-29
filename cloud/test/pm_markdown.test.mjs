@@ -9,6 +9,10 @@ class Element {
   replaceChildren(...items) { this.children=[]; this._text=''; this.append(...items); }
   addEventListener(name,fn) { this.listeners[name]=fn; }
   setAttribute(name,value) { this.attributes[name]=String(value); }
+  createTHead() { const head=new Element('thead');this.append(head);return head; }
+  createTBody() { const body=new Element('tbody');this.append(body);return body; }
+  insertRow() { const row=new Element('tr');this.append(row);return row; }
+  insertCell() { const cell=new Element('td');this.append(cell);return cell; }
   set textContent(value) { this._text=String(value); this.children=[]; }
   get textContent() { return this._text+this.children.map(child=>child.textContent??String(child)).join(''); }
   get firstElementChild() { return this.children.find(child=>child instanceof Element); }
@@ -125,4 +129,58 @@ test('an identical appended message is marked unread when reading older text',as
   h.context.view.conversation.push({...h.context.view.conversation[0]});
   h.context.renderChat();
   assert.equal(vm.runInContext('chatUnread',h.context),true);
+});
+
+
+test('tables retain escaped pipes, empty cells, row boundaries, and horizontal scrolling',async()=>{
+  const h=await harness();
+  const source=[
+    '| Kind\\|Scope | Result | Note |',
+    '| --- | --- | --- |',
+    '| read\\|write | 未通过 | `a\\|b\\|c` and **x\\|y** |',
+    '| multiple\\|pipes\\|stay | 通过 | padded text |',
+    '|   |  | tail |',
+    '| a\\\\|b | pair | slash run |',
+    '| left | warning | retained | extra |'
+  ].join('\n');
+  const result=h.context.pmMarkdown(source);
+  const found=[];const walk=el=>{if(!(el instanceof Element))return;found.push(el);for(const child of el.children)walk(child);};walk(result);
+  const table=found.find(element=>element.tagName==='table');
+  const rows=table.children.flatMap(section=>section.children);
+  const cells=rows.map(row=>row.children.map(cell=>cell.textContent));
+  assert.deepEqual(cells,[
+    ['Kind|Scope','Result','Note'],
+    ['read|write','未通过','a|b|c and x|y'],
+    ['multiple|pipes|stay','通过','padded text'],
+    ['','','tail'],
+    ['a\\','b','pair | slash run'],
+    ['left','warning','retained | extra']
+  ]);
+  const scroller=found.find(element=>element.className==='pm-rich-table');
+  assert.ok(scroller);assert.equal(scroller.tabIndex,0);assert.equal(scroller.attributes['aria-label'],'表格');
+  const css=await readFile(new URL('../web/pm-details.css',import.meta.url),'utf8');
+  assert.match(css,/\.pm-rich-table\s*\{[^}]*overflow\s*:\s*auto/u);
+});
+
+test('LF, CRLF, and CR table rows stay distinct in live replies and serialized history',async()=>{
+  const writes=[];const h=await harness({clipboard:async text=>writes.push(text)});
+  for(const ending of ['\n','\r\n','\r']){
+    const source=['| Scope | Check |','| --- | --- |','| read\\|write | 未通过 |','| write | 通过 |'].join(ending);
+    const result=h.context.pmMarkdown(source);
+    const table=result.children.find(element=>element instanceof Element&&element.tagName==='div')?.children[0];
+    const body=table.children.find(element=>element.tagName==='tbody');
+    assert.deepEqual(body.children.map(row=>row.children.map(cell=>cell.textContent)),[['read|write','未通过'],['write','通过']]);
+  }
+  const reply=['| Scope | Check |','| --- | --- |','| read\\|write | 未通过 |','| write | 通过 |','', '```js','const ready = false;','```'].join('\n');
+  h.context.view.conversation=[{role:'pm',text:reply}];h.context.renderChat();
+  const rendered=[];const collect=el=>{if(!(el instanceof Element))return;rendered.push(el);for(const child of el.children)collect(child);};collect(h.thread);
+  assert.equal(rendered.filter(element=>element.tagName==='button').length,1);
+  assert.equal(rendered.find(element=>element.className==='pm-rich-table').children[0].children[1].children[0].children[1].textContent,'未通过');
+  const history=JSON.parse(JSON.stringify(h.context.view.conversation));
+  h.context.view.conversation=history;h.context.renderChat();
+  const reopened=[];const collectAgain=el=>{if(!(el instanceof Element))return;reopened.push(el);for(const child of el.children)collectAgain(child);};collectAgain(h.thread);
+  assert.equal(reopened.find(element=>element.className==='pm-rich-table').children[0].children[1].children[0].children[1].textContent,'未通过');
+  const copy=reopened.find(element=>element.tagName==='button');
+  await copy.click();assert.equal(copy.textContent,'已复制');
+  assert.deepEqual(writes,['const ready = false;']);
 });

@@ -135,6 +135,7 @@ pub(crate) use web as timers;
 pub(crate) use web::spawn;
 /// `types.ts`：跨 crate 共享的消息/模型/流事件契约。
 pub mod types;
+mod types_usage;
 mod types_web_search;
 
 pub mod api;

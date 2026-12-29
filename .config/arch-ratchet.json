@@ -755,9 +755,9 @@
     "max_prod_lines": 1037
   },
   "crates/kiana-extensions/src/builtins/mcp/runtime.rs": {
-    "max_fn_lines": 155,
+    "max_fn_lines": 77,
     "max_inline_test_lines": 251,
-    "max_prod_lines": 2088
+    "max_prod_lines": 1840
   },
   "crates/kiana-extensions/src/builtins/mcp/tools.rs": {
     "max_fn_lines": 104,

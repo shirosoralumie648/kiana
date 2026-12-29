@@ -24,6 +24,8 @@ use super::store::{
     resolve_script_path,
 };
 use super::time::now_secs;
+mod script_output;
+use script_output::{drain_script_streams, stdout_read_error};
 
 /// 默认 tick 间隔（秒）。
 pub const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
@@ -413,35 +415,6 @@ struct ScriptOutput {
     stdout_truncated: bool,
 }
 
-async fn drain_capped<R>(reader: &mut Option<R>, max_bytes: usize) -> (Vec<u8>, bool)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let mut kept = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 8192];
-    if let Some(reader) = reader {
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    if kept.len() < max_bytes {
-                        let take = (max_bytes - kept.len()).min(read);
-                        kept.extend_from_slice(&chunk[..take]);
-                        if take < read {
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
-                    }
-                }
-            }
-        }
-    }
-    (kept, truncated)
-}
-
 /// 兼容旧调用：不附加额外环境变量。
 #[cfg(test)]
 async fn run_script_with_cap(
@@ -474,26 +447,24 @@ async fn run_script_with_cap_env(
     // 写端。**read 与 wait 必须在同一个 timeout 内**：脚本关闭 stdout/stderr 后继续运行
     // 时排空会立即 EOF，若 wait 在超时之外，一个静默长跑脚本会永久挂住 tick 循环。
     let wait_and_read = async {
-        let ((out, out_truncated), (err, _err_truncated)) = tokio::join!(
-            drain_capped(&mut stdout, max_bytes),
-            drain_capped(&mut stderr, max_bytes),
-        );
+        let drained = drain_script_streams(&mut stdout, &mut stderr, max_bytes).await;
         let status = child.0.wait().await;
-        (out, out_truncated, err, status)
+        (drained, status)
     };
-    let (out, out_truncated, err, status) =
-        match timeout(Duration::from_secs(timeout_secs), wait_and_read).await {
-            Ok(result) => result,
-            Err(_) => {
-                child.terminate();
-                let _ = child.0.wait().await;
-                return Err(format!(
-                    "managed script {} timed out after {timeout_secs}s",
-                    script.display()
-                ));
-            }
-        };
+    let (drained, status) = match timeout(Duration::from_secs(timeout_secs), wait_and_read).await {
+        Ok(result) => result,
+        Err(_) => {
+            child.terminate();
+            let _ = child.0.wait().await;
+            return Err(format!(
+                "managed script {} timed out after {timeout_secs}s",
+                script.display()
+            ));
+        }
+    };
     let status = status.map_err(|error| format!("cannot wait for managed script: {error}"))?;
+    let (out, out_truncated, err, _stderr_error) =
+        drained.map_err(|error| stdout_read_error(script, error))?;
     let stdout_text = String::from_utf8_lossy(&out).into_owned();
     let mut text = stdout_text.clone();
     let stderr_text = String::from_utf8_lossy(&err);

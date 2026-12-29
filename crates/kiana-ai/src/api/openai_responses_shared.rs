@@ -79,6 +79,9 @@
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
+#[path = "openai_responses_usage.rs"]
+mod response_usage;
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -2202,33 +2205,7 @@ fn finalize_response(
     {
         output.response_id = Some(id.to_string());
     }
-    if let Some(usage) = field(response, "usage").filter(|value| truthy(Some(value))) {
-        let input_details = field(usage, "input_tokens_details");
-        let cached_tokens =
-            usage_count(input_details.and_then(|details| field(details, "cached_tokens")));
-        let cache_write_tokens =
-            usage_count(input_details.and_then(|details| field(details, "cache_write_tokens")));
-        let input_tokens = usage_count(field(usage, "input_tokens"));
-        // input 与 total_tokens 口径不同：input 扣除缓存命中与缓存写入（两者单列），
-        // total_tokens 直接采用 provider 报的值。
-        let input =
-            (i128::from(input_tokens) - i128::from(cached_tokens) - i128::from(cache_write_tokens))
-                .max(0) as u64;
-        output.usage = Usage {
-            input,
-            output: usage_count(field(usage, "output_tokens")),
-            cache_read: cached_tokens,
-            cache_write: cache_write_tokens,
-            cache_write1h: None,
-            reasoning: Some(usage_count(
-                field(usage, "output_tokens_details")
-                    .and_then(|details| field(details, "reasoning_tokens")),
-            )),
-            total_tokens: usage_count(field(usage, "total_tokens")),
-            cost: UsageCost::default(),
-            web_search_requests: web_search::responses_web_search_requests(usage),
-        };
-    }
+    response_usage::apply_usage(response, output);
     calculate_cost(model, &mut output.usage);
     if let Some(options) = options
         && let Some(apply) = &options.apply_service_tier_pricing

@@ -19,9 +19,21 @@ pub(super) struct Snapshot {
     pub(super) files: BTreeMap<String, State>,
     pub(super) preexisting: BTreeMap<String, &'static str>,
     pub(super) incomplete: bool,
+    missing: BTreeSet<String>,
+    failed: BTreeSet<String>,
     pub(super) git: bool,
     pub(super) git_status: git::ReviewStatus,
     pub(super) unsupported: BTreeSet<String>,
+}
+
+impl Snapshot {
+    pub(super) fn known(&self, path: &str) -> bool {
+        !self.failed.contains(path)
+            && (self.files.contains_key(path)
+                || self.unsupported.contains(path)
+                || self.missing.contains(path)
+                || !self.incomplete)
+    }
 }
 
 #[derive(Clone)]
@@ -71,11 +83,16 @@ pub(super) fn scan(root: &Path, baseline: Option<&Snapshot>) -> Result<Snapshot,
             Ok(Some(state)) => {
                 snapshot.files.insert(path, state);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                snapshot.missing.insert(path);
+            }
             Err(error) if error.body["code"] == "E_REVIEW_FILE_KIND" => {
                 snapshot.unsupported.insert(path);
             }
-            Err(_) => snapshot.incomplete = true,
+            Err(_) => {
+                snapshot.incomplete = true;
+                snapshot.failed.insert(path);
+            }
         }
     }
     Ok(snapshot)
@@ -182,4 +199,23 @@ fn read(
         bytes,
         permissions: metadata.permissions(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Snapshot;
+
+    #[test]
+    fn failed_and_unchecked_paths_are_unknown_but_confirmed_missing_is_known() {
+        let mut snapshot = Snapshot::default();
+        snapshot.failed.insert("failed".into());
+        snapshot.missing.insert("missing".into());
+        snapshot.incomplete = true;
+        assert!(!snapshot.known("failed"));
+        assert!(!snapshot.known("unchecked"));
+        assert!(snapshot.known("missing"));
+        snapshot.incomplete = false;
+        assert!(!snapshot.known("failed"));
+        assert!(snapshot.known("unchecked"));
+    }
 }

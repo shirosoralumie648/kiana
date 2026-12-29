@@ -445,7 +445,7 @@ async fn instruction_overlays_are_persisted_in_conversation_once() {
         let entries = load_entries_from_file(path.to_str().unwrap()).unwrap();
         assert_eq!(entries.len(), lines.len());
         assert!(entries.len() > 3);
-        assert_eq!(lines[0]["version"].as_f64(), Some(3.0));
+        assert_eq!(lines[0]["version"].as_f64(), Some(4.0));
         assert_eq!(lines[0]["legacyHeader"], true);
         assert_eq!(lines[1]["legacyEntry"]["preserved"], true);
         assert!(lines[1]["id"].is_string());

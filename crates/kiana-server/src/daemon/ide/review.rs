@@ -91,6 +91,9 @@ pub(super) fn finish(space: &Space, request: Token) -> Result<Value, IdeError> {
     let mut files: Vec<_> = paths
         .into_iter()
         .filter_map(|path| {
+            if !turn.before.known(path) || !after.known(path) {
+                return None;
+            }
             let before = turn.before.files.get(path);
             let current = after.files.get(path);
             let unsupported_before = turn.before.unsupported.contains(path);
@@ -242,6 +245,9 @@ impl History {
 impl Turn {
     fn sides(&self, path: &str) -> Result<(Option<&State>, Option<&State>), IdeError> {
         let after = self.after.as_ref().ok_or_else(expired)?;
+        if !self.before.known(path) || !after.known(path) {
+            return Err(IdeError::not_found("Review path was not verified"));
+        }
         if self.before.unsupported.contains(path) || after.unsupported.contains(path) {
             return Err(IdeError::invalid(
                 "This review path has an unsupported file type",

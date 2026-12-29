@@ -442,3 +442,97 @@ async fn cancels_a_session_wait_for_retry_after() {
     })
     .await;
 }
+
+/// Exercise the real streaming parser through the session and `/usage` formatter.
+struct CacheEvidenceHttp {
+    calls: AtomicUsize,
+}
+
+impl kiana_ai::http::HttpClient for CacheEvidenceHttp {
+    fn execute<'a>(
+        &'a self,
+        _request: kiana_ai::http::HttpRequest,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<kiana_ai::http::HttpResponse, kiana_ai::http::HttpError>,
+    > {
+        Box::pin(async move {
+            let usage = match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    r#"{"prompt_tokens":1000,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":800}}"#
+                }
+                1 => {
+                    r#"{"prompt_tokens":100,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}"#
+                }
+                _ => r#"{"prompt_tokens":1000,"completion_tokens":1}"#,
+            };
+            let body = format!(
+                concat!(
+                    "data: {{\"id\":\"test\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Done\"}}}}]}}\n\n",
+                    "data: {{\"id\":\"test\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                usage
+            );
+            Ok(kiana_ai::http::HttpResponse {
+                response: kiana_ai::types::ProviderResponse {
+                    status: 200,
+                    headers: Default::default(),
+                },
+                body: Box::pin(futures::stream::once(async move {
+                    Ok(body.into_bytes().into())
+                })),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn provider_cache_receipts_flow_into_session_usage_display() {
+    run(async {
+        let transport = Arc::new(CacheEvidenceHttp {
+            calls: AtomicUsize::new(0),
+        });
+        let harness = create_harness(HarnessOptions {
+            stream_fn: Some(Arc::new(move |mut model, context, options| {
+                let transport = Arc::clone(&transport);
+                Box::pin(async move {
+                    model.api = "openai-completions".into();
+                    model.base_url = "https://mock.example.test/v1".into();
+                    let mut options = options.unwrap_or_default();
+                    options.base.api_key = Some("test-key".into());
+                    options.base.fetch = Some(transport);
+                    kiana_ai::api::openai_completions::stream_simple(&model, &context, options)
+                })
+            })),
+            ..Default::default()
+        })
+        .await;
+        for prompt in ["first", "second", "third"] {
+            harness
+                .session
+                .prompt(prompt.into(), PromptOptions::default())
+                .await
+                .unwrap();
+        }
+        let stats = harness.session.get_session_stats();
+        let evidence = stats.tokens.cache_read_evidence.unwrap();
+        assert_eq!(
+            (evidence.reported_read, evidence.reported_prompt),
+            (800, 1100)
+        );
+        assert_eq!(
+            (evidence.reported_requests, evidence.unreported_requests),
+            (2, 1)
+        );
+        let display = kiana_session::readonly_commands::format_usage(
+            &harness.session,
+            kiana_session::readonly_commands::OutputFormat::Text,
+        );
+        assert!(display.contains("73%"), "{display}");
+        assert!(display.contains("1 次请求未报告"), "{display}");
+        harness.cleanup();
+    })
+    .await;
+}

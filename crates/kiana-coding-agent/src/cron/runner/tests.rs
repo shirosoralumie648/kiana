@@ -46,6 +46,152 @@ fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
     job
 }
 
+#[derive(Debug)]
+struct ScriptReadSteps {
+    steps: std::collections::VecDeque<Result<Vec<u8>, std::io::ErrorKind>>,
+}
+
+impl ScriptReadSteps {
+    fn new(steps: impl IntoIterator<Item = Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for ScriptReadSteps {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match self.steps.pop_front() {
+            Some(Ok(bytes)) => {
+                let take = bytes.len().min(buffer.remaining());
+                buffer.put_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    self.steps.push_front(Ok(bytes[take..].to_vec()));
+                }
+                Poll::Ready(Ok(()))
+            }
+            Some(Err(kind)) => Poll::Ready(Err(std::io::Error::new(kind, "injected read error"))),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+fn read_steps(parts: &[&[u8]], error: Option<std::io::ErrorKind>) -> ScriptReadSteps {
+    ScriptReadSteps::new(
+        parts
+            .iter()
+            .map(|part| Ok(part.to_vec()))
+            .chain(error.map(Err)),
+    )
+}
+
+async fn injected_script_result(
+    stdout: ScriptReadSteps,
+    stderr: ScriptReadSteps,
+    max_bytes: usize,
+) -> Result<(Option<String>, DispatchOutcome, Option<std::io::Error>), std::io::Error> {
+    let mut stdout = Some(stdout);
+    let mut stderr = Some(stderr);
+    let (bytes, truncated, _stderr_bytes, stderr_error) =
+        drain_script_streams(&mut stdout, &mut stderr, max_bytes).await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let protocol = (!truncated).then(|| parse_script_protocol(&text)).flatten();
+    let (input, outcome) = script_turn_input(Some(ScriptRun { text, protocol }));
+    Ok((input, outcome, stderr_error))
+}
+
+#[tokio::test]
+async fn script_read_errors_never_turn_partial_stdout_into_protocol_or_prompt() {
+    let skip = br#"{"decision":"skip","finish":true}"#;
+    let (input, outcome, stderr_error) =
+        injected_script_result(read_steps(&[skip], None), read_steps(&[], None), 128)
+            .await
+            .unwrap();
+    assert!(input.is_none());
+    assert!(outcome.skipped && outcome.finish);
+    assert!(stderr_error.is_none());
+
+    for stdout in [
+        read_steps(&[skip], Some(std::io::ErrorKind::Other)),
+        read_steps(&[&skip[..skip.len() - 1]], Some(std::io::ErrorKind::Other)),
+        read_steps(&[], Some(std::io::ErrorKind::Other)),
+    ] {
+        assert!(
+            injected_script_result(stdout, read_steps(&[], None), 128)
+                .await
+                .is_err()
+        );
+    }
+
+    let (input, outcome, _) = injected_script_result(
+        read_steps(&[skip, b" more"], None),
+        read_steps(&[], None),
+        128,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.skipped && !outcome.finish);
+    assert_eq!(
+        input.as_deref(),
+        Some("{\"decision\":\"skip\",\"finish\":true} more")
+    );
+
+    let (input, outcome, stderr_error) = injected_script_result(
+        read_steps(&[skip], None),
+        read_steps(&[], Some(std::io::ErrorKind::Other)),
+        128,
+    )
+    .await
+    .unwrap();
+    assert!(input.is_none());
+    assert!(outcome.skipped && outcome.finish);
+    assert!(stderr_error.is_some());
+
+    let mut stdout = Some(read_steps(&[skip], None));
+    let mut stderr = Some(read_steps(
+        &[b"diagnostic prefix"],
+        Some(std::io::ErrorKind::Other),
+    ));
+    let (_, _, stderr_bytes, stderr_error) = drain_script_streams(&mut stdout, &mut stderr, 128)
+        .await
+        .unwrap();
+    assert_eq!(stderr_bytes, b"diagnostic prefix");
+    assert!(stderr_error.is_some());
+}
+
+#[tokio::test]
+async fn script_output_interrupted_reads_retry_and_real_overflow_disables_protocol() {
+    let mut stdout = Some(ScriptReadSteps::new([
+        Ok(b"legacy text".to_vec()),
+        Err(std::io::ErrorKind::Interrupted),
+        Ok(b" continued".to_vec()),
+    ]));
+    let mut stderr = Some(read_steps(&[], None));
+    let (bytes, truncated, _, stderr_error) = drain_script_streams(&mut stdout, &mut stderr, 128)
+        .await
+        .unwrap();
+    assert!(!truncated && stderr_error.is_none());
+    assert_eq!(String::from_utf8(bytes).unwrap(), "legacy text continued");
+
+    let (input, outcome, _) = injected_script_result(
+        read_steps(&[b"{\"decision\":\"skip\",\"finish\":true}"], None),
+        read_steps(&[], None),
+        8,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.skipped && !outcome.finish);
+    assert!(
+        input.is_some(),
+        "truncated output stays ordinary script text"
+    );
+}
+
 #[tokio::test]
 async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
     let temp = tempfile::tempdir().expect("tempdir");

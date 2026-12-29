@@ -5,6 +5,7 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod capacity;
 mod reminders;
 mod reply_wait;
 use reminders::Reminder;
@@ -16,7 +17,7 @@ const FILE: &str = "personal-agenda.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 128;
 const MAX_SHOWN: usize = 8;
-const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off | wait ...]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
+const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off | capacity ... | wait ...]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,6 +281,9 @@ pub(crate) fn editor(root: &Path, owner: &str) -> Result<Value, String> {
 }
 
 pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
+    if args.first() == Some(&"capacity") {
+        return capacity::command(root, &args[1..]);
+    }
     if args.first() == Some(&"wait") {
         return reply_wait::command(root, &args[1..]);
     }
@@ -366,11 +370,20 @@ fn suffix(query: &str) -> Option<&str> {
         })
 }
 
+fn capacity_requested(query: &str) -> bool {
+    let query = query.trim().trim_end_matches(['？', '?', '。', '.']);
+    query == "这周还能接一件事吗"
+        || suffix(query).is_some_and(|tail| tail == "容量" || tail == "缺口")
+}
+
 pub(crate) fn requested(query: &str) -> bool {
-    suffix(query).is_some()
+    capacity_requested(query) || suffix(query).is_some()
 }
 
 pub(crate) fn attachment(root: &Path, query: &str) -> String {
+    if capacity_requested(query) {
+        return capacity::attachment(root);
+    }
     let Ok(data) = Agenda::read(root) else {
         return "<personal-agenda unavailable=\"true\"/>".to_owned();
     };

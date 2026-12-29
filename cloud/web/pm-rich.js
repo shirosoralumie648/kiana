@@ -60,14 +60,16 @@ function pmMarkdown(text){
       fragment.append(list);index--;
     }else if(line.includes('|')&&/^\s*\|?[\s:|\-]+\|[\s:|\-]+$/u.test(lines[index+1]?.text??'')){
       const table=document.createElement('table');
-      const split=row=>row.trim().replace(/^\||\|$/gu,'').split('|').map(field=>field.trim());
-      const headings=split(line);
+      const headings=pmTableCells(line);
       const head=table.createTHead().insertRow();
       for(const heading of headings){const th=document.createElement('th');th.scope='col';th.append(pmInline(heading));head.append(th);}
       const body=table.createTBody();index+=2;
       while(index<lines.length&&lines[index].text.includes('|')){
-        const row=body.insertRow(),cells=split(lines[index++].text);
-        headings.forEach((_,i)=>row.insertCell().append(pmInline(cells[i]??'')));
+        const row=body.insertRow(),cells=pmTableCells(lines[index++].text);
+        headings.forEach((_,i)=>{
+          const content=i===headings.length-1?cells.slice(i).join(' | '):(cells[i]??'');
+          row.insertCell().append(pmInline(content));
+        });
       }
       index--;const scroller=document.createElement('div');scroller.className='pm-rich-table';scroller.tabIndex=0;
       scroller.setAttribute('aria-label',pmText('表格','Table'));scroller.append(table);fragment.append(scroller);
@@ -78,6 +80,35 @@ function pmMarkdown(text){
     }
   }
   return fragment;
+}
+
+
+function pmTableCells(row){
+  let source=String(row).trim();
+  if(source.startsWith('|'))source=source.slice(1);
+  if(source.endsWith('|')){
+    let slashes=0;
+    for(let index=source.length-2;index>=0&&source[index]==='\\';index--)slashes++;
+    if(slashes%2===0)source=source.slice(0,-1);
+  }
+  const cells=[];let cell='';
+  for(let index=0;index<source.length;){
+    if(source[index]==='\\'){
+      let end=index;
+      while(source[end]==='\\')end++;
+      const count=end-index;
+      if(source[end]==='|'){
+        cell+='\\'.repeat(Math.floor(count/2));
+        if(count%2)cell+='|';
+        else{cells.push(cell.trim());cell='';}
+        index=end+1;continue;
+      }
+      cell+='\\'.repeat(count);index=end;continue;
+    }
+    if(source[index]==='|'){cells.push(cell.trim());cell='';index++;continue;}
+    cell+=source[index++];
+  }
+  cells.push(cell.trim());return cells;
 }
 
 function pmInline(text){

@@ -1537,6 +1537,7 @@ async fn consume_chat_stream(
     on_provider_event: Option<&crate::types::OnProviderStreamEventFn>,
     signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), MistralFailure> {
+    let mut receipt_state = usage_merge::ReceiptState::default();
     let mut current_block: Option<BlockKind> = None;
     let mut open_tool_calls: IndexMap<ToolCallKey, OpenToolCall> = IndexMap::new();
     let mut decoder = Utf8StreamDecoder::new();
@@ -1587,6 +1588,7 @@ async fn consume_chat_stream(
                         &event,
                         &mut current_block,
                         &mut open_tool_calls,
+                        &mut receipt_state,
                     );
                 }
                 None => {}
@@ -1613,6 +1615,7 @@ async fn consume_chat_stream(
             &event,
             &mut current_block,
             &mut open_tool_calls,
+            &mut receipt_state,
         );
     }
 
@@ -1664,6 +1667,7 @@ fn handle_completion_event(
     event: &Value,
     current_block: &mut Option<BlockKind>,
     open_tool_calls: &mut IndexMap<ToolCallKey, OpenToolCall>,
+    receipt_state: &mut usage_merge::ReceiptState,
 ) {
     let chunk = event;
     // `output.responseId ||= chunk.id`：空串也视为“未设置”；chunk 没有 id 时保持原值。
@@ -1673,27 +1677,7 @@ fn handle_completion_event(
         output.response_id = Some(id.to_string());
     }
 
-    if let Some(usage) = chunk.get("usage").filter(|value| value.is_object()) {
-        // `prompt_tokens` 是含缓存命中的总输入，`input` 要扣掉 cache_read；
-        // `cache_write` Mistral 没有该概念，恒为 0。
-        let prompt_tokens = json_number_or_zero(usage.get("prompt_tokens"));
-        let cached = get_mistral_cached_prompt_tokens(usage, prompt_tokens);
-        output.usage.input = (prompt_tokens - cached).max(0.0) as u64;
-        output.usage.output = json_number_or_zero(usage.get("completion_tokens")) as u64;
-        output.usage.cache_read = cached as u64;
-        output.usage.cache_write = 0;
-        // `total_tokens || 四项之和`：缺失或为 0 时自己算（TS 的 `||` 回退）。
-        let total = json_number_or_zero(usage.get("total_tokens"));
-        output.usage.total_tokens = if total != 0.0 {
-            total as u64
-        } else {
-            output.usage.input
-                + output.usage.output
-                + output.usage.cache_read
-                + output.usage.cache_write
-        };
-        calculate_cost(model, &mut output.usage);
-    }
+    usage_merge::merge_usage(model, output, chunk, receipt_state);
 
     // TS 用 `if (!choice) continue` 容忍没有 choices 的 chunk；此时前面的 id/usage
     // 已经生效，这里只结束本 chunk 的后续处理。
@@ -1977,7 +1961,7 @@ pub fn get_mistral_cached_prompt_tokens(usage: &Value, prompt_tokens: f64) -> f6
         for segment in pointer {
             current = current.get(*segment)?;
         }
-        Some(current).filter(|value| !value.is_null())
+        Some(current).filter(|value| crate::api::usage_token_count(value).is_some())
     };
     let raw = pick(&["promptTokensDetails", "cachedTokens"])
         .or_else(|| pick(&["prompt_tokens_details", "cached_tokens"]))
@@ -2109,3 +2093,6 @@ pub fn mistral_options_from_stream_options(mut options: StreamOptions) -> Mistra
         reasoning_effort,
     }
 }
+
+#[path = "mistral_usage_merge.rs"]
+mod usage_merge;

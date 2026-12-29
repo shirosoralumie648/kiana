@@ -50,6 +50,8 @@
 //! - 读完流仍未收到 finishReason 时的文案是
 //!   `"Google Vertex stream ended without a finish reason"`（Gemini 版没有 `Vertex`）。
 
+use crate::api::google_shared::handle_google_chunk_with_usage_state;
+
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -58,7 +60,7 @@ use crate::api::google_generative_ai::parse_google_thinking;
 use crate::api::google_shared::{
     GoogleClientConfig, GoogleFailure, GoogleParamsOptions, GoogleStreamState,
     GoogleThinkingOption, build_params, build_simple_google_thinking, build_vertex_http_options,
-    finish_google_block, handle_google_chunk, read_google_events, request_stream_with_retry_hint,
+    finish_google_block, read_google_events, request_stream_with_retry_hint,
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
@@ -206,7 +208,6 @@ async fn run_stream(
         }
     };
 
-    // 阶段 2：与 Gemini 版相同的请求体构造（共享 build_params + on_payload 整体替换）。
     let normalized_context = collapse_system_messages(context);
     let params_options = GoogleParamsOptions {
         temperature: options.base.temperature,
@@ -223,7 +224,6 @@ async fn run_stream(
         .map_err(|error| GoogleFailure::new(error.message))?;
     let params = super::body_extensions::google_payload(params, model, &options.base).await;
 
-    // 阶段 3：发请求；重试语义与 Gemini 版一致（只覆盖等响应头，读 body 不重试）。
     let mut retry = None;
     let response =
         request_stream_with_retry_hint(&client, &params, &options.base, &mut retry).await;
@@ -234,10 +234,8 @@ async fn run_stream(
     let _ = event_stream.push(AssistantMessageEvent::Start {
         partial: Box::new(output.clone()),
     });
-    // 阶段 4：SSE chunk 循环。回调顺序与错误暂存方式同 Gemini 版：先
-    // onProviderStreamEvent，再 handle_google_chunk；chunk 级错误存进 stream_error
-    // 并让读取提前停止。
     let mut state = GoogleStreamState::default();
+    let mut usage_state = crate::api::google_shared::GoogleUsageState::default();
     let on_provider_event = options.base.on_provider_stream_event.clone();
     let model_for_events = model.clone();
     let mut stream_error: Option<GoogleFailure> = None;
@@ -245,7 +243,14 @@ async fn run_stream(
         if let Some(callback) = &on_provider_event {
             callback(chunk.clone(), &model_for_events);
         }
-        if let Err(error) = handle_google_chunk(model, output, event_stream, &mut state, &chunk) {
+        if let Err(error) = handle_google_chunk_with_usage_state(
+            model,
+            output,
+            event_stream,
+            &mut state,
+            &mut usage_state,
+            &chunk,
+        ) {
             stream_error = Some(GoogleFailure::new(error.message));
             return Ok(true);
         }
@@ -257,14 +262,10 @@ async fn run_stream(
     }
     result?;
 
-    // 阶段 5：终态。先补发未关闭块的 end 事件，再依次检查取消、缺 finishReason 与
-    // aborted/error；只有缺 finishReason 的文案带 `Vertex`，其余与 Gemini 版相同
-    // （当前稳定契约，改动需同步测试）。
     if let Some(kind) = state.current_block {
         finish_google_block(kind, output, event_stream);
     }
 
-    // 取消令牌可能在读完流之后才被观察到；TS 在这里检查 signal.aborted。
     if options
         .base
         .signal
@@ -293,7 +294,6 @@ async fn run_stream(
     Ok(())
 }
 
-// 把内部 StopReason 投射成 done 事件允许的子集。Pending/Aborted/Error 已在调用前被拒绝，
 // 因此落到默认分支的只可能是 Stop。
 fn done_reason(stop_reason: StopReason) -> crate::types::DoneReason {
     match stop_reason {

@@ -7,6 +7,31 @@ pub(super) enum HookNoticeMerge {
 }
 
 impl Feed {
+    /// 备用模型接替时在对话流里写一行提示，说明是谁在回答以及原因。
+    pub(in crate::agent_tui) fn fallback_switched(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "fallback_model_switched" {
+            return false;
+        }
+        let warning = text(&packet["warning"]).trim();
+        if warning.is_empty() {
+            return false;
+        }
+        let clean = |value: &str| {
+            crate::terminal_ui::clean(&kiana_tui::text::strip_terminal_sequences(value))
+                .replace(['\n', '\r', '\t'], " ")
+        };
+        let warning = clean(warning);
+        let from = clean(text(&packet["from"]).trim());
+        let to = clean(text(&packet["to"]).trim());
+        let message = match (from.is_empty(), to.is_empty()) {
+            (false, false) => format!("{warning}（{from} → {to}）"),
+            (true, false) => format!("{warning}（备用模型：{to}）"),
+            _ => warning,
+        };
+        self.groups.current = None;
+        self.note(false, message);
+        true
+    }
     /// 收到 `hook_notification` 时合并或插入一行警告提示，返回插入/更新所在行号。
     pub(in crate::agent_tui) fn hook_notification(&mut self, packet: &Value) -> Option<usize> {
         // Work started from here and finished on its own is news, not a hook.

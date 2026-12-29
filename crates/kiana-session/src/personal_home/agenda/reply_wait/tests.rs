@@ -1946,3 +1946,5 @@ fn legacy_fractional_deadline_classification_is_migrated() {
     assert_eq!(Waits::read(root).unwrap().schema_version, 2);
     assert!(read_wait(root, 1).evidence.unwrap().late);
 }
+
+mod archive_tests;

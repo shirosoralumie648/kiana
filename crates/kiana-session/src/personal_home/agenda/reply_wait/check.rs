@@ -284,6 +284,12 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     let _lock = write_lock(root)?;
     let mut data = Waits::read(root)?;
     let notify = data.notify_inconclusive;
+    if !data.waits.iter().any(|wait| wait.id == id) {
+        return Err(format!(
+            "未找到这条活动回信等待；归档记录可用 :work agenda wait history {id} 查看，不能重查来源。"
+        ));
+    }
+    super::archive::ensure_no_pending(root, id)?;
     let wait = data.wait_mut(id)?;
     if wait.status == ReplyWaitStatus::Cancelled || now < wait.deadline_at {
         return Ok(CheckReport {
@@ -315,27 +321,6 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     })
 }
 
-fn resolve_source(raw: &str) -> Result<String, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("来源路径不能为空。".into());
-    }
-    let path = Path::new(raw);
-    let resolved = if path.is_absolute() {
-        raw.to_owned()
-    } else {
-        std::env::current_dir()
-            .map_err(|_| "无法解析来源路径。")?
-            .join(path)
-            .to_string_lossy()
-            .into_owned()
-    };
-    if !valid_source(&resolved) {
-        return Err("来源路径过长或包含控制字符。".into());
-    }
-    Ok(resolved)
-}
-
 pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait, String> {
     let account = input.account.trim().to_owned();
     let thread_id = input.thread_id.trim().to_owned();
@@ -363,7 +348,14 @@ pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait,
     let _lock = write_lock(root)?;
     let mut data = Waits::read(root)?;
     if data.waits.len() >= LIMIT {
-        return Err("回信等待已满，请先清理已结束的记录。".into());
+        let active = data
+            .waits
+            .iter()
+            .filter(|w| w.status == ReplyWaitStatus::Waiting)
+            .count();
+        return Err(format!(
+            "回信等待已满（{active} 件未结束），用 :work agenda wait archive 预览并归档已结束记录。"
+        ));
     }
     let next = data.next_version()?;
     let wait = ReplyWait {
@@ -575,6 +567,9 @@ pub(super) fn command_at(root: &Path, args: &[&str], now: i64) -> Result<String,
                 wait.id
             ))
         }
+        ["archive"] => super::archive::preview(root),
+        ["archive", id] => super::archive::archive(root, parse_id(id)?),
+        ["history", id] => super::archive::history(root, parse_id(id)?),
         ["check", id] => {
             let report = check_at(root, parse_id(id)?, now)?;
             Ok(format_report(&report))

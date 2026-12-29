@@ -91,7 +91,7 @@ git push origin origin/dev:refs/heads/master
 
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
-`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
+`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。认领前必须确认当前分支仍为红，且唯一未关闭的 `gate-red` issue 同时匹配分支和最近一次红灯提交；状态未知、已变绿、记录过期或匹配多条时不写评论。
 
 钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
 
@@ -309,6 +309,8 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 会话首次落盘发生在对话内容写入后，或建立持久 Work 所有权时。仅创建无 Work 归属的会话或写入模型等 setup 条目不会产生持久文件。格式迁移前会备份原文件，未知条目和未知字段应保留往返能力。改变字段键序、JSON 数字格式、迁移规则、leaf/index 语义或文件路径时，需要版本迁移、兼容测试和备份恢复验证。
 
 不要把运行中的 session、线程级 trace context 或 provider 私有对象直接作为 durable 应用状态。产品 Work、运行和审批账本由 `kiana-session` 与其 work store 管理，与 JSONL 的 Agent 对话记录分开核对。
+
+只读跟随在运行完全结束后采纳外部会话更新，同步消息与上下文；运行中保留当前消息，稍后刷新。接手仍须取得独占租约。
 
 ### 跨会话记忆
 

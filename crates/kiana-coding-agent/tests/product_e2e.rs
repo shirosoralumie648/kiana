@@ -956,7 +956,7 @@ fn sigkill_after_nested_injection_recovers() {
         .collect();
     assert!(complete.len() > 1, "missing persisted messages: {session}");
     assert_eq!(complete[0]["type"], "session");
-    assert_eq!(complete[0]["version"].as_f64(), Some(3.0));
+    assert_eq!(complete[0]["version"].as_f64(), Some(4.0));
 
     let restarted = workspace.run(&[
         "--print",

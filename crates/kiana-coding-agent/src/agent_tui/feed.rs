@@ -298,19 +298,6 @@ impl Feed {
         }
         self.mark_changed();
     }
-    /// 备用模型接替时在对话流里写一行提示，说明是谁在回答以及原因。
-    pub(in crate::agent_tui) fn fallback_switched(&mut self, packet: &Value) -> bool {
-        if packet["type"] != "fallback_model_switched" {
-            return false;
-        }
-        let warning = text(&packet["warning"]).trim();
-        if warning.is_empty() {
-            return false;
-        }
-        self.groups.current = None;
-        self.note(false, warning.to_owned());
-        true
-    }
     pub(super) fn last_answer(&self) -> Option<&str> {
         self.rows.iter().rev().find_map(|entry| match entry {
             Entry::Message(_, s) if !s.trim().is_empty() => Some(s.as_str()),
