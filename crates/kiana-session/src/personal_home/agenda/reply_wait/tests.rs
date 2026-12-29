@@ -265,7 +265,7 @@ fn late_sync_is_inconclusive_then_corrects_by_source_time() {
     assert!(
         command_at(root, &["check", "1"], ts(6, 17, 6))
             .unwrap()
-            .contains("已回复，无需再核查")
+            .contains("已结案：收到")
     );
 }
 
@@ -1634,4 +1634,315 @@ fn source_is_read_only_and_waits_do_not_leak_into_agenda_attachment() {
             .unwrap()
             .contains("秘密等待事项")
     );
+}
+
+#[test]
+fn answered_wait_rechecks_late_arriving_earlier_reply() {
+    for complete in [false, true] {
+        for initial in 0..4 {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let owner = prepare(root).unwrap().profile_id;
+            let source = root.join("thread.json");
+            let a = msg(
+                "A",
+                "alice@example.com",
+                "T1",
+                &iso(6, 16, 55),
+                "",
+                &["me@example.com"],
+            );
+            let b = msg(
+                "B",
+                "alice@example.com",
+                "T1",
+                &iso(6, 17, 5),
+                "",
+                &["me@example.com"],
+            );
+            write_json(
+                &source,
+                &snapshot(
+                    "me@example.com",
+                    Some("T1"),
+                    Some(&iso(6, 17, 0)),
+                    complete,
+                    None,
+                    vec![],
+                ),
+            );
+            add_wait(
+                root,
+                &source,
+                "T1",
+                "alice@example.com",
+                "2042-03-06 17:00",
+                ts(6, 16, 40),
+            );
+            poll(root, &owner, 6, 17, 0);
+            let messages = match initial {
+                0 => vec![b.clone()],
+                1 => vec![a.clone()],
+                2 => vec![a.clone(), b.clone()],
+                _ => vec![b.clone(), a.clone()],
+            };
+            write_json(
+                &source,
+                &snapshot(
+                    "me@example.com",
+                    Some("T1"),
+                    Some(&iso(6, 17, 5)),
+                    complete,
+                    None,
+                    messages,
+                ),
+            );
+            poll(root, &owner, 6, 17, 5);
+            let before = read_wait(root, 1);
+            assert_eq!(before.status, ReplyWaitStatus::Answered);
+            if !complete && initial == 0 {
+                assert!(list(root).unwrap().contains("待核"));
+            }
+            write_json(
+                &source,
+                &snapshot(
+                    "me@example.com",
+                    Some("T1"),
+                    Some(&iso(6, 17, 10)),
+                    true,
+                    None,
+                    vec![b, a],
+                ),
+            );
+            let text = command_at(root, &["check", "1"], ts(6, 17, 10)).unwrap();
+            assert!(text.contains("消息 A"));
+            let after = read_wait(root, 1);
+            assert_eq!(after.evidence.as_ref().unwrap().message_id, "A");
+            assert!(!after.evidence.as_ref().unwrap().late);
+            if initial == 0 {
+                assert_eq!(after.prior_evidence.len(), 1);
+                assert_eq!(after.prior_evidence[0].message_id, "B");
+                assert!(text.contains("更正"));
+            }
+            assert!(poll(root, &owner, 6, 17, 15).is_empty());
+            command_at(root, &["check", "1"], ts(6, 17, 16)).unwrap();
+            assert_eq!(
+                read_wait(root, 1).prior_evidence.len(),
+                usize::from(initial == 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn answered_recheck_preserves_evidence_when_source_breaks_and_cancelled_stays_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let source = root.join("thread.json");
+    let b = msg(
+        "B",
+        "alice@example.com",
+        "T1",
+        &iso(6, 17, 5),
+        "",
+        &["me@example.com"],
+    );
+    write_json(
+        &source,
+        &snapshot(
+            "me@example.com",
+            Some("T1"),
+            Some(&iso(6, 17, 5)),
+            true,
+            None,
+            vec![b],
+        ),
+    );
+    add_wait(
+        root,
+        &source,
+        "T1",
+        "alice@example.com",
+        "2042-03-06 17:00",
+        ts(6, 16, 40),
+    );
+    poll(root, &owner, 6, 17, 5);
+    fs::write(&source, "invalid").unwrap();
+    let output = command_at(root, &["check", "1"], ts(6, 17, 10)).unwrap();
+    assert!(output.contains("待核"));
+    assert!(!output.contains("晚于截止时间"));
+    assert_eq!(read_wait(root, 1).evidence.unwrap().message_id, "B");
+    assert!(
+        directory(root)
+            .join("personal-reply-waits.v1.backup.json")
+            .is_file()
+    );
+    let other = add_wait(
+        root,
+        &source,
+        "T2",
+        "alice@example.com",
+        "2042-03-06 18:00",
+        ts(6, 16, 40),
+    );
+    cancel_at(root, other.id).unwrap();
+    let report = check_at(root, other.id, ts(6, 18, 5)).unwrap();
+    assert!(!report.checked);
+    assert_eq!(report.wait.status, ReplyWaitStatus::Cancelled);
+}
+
+#[test]
+fn fractional_source_times_choose_earliest_and_compare_deadline_precisely() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let source = root.join("thread.json");
+    let earlier = msg(
+        "earlier",
+        "alice@example.com",
+        "T1",
+        "2042-03-06T17:00:00.100+08:00",
+        "",
+        &["me@example.com"],
+    );
+    let later = msg(
+        "later",
+        "alice@example.com",
+        "T1",
+        "2042-03-06T17:00:00.900+08:00",
+        "",
+        &["me@example.com"],
+    );
+    write_json(
+        &source,
+        &snapshot(
+            "me@example.com",
+            Some("T1"),
+            Some(&iso(6, 17, 5)),
+            true,
+            None,
+            vec![later, earlier],
+        ),
+    );
+    add_wait(
+        root,
+        &source,
+        "T1",
+        "alice@example.com",
+        "2042-03-06 17:00",
+        ts(6, 16, 40),
+    );
+    poll(root, &owner, 6, 17, 5);
+    let evidence = read_wait(root, 1).evidence.unwrap();
+    assert_eq!(evidence.message_id, "earlier");
+    assert!(evidence.late);
+}
+
+#[test]
+fn migration_preserves_exact_v1_bytes_and_refuses_different_existing_backup() {
+    for conflict in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let owner = prepare(root).unwrap().profile_id;
+        let source = root.join("thread.json");
+        let b = msg(
+            "B",
+            "alice@example.com",
+            "T1",
+            &iso(6, 17, 5),
+            "",
+            &["me@example.com"],
+        );
+        write_json(
+            &source,
+            &snapshot(
+                "me@example.com",
+                Some("T1"),
+                Some(&iso(6, 17, 5)),
+                true,
+                None,
+                vec![b],
+            ),
+        );
+        add_wait(
+            root,
+            &source,
+            "T1",
+            "alice@example.com",
+            "2042-03-06 17:00",
+            ts(6, 16, 40),
+        );
+        poll(root, &owner, 6, 17, 5);
+        let path = directory(root).join(FILE);
+        let original = fs::read(&path).unwrap();
+        let backup = directory(root).join("personal-reply-waits.v1.backup.json");
+        if conflict {
+            write_atomic(&backup, b"existing backup", AtomicWriteMode::Private).unwrap();
+        }
+        fs::write(&source, "invalid").unwrap();
+        let result = check_at(root, 1, ts(6, 17, 10));
+        if conflict {
+            assert!(matches!(result, Err(ref error) if error.contains("内容不同")));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(&backup).unwrap(), b"existing backup");
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(fs::read(&backup).unwrap(), original);
+            assert_eq!(Waits::read(root).unwrap().schema_version, 2);
+        }
+    }
+}
+
+#[test]
+fn legacy_fractional_deadline_classification_is_migrated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let owner = prepare(root).unwrap().profile_id;
+    let source = root.join("thread.json");
+    let b = msg(
+        "B",
+        "alice@example.com",
+        "T1",
+        &iso(6, 17, 0),
+        "",
+        &["me@example.com"],
+    );
+    write_json(
+        &source,
+        &snapshot(
+            "me@example.com",
+            Some("T1"),
+            Some(&iso(6, 17, 5)),
+            true,
+            None,
+            vec![b],
+        ),
+    );
+    add_wait(
+        root,
+        &source,
+        "T1",
+        "alice@example.com",
+        "2042-03-06 17:00",
+        ts(6, 16, 40),
+    );
+    poll(root, &owner, 6, 17, 5);
+    let path = directory(root).join(FILE);
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy["waits"][0]["evidence"]["sent_at"] = json!("2042-03-06T17:00:00.100+08:00");
+    legacy["waits"][0]["evidence"]["late"] = json!(false);
+    write_json(&path, &legacy);
+    let original = fs::read(&path).unwrap();
+    let migrated = Waits::read(root).unwrap();
+    assert_eq!(migrated.schema_version, 2);
+    assert!(migrated.waits[0].evidence.as_ref().unwrap().late);
+    fs::write(&source, "invalid").unwrap();
+    check_at(root, 1, ts(6, 17, 10)).unwrap();
+    assert_eq!(
+        fs::read(directory(root).join("personal-reply-waits.v1.backup.json")).unwrap(),
+        original
+    );
+    assert_eq!(Waits::read(root).unwrap().schema_version, 2);
+    assert!(read_wait(root, 1).evidence.unwrap().late);
 }

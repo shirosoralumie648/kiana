@@ -63,14 +63,26 @@ fn wait_detail(wait: &ReplyWait) -> String {
         },
         ReplyWaitStatus::Answered => {
             if let Some(evidence) = &wait.evidence {
-                let late = if evidence.late {
-                    "，晚于截止时间"
-                } else {
-                    ""
-                };
+                let late =
+                    if is_late(&evidence.sent_at, wait.deadline_at) && wait.last_reason.is_some() {
+                        "，截止前是否回复待核"
+                    } else if is_late(&evidence.sent_at, wait.deadline_at) {
+                        "，晚于截止时间"
+                    } else {
+                        ""
+                    };
                 parts.push(format!(
                     "来源时间 {}{}，消息 {}；安静结束，回查 :work agenda wait check {}",
                     evidence.sent_at, late, evidence.message_id, wait.id
+                ));
+            }
+            if let Some(reason) = &wait.last_reason {
+                parts.push(format!("截止判断待核：{reason}"));
+            }
+            for evidence in &wait.prior_evidence {
+                parts.push(format!(
+                    "更正：此前依据消息 {}，来源时间 {}；采用更早的匹配回复",
+                    evidence.message_id, evidence.sent_at
                 ));
             }
         }
@@ -134,6 +146,46 @@ fn correction_note(wait: &ReplyWait) -> String {
         .unwrap_or_default()
 }
 
+fn format_answered(wait: &ReplyWait) -> String {
+    let evidence = wait.evidence.as_ref();
+    let message_id = evidence.map(|e| e.message_id.as_str()).unwrap_or("未知");
+    let sent_at = evidence.map(|e| e.sent_at.as_str()).unwrap_or("未知");
+    let late_text = if evidence.is_some_and(|e| is_late(&e.sent_at, wait.deadline_at))
+        && wait.last_reason.is_some()
+    {
+        "，截止前是否回复待核"
+    } else if evidence.is_some_and(|e| is_late(&e.sent_at, wait.deadline_at)) {
+        "，晚于截止时间"
+    } else {
+        ""
+    };
+    let corrected = wait
+        .correction
+        .as_ref()
+        .and_then(|c| c.note.as_deref())
+        .map(|note| format!("已更正：{note}。"))
+        .unwrap_or_default();
+    let review = wait
+        .last_reason
+        .as_ref()
+        .map(|reason| format!("截止判断待核：{reason}。"))
+        .unwrap_or_default();
+    let history = wait
+        .prior_evidence
+        .iter()
+        .map(|e| {
+            format!(
+                "更正：此前依据消息 {}，来源时间 {}；采用更早的匹配回复。",
+                e.message_id, e.sent_at
+            )
+        })
+        .collect::<String>();
+    format!(
+        "回信等待 #{} 已结案：收到 {} 的回复（来源时间 {}{}，消息 {}）。安静结束，不产生新提醒。{}{}{}回查：:work agenda wait check {}。",
+        wait.id, wait.from, sent_at, late_text, message_id, corrected, review, history, wait.id
+    )
+}
+
 pub(super) fn format_report(report: &CheckReport) -> String {
     let wait = &report.wait;
     let zone = zone_of(wait);
@@ -162,26 +214,7 @@ pub(super) fn format_report(report: &CheckReport) -> String {
         };
     }
     match wait.outcome {
-        Some(ReplyWaitOutcome::Answered) => {
-            let evidence = wait.evidence.as_ref();
-            let message_id = evidence.map(|e| e.message_id.as_str()).unwrap_or("未知");
-            let sent_at = evidence.map(|e| e.sent_at.as_str()).unwrap_or("未知");
-            let late_text = if evidence.is_some_and(|e| e.late) {
-                "，晚于截止时间"
-            } else {
-                ""
-            };
-            let corrected = wait
-                .correction
-                .as_ref()
-                .and_then(|c| c.note.as_deref())
-                .map(|note| format!("已更正：{note}。"))
-                .unwrap_or_default();
-            format!(
-                "回信等待 #{} 已结案：收到 {} 的回复（来源时间 {}{}，消息 {}）。安静结束，不产生新提醒。{}回查：:work agenda wait check {}。",
-                wait.id, wait.from, sent_at, late_text, message_id, corrected, wait.id
-            )
-        }
+        Some(ReplyWaitOutcome::Answered) => format_answered(wait),
         Some(ReplyWaitOutcome::NoReply) => {
             let claimed = wait.reminder.as_ref().is_some_and(|r| {
                 r.kind == ReplyNoticeKind::NoReply && r.status == ReplyNoticeStatus::Claimed

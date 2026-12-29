@@ -191,7 +191,9 @@ impl SourceView {
             if msg.sent_at_unix < wait.since {
                 continue;
             }
-            if best.is_none_or(|current| msg.sent_at_unix < current.sent_at_unix) {
+            if best
+                .is_none_or(|current| precise_time(&msg.sent_at) < precise_time(&current.sent_at))
+            {
                 best = Some(msg);
             }
         }
