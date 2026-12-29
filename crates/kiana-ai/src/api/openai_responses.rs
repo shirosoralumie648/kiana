@@ -508,8 +508,8 @@ fn build_params(
         &options.base,
         tool_support,
         replay,
-    )?;
-
+    )
+    .map_err(|error| *error)?;
     // 这里重新解析一次 cacheRetention（`run_responses_inner` 也算过一次）：两次结果相同，
     // 保持与 TS 在 `buildParams` 内部单独解析的结构一致。
     let cache_retention =

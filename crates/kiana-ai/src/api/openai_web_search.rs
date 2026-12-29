@@ -16,12 +16,12 @@ pub(super) fn append_changes_search(
     options: &crate::types::StreamOptions,
     support: TranscriptToolSupport,
     replay: Option<&crate::types::WebSearchReplay>,
-) -> Result<(), crate::AiError> {
+) -> Result<(), Box<crate::AiError>> {
     if support != TranscriptToolSupport::Changes && replay.is_some() {
-        return Err(crate::AiError::new(
+        return Err(Box::new(crate::AiError::new(
             crate::AiErrorKind::Unsupported,
             "Cannot change OpenAI web search tool encoding within this transcript.",
-        ));
+        )));
     }
     if support == TranscriptToolSupport::Changes
         && changes_search_enabled(model, context, options, replay)?
@@ -44,17 +44,17 @@ pub(super) fn changes_search_enabled(
     context: &TranscriptContext,
     options: &crate::types::StreamOptions,
     replay: Option<&crate::types::WebSearchReplay>,
-) -> Result<bool, crate::AiError> {
+) -> Result<bool, Box<crate::AiError>> {
     use crate::types::Message;
     use crate::{AiError, AiErrorKind};
 
     let enabled = model.provider == "openai"
         && options.extra.get("webSearch").and_then(Value::as_bool) == Some(true);
     if replay.is_some() && !enabled {
-        return Err(AiError::new(
+        return Err(Box::new(AiError::new(
             AiErrorKind::Unsupported,
             "Cannot revoke OpenAI web search within this transcript; start a new conversation to continue without it.",
-        ));
+        )));
     }
     if !enabled {
         return Ok(false);
@@ -70,27 +70,27 @@ pub(super) fn changes_search_enabled(
             .is_some_and(|tools| tools.iter().any(|tool| tool.name == "web_search")))
     });
     if local || local_ever_declared {
-        return Err(AiError::new(
+        return Err(Box::new(AiError::new(
             AiErrorKind::Unsupported,
             "Cannot add local web search after server web search in this transcript; start a new conversation.",
-        ));
+        )));
     }
     if let Some(replay) = replay {
         let mut previous = replay.messages.lock().map_err(|_| {
-            AiError::new(
+            Box::new(AiError::new(
                 AiErrorKind::Request,
                 "OpenAI web search replay is unavailable.",
-            )
+            ))
         })?;
         if replay.model_id != model.id
             || replay.provider != model.provider
             || replay.api != model.api
             || !context.0.messages.starts_with(previous.as_slice())
         {
-            return Err(AiError::new(
+            return Err(Box::new(AiError::new(
                 AiErrorKind::Request,
                 "OpenAI web search replay does not match the first request transcript.",
-            ));
+            )));
         }
         *previous = context.0.messages.clone();
     } else if context
@@ -99,10 +99,10 @@ pub(super) fn changes_search_enabled(
         .iter()
         .any(|message| matches!(message, Message::Assistant(_)))
     {
-        return Err(AiError::new(
+        return Err(Box::new(AiError::new(
             AiErrorKind::Unsupported,
             "Cannot determine when OpenAI web search was enabled; supply the first request replay or start a new conversation.",
-        ));
+        )));
     }
     Ok(true)
 }
