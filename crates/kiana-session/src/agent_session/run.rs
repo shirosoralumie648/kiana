@@ -1190,15 +1190,11 @@ impl Core {
             self.read_state.clear();
             let read_state = Arc::clone(&self.read_state);
             let snapshots = read_snapshots.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for snapshot in &snapshots {
-                    let _ = read_state.restore_snapshot(snapshot);
-                }
-            })
-            .await;
+            let scoped = include_ids.is_some();
+            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped)).await.unwrap_or_default();
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
-                    files: read_snapshots.clone(),
+                    files: validated_snapshots,
                     skills: collect_called_skills(&recovery_entries, 20),
                     plan: recovery_plan,
                     deltas: collect_context_deltas(&recovery_entries),

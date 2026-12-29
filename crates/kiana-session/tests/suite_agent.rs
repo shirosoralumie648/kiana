@@ -28,6 +28,7 @@ mod agent_session_model_extension;
 mod agent_session_prompt;
 mod agent_session_prompt_extra;
 mod agent_session_queue;
+mod agent_session_range_recovery;
 mod agent_session_retry;
 mod agent_session_retry_events;
 mod agent_session_retry_events_extra;

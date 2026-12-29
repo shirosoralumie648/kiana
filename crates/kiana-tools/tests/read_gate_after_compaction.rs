@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use file_tools_test_support::{TestContext, execute};
+use file_tools_test_support::{TestContext, execute, text_output};
 use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_sandbox::{ExecutionPolicy, SandboxPolicy};
 use kiana_tools::read::{ReadStateRegistry, RestoreOutcome, create_read_tool_definition};
@@ -166,6 +166,75 @@ async fn missing_file_restore_is_reported() {
     let restored_registry = Arc::new(ReadStateRegistry::new());
     assert_eq!(
         restored_registry.restore_snapshot(&snapshot),
+        RestoreOutcome::Missing
+    );
+}
+
+#[tokio::test]
+async fn snapshot_excerpt_comes_from_the_last_visible_range() {
+    let harness = Harness::new();
+    let content = (1..=110)
+        .map(|n| match n {
+            1 => "FIRST_OLD".to_owned(),
+            100 => "RANGE_OLD".to_owned(),
+            _ => format!("line {n}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let path = harness.file("ranges.txt", &content);
+    let definition = harness.read_definition();
+    for offset in [1, 100] {
+        let result = execute(
+            &definition,
+            json!({"path": path.to_string_lossy(), "offset": offset, "limit": 1}),
+            &harness.ctx(),
+        )
+        .await
+        .expect("read range");
+        assert_ne!(result.is_error, Some(true));
+        let visible = text_output(&result);
+        let expected = if offset == 1 {
+            "FIRST_OLD"
+        } else {
+            "RANGE_OLD"
+        };
+        assert!(visible.contains(expected), "{visible}");
+        let current = harness.registry.snapshots(1).remove(0);
+        assert_eq!(current.content_excerpt, expected);
+    }
+    let snapshot = harness.registry.snapshots(1).remove(0);
+    assert_eq!(snapshot.content_excerpt, "RANGE_OLD");
+    assert_eq!(
+        (snapshot.ranges[0].start, snapshot.ranges[0].end),
+        (100, 100)
+    );
+    assert!(snapshot.ranges.iter().any(|r| r.start == 1 && r.end == 1));
+    let registry = ReadStateRegistry::new();
+    assert_eq!(
+        registry.restore_snapshots(vec![snapshot.clone()], false)[0].content_excerpt,
+        "RANGE_OLD"
+    );
+    let scoped = registry.restore_snapshots(vec![snapshot.clone()], true);
+    assert!(scoped[0].content_excerpt.is_empty());
+    assert!(scoped[0].ranges.is_empty());
+    assert!(matches!(
+        registry.check_prior_read(&path),
+        kiana_tools::read::PriorReadStatus::Fresh(_)
+    ));
+
+    fs::write(&path, content.replace("RANGE_OLD", "RANGE_NEW")).unwrap();
+    assert!(matches!(
+        ReadStateRegistry::new().restore_snapshot(&snapshot),
+        RestoreOutcome::Changed(_)
+    ));
+    assert!(
+        ReadStateRegistry::new().restore_snapshots(vec![snapshot.clone()], false)[0]
+            .content_excerpt
+            .is_empty()
+    );
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        ReadStateRegistry::new().restore_snapshot(&snapshot),
         RestoreOutcome::Missing
     );
 }

@@ -5,6 +5,7 @@ pub(super) struct DigestMeta {
     pub(super) selection: Option<ReadSelection>,
     pub(super) baseline: Option<String>,
     pub(super) encoding: Option<DetectedEncoding>,
+    pub(super) excerpt_safe: bool,
 }
 
 impl ReadScope {
@@ -53,6 +54,7 @@ impl ReadScope {
             ReadStateEntry {
                 record: record.clone(),
                 selection,
+                excerpt_range: None,
                 baseline: kept_baseline,
                 encoding: kept_encoding,
             },
@@ -83,6 +85,7 @@ impl ReadScope {
                 selection,
                 baseline: None,
                 encoding: None,
+                excerpt_safe: false,
             },
         )
     }
@@ -121,6 +124,7 @@ impl ReadScope {
                 selection,
                 baseline,
                 encoding,
+                excerpt_safe: false,
             },
         )
     }
@@ -139,6 +143,7 @@ impl ReadScope {
             selection,
             baseline,
             encoding,
+            excerpt_safe,
         } = meta;
         if self.remote {
             let record = ReadRecord {
@@ -168,6 +173,7 @@ impl ReadScope {
         let mtime = metadata.modified().ok();
         let size = metadata.len();
         let ranges = normalize_ranges(ranges, line_count);
+        let excerpt_range = excerpt_range(excerpt_safe, selection, &baseline, &ranges);
 
         let mut map = self.lock_state();
         // 同一路径现在指向不同 inode：旧快照已经失效（文件被替换）。
@@ -225,21 +231,14 @@ impl ReadScope {
             },
         };
 
-        if map.by_identity.len() >= MAX_READ_RECORDS
-            && !map.by_identity.contains_key(&identity)
-            && let Some(oldest) = map.by_identity.keys().next().copied()
-        {
-            map.by_identity.remove(&oldest);
-            // `by_path` 只做路径 → 身份的索引；身份被淘汰后必须同步清除，否则下次读取
-            // 该路径会命中指向已删除记录的索引（或被误判为同一文件）。
-            map.by_path.retain(|_, identity| *identity != oldest);
-        }
+        evict_oldest_if_full(&mut map, identity);
         map.by_path.insert(real_path, identity);
         map.by_identity.insert(
             identity,
             ReadStateEntry {
                 record: record.clone(),
                 selection,
+                excerpt_range,
                 baseline: kept_baseline,
                 encoding: kept_encoding,
             },
@@ -259,5 +258,24 @@ fn keep_existing_meta(
     }
     if encoding.is_none() {
         *encoding = entry.encoding;
+    }
+}
+
+fn excerpt_range(
+    safe: bool,
+    selection: Option<ReadSelection>,
+    baseline: &Option<String>,
+    ranges: &[LineRange],
+) -> Option<LineRange> {
+    (safe && selection.is_some() && baseline.is_some() && ranges.len() == 1).then(|| ranges[0])
+}
+
+fn evict_oldest_if_full(map: &mut ReadStateMap, identity: FileIdentity) {
+    if map.by_identity.len() >= MAX_READ_RECORDS
+        && !map.by_identity.contains_key(&identity)
+        && let Some(oldest) = map.by_identity.keys().next().copied()
+    {
+        map.by_identity.remove(&oldest);
+        map.by_path.retain(|_, identity| *identity != oldest);
     }
 }

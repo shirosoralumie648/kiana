@@ -16,7 +16,7 @@ impl ReadScope {
         encoding: Option<DetectedEncoding>,
     ) -> Option<(ReadRecord, bool)> {
         let content_hash = fingerprint_bytes(contents);
-        let (line_count, baseline, encoding) = if text {
+        let (line_count, baseline, encoding, excerpt_safe) = if text {
             let detected = encoding.or_else(|| encoding::detect(contents, None).ok());
             match detected.and_then(|detected| {
                 encoding::decode_with(contents, detected)
@@ -27,20 +27,23 @@ impl ReadScope {
                     decoded_line_count(decoded.as_bytes()),
                     Some(crate::edit_diff::normalize_to_lf(&decoded)),
                     Some(detected),
+                    !decoded.contains('\r'),
                 ),
                 None => (
                     count_lines(contents),
                     Some(normalized_text_baseline(contents)),
                     detected,
+                    false,
                 ),
             }
         } else {
-            (0, None, None)
+            (0, None, None, false)
         };
         let meta = DigestMeta {
             selection,
             baseline,
             encoding,
+            excerpt_safe,
         };
         self.store_digest_with_baseline(absolute_path, content_hash, line_count, ranges, text, meta)
     }
