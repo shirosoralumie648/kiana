@@ -1317,11 +1317,11 @@ mod live_rpc_mode {
         run_local(async {
             let live = LiveSession::new("compact");
             start_ready(&live.client).await;
-            // Several complete turns leave an older turn before the retained budget.
+            // Two detail turns exceed the 8,000-token recent-history budget.
             for turn in 0..3 {
                 live.client
                     .prompt_and_wait(
-                        format!("Earlier context {turn}: {}", "detail ".repeat(500)),
+                        format!("Earlier context {turn}: {}", "detail ".repeat(2600)),
                         None,
                     )
                     .await
@@ -1703,11 +1703,11 @@ mod live_rpc_mode {
         run_local(async {
             let live = LiveSession::new("retain");
             start_ready(&live.client).await;
-            // Several complete turns leave an older turn before the retained budget.
+            // Two detail turns exceed the 8,000-token recent-history budget.
             for turn in 0..3 {
                 live.client
                     .prompt_and_wait(
-                        format!("Earlier context {turn}: {}", "detail ".repeat(500)),
+                        format!("Earlier context {turn}: {}", "detail ".repeat(2600)),
                         None,
                     )
                     .await
