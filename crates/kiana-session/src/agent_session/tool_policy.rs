@@ -841,10 +841,9 @@ impl Core {
                 {
                     return Some(error);
                 }
+                let messages = (prompt, reason);
                 let outcome = self
-                    .ask_tool_permission(
-                        engine, request, prompt, reason, force_once, tool_call, signal,
-                    )
+                    .ask_tool_permission(engine, request, messages, force_once, tool_call, signal)
                     .await;
                 if let Some(id) = call_id
                     && let Err(error) = self.record_approval_wait(id, "end")

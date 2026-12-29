@@ -106,3 +106,10 @@ pub use agent_session::recovery_protocol::{
     AppliedRecovery, RecoveryEngine, RecoveryError, RecoveryReport, RecoveryTrigger,
 };
 pub use subagent::work_store::{ReconciliationFact, ReconciliationResolution};
+
+/// Transfer an exclusively built local loader into the shared session API.
+fn share_resource_loader(
+    loader: Box<dyn kiana_resources::loader::ResourceLoader>,
+) -> std::sync::Arc<dyn kiana_resources::loader::ResourceLoader> {
+    std::sync::Arc::from(loader)
+}
