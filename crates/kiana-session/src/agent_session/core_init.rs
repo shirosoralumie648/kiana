@@ -458,7 +458,7 @@ impl Core {
             output_language_override,
             continuity,
             pending_checkpoints: Mutex::new(Vec::new()),
-            side_session: Mutex::new(None),
+            side_session: Mutex::new(side::SideState::default()),
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),
             recovery_lock: tokio::sync::Mutex::new(()),
             recovery_report: Mutex::new(None),

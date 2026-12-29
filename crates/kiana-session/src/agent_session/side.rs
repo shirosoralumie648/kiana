@@ -10,7 +10,6 @@
 
 use super::*;
 use kiana_agent_core::agent::{AgentInitialState, AgentOptions};
-use kiana_config::models::runtime::FieldSource;
 use kiana_config::settings::schema::Settings;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::types::LoadExtensionsResult;
@@ -37,6 +36,14 @@ pub const SIDE_READONLY_TOOL_NAMES: &[&str] = &["read", "grep", "find", "ls"];
 pub enum SideSessionError {
     #[error("Could not create the side conversation: {0}")]
     Create(String),
+    #[error("The main conversation has changed; reopen the side conversation")]
+    MainSessionChanged,
+    #[error("No main physical model is selected; choose a side model explicitly")]
+    NoMainModel,
+    #[error("The selected side model is unavailable; choose a side model again")]
+    SideModelUnavailable,
+    #[error("Wait for the side response before changing models")]
+    SideModelBusy,
     #[error("Unknown model: {0}")]
     UnknownModel(String),
     #[error(transparent)]
@@ -51,9 +58,15 @@ pub(super) struct ActiveSideSession {
     pub(super) snapshot: Arc<SessionSnapshot>,
 }
 
+#[derive(Default)]
+pub(super) struct SideState {
+    pub(super) active: Option<ActiveSideSession>,
+    choice: Option<(String, String, String)>,
+}
+
 impl Core {
     pub(super) fn side_active(&self) -> bool {
-        lock(&self.side_session).is_some()
+        lock(&self.side_session).active.is_some()
     }
 }
 
@@ -62,19 +75,23 @@ pub struct SideSession {
     main: AgentSession,
     session: AgentSession,
     readonly_tools: AtomicBool,
+    explicit_model: AtomicBool,
+    unavailable_model: AtomicBool,
     seed_len: usize,
+    main_session_id: String,
 }
 
 impl SideSession {
     /// 用主会话的只读资源开一个旁路会话，初始上下文是主会话已提交的消息快照。
     pub async fn open(main: &AgentSession) -> Result<Self, SideSessionError> {
+        let main_session_id = main.session_id();
         let cwd = main.cwd().to_string_lossy().into_owned();
         let model_runtime = main.model_runtime().clone();
         let resource_loader = main.resource_loader();
         let scoped_models = main.scoped_models();
         let seed = main.messages();
         let seed_len = seed.len();
-        let main_model = main.model();
+        let main_model = side_main_model(main);
         // Keep the provider/auth path assembled by the main SDK session. The bare
         // `stream_simple_stream_fn` only reaches globally registered compat providers,
         // so it can silently leave a real terminal side prompt without a request.
@@ -91,7 +108,18 @@ impl SideSession {
             session_manager.append_message(message.clone())?;
         }
 
-        let model = pick_side_model(&model_runtime, main_model);
+        let choice = lock(&main.core.side_session).choice.clone();
+        let choice = choice.filter(|(session_id, _, _)| session_id == &main_session_id);
+        let explicit_model = choice.is_some();
+        let selected = choice
+            .and_then(|(_, provider, id)| model_runtime.get_model(&provider, &id))
+            .filter(|model| !is_virtual_model(model));
+        let unavailable_model = explicit_model && selected.is_none();
+        let model = if explicit_model {
+            selected
+        } else {
+            pick_side_model(&model_runtime, main_model)
+        };
         let agent = Agent::new(AgentOptions {
             initial_state: Some(AgentInitialState {
                 system_prompt: Some(String::new()),
@@ -153,6 +181,8 @@ impl SideSession {
             core: Arc::clone(&core),
             resource_loader_id,
         };
+        // No configured fallback chain may send the copied transcript elsewhere.
+        session.set_fallback_models_override(Some(Vec::new()));
         session.refresh_command_sources();
         session.build_runtime(Some(Vec::new()), None, false);
         // build_runtime 里的 tool_permission::bind 是全局的，绑到了旁路 core；绑回主 core。
@@ -164,7 +194,10 @@ impl SideSession {
             main: main.clone(),
             session,
             readonly_tools: AtomicBool::new(false),
+            explicit_model: AtomicBool::new(explicit_model),
+            unavailable_model: AtomicBool::new(unavailable_model),
             seed_len,
+            main_session_id,
         })
     }
 
@@ -231,6 +264,43 @@ impl SideSession {
 
     /// 发一句问题。运行中排队（follow up），不打断当前回答。
     pub async fn prompt(&self, text: String) -> Result<(), SideSessionError> {
+        // A side window can outlive a main-model change. Re-evaluate automatic
+        // selection before sending its snapshot, while retaining explicit choices.
+        if self.main.session_id() != self.main_session_id {
+            return Err(SideSessionError::MainSessionChanged);
+        }
+        if self.unavailable_model.load(Ordering::SeqCst) {
+            return Err(SideSessionError::SideModelUnavailable);
+        }
+        if self.explicit_model.load(Ordering::SeqCst) {
+            let current = self.model().ok_or(SideSessionError::SideModelUnavailable)?;
+            if self
+                .session
+                .model_runtime()
+                .get_model(&current.provider, &current.id)
+                .as_ref()
+                != Some(&current)
+            {
+                return Err(SideSessionError::SideModelUnavailable);
+            }
+        }
+        if !self.explicit_model.load(Ordering::SeqCst) {
+            let model = pick_side_model(self.session.model_runtime(), side_main_model(&self.main))
+                .ok_or(SideSessionError::NoMainModel)?;
+            if self.model().as_ref() != Some(&model) {
+                if self.is_running() {
+                    return Err(SideSessionError::SideModelBusy);
+                }
+                self.session
+                    .set_model(
+                        model,
+                        ModelMutationOptions {
+                            persist: Some(false),
+                        },
+                    )
+                    .await?;
+            }
+        }
         self.session
             .prompt(
                 text,
@@ -280,10 +350,14 @@ impl SideSession {
         provider: &str,
         model_id: &str,
     ) -> Result<Model, SideSessionError> {
+        if self.is_running() {
+            return Err(SideSessionError::SideModelBusy);
+        }
         let model = self
             .session
             .model_runtime()
             .get_model(provider, model_id)
+            .filter(|model| !is_virtual_model(model))
             .ok_or_else(|| SideSessionError::UnknownModel(format!("{provider}/{model_id}")))?;
         self.session
             .set_model(
@@ -296,6 +370,16 @@ impl SideSession {
         self.session.set_permission_mode(PermissionMode::ReadOnly);
         self.session
             .set_active_tools_by_name(self.readonly_tool_names(self.readonly_tools_enabled()));
+        if self.main.session_id() != self.main_session_id {
+            return Err(SideSessionError::MainSessionChanged);
+        }
+        lock(&self.main.core.side_session).choice = Some((
+            self.main_session_id.clone(),
+            provider.to_string(),
+            model_id.to_string(),
+        ));
+        self.unavailable_model.store(false, Ordering::SeqCst);
+        self.explicit_model.store(true, Ordering::SeqCst);
         Ok(model)
     }
 
@@ -321,35 +405,15 @@ impl SideSession {
     }
 }
 
-/// 旁路选默认模型：已配置鉴权、成本来源已知、输入+输出单价为正的最低者；
-/// 并列按可用列表顺序。没有候选时回退主会话当前模型或第一个可用模型。
-fn pick_side_model(runtime: &ModelRuntime, main_model: Option<Model>) -> Option<Model> {
-    let available = runtime.get_available_snapshot();
-    let mut candidates: Vec<(f64, usize, Model)> = available
-        .iter()
-        .enumerate()
-        .filter(|(_, model)| runtime.has_configured_auth(&model.provider))
-        .filter(|(_, model)| runtime.model_profile(model).origins.cost != FieldSource::Unknown)
-        .filter_map(|(index, model)| {
-            let input = model.cost.input;
-            let output = model.cost.output;
-            if input.is_finite()
-                && output.is_finite()
-                && input >= 0.0
-                && output >= 0.0
-                && (input > 0.0 || output > 0.0)
-            {
-                Some((input + output, index, model.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    candidates.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
-    if let Some((_, _, model)) = candidates.into_iter().next() {
-        return Some(model);
-    }
-    main_model.or_else(|| available.into_iter().next())
+fn side_main_model(main: &AgentSession) -> Option<Model> {
+    main.selected_model()
+        .filter(|model| !is_virtual_model(model))
+}
+
+/// Current catalog entries do not reliably distinguish chat from audio models.
+/// Until that capability is available, retain the selected physical main model.
+fn pick_side_model(_runtime: &ModelRuntime, main_model: Option<Model>) -> Option<Model> {
+    main_model
 }
 
 /// 把主会话的资源加载器包一层：扩展恒为空（旁路不绑主扩展、不触发扩展加载），

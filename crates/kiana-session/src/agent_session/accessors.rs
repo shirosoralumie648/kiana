@@ -564,7 +564,7 @@ impl AgentSession {
 
     /// `get sessionManager()`（返回当前状态的快照管理器）。
     pub fn session_manager(&self) -> Arc<dyn ReadonlySessionManager> {
-        if let Some(side) = lock(&self.core.side_session).as_ref() {
+        if let Some(side) = lock(&self.core.side_session).active.as_ref() {
             return Arc::clone(&side.snapshot) as Arc<dyn ReadonlySessionManager>;
         }
         Arc::clone(&self.core.snapshot) as Arc<dyn ReadonlySessionManager>
