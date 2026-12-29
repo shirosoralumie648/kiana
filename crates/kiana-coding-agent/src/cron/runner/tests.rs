@@ -33,9 +33,10 @@ fn test_script_sandbox(workdir: &Path) -> Result<SandboxManager, String> {
     )
 }
 
-fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
+fn job_due_now(store: &FileCronStore, now: i64, timezone: &str) -> CronJob {
     let mut job = CronJob::new("daily", "review open PRs", ScheduleSpec::every("60s"));
     job.grace_minutes = 5;
+    job.timezone = timezone.to_string();
     job.skills = vec!["review".to_string()];
     job.model = Some("fake/model".to_string());
     job.context_from = vec!["session-1".to_string()];
@@ -360,9 +361,8 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
     write_test_script(&script, "echo script-ok\n").expect("script");
     let store = FileCronStore::new(temp.path()).expect("store");
     let now = now_secs();
-    let mut job = job_due_now(&store, now);
+    let mut job = job_due_now(&store, now, "+08:00");
     job.script = Some("run.sh".to_string());
-    job.timezone = "+08:00".to_string();
     job.schedule = ScheduleSpec::every("60s");
     store.save_job(&job).expect("save job");
 
@@ -436,7 +436,7 @@ async fn failed_script_marks_execution_failed_and_does_not_run_a_turn() {
     write_test_script(&scripts.join("bad.sh"), "echo boom >&2\nexit 7\n").expect("script");
     let store = FileCronStore::new(temp.path()).expect("store");
     let now = now_secs();
-    let mut job = job_due_now(&store, now);
+    let mut job = job_due_now(&store, now, "UTC");
     job.script = Some("bad.sh".to_string());
     store.save_job(&job).expect("save job");
 
@@ -496,7 +496,7 @@ async fn cron_tick_waits_for_contended_store_without_blocking_the_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(FileCronStore::new(temp.path()).unwrap());
     let now = now_secs();
-    job_due_now(&store, now);
+    job_due_now(&store, now, "UTC");
     let runner = Arc::new(RecordingRunner::default());
     let scheduler = CronScheduler::new(
         Arc::clone(&store),
