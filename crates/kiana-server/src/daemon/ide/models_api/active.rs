@@ -40,6 +40,16 @@ pub(super) struct SetActiveRequest {
     pub(super) model_id: String,
     #[serde(default)]
     pub(super) thinking_level: Option<ModelThinkingLevel>,
+    #[serde(default)]
+    apply_to: ApplyTo,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ApplyTo {
+    #[default]
+    All,
+    Unconfigured,
 }
 
 struct LocalCandidate {
@@ -110,6 +120,7 @@ pub(super) async fn set_active(
         &provider,
         &model_id,
         Some(requested_thinking),
+        request.apply_to,
         cancel,
         feed,
     )
@@ -361,6 +372,7 @@ async fn sync_live_sessions(
     provider: &str,
     model_id: &str,
     thinking_level: Option<ModelThinkingLevel>,
+    apply_to: ApplyTo,
     cancel: &CancellationToken,
     feed: &EventFeed,
 ) -> Result<Option<ModelThinkingLevel>, IdeError> {
@@ -374,6 +386,7 @@ async fn sync_live_sessions(
         "provider": provider,
         "model_id": model_id,
         "thinking_level": thinking_level,
+        "unconfigured_only": apply_to == ApplyTo::Unconfigured,
     });
     let unconfirmed = || {
         IdeError::with_message(
@@ -409,6 +422,9 @@ async fn sync_live_sessions(
             continue;
         }
         if data["ok"] == true {
+            if apply_to == ApplyTo::Unconfigured && data["applied"] == false {
+                return Ok(None);
+            }
             let effective = data
                 .get("effective_thinking")
                 .and_then(|value| serde_json::from_value(value.clone()).ok());

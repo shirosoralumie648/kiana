@@ -81,10 +81,7 @@ pub fn execute_named(
 
 /// The active model, excluding the placeholder used before first setup.
 pub fn selected_model(session: &AgentSession) -> Option<Model> {
-    // AgentState uses this placeholder when initialized without a model.
-    session.model().filter(|model| {
-        !(model.provider == "unknown" && model.id == "unknown" && model.api == "unknown")
-    })
+    session.selected_model()
 }
 
 /// Match the runtime view without exposing provider options or treating the

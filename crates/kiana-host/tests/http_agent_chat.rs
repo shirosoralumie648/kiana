@@ -389,6 +389,31 @@ fn http_cold_start_active_model_selection_unblocks_chat_and_persists_history_acr
     assert_eq!(status, 200, "{initial_active}");
     assert_eq!(initial_active["configured"], false, "{initial_active}");
 
+    let hello = host.rpc(
+        "hello",
+        json!({
+            "protocol": { "min": 1, "max": 1 },
+            "protocol_schema": { "min": 3, "max": 3 },
+            "client": { "purpose": "daemon-rpc" },
+        }),
+    );
+    assert_eq!(hello["result"]["protocol"], 1, "{hello}");
+    let snapshot = host.rpc("foreground.snapshot", json!({}));
+    let session = snapshot["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let initial_model = host.rpc("session.model.get", json!({"session_id": session}));
+    assert_eq!(
+        initial_model["result"]["model"],
+        Value::Null,
+        "{initial_model}"
+    );
+    assert!(
+        initial_model["result"].get("model").is_some(),
+        "{initial_model}"
+    );
+
     let (status, created) = host.workflow(
         "POST",
         "/api/v1/providers/local-cold",
@@ -402,11 +427,20 @@ fn http_cold_start_active_model_selection_unblocks_chat_and_persists_history_acr
                     "mode": "define",
                     "contextWindow": 32768,
                     "maxOutputTokens": 1024
-                }
+                },
+                "unknown": { "mode": "define", "contextWindow": 32768, "maxOutputTokens": 1024 },
+                "new-default": { "mode": "define", "contextWindow": 32768, "maxOutputTokens": 1024 }
             }
         }),
     );
     assert_eq!(status, 200, "{created}");
+
+    let (status, rejected) = host.workflow(
+        "PUT",
+        "/api/v1/models/active",
+        json!({"provider": "local-cold", "model_id": "local-chat", "apply_to": "typo"}),
+    );
+    assert_eq!(status, 400, "{rejected}");
 
     let (status, activated) = host.workflow(
         "PUT",
@@ -415,6 +449,7 @@ fn http_cold_start_active_model_selection_unblocks_chat_and_persists_history_acr
             "provider": "local-cold",
             "model_id": "local-chat",
             "thinking_level": "off",
+            "apply_to": "unconfigured",
         }),
     );
     assert_eq!(status, 200, "{activated}");
@@ -433,20 +468,8 @@ fn http_cold_start_active_model_selection_unblocks_chat_and_persists_history_acr
         "off"
     );
 
-    let hello = host.rpc(
-        "hello",
-        json!({
-            "protocol": { "min": 1, "max": 1 },
-            "protocol_schema": { "min": 3, "max": 3 },
-            "client": { "purpose": "daemon-rpc" },
-        }),
-    );
-    assert_eq!(hello["result"]["protocol"], 1, "{hello}");
-    let snapshot = host.rpc("foreground.snapshot", json!({}));
-    let session = snapshot["result"]["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let live = host.rpc("session.model.get", json!({"session_id": session}));
+    assert_eq!(live["result"]["model"]["id"], "local-chat", "{live}");
 
     let backend = std::thread::spawn(move || mock_completion(&upstream));
     let accepted = host.rpc(
@@ -494,6 +517,36 @@ fn http_cold_start_active_model_selection_unblocks_chat_and_persists_history_acr
         wire.contains("Reply from loopback"),
         "expected persisted assistant reply after restart: {wire}"
     );
+
+    let explicit = restarted.rpc(
+        "session.model.set",
+        json!({"session_id": session, "provider": "local-cold", "id": "unknown"}),
+    );
+    assert_eq!(explicit["result"]["model"]["id"], "unknown", "{explicit}");
+
+    let (status, updated_default) = restarted.workflow(
+        "PUT",
+        "/api/v1/models/active",
+        json!({"provider": "local-cold", "model_id": "new-default", "apply_to": "unconfigured"}),
+    );
+    assert_eq!(status, 200, "{updated_default}");
+    assert_eq!(updated_default["model_id"], "new-default");
+    assert_eq!(updated_default["live_applied"], false);
+    let (status, active) = restarted.workflow("GET", "/api/v1/models/active", Value::Null);
+    assert_eq!(status, 200, "{active}");
+    assert_eq!(active["model_id"], "new-default");
+    let preserved = restarted.rpc("session.model.get", json!({"session_id": session}));
+    assert_eq!(preserved["result"]["model"]["id"], "unknown", "{preserved}");
+
+    let (status, legacy) = restarted.workflow(
+        "PUT",
+        "/api/v1/models/active",
+        json!({"provider": "local-cold", "model_id": "local-chat"}),
+    );
+    assert_eq!(status, 200, "{legacy}");
+    assert_eq!(legacy["live_applied"], true);
+    let live = restarted.rpc("session.model.get", json!({"session_id": session}));
+    assert_eq!(live["result"]["model"]["id"], "local-chat", "{live}");
 }
 
 #[test]

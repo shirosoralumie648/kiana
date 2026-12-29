@@ -131,6 +131,11 @@ try {
     );
   await ready('Alpha');
   console.log('Window opened; root Alpha ready');
+  await waitFor(
+    async () => (await byId('model').innerText()) === '选择或配置模型',
+    'Unconfigured session did not show model setup',
+  );
+  assert(!(await byId('inlineModel').innerText()).includes('unknown'));
   await byId('settings').click();
   // The details toggle is asynchronous. Even in the first frame, typing
   // must be impossible until this project's catalog has populated the form.
