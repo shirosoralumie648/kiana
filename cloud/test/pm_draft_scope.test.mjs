@@ -62,13 +62,16 @@ test('real page reload checks target, criteria, availability and uncertain submi
     const name=url.pathname==='/pm'?'pm.html':url.pathname.slice(1);
     if(!/^[a-z0-9.-]+$/u.test(name))return route.fulfill({status:404});
     try{
-      const path=name==='pm-kit.js'?'../../crates/kiana-server/src/daemon/desk/desk-kit.js':'../web/'+name;
+      const shared={'pm-kit.js':'desk-kit.js','desk.css':'desk.css'};
+      const path=shared[name]?'../../crates/kiana-server/src/daemon/desk/'+shared[name]:'../web/'+name;
       const body=readFileSync(new URL(path,import.meta.url));
       return route.fulfill({status:200,contentType:name.endsWith('.js')?'application/javascript':name.endsWith('.css')?'text/css':'text/html',body});
     }catch{return route.fulfill({status:404});}
   });
   t.diagnostic('open page and set catalog scope');
+  const deskCss=page.waitForResponse(response=>new URL(response.url()).pathname==='/desk.css');
   await page.goto('http://localhost/pm');
+  assert.equal((await deskCss).status(),200);
   await page.locator('#composer textarea').fill('检查 README');
   await page.locator('#scope').click();
   await page.locator('#target').selectOption(JSON.stringify({project:'catalog',device:'two'}));

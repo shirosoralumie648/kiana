@@ -46,12 +46,15 @@ test('actual PM page keeps drafts and undo across suggestions on desktop and pho
       const name=url.pathname==='/pm'?'pm.html':url.pathname.slice(1);
       if(!/^[a-z0-9.-]+$/u.test(name))return route.fulfill({status:404});
       try{
-        const path=name==='pm-kit.js'?'../../crates/kiana-server/src/daemon/desk/desk-kit.js':'../web/'+name;
+        const shared={'pm-kit.js':'desk-kit.js','desk.css':'desk.css'};
+      const path=shared[name]?'../../crates/kiana-server/src/daemon/desk/'+shared[name]:'../web/'+name;
         const body=readFileSync(new URL(path,import.meta.url));
         return route.fulfill({status:200,contentType:name.endsWith('.js')?'application/javascript':name.endsWith('.css')?'text/css':'text/html',body});
       }catch{return route.fulfill({status:404});}
     });
-    await page.goto('http://localhost/pm');
+    const deskCss=page.waitForResponse(response=>new URL(response.url()).pathname==='/desk.css');
+  await page.goto('http://localhost/pm');
+  assert.equal((await deskCss).status(),200);
     const input=page.locator('#composer textarea'),buttons=page.locator('#suggestions button');
     for(let i=0;i<3;i++){
       for(const value of ['中文第一行\n第二行  ','  \n','']){
