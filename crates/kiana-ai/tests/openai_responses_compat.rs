@@ -190,10 +190,10 @@ async fn sets_strict_mode_explicitly_for_cloudflare_openai_responses_tools() {
         ..Context::default()
     };
     let (payload, _) = capture_with_context(&model, context, "sk-test-key", None, None, None).await;
-    assert_eq!(payload["tools"][0]["name"], json!("constrained"));
-    assert_eq!(payload["tools"][0]["strict"], json!(true));
-    assert_eq!(payload["tools"][1]["name"], json!("ordinary"));
-    assert_eq!(payload["tools"][1]["strict"], json!(false));
+    assert_eq!(payload["tools"][0]["name"], json!("ordinary"));
+    assert_eq!(payload["tools"][0]["strict"], json!(false));
+    assert_eq!(payload["tools"][1]["name"], json!("constrained"));
+    assert_eq!(payload["tools"][1]["strict"], json!(true));
 }
 
 #[tokio::test]

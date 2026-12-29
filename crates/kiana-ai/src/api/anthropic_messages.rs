@@ -3838,11 +3838,7 @@ fn build_params(
                 "block_binding": { "prefix_mismatch_behavior": "drop_block" },
             }),
         );
-        push(
-            &mut params,
-            "output_config",
-            json!({ "effort": active_effort }),
-        );
+        push(&mut params, "output_config", json!({ "effort": "low" }));
     } else if model.reasoning == Some(true)
         && (options.thinking_enabled == Some(true) || minimum_supported)
     {

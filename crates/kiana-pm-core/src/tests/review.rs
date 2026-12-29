@@ -203,13 +203,18 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
         assert!(
             child
                 .objective
-                .contains("&lt;tag&gt; &amp; &quot;引号&quot;")
+                .contains("&lt;tag&gt; &amp; \\&quot;引号\\&quot;")
         );
-        assert!(!child.objective.contains("<tag>"));
-        assert!(child.objective.contains("\"priorReceipt\""));
-        assert!(child.objective.contains("\"workUid\":\""));
-        assert!(child.objective.contains("\"runId\":\"run-1\""));
-        assert!(child.objective.contains("\"disposition\":\"failed\""));
+        let handoff = child
+            .objective
+            .split_once("<rework-handoff source=\"user_data\">")
+            .unwrap()
+            .1;
+        assert!(!handoff.contains("<tag>"));
+        assert!(handoff.contains("&quot;priorReceipt&quot;"));
+        assert!(handoff.contains("&quot;workUid&quot;:&quot;"));
+        assert!(handoff.contains("&quot;runId&quot;:&quot;run-1&quot;"));
+        assert!(handoff.contains("&quot;disposition&quot;:&quot;failed&quot;"));
         assert!(child.objective.contains("These are historical records."));
         assert!(child.objective.ends_with("</rework-handoff>"));
 

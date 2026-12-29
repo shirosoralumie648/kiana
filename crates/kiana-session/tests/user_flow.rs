@@ -548,6 +548,7 @@ const WAITER_FLOW: &str = r#"
 schema_version: 1
 id: waiter
 description: 等确认
+entry: gate
 nodes:
   - id: gate
     type: human_gate

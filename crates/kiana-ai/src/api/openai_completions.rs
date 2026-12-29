@@ -3320,7 +3320,7 @@ mod golden {
     //! 两个 fixture 是 TS 输出快照：`conversions.json` 锁定 `convert_messages`，
     //! `request_bodies.json` 锁定 `build_params`（含 thinking、缓存、采样字段）。
     //! 比较用 `js_stringify` 而非 `Value` 相等，因此**键序**也是被锁定的行为。
-    //! 更新 fixture 等于改变基线，必须同时核对 TS 侧输出，不能只让 Rust 测试变绿。
+    //! 工具顺序按 #473 的声明顺序调整，其余内容仍与 TS 快照严格比较。
 
     use super::*;
     use crate::types::TranscriptContext;

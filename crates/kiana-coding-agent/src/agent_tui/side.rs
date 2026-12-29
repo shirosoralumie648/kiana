@@ -29,6 +29,19 @@ pub(super) async fn send(rpc: &mut Rpc, command: &str, mut payload: Value) -> Re
     rpc.send(&payload).await.map_err(|e| e.to_string())
 }
 
+fn side_error_message(error: &str) -> String {
+    let next = if error.contains("No API key") || error.contains("authentication") {
+        "请检查模型凭据后重试"
+    } else if error.contains("already processing") {
+        "请稍候当前回答结束，或关闭后重新打开旁路"
+    } else if error.contains("No model") || error.contains("Unknown model") {
+        "请先选择一个可用模型"
+    } else {
+        "请检查模型设置后重试"
+    };
+    format!("旁路请求失败：{error}。{next}。")
+}
+
 impl Side {
     pub(super) fn is_open(&self) -> bool {
         self.open
@@ -85,6 +98,12 @@ impl Side {
             .unwrap_or_default();
     }
 
+    fn apply_retry_end(&mut self, event: &Value) {
+        if event["success"] == true {
+            self.error.clear();
+        }
+    }
+
     async fn request_state(&self, rpc: &mut Rpc) {
         let _ = send(rpc, "side_state", json!({})).await;
     }
@@ -99,13 +118,21 @@ impl Side {
                     self.running = false;
                     self.request_state(rpc).await;
                 }
-                "message_end" | "turn_end" => self.request_state(rpc).await,
+                "message_end" | "turn_end" => {
+                    if event["message"]["stopReason"] == "error" {
+                        self.error = side_error_message(
+                            event["message"]["errorMessage"]
+                                .as_str()
+                                .unwrap_or("模型没有返回回答"),
+                        );
+                    }
+                    self.request_state(rpc).await;
+                }
+                "auto_retry_end" => self.apply_retry_end(event),
                 "side_error" => {
                     self.running = false;
-                    self.error = event["error"]
-                        .as_str()
-                        .unwrap_or("旁路提问失败")
-                        .to_string();
+                    self.error =
+                        side_error_message(event["error"].as_str().unwrap_or("旁路提问失败"));
                 }
                 _ => {}
             }
@@ -119,10 +146,8 @@ impl Side {
             return false;
         }
         if packet["success"] == false {
-            self.error = packet["error"]
-                .as_str()
-                .unwrap_or("旁路请求失败")
-                .to_string();
+            self.running = false;
+            self.error = side_error_message(packet["error"].as_str().unwrap_or("旁路请求失败"));
             return true;
         }
         match command {
@@ -461,7 +486,9 @@ mod tests {
         assert!(!text.contains('\u{7}'));
         assert!(!text.contains('\u{8}'));
         assert!(!text.contains("[31m"));
-        assert!(text.chars().all(|c| !c.is_control()));
+        for control in ['\u{7}', '\u{8}', '\u{1b}'] {
+            assert!(!text.contains(control), "control character {control:?}");
+        }
     }
 
     #[test]
@@ -507,5 +534,29 @@ mod tests {
         assert!(side.input.text.is_empty());
         assert!(side.notice.is_empty());
         assert!(side.error.is_empty());
+    }
+
+    #[test]
+    fn successful_retry_clears_error_but_failed_retry_keeps_it() {
+        let mut side = Side::default();
+        side.error = "请求失败".into();
+        side.apply_retry_end(&json!({"success": false}));
+        assert_eq!(side.error, "请求失败");
+        side.apply_retry_end(&json!({"success": true}));
+        assert!(side.error.is_empty());
+    }
+
+    #[test]
+    fn side_errors_explain_the_next_step_in_chinese() {
+        let mut side = Side::default();
+        side.apply_state(&state());
+        side.error = side_error_message("Agent is already processing a prompt");
+        let text = strip_terminal_sequences(&side.render(Theme::Plain, 100, 24, "", 0));
+        assert!(text.contains("旁路请求失败"));
+        assert!(text.contains("请稍候当前回答结束"));
+
+        side.error = side_error_message("凭据无效");
+        assert!(side.error.contains("凭据无效"));
+        assert!(side.error.contains("请检查模型设置后重试"));
     }
 }

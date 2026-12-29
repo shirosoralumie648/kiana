@@ -238,7 +238,7 @@ mod tests {
         let before = card.dialog.selected;
         assert_eq!(before, 2);
 
-        for (i, chunk) in ["测", "1", "2", "3"].iter().enumerate() {
+        for (i, chunk) in ["测", "试", "1", "2", "3"].iter().enumerate() {
             let now = t0 + Duration::from_millis(20 * (i as u64 + 1));
             assert!(press(&mut card, chunk, now).is_none(), "chunk {chunk:?}");
             assert_eq!(card.dialog.selected, before, "chunk {chunk:?}");
