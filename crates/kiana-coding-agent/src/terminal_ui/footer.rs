@@ -80,12 +80,14 @@ pub(crate) fn session_status(
     session: &kiana_session::AgentSession,
 ) -> Vec<StatusItem> {
     let routed = session.routed_model();
-    let effective_model = session.display_model().map(|model| {
-        session
-            .model_runtime()
-            .get_model(&model.provider, &model.id)
-            .unwrap_or(model)
-    });
+    let effective_model = kiana_session::readonly_commands::selected_model(session)
+        .and_then(|_| session.display_model())
+        .map(|model| {
+            session
+                .model_runtime()
+                .get_model(&model.provider, &model.id)
+                .unwrap_or(model)
+        });
     let mut status = Vec::new();
     if let Some(model) = effective_model {
         let requested = routed
