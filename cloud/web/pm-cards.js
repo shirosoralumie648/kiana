@@ -724,7 +724,7 @@ function renderChat() {
   if(mobile.matches&&mobileTab!=='chat'){
     chatDeferred=true;chatNotice();return;
   }
-  const pendingText=planning?.text??null;
+  const pendingText=planning?JSON.stringify([planning.id,planning.text,planning.isRetry]):null;
   if(next===chatRendered&&pendingText===chatPending)return;
   const saved=chatBookmark||chatCapture();
   const atEnd=saved.atEnd;
@@ -744,9 +744,14 @@ function renderChat() {
     if(content)content.dataset.chatKey=JSON.stringify([m.role,m.at,m.text,view.conversation.slice(0,index).filter(previous=>previous.role===m.role&&previous.at===m.at&&previous.text===m.text).length]);
     lastRole=m.role;
   }
-  if(planning&&!view.conversation.some(message=>message.role==='user'&&message.text===planning.text&&message.at>=Date.now()-3000)){
+  if(planning){
     const row=node('article');row.dataset.pending='true';
-    row.append(node('div',planning.text,'user'));fragment.append(row);
+    if(planning.isRetry)row.append(node('div',pmText('正在核对上次提交…','Checking the previous submission…')));
+    else {
+      row.append(node('div',planning.text,'user'));
+      row.append(node('small',pmText('本次正在提交…','Submitting this message…')));
+    }
+    fragment.append(row);
   }
   $('#welcome').hidden=view.conversation.length>0||!!planning;
   thread.replaceChildren(fragment);

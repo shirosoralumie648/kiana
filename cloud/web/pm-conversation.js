@@ -21,8 +21,8 @@ function draftPendingNotice(){document.getElementById('pm-draft-pending').hidden
 const phase=()=>document.getElementById('pm-phase');
 const stopButton=()=>document.getElementById('pm-stop');
 
-function startPlanning(id,text){
-  planning={id,text,stopping:false};
+function startPlanning(id,text,isRetry=false){
+  planning={id,text,isRetry,stopping:false};
   phase().textContent=pmText('正在规划…','Planning…');
   stopButton().hidden=false;
   renderChat();
