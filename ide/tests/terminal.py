@@ -4,7 +4,6 @@ import os
 import pty
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -31,9 +30,9 @@ def main():
         if mode == "race":
             terminal.expect("审批已在其他窗口处理或已过期", 12)
         elif mode == "approve":
-            time.sleep(0.45)
+            # A paste establishes draft focus even if the card has been idle.
+            terminal.press("\x1b[200~a\x1b[201~\t")
             terminal.press("a")
-            time.sleep(0.05)
             terminal.key("\r", "已允许这一次")
         else:
             raise ValueError(mode)
