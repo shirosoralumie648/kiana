@@ -517,16 +517,8 @@ fn office_pages_advance_through_utf8_lines() {
     let mut offset = 1;
     let mut recovered = Vec::new();
     loop {
-        let page = page_office_text(
-            &text,
-            120,
-            false,
-            Number(offset as f64),
-            Undefined,
-            None,
-            false,
-        )
-        .expect("page");
+        let page = page_office_text(&text, 120, false, Number(offset as f64), Undefined, None)
+            .expect("page");
         let (body, note) = page.split_once("\n\n[内容已截断").unwrap_or((&page, ""));
         recovered.extend(body.lines().map(str::to_string));
         if note.is_empty() {
