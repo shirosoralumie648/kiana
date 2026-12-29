@@ -580,14 +580,14 @@ fn build_params(
         context,
         &options.base.extra,
         tool_support,
-    );
+    )
+    .map_err(|error| *error)?;
     if !request_tools.is_empty() {
         params.insert("tools".into(), Value::Array(request_tools));
     }
     if let Some(tool_choice) = &options.tool_choice {
         params.insert("tool_choice".into(), tool_choice.clone());
     }
-
     // summary 按 JS 真值判断；单独的 summary 会把档位隐含为 "medium"（见下面
     // reasoning_effort 的 or_else），因此「只要 summary、不要 effort」也能得到 reasoning。
     let reasoning_summary = options

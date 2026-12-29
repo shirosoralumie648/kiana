@@ -65,6 +65,14 @@ pub(super) fn changes_search_enabled(
     if local && replay.is_none() {
         return Ok(false);
     }
+    // Responses does not currently enforce this per-search limit. Do not silently
+    // turn a bounded request into an unbounded server-side search.
+    if options.extra.contains_key("webSearchMaxUses") {
+        return Err(Box::new(AiError::new(
+            AiErrorKind::Unsupported,
+            "OpenAI Responses web search cannot enforce webSearchMaxUses.",
+        )));
+    }
     let local_ever_declared = context.0.messages.iter().any(|message| {
         matches!(message, Message::System(system) if system.tools_added.as_ref()
             .is_some_and(|tools| tools.iter().any(|tool| tool.name == "web_search")))
@@ -114,7 +122,7 @@ pub(super) fn append_server_web_search(
     context: &TranscriptContext,
     extra: &JsonObject,
     tool_support: TranscriptToolSupport,
-) {
+) -> Result<(), Box<crate::AiError>> {
     let enabled = model.provider == "openai"
         && extra.get("webSearch").and_then(Value::as_bool) == Some(true)
         // Changes 级别下顶层 tools 必须为空（工具都走 input 的 additional_tools），
@@ -124,9 +132,20 @@ pub(super) fn append_server_web_search(
             .iter()
             .any(|tool| tool.name == "web_search");
     if !enabled {
-        return;
+        return Ok(());
+    }
+    if extra.contains_key("webSearchMaxUses") {
+        return Err(Box::new(crate::AiError::new(
+            crate::AiErrorKind::Unsupported,
+            "OpenAI Responses web search cannot enforce webSearchMaxUses.",
+        )));
     }
     let mut item = Map::new();
     item.insert("type".into(), Value::String("web_search".into()));
     request_tools.push(Value::Object(item));
+    Ok(())
 }
+
+#[cfg(test)]
+#[path = "openai_web_search_tests.rs"]
+mod tests;

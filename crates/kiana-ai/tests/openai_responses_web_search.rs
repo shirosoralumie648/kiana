@@ -90,7 +90,7 @@ async fn stream_simple_forwards_web_search_opt_in() {
         base: StreamOptions {
             api_key: Some("sk-test-key".into()),
             fetch: Some(Arc::new(mock.clone())),
-            extra: extra_with(json!({ "webSearch": true, "webSearchMaxUses": 4 })),
+            extra: extra_with(json!({ "webSearch": true })),
             ..Default::default()
         },
         ..Default::default()

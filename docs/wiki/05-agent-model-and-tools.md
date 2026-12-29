@@ -110,6 +110,8 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 - 对受支持 provider 的账号目录发现，以及单独刷新的签名公共模型资料。
 - 用户凭据、进程内临时凭据和可选 OAuth 流程。
 
+OpenAI Responses 服务端搜索无法执行 `webSearchMaxUses` 次数预算；请求指定该预算时在发送前返回错误。本地搜索优先且服务端搜索关闭时不受此限制（#276，最后核对 2026-12-29）。
+
 OpenAI Responses 的 Changes 模式在显式 `webSearch=true` 时，将服务端搜索作为 `additional_tools` 放在输入开头，顶层不附加工具。没有快照的首请求只适合单次调用；多轮低层调用方须在首请求之前创建 `WebSearchReplay` 并在每次请求带回，包括撤销时。适配器核对此前请求的消息前缀；缺少事实的已有助手历史、撤销或中途加入本地搜索时返回错误，避免改写历史或同时开放两种搜索。这个运行时快照由调用方持有，不会自动写入会话，跨重启恢复、会话权限和搜索费用仍未完成（#276）。
 
 需要多轮回放的 Rust 调用方使用新增的 `stream_simple_with_web_search_replay` 入口；原有 `StreamOptions` 和 `stream_simple` 签名不变。这个运行时快照不改变会话文件或三个进程 SDK 的协议。
