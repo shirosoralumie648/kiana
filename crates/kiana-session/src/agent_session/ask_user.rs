@@ -345,7 +345,7 @@ struct AskUserExecute {
 impl ToolDefinitionExecute for AskUserExecute {
     fn execute<'a>(
         &'a self,
-        _tool_call_id: &'a str,
+        tool_call_id: &'a str,
         params: Value,
         signal: Option<&'a CancellationToken>,
         _on_update: Option<AgentToolUpdateCallback>,
@@ -365,7 +365,11 @@ impl ToolDefinitionExecute for AskUserExecute {
                     &core,
                     parsed.request.questions.clone(),
                     defaults.clone(),
-                );
+                    tool_call_id,
+                )
+                .ok_or_else(|| {
+                    tool_error("the question's originating branch is no longer active")
+                })?;
                 let Ok(result) = default_result(&parsed.request, &defaults, &record.id) else {
                     super::pending_questions::discard_pending_question(&core, &record.id);
                     return Err(tool_error(INVALID_ANSWER));

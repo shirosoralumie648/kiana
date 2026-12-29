@@ -352,6 +352,53 @@ async fn cancelled_tool_keeps_the_error_from_cooperative_cleanup() {
 }
 
 #[tokio::test]
+async fn nested_tool_reusing_model_call_id_has_no_model_provenance() {
+    use kiana_agent_core::agent_loop::{RunToolCallOptions, ToolExecutionScope, run_tool_call};
+
+    let outer = test_tool("outer", |id, _| {
+        Box::pin(async move {
+            let scope = ToolExecutionScope::current().expect("model scope");
+            assert_eq!(scope.tool_call_id(), id);
+            assert!(scope.model_assistant().is_some());
+            let inner = test_tool("inner", |inner_id, _| {
+                Box::pin(async move {
+                    let scope = ToolExecutionScope::current().expect("nested scope");
+                    assert_eq!(scope.tool_call_id(), inner_id);
+                    assert!(scope.model_assistant().is_none());
+                    Ok(successful_tool())
+                })
+            });
+            let outcome = run_tool_call(
+                ToolCall {
+                    id,
+                    name: "inner".into(),
+                    arguments: serde_json::from_value(json!({"write": false})).unwrap(),
+                    ..Default::default()
+                },
+                RunToolCallOptions {
+                    tools: vec![inner],
+                    assistant_message: AssistantMessage::default(),
+                    context: AgentContext {
+                        messages: vec![],
+                        tools: None,
+                    },
+                    signal: None,
+                    on_update: None,
+                    before_tool_call: None,
+                    after_tool_call: None,
+                },
+            )
+            .await;
+            assert!(!outcome.is_error);
+            Ok(successful_tool())
+        })
+    });
+    let (results, _, _) = run_tools(outer, &["reused"], AgentLoopConfig::default(), None).await;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error);
+}
+
+#[tokio::test]
 async fn tool_usage_counts_in_the_run_budget_once() {
     use kiana_agent_core::agent_loop::ToolExecutionScope;
     use kiana_agent_core::budget::{BudgetConfig, BudgetStopReason, budget_handle, with_budget};
