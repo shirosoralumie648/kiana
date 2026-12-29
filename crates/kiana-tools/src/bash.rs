@@ -105,6 +105,9 @@ use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size};
 
 mod cwd;
 mod network_guard;
+mod output;
+use output::format_output;
+mod read_changes;
 pub(crate) mod security;
 
 pub use security::with_background_task;
@@ -360,6 +363,8 @@ pub type BashEnvironmentHook =
 pub struct BashToolOptions {
     /// 自定义执行操作。默认本地 shell。
     pub operations: Option<Arc<dyn BashOperations>>,
+    /// Local read scope and current non-interactive read authorization.
+    pub read_changes: Option<(Arc<crate::read::ReadStateRegistry>, crate::find::PathFilter)>,
     /// 每条命令前追加的命令前缀（例如 shell 初始化语句）。
     pub command_prefix: Option<String>,
     /// 设置里的显式 shell 路径。
@@ -398,6 +403,7 @@ impl Default for BashToolOptions {
     fn default() -> Self {
         Self {
             operations: None,
+            read_changes: None,
             command_prefix: None,
             shell_path: None,
             expose_session_environment: true,
@@ -1450,58 +1456,6 @@ fn text_block(text: String) -> UserContentBlock {
 ///
 /// `last_line_bytes` 来自 [`OutputAccumulator::get_last_line_bytes`]，是当前未结束行的
 /// 字节数；只有 `last_line_partial` 分支会用到它。
-fn format_output(
-    snapshot: &OutputSnapshot,
-    last_line_bytes: usize,
-    empty_text: &str,
-) -> (String, Option<BashToolDetails>) {
-    let truncation = &snapshot.truncation;
-    let mut text = if snapshot.content.is_empty() {
-        empty_text.to_string()
-    } else {
-        let cleaned = clean_command_output(
-            &snapshot.content,
-            usize::try_from(truncation.total_bytes).unwrap_or(usize::MAX),
-            snapshot.full_output_path.as_deref(),
-        );
-        if cleaned.is_empty() {
-            empty_text.to_string()
-        } else {
-            cleaned
-        }
-    };
-    let mut details: Option<BashToolDetails> = None;
-    if truncation.truncated {
-        details = Some(BashToolDetails {
-            truncation: Some(truncation.clone()),
-            full_output_path: snapshot.full_output_path.clone(),
-            shell_diagnostics: Vec::new(),
-        });
-        let start_line = truncation.total_lines - truncation.output_lines + 1;
-        let end_line = truncation.total_lines;
-        let full_output_path = snapshot.full_output_path.as_deref().unwrap_or("undefined");
-        if truncation.last_line_partial {
-            let last_line_size = format_size(last_line_bytes as u64);
-            text.push_str(&format!(
-                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). Full output: {full_output_path}]",
-                format_size(truncation.output_bytes)
-            ));
-        } else if truncation.truncated_by == Some(kiana_ext_api::tool_types::TruncatedBy::Lines) {
-            text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {}. Full output: {full_output_path}]",
-                truncation.total_lines
-            ));
-        } else {
-            text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). Full output: {full_output_path}]",
-                truncation.total_lines,
-                format_size(DEFAULT_MAX_BYTES as u64)
-            ));
-        }
-    }
-    (text, details)
-}
-
 /// `appendStatus(text, status)`。
 fn append_status(text: &str, status: &str) -> String {
     if text.is_empty() {
@@ -1684,6 +1638,7 @@ impl Drop for CwdCapture {
 struct ShellExecute {
     cwd: String,
     follow_context_cwd: bool,
+    read_changes: Option<(Arc<crate::read::ReadStateRegistry>, crate::find::PathFilter)>,
     operations: Arc<dyn BashOperations>,
     sandbox: Arc<SandboxSource>,
     command_prefix: Option<String>,
@@ -1914,6 +1869,7 @@ impl ToolDefinitionExecute for ShellExecute {
                     }
                 }
             }
+            let before = read_changes::begin(&self.read_changes, ctx.as_ref(), signal).await;
             let exec = self.exec_with_startup_policy(
                 ctx.is_project_trusted(),
                 &spawn_context.command,
@@ -1940,6 +1896,12 @@ impl ToolDefinitionExecute for ShellExecute {
                     .await
                 }
                 None => exec.await,
+            };
+
+            let changes = if exec_result.is_ok() {
+                read_changes::finish(before, &self.read_changes, signal).await
+            } else {
+                String::new()
             };
 
             let result = match exec_result {
@@ -2006,24 +1968,8 @@ impl ToolDefinitionExecute for ShellExecute {
 
             // 阶段 5：structuredContent。`read_full_output` 最多读 1 MiB，超出时保留首尾；
             // `full_output_path` 只在真的截断时暴露（即使临时文件存在，未截断也不给出）。
-            let wall_time_seconds =
-                (((started_at.elapsed().as_millis() as f64) / 100.0).round()) / 10.0;
-            let full_output = accumulator
-                .read_full_output(STRUCTURED_OUTPUT_MAX_BYTES)
-                .await
-                .map_err(|error| tool_error(error.to_string()))?;
-            let structured_content = BashToolOutput {
-                output: full_output.content,
-                truncated: full_output.truncated,
-                full_output_path: if full_output.truncated {
-                    snapshot.full_output_path.clone()
-                } else {
-                    None
-                },
-                exit_code,
-                wall_time_seconds,
-            }
-            .to_json_value();
+            let structured_content =
+                output::structured(&accumulator, &snapshot, exit_code, started_at).await?;
 
             // 非零退出码不是 `Err`：返回 `is_error: Some(true)` 的结果，同时保留
             // structuredContent 与截断 details，让上层既能重试/展示又能读取机器可读输出。
@@ -2038,6 +1984,7 @@ impl ToolDefinitionExecute for ShellExecute {
             } else if cwd_changed && let Some(state) = active_shell_cwd.as_ref() {
                 output_text.push_str(&format!("\nShell cwd is now {}", state.current().display()));
             }
+            output_text = read_changes::append(output_text, &changes);
             output_text = with_timeout_notice(output_text, timeout_notice.as_deref());
             output_text = with_elapsed_note(output_text, started_at);
             Ok(AgentToolResult {
@@ -2150,6 +2097,7 @@ pub fn create_shell_tool_definition(
         execute: Arc::new(ShellExecute {
             cwd,
             follow_context_cwd,
+            read_changes: options.read_changes,
             operations,
             sandbox,
             command_prefix: options.command_prefix,

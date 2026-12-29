@@ -51,7 +51,8 @@ pub(super) async fn scoped_pool(
         scope: configuration.write_scope.clone(),
     });
     let read_state = Arc::new(ReadStateRegistry::new());
-    let path_filter = scoped_read_path_filter(parent, &boundary, root, configuration);
+    let path_filter = scoped_read_path_filter(parent, &boundary, root, configuration, false);
+    let shell_filter = scoped_read_path_filter(parent, &boundary, root, configuration, true);
 
     let mut tools = Vec::new();
     for tool in parent.tools.iter() {
@@ -78,7 +79,16 @@ pub(super) async fn scoped_pool(
                 None,
             )),
             "bash" if writable => {
-                scoped_shell(parent, source, root, parent_policy, configuration).await
+                scoped_shell(
+                    parent,
+                    source,
+                    root,
+                    parent_policy,
+                    configuration,
+                    &read_state,
+                    &shell_filter,
+                )
+                .await
             }
             _ => None,
         };
@@ -92,6 +102,7 @@ fn scoped_read_path_filter(
     boundary: &Arc<FileBoundary>,
     root: &Path,
     configuration: &AgentConfiguration,
+    require_allow: bool,
 ) -> PathFilter {
     let policy = Arc::clone(&boundary.policy);
     let workspace_roots = parent
@@ -134,11 +145,15 @@ fn scoped_read_path_filter(
             return false;
         }
         let Some(engine) = &engine else {
-            return true;
+            return !require_allow;
         };
         let mut request = PermissionRequest::from_tool_call("read", &Value::Null, &cwd);
         request.paths.push(path.to_owned());
-        !matches!(engine.evaluate(&request), PermissionDecision::Deny { .. })
+        match engine.evaluate(&request) {
+            PermissionDecision::Allow { .. } => true,
+            PermissionDecision::Ask { .. } => !require_allow,
+            PermissionDecision::Deny { .. } => false,
+        }
     })
 }
 
@@ -241,6 +256,8 @@ async fn scoped_shell(
     root: &Path,
     policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
+    read_state: &Arc<ReadStateRegistry>,
+    read_filter: &PathFilter,
 ) -> Option<AgentTool> {
     let roots = configuration
         .write_scope
@@ -273,6 +290,7 @@ async fn scoped_shell(
     Some(create_bash_tool(
         parent.cwd.to_string_lossy(),
         Some(BashToolOptions {
+            read_changes: Some((Arc::clone(read_state), Arc::clone(read_filter))),
             command_prefix: parent.shell_command_prefix.clone(),
             expose_session_environment: false,
             sandbox: Some(Arc::new(sandbox)),
