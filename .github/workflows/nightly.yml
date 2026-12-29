@@ -20,7 +20,24 @@ env:
   CARGO_PROFILE_DEV_STRIP: debuginfo
 
 jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.dev.outputs.sha }}
+    steps:
+      - name: Resolve dev once
+        id: dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GH_REPO/commits/dev" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: resolve
     runs-on: windows-latest
     timeout-minutes: 180
     outputs:
@@ -28,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: dev
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -67,6 +84,7 @@ jobs:
         run: python -B scripts/nightly_report.py check --summary nightly-summary.json
 
   macos:
+    needs: resolve
     runs-on: macos-15
     timeout-minutes: 180
     outputs:
@@ -74,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: dev
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -111,12 +129,13 @@ jobs:
         run: python3 -B scripts/nightly_report.py check --summary nightly-summary.json
 
   snapshots:
+    needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: dev
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -153,8 +172,8 @@ jobs:
         run: cargo insta test --workspace --unreferenced=reject --check --test-runner nextest
 
   report:
-    needs: [windows, macos, snapshots]
-    if: ${{ !cancelled() }}
+    needs: [resolve, windows, macos, snapshots]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -164,7 +183,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: dev
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -175,9 +194,13 @@ jobs:
           pattern: nightly-*
           path: nightly-results
           merge-multiple: false
+      # During rollout dev may still contain the old reporter; never let it write issues.
+      - name: Require version-aware reporter
+        run: grep -Fx 'NIGHTLY_VERSION_EVIDENCE = 1' scripts/nightly_report.py
       - name: Report the nightly result
         env:
           GH_TOKEN: ${{ github.token }}
+          NIGHTLY_PLANNED_SHA: ${{ needs.resolve.outputs.sha }}
           NIGHTLY_RESULTS: ${{ toJSON(needs) }}
           NIGHTLY_RESULTS_DIR: nightly-results
         run: python3 -B scripts/nightly_report.py report

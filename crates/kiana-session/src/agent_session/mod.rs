@@ -409,7 +409,6 @@ pub(crate) struct Core {
     output_language_override: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
     continuity: Option<Arc<ContinuityRuntime>>,
-    pending_checkpoints: Mutex<Vec<checkpoint_mapping::PendingCheckpoint>>,
     side_session: Mutex<Option<side::ActiveSideSession>>,
     /// 本会话准备子代理时见过的自定义隔离状态目录。
     ///

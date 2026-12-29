@@ -9,7 +9,7 @@ mod partial;
 mod steps;
 
 pub(in crate::agent_session) use guard::InterruptionGuardState;
-pub(in crate::agent_session) use steps::RESTART_DRAFT;
+pub(in crate::agent_session) use steps::{RESTART_DRAFT, TOOL_DISPATCH};
 
 const DISMISSED: &str = "kiana.interruption-dismissed";
 pub const AUTO_CONTINUE_CUSTOM_TYPE: &str = "kiana.interruption-auto";

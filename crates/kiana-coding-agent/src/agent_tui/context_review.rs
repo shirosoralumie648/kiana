@@ -45,6 +45,8 @@ impl Ui {
             }
             "sources" => self.feed.note(false, sources(&branch)),
             _ => {
+                // A failed replacement must not leave an earlier goal armed for `/correct send`.
+                self.context_review = None;
                 let spec = serde_json::from_str(args)
                     .map_err(|_| "用 /correct {\"goal\":\"新目标\",\"replaced\":\"被取代的目标\",\"keep\":[\"引用编号\"]}。")?;
                 let prompt = prepare(spec, &branch)?;

@@ -203,19 +203,7 @@ impl AgentSession {
         &self,
         prefix: &str,
     ) -> Result<Option<crate::checkpoint::RestoreReport>, rewind::RewindError> {
-        self.check_rewind_ready()?;
-        let Some(manager) = self.checkpoint_manager() else {
-            return Ok(None);
-        };
-        let workdir = Path::new(&self.core.cwd);
-        let checkpoint = manager.resolve_checkpoint(workdir, prefix)?;
-        let ledger = manager.ledger(workdir)?;
-        let mut report = manager.restore(workdir, Some(&checkpoint.commit_sha), &ledger)?;
-        report.checkpoint.commit = checkpoint.commit_sha;
-        report.checkpoint.tree = checkpoint.tree_sha;
-        report.checkpoint.last_touch_ms = checkpoint.created_at_ms;
-        report.checkpoint.snapshots = checkpoint.snapshots;
-        Ok(Some(report))
+        self.restore_checkpoint_with_history(prefix, None)
     }
 
     /// 后台任务管理器；连续性关闭或后台任务未启用时返回 `None`。

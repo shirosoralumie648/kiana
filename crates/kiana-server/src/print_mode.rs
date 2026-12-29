@@ -132,8 +132,8 @@ mod commands;
 mod guidance;
 mod result;
 use self::result::{
-    InvocationBaseline, InvocationBoundary, InvocationTerminal, ResultContext, is_retained_failure,
-    panel_result, standard_assistant_exit_code,
+    InvocationBaseline, InvocationBoundary, InvocationTerminal, ResultContext,
+    is_loop_guard_stop_message, is_retained_failure, panel_result, standard_assistant_exit_code,
 };
 pub use guidance::{
     MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,

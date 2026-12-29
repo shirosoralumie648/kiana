@@ -28,8 +28,13 @@
 //! 已知边界：Windows 没有 `(dev, ino)` 证据，孤儿项目清理会保持保守；符号链接的
 //! 恢复在 ledger 层被标记为 unsupported（不跟随、不覆盖）。
 
+mod error;
+pub(crate) mod guarded;
+pub use error::CheckpointError;
+pub(crate) mod history;
 pub mod ledger;
 mod restore;
+mod snapshot;
 mod undo;
 
 use std::collections::HashSet;
@@ -49,7 +54,7 @@ pub use ledger::{
     LedgerError, LedgerOptions,
 };
 pub use restore::SkippedFileDetail;
-pub use undo::apply_restore_undo;
+pub use undo::{apply_restore_undo, apply_restore_undo_report};
 
 /// 会修改工作区的内置工具名（用于“每个 mutating tool 前 ensure_checkpoint”）。
 ///
@@ -208,61 +213,6 @@ pub struct CheckpointListEntry {
     pub snapshots: u64,
 }
 
-/// checkpoint 错误。
-#[derive(Debug, thiserror::Error)]
-pub enum CheckpointError {
-    /// IO 错误。
-    #[error("checkpoint io error: {0}")]
-    Io(#[from] std::io::Error),
-    /// git 命令失败。
-    #[error("git {args} failed (status {status:?}): {stderr}")]
-    Git {
-        /// 命令行（已脱敏，不含环境变量）。
-        args: String,
-        /// 退出码。
-        status: Option<i32>,
-        /// stderr。
-        stderr: String,
-    },
-    /// 目录不存在或不是目录。
-    #[error("workdir is not a directory: {0}")]
-    NotADirectory(String),
-    /// 过宽目录。
-    #[error("refusing to checkpoint a too-broad directory: {0}")]
-    TooBroad(String),
-    /// 没有 checkpoint。
-    #[error("no checkpoint exists for workdir {0}")]
-    NoCheckpoint(String),
-    /// commit 格式非法。
-    #[error("invalid checkpoint commit: {0}")]
-    InvalidCommit(String),
-    /// The requested prefix matches multiple checkpoints in this workspace.
-    #[error("ambiguous checkpoint prefix {prefix}: {candidates:?}")]
-    AmbiguousCommit {
-        prefix: String,
-        candidates: Vec<String>,
-    },
-    /// checkpoint 含嵌套 git repo / gitlink。
-    #[error("checkpoint contains nested git repositories: {paths:?}")]
-    NestedRepository {
-        /// 被拒绝的路径。
-        paths: Vec<String>,
-    },
-    /// 恢复中途失败。
-    #[error("restore failed for {path}: {message} (rolled_back={rolled_back})")]
-    RestoreFailed {
-        /// 失败路径。
-        path: String,
-        /// 错误信息。
-        message: String,
-        /// 是否已回滚。
-        rolled_back: bool,
-    },
-    /// metadata 损坏。
-    #[error("invalid checkpoint metadata: {0}")]
-    Metadata(String),
-}
-
 /// checkpoint 管理器。
 #[derive(Debug)]
 pub struct CheckpointManager {
@@ -334,6 +284,13 @@ impl CheckpointManager {
             TakeOutcome::Unchanged(metadata) => Ok(CheckpointOutcome::Unchanged(metadata)),
             TakeOutcome::Skipped(reason) => Ok(CheckpointOutcome::Skipped(reason)),
         }
+    }
+
+    pub(crate) fn forget_checkpoint_turn(&self, turn_id: String, workdir: String) {
+        self.checked_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(turn_id, workdir));
     }
 
     /// 读取当前 workdir 的最新 metadata。
@@ -464,206 +421,6 @@ impl CheckpointManager {
         ))
     }
 
-    /// 安全恢复。
-    ///
-    /// 只还原仍匹配 agent 最后一次写入或显式删除记录的文件，用户手改过的文件进入
-    /// `skipped_user_edits`。恢复前先做一次 `restore-transaction` checkpoint，并在内存
-    /// 里保留每个目标文件的旧内容； [`RestoreReport::rollback`] 可撤销本次恢复。
-    pub fn restore(
-        &self,
-        workdir: impl AsRef<Path>,
-        commit: Option<&str>,
-        ledger: &AgentWriteLedger,
-    ) -> Result<RestoreReport, CheckpointError> {
-        self.restore_inner(workdir.as_ref(), commit, ledger, false)
-    }
-
-    /// Compute the same file classification as restore without creating a
-    /// rollback snapshot or touching any workspace file.
-    pub fn preview_restore(
-        &self,
-        workdir: impl AsRef<Path>,
-        commit: &str,
-        ledger: &AgentWriteLedger,
-    ) -> Result<RestorePreview, CheckpointError> {
-        let report = self.restore_inner(workdir.as_ref(), Some(commit), ledger, true)?;
-        Ok(RestorePreview {
-            affected_files: report.restored,
-            skipped_user_edits: report.skipped_user_edits,
-            skipped_no_ledger: report.skipped_no_ledger,
-            skipped_unsupported: report.skipped_unsupported,
-            skipped_details: report.skipped_details,
-        })
-    }
-
-    fn restore_inner(
-        &self,
-        workdir: &Path,
-        commit: Option<&str>,
-        ledger: &AgentWriteLedger,
-        preview: bool,
-    ) -> Result<RestoreReport, CheckpointError> {
-        self.restore_inner_with_sync(workdir, commit, ledger, preview, |file| file.sync_all())
-    }
-
-    fn restore_inner_with_sync(
-        &self,
-        workdir: &Path,
-        commit: Option<&str>,
-        ledger: &AgentWriteLedger,
-        preview: bool,
-        sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
-    ) -> Result<RestoreReport, CheckpointError> {
-        let workdir = canonical_workdir(workdir)?;
-        if let Some(reason) = self.too_broad_reason(&workdir) {
-            return Err(match reason {
-                CheckpointSkip::TooBroad { workdir } => CheckpointError::TooBroad(workdir),
-                CheckpointSkip::NotADirectory { workdir } => {
-                    CheckpointError::NotADirectory(workdir)
-                }
-                _ => CheckpointError::TooBroad(workdir.to_string_lossy().into_owned()),
-            });
-        }
-        let ledger_workdir = ledger
-            .workdir()
-            .canonicalize()
-            .unwrap_or_else(|_| ledger.workdir().to_path_buf());
-        if ledger_workdir != workdir {
-            return Err(CheckpointError::Metadata(format!(
-                "agent-write ledger belongs to {}, not {}",
-                ledger.workdir().to_string_lossy(),
-                workdir.to_string_lossy()
-            )));
-        }
-        let index_guard = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let paths = self.project_paths(&workdir);
-        let metadata = read_metadata(&paths.metadata)?
-            .ok_or_else(|| CheckpointError::NoCheckpoint(workdir.to_string_lossy().into_owned()))?;
-        let commit = match commit {
-            Some(commit) => validate_commit(commit)?,
-            None => metadata.commit.clone(),
-        };
-
-        // 审计：commit 必须真实存在且是 commit 对象。
-        let git = GitRunner {
-            manager: self,
-            paths: &paths,
-            workdir: &workdir,
-        };
-        let kind = git.run(&["cat-file", "-t", &commit])?;
-        if String::from_utf8_lossy(&kind.stdout).trim() != "commit" {
-            return Err(CheckpointError::InvalidCommit(commit));
-        }
-
-        // 拒绝含 gitlink 的 checkpoint（嵌套 repo 无法安全恢复）。
-        let tree = git.run(&["ls-tree", "-r", "-z", &commit])?;
-        let nested = nested_gitlinks(&tree.stdout);
-        if !nested.is_empty() {
-            return Err(CheckpointError::NestedRepository { paths: nested });
-        }
-
-        // 把当前工作树 stage 进私有 index，再与目标 commit 比对，得到变更集。
-        git.stage_all()?;
-        let diff = git.run(&[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &commit,
-            "--cached",
-        ])?;
-        let changed = split_nul(&diff.stdout);
-        // index 回到 ref 指向的树，避免把“当前状态”留成下次 checkpoint 的基线。
-        git.run(&["read-tree", &metadata.commit])?;
-        drop(index_guard);
-
-        let current_nested = detect_current_nested_repos(&workdir, &changed);
-        if !current_nested.is_empty() {
-            return Err(CheckpointError::NestedRepository {
-                paths: current_nested,
-            });
-        }
-
-        // Dry runs must not publish a rollback checkpoint.
-        let rollback_commit = if preview {
-            None
-        } else {
-            match self.take(&workdir, "restore-transaction snapshot", true)? {
-                TakeOutcome::Created(metadata) | TakeOutcome::Unchanged(metadata) => {
-                    Some(metadata.commit)
-                }
-                TakeOutcome::Skipped(_) => None,
-            }
-        };
-
-        let mut report = RestoreReport {
-            checkpoint: metadata.clone(),
-            restored: Vec::new(),
-            skipped_user_edits: Vec::new(),
-            skipped_no_ledger: Vec::new(),
-            skipped_unsupported: Vec::new(),
-            skipped_details: Vec::new(),
-            refused_nested_repos: Vec::new(),
-            rollback_commit: rollback_commit.clone(),
-            transaction: RestoreTransaction {
-                workdir: workdir.clone(),
-                backups: Vec::new(),
-                created_dirs: Vec::new(),
-            },
-        };
-
-        let plan = restore::classify(&git, &commit, &workdir, ledger, changed, &mut report)?;
-        if preview {
-            report.restored = plan.to_restore;
-            return Ok(report);
-        }
-
-        // 恢复前的内存快照。
-        for relative in &plan.to_restore {
-            let absolute = workdir.join(relative);
-            let backup = FileBackup::read(relative, &absolute)?;
-            let unchanged = plan
-                .expected_disk_sha
-                .get(relative)
-                .is_some_and(|expected| match (&backup.bytes, expected) {
-                    (Some(bytes), Some(sha)) => sha256_hex(bytes) == *sha,
-                    (None, None) => true,
-                    _ => false,
-                });
-            if !unchanged {
-                return Err(CheckpointError::Metadata(format!(
-                    "file changed while preparing restore: {relative}"
-                )));
-            }
-            report.transaction.backups.push(backup);
-        }
-        let to_restore = plan.to_restore;
-
-        for relative in to_restore {
-            if let Err(error) = self.restore_one_with_sync(
-                &git,
-                &commit,
-                &workdir,
-                &relative,
-                &mut report,
-                |file| sync_file(file),
-            ) {
-                let rolled_back = report.transaction.rollback().is_ok();
-                return Err(CheckpointError::RestoreFailed {
-                    path: relative,
-                    message: error.to_string(),
-                    rolled_back,
-                });
-            }
-            report.restored.push(relative);
-        }
-
-        Ok(report)
-    }
-
     /// 清理过期的 checkpoint 项目目录与 ledger 条目。
     ///
     /// 只有**能证明项目已被删除**（父目录仍在、且 `(dev, ino)` 与记录一致、父目录非空）
@@ -770,6 +527,11 @@ impl CheckpointManager {
         // 保留下来的项目：裁剪 ledger 条目。
         for project in kept {
             for meta in &project.metadata {
+                history::prune(
+                    &project.dir.join("history").join(&meta.workdir_key),
+                    now,
+                    self.options.ledger.retention_ms,
+                )?;
                 let ledger_path = project
                     .dir
                     .join("ledger")
@@ -789,7 +551,6 @@ impl CheckpointManager {
         Ok(report)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "快照落盘与 git 子进程")]
     fn take(
         &self,
         workdir: &Path,
@@ -811,40 +572,16 @@ impl CheckpointManager {
             ScanOutcome::Ok => {}
             ScanOutcome::Skip(reason) => return Ok(TakeOutcome::Skipped(reason)),
         }
-        fs::create_dir_all(&paths.root)?;
-        fs::create_dir_all(paths.git_dir.join("refs").join("kiana").join("checkpoints"))?;
-        fs::create_dir_all(paths.git_dir.join("objects"))?;
-        if !paths.git_dir.join("HEAD").exists() {
-            let mut command = Command::new("git");
-            command
-                .arg("init")
-                .arg("--bare")
-                .arg("--quiet")
-                .arg(&paths.git_dir)
-                .env("GIT_CONFIG_GLOBAL", null_config())
-                .env("GIT_CONFIG_SYSTEM", null_config())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_OBJECT_DIRECTORY")
-                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-                .env_remove("GIT_COMMON_DIR")
-                .env_remove("GIT_NAMESPACE")
-                .env_remove("GIT_CEILING_DIRECTORIES")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let output = command.output()?;
-            if !output.status.success() {
-                return Err(CheckpointError::Git {
-                    args: "init --bare".to_string(),
-                    status: output.status.code(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                });
-            }
-        }
+        let _project_lock = kiana_core::file_lock::FileLock::try_acquire_exclusive(
+            paths.root.join("snapshot.lock"),
+        )?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "another session is saving a checkpoint in this workspace",
+            )
+        })?;
+        paths.initialize_repository()?;
         fs::write(&paths.exclude, self.excludes_content(workdir, &paths))?;
         fs::create_dir_all(&paths.index_dir)?;
 
@@ -854,6 +591,14 @@ impl CheckpointManager {
             paths: &paths,
             workdir,
         };
+        // If a crash interrupted publication after update-ref, the ref still
+        // names the current parent even when metadata describes its predecessor.
+        let tip = git.run_allow_status(
+            &["rev-parse", "--verify", "--quiet", &paths.ref_name],
+            &[0, 1],
+        )?;
+        let tip = String::from_utf8_lossy(&tip.stdout);
+        let tip = tip.trim();
         git.stage_all()?;
         let tree_output = git.run(&["write-tree"])?;
         let tree = String::from_utf8_lossy(&tree_output.stdout)
@@ -868,6 +613,7 @@ impl CheckpointManager {
         let now = now_millis();
         let (parent_dev, parent_ino) = parent_identity(workdir);
         if let Some(previous) = previous.as_ref()
+            && previous.commit == tip
             && previous.tree == tree
         {
             let metadata = CheckpointMetadata {
@@ -876,13 +622,15 @@ impl CheckpointManager {
                 ..previous.clone()
             };
             write_metadata(&paths.metadata, &metadata)?;
+            #[cfg(unix)]
+            paths.sync_snapshot_storage(&self.state_dir)?;
             return Ok(TakeOutcome::Unchanged(metadata));
         }
 
         let mut args: Vec<String> = vec!["commit-tree".to_string(), tree.clone()];
-        if let Some(previous) = previous.as_ref() {
+        if !tip.is_empty() {
             args.push("-p".to_string());
-            args.push(previous.commit.clone());
+            args.push(tip.to_owned());
         }
         args.push("-m".to_string());
         args.push(format!("kiana checkpoint: {}", sanitize_message(reason)));
@@ -895,15 +643,8 @@ impl CheckpointManager {
                 "git commit-tree returned empty".to_string(),
             ));
         }
-        // update-ref：有旧值就做 compare-and-swap，避免并发覆盖。
-        match previous.as_ref() {
-            Some(previous) => {
-                git.run(&["update-ref", &paths.ref_name, &commit, &previous.commit])?;
-            }
-            None => {
-                git.run(&["update-ref", &paths.ref_name, &commit])?;
-            }
-        }
+        // Compare-and-swap even for a new ref. An empty old value means it must not exist.
+        git.run(&["update-ref", &paths.ref_name, &commit, tip])?;
 
         let metadata = CheckpointMetadata {
             version: 1,
@@ -925,6 +666,8 @@ impl CheckpointManager {
             parent_ino,
         };
         write_metadata(&paths.metadata, &metadata)?;
+        #[cfg(unix)]
+        paths.sync_snapshot_storage(&self.state_dir)?;
         Ok(TakeOutcome::Created(metadata))
     }
 
@@ -951,13 +694,13 @@ impl CheckpointManager {
         }
         None
     }
-
     fn excludes_content(&self, workdir: &Path, paths: &ProjectPaths) -> String {
         let mut lines: Vec<String> = vec![
             ".git/".to_string(),
             "node_modules/".to_string(),
             "target/".to_string(),
             ".kiana/".to_string(),
+            format!("{}*/", guarded::STAGE_PREFIX),
         ];
         for component in &self.options.exclude_components {
             let component = component.trim_matches('/');
@@ -1036,6 +779,15 @@ pub struct RestorePreview {
     pub skipped_details: Vec<SkippedFileDetail>,
 }
 
+/// A safe recovery location holding an original, possibly still-open file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedOriginal {
+    /// Original path relative to the workspace.
+    pub path: String,
+    /// Absolute path of the original inode.
+    pub recovery_path: PathBuf,
+}
+
 /// 恢复报告。
 #[derive(Debug)]
 pub struct RestoreReport {
@@ -1051,6 +803,8 @@ pub struct RestoreReport {
     pub skipped_unsupported: Vec<String>,
     /// 每个未恢复文件的原因（含被 Git 忽略而无快照的文件）。
     pub skipped_details: Vec<SkippedFileDetail>,
+    /// Original inodes retained for file editors that held them open.
+    pub retained_originals: Vec<RetainedOriginal>,
     /// 被拒绝的嵌套 repo（成功恢复时为空）。
     pub refused_nested_repos: Vec<String>,
     /// restore 前快照的 commit。
@@ -1060,6 +814,16 @@ pub struct RestoreReport {
 }
 
 impl RestoreReport {
+    pub(crate) fn into_preview(self) -> RestorePreview {
+        RestorePreview {
+            affected_files: self.restored,
+            skipped_user_edits: self.skipped_user_edits,
+            skipped_no_ledger: self.skipped_no_ledger,
+            skipped_unsupported: self.skipped_unsupported,
+            skipped_details: self.skipped_details,
+        }
+    }
+
     /// 撤销本次恢复（把文件写回恢复前的内容）。
     pub fn rollback(self) -> Result<RollbackReport, CheckpointError> {
         self.transaction.rollback()
@@ -1075,6 +839,7 @@ impl RestoreReport {
                 previous_bytes: backup.bytes,
                 previous_mode: backup.mode,
                 installed: backup.installed,
+                retained_original: backup.retained_original,
             })
             .collect()
     }
@@ -1099,33 +864,24 @@ impl RestoreTransaction {
         sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
     ) -> Result<RollbackReport, CheckpointError> {
         let mut report = RollbackReport::default();
-        for backup in self.backups.drain(..) {
-            let absolute = self.workdir.join(&backup.relative);
-            match backup.bytes {
-                Some(bytes) => {
-                    if let Some(parent) = absolute.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let policy = match backup.mode {
-                        Some(mode) => WritePolicy::Exact(mode & 0o7777),
-                        None => WritePolicy::Mode(AtomicWriteMode::PreserveOrPrivate),
-                    };
-                    write_atomic_with(&absolute, &bytes, policy, &sync_file)?;
-                    report.restored.push(backup.relative);
-                }
-                None => {
-                    if backup.existed {
-                        // existed 但 bytes 为 None 不应发生；保守地跳过。
-                        continue;
-                    }
-                    match fs::remove_file(&absolute) {
-                        Ok(()) => report.removed.push(backup.relative),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(CheckpointError::Io(error)),
-                    }
-                }
+        let mut files = Vec::new();
+        for backup in self.backups.drain(..).filter(|backup| backup.applied) {
+            if backup.existed {
+                report.restored.push(backup.relative.clone());
+            } else {
+                report.removed.push(backup.relative.clone());
             }
+            files.push(RestoreUndoFile {
+                path: backup.relative,
+                previous_bytes: backup.bytes,
+                previous_mode: backup.mode,
+                installed: backup.installed,
+                retained_original: backup.retained_original,
+            });
         }
+        report.retained_originals =
+            undo::apply_restore_undo_report_with_sync(&self.workdir, &mut files, sync_file)?
+                .retained_originals;
         for dir in self.created_dirs.into_iter().rev() {
             let _ = fs::remove_dir(&dir);
         }
@@ -1140,6 +896,8 @@ pub struct RollbackReport {
     pub restored: Vec<String>,
     /// 被删除的文件（恢复时新建的）。
     pub removed: Vec<String>,
+    /// Replaced inodes held for editors during this rollback.
+    pub retained_originals: Vec<RetainedOriginal>,
 }
 
 #[derive(Debug, Clone)]
@@ -1149,23 +907,33 @@ struct FileBackup {
     bytes: Option<Vec<u8>>,
     mode: Option<u32>,
     installed: Option<RestoredFileRevision>,
+    applied: bool,
+    retained_original: Option<PathBuf>,
 }
 
 impl FileBackup {
     fn read(relative: &str, absolute: &Path) -> Result<Self, CheckpointError> {
-        let (bytes, mode) = match fs::read(absolute) {
-            Ok(bytes) => (Some(bytes), file_mode(absolute)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
-            Err(error) => return Err(error.into()),
-        };
+        let bytes = undo::read_regular_file(absolute)?;
+        let mode = bytes.as_ref().and_then(|_| file_mode(absolute));
         Ok(Self {
             relative: relative.to_owned(),
             existed: bytes.is_some(),
             bytes,
             mode,
             installed: None,
+            applied: false,
+            retained_original: None,
         })
     }
+}
+
+/// Effects visible after undoing the latest workspace rewind.
+#[derive(Debug, Default)]
+pub struct RestoreUndoReport {
+    /// Restored workspace paths.
+    pub restored: Vec<String>,
+    /// Replaced inodes held for editors during redo.
+    pub retained_originals: Vec<RetainedOriginal>,
 }
 
 /// An undo record for one file successfully changed during a checkpoint restore.
@@ -1175,6 +943,9 @@ pub struct RestoreUndoFile {
     pub previous_bytes: Option<Vec<u8>>,
     pub previous_mode: Option<u32>,
     pub installed: Option<RestoredFileRevision>,
+    /// Retained original from a prior merge. Its private parent tells redo
+    /// where to preserve the currently installed inode as well.
+    pub retained_original: Option<PathBuf>,
 }
 
 /// Exact contents and available permissions installed when rewinding the file.
@@ -1261,6 +1032,10 @@ impl GitRunner<'_> {
             .arg("core.untrackedCache=false")
             .arg("-c")
             .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("core.fsyncObjectFiles=true")
+            .arg("-c")
+            .arg("core.fsync=committed")
             .arg("-c")
             .arg("advice.addEmbeddedRepo=false")
             .args(args)
@@ -1357,7 +1132,10 @@ fn scan_tree(
                 Err(_) => continue,
             };
             if metadata.is_dir() {
-                if excludes.contains(name.as_ref()) || extra.contains(name.as_ref()) {
+                if excludes.contains(name.as_ref())
+                    || extra.contains(name.as_ref())
+                    || name.starts_with(guarded::STAGE_PREFIX)
+                {
                     continue;
                 }
                 stack.push(path);

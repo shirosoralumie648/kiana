@@ -617,3 +617,253 @@ fn read_only_open_does_not_take_lease_or_rewrite_old_version() {
         .count();
     assert_eq!(backups, 1, "接手迁移前必须留下备份");
 }
+
+#[test]
+fn durable_selection_survives_reopen_and_new_message_including_root() {
+    let (_temp, dir) = temp_path("kiana-branch-selection-");
+    let (path, mut session) = new_session_path(&dir);
+    let first = session.get_leaf_id().unwrap().to_owned();
+    let abandoned = session
+        .append_message(user_message("abandoned", 1))
+        .unwrap();
+    let before_branch = session.current_branch_shared();
+    let before_projection = session.build_session_projection_shared();
+    assert_eq!(before_branch.last().unwrap().id(), abandoned);
+    assert_eq!(before_projection.messages.len(), 2);
+
+    session.select_branch_durable(Some(&first)).unwrap();
+    let selected_branch = session.current_branch_shared();
+    let selected_projection = session.build_session_projection_shared();
+    assert_eq!(selected_branch.last().unwrap().id(), first);
+    assert_eq!(selected_projection.messages.len(), 1);
+    assert!(!std::sync::Arc::ptr_eq(&before_branch, &selected_branch));
+    assert!(!std::sync::Arc::ptr_eq(
+        &before_projection,
+        &selected_projection
+    ));
+
+    drop(session);
+    let mut reopened = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(reopened.build_session_projection_shared().messages.len(), 1);
+    assert_eq!(reopened.get_leaf_id(), Some(first.as_str()));
+    assert!(reopened.get_entry(&abandoned).is_some());
+    assert!(
+        !reopened
+            .get_branch(None)
+            .iter()
+            .any(|entry| entry.id() == abandoned)
+    );
+    let continued = reopened
+        .append_message(user_message("continued", 2))
+        .unwrap();
+    assert_eq!(
+        reopened.get_entry(&continued).unwrap().parent_id(),
+        Some(first.as_str())
+    );
+    let previous_projection = reopened.build_session_projection_shared();
+    let previous_branch = reopened.current_branch_shared();
+    reopened.select_branch_durable(None).unwrap();
+    assert!(!previous_branch.is_empty());
+    assert!(!previous_projection.messages.is_empty());
+    assert!(reopened.current_branch_shared().is_empty());
+    assert!(
+        reopened
+            .build_session_projection_shared()
+            .messages
+            .is_empty()
+    );
+    drop(reopened);
+    let mut root = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(root.get_leaf_id(), None);
+    assert!(root.get_branch(None).is_empty());
+    let new_root = root.append_message(user_message("new root", 3)).unwrap();
+    assert_eq!(root.get_entry(&new_root).unwrap().parent_id(), None);
+    drop(root);
+    assert_eq!(
+        SessionManager::open(&path, None, None)
+            .unwrap()
+            .get_leaf_id(),
+        Some(new_root.as_str())
+    );
+}
+
+#[test]
+fn durable_selection_rejects_read_only_and_missing_target_without_mutation() {
+    let (_temp, dir) = temp_path("kiana-branch-readonly-");
+    let (path, mut session) = new_session_path(&dir);
+    let original = std::fs::read(&path).unwrap();
+    let leaf = session.get_leaf_id().unwrap().to_owned();
+    assert!(session.select_branch_durable(Some("missing")).is_err());
+    assert_eq!(session.get_leaf_id(), Some(leaf.as_str()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    drop(session);
+    let mut reader = SessionManager::open_read_only(&path, None, None).unwrap();
+    assert!(reader.select_branch_durable(None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn branch_selection_does_not_publish_past_a_torn_tail() {
+    use std::io::Write;
+
+    let (_temp, dir) = temp_path("kiana-branch-torn-tail-");
+    let (path, mut session) = new_session_path(&dir);
+    let previous_leaf = session.get_leaf_id().unwrap().to_owned();
+    let mut source = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    source.write_all(b"{\"type\":\"message\"").unwrap();
+    drop(source);
+    let original = std::fs::read(&path).unwrap();
+
+    assert!(session.select_branch_durable(None).is_err());
+    assert_eq!(session.get_leaf_id(), Some(previous_leaf.as_str()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        SessionManager::open_read_only(&path, None, None)
+            .unwrap()
+            .get_leaf_id(),
+        Some(previous_leaf.as_str())
+    );
+}
+
+#[test]
+fn branch_selection_preserves_legacy_rows_and_hides_unused_markers_from_tree() {
+    let (_temp, dir) = temp_path("kiana-branch-legacy-tail-");
+    let (path, mut session) = new_session_path(&dir);
+    let first = session.get_leaf_id().unwrap().to_owned();
+    let second = session.append_message(user_message("second", 1)).unwrap();
+    let mut original = std::fs::read(&path).unwrap();
+    assert_eq!(original.pop(), Some(b'\n'));
+    std::fs::write(&path, &original).unwrap();
+
+    session.select_branch_durable(Some(&first)).unwrap();
+    let published = std::fs::read(&path).unwrap();
+    assert!(published.starts_with(&original));
+    assert_eq!(published[original.len()], b'\n');
+    let tree = session.get_tree();
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].entry.id(), first);
+    assert_eq!(tree[0].children.len(), 1);
+    assert_eq!(tree[0].children[0].entry.id(), second);
+
+    // An older reader may have appended under the custom entry itself.
+    let marker = session.get_entries().last().unwrap().id().to_owned();
+    session.branch(&marker).unwrap();
+    let legacy_child = session
+        .append_message(user_message("legacy child", 2))
+        .unwrap();
+    drop(session);
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(reopened.get_leaf_id(), Some(legacy_child.as_str()));
+    assert_eq!(reopened.get_branch(None).first().unwrap().id(), first);
+    let tree = reopened.get_tree();
+    let legacy_parent = tree[0]
+        .children
+        .iter()
+        .find(|node| node.entry.id() == marker)
+        .unwrap();
+    assert_eq!(legacy_parent.children[0].entry.id(), legacy_child);
+}
+
+#[test]
+fn branch_selection_refuses_stale_leaf_after_another_writer_appends() {
+    let (_temp, dir) = temp_path("kiana-branch-stale-");
+    let (path, mut session) = new_session_path(&dir);
+    let mut other = session.clone();
+    let new_leaf = other
+        .append_message(user_message("new dialogue", 1))
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    assert!(session.select_branch_durable(None).is_err());
+    assert_eq!(session.get_leaf_id(), Some(new_leaf.as_str()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_selection_refuses_to_replace_shared_session_journal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, dir) = temp_path("kiana-branch-shared-");
+    let (path, mut session) = new_session_path(&dir);
+    let previous_leaf = session.get_leaf_id().unwrap().to_owned();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    assert!(session.select_branch_durable(None).is_err());
+    assert_eq!(session.get_leaf_id(), Some(previous_leaf.as_str()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_custom_append_uses_the_session_target_across_directories() {
+    let (_temp, dir) = temp_path("kiana-journal-linked-parent-");
+    let (path, original) = new_session_path(&dir);
+    let expected_leaf = original.get_leaf_id().unwrap().to_owned();
+    drop(original);
+
+    let links = std::path::Path::new(&dir).join("links");
+    std::fs::create_dir(&links).unwrap();
+    let alias = links.join("session.jsonl");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let mut through_alias = SessionManager::open(alias.to_str().unwrap(), None, None).unwrap();
+    let id = through_alias
+        .append_custom_if("fixture", serde_json::Value::Null, |manager| {
+            manager.get_leaf_id() == Some(expected_leaf.as_str())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(alias.symlink_metadata().unwrap().is_symlink());
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(reopened.get_leaf_id(), Some(id.as_str()));
+}
+
+#[cfg(windows)]
+#[test]
+fn branch_selection_refuses_windows_hard_linked_journal() {
+    let (_temp, dir) = temp_path("kiana-branch-hard-link-");
+    let (path, mut session) = new_session_path(&dir);
+    let alias = Path::new(&dir).join("alias.jsonl");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let leaf = session.get_leaf_id().unwrap().to_owned();
+    let original = std::fs::read(&path).unwrap();
+
+    let error = session.select_branch_durable(None).unwrap_err();
+    assert!(error.to_string().contains("multiple hard links"), "{error}");
+    assert_eq!(session.get_leaf_id(), Some(leaf.as_str()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(&alias).unwrap(), original);
+}
+
+#[cfg(windows)]
+#[test]
+fn branch_selection_refuses_windows_custom_acl() {
+    let (_temp, dir) = temp_path("kiana-branch-custom-acl-");
+    let (path, mut session) = new_session_path(&dir);
+    let leaf = session.get_leaf_id().unwrap().to_owned();
+    let original = std::fs::read(&path).unwrap();
+    // Convert inherited ACEs to explicit ACEs: access remains usable, but the
+    // replacement would inherit its ACL instead of preserving this boundary.
+    let result = std::process::Command::new("icacls")
+        .arg(&path)
+        .args(["/inheritance:d"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+
+    let error = session.select_branch_durable(None).unwrap_err();
+    assert!(
+        error.to_string().contains("security would change"),
+        "{error}"
+    );
+    assert_eq!(session.get_leaf_id(), Some(leaf.as_str()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}

@@ -431,7 +431,7 @@ pub(super) fn is_retained_failure(message: &kiana_agent_core::AgentMessage) -> b
             .is_some_and(|assistant| assistant.is_model_refusal())
 }
 
-fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool {
+pub(super) fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool {
     matches!(
         message,
         kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(assistant))

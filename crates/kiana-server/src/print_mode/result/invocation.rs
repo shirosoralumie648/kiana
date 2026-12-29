@@ -5,13 +5,13 @@ use kiana_ai::types::AssistantContentBlock;
 use kiana_protocol::result::{ResultContentBlock, ResultContentKind};
 
 /// Invocation boundary for legacy hosts without a completed-message accessor.
-pub(super) struct InvocationBoundary {
+pub(in crate::print_mode) struct InvocationBoundary {
     session_id: String,
     messages: Option<Vec<kiana_agent_core::AgentMessage>>,
 }
 
 impl InvocationBoundary {
-    pub(super) fn capture(session: &dyn PrintSession) -> Self {
+    pub(in crate::print_mode) fn capture(session: &dyn PrintSession) -> Self {
         Self {
             session_id: session.session_id(),
             messages: (!session.has_invocation_assistant_tracking()).then(|| session.messages()),

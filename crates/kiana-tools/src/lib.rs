@@ -169,3 +169,6 @@ pub mod write;
 
 // --- 与 TS `core/tools/index.ts` 一致的 crate 根导出面 ---
 pub use index::*;
+
+/// Private execution evidence sealed by local edit and write tools.
+pub mod write_evidence;

@@ -15,9 +15,9 @@ pub(super) async fn load_existing_text(
     read_state: &ReadScope,
     real_path: &Path,
     prior_hash: Option<u64>,
-) -> Result<(Option<String>, encoding::DetectedEncoding), AgentToolError> {
+) -> Result<(Option<String>, encoding::DetectedEncoding, Option<String>), AgentToolError> {
     let Some(expected_hash) = prior_hash else {
-        return Ok((None, encoding::utf8()));
+        return Ok((None, encoding::utf8(), None));
     };
     let stored_encoding = read_state.stored_encoding(real_path);
     let old_bytes = if let Some(remote) = remote {
@@ -49,7 +49,11 @@ pub(super) async fn load_existing_text(
             (text.into_owned(), detected)
         }
     };
-    Ok((Some(text), detected))
+    Ok((
+        Some(text),
+        detected,
+        Some(crate::write_evidence::digest(&old_bytes)),
+    ))
 }
 
 pub(super) fn apply_line_endings(content: String, old_text: Option<&str>) -> String {
