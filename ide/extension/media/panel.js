@@ -178,6 +178,7 @@ function ticket(t) {
     waiting: '等待确认',
   };
   const box = card([t.project, states[t.state] || t.state].filter(Boolean).join(' · '));
+  box.dataset.ticketId = t.id;
   box.append(el('p', t.objective));
   if (t.projection) {
     box.append(el('p', t.projection.routeDetail), el('p', t.projection.resultDetail));
@@ -1183,6 +1184,14 @@ window.addEventListener('message', ({ data }) => {
         tagsByDraft.set(key, tags);
       }
       updateSend();
+    }
+  }
+  if (data.action === 'focusWorkTicket' && typeof data.id === 'string') {
+    const item = [...$('tickets').children].find((node) => node.dataset.ticketId === data.id);
+    if (item) {
+      item.scrollIntoView({ block: 'center' });
+      item.tabIndex = -1;
+      item.focus();
     }
   }
   if (data.action === 'addTag' && data.tag) {

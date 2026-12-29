@@ -4,6 +4,7 @@ export type WorkProjectionInput = {
   project?: string;
   state: string;
   updatedAtMs?: number;
+  activity?: { reports?: { state?: string; atMs?: number; read?: boolean }[] };
   outdated?: boolean;
   plan?: { routingNote?: string };
   routing?: { decision?: string; reason?: string } | null;
@@ -68,9 +69,34 @@ export function workProjection(ticket: WorkProjectionInput) {
 
 export function activityTickets<T extends WorkProjectionInput>(tickets: T[], active: T[]) {
   const open = new Set(active);
+  const failed = tickets
+    .filter((ticket) => !open.has(ticket) && hasUnreadFailure(ticket))
+    .sort((a, b) => latestUnreadFailure(b) - latestUnreadFailure(a));
+  const priority = new Set([...open, ...failed]);
   const finished = tickets
-    .filter((ticket) => !open.has(ticket) && workProjection(ticket).hasResult)
+    .filter(
+      (ticket) => !priority.has(ticket) && (workProjection(ticket).hasResult || hasFailureReport(ticket)),
+    )
     .sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0))
     .slice(0, 10);
-  return [...active, ...finished];
+  return [...active, ...failed, ...finished];
+}
+
+export function hasUnreadFailure(ticket: WorkProjectionInput) {
+  return (
+    ticket.activity?.reports?.some((report) => report.state === 'failed' && report.read === false) ?? false
+  );
+}
+
+function hasFailureReport(ticket: WorkProjectionInput) {
+  return ticket.activity?.reports?.some((report) => report.state === 'failed') ?? false;
+}
+
+function latestUnreadFailure(ticket: WorkProjectionInput) {
+  return Math.max(
+    0,
+    ...(ticket.activity?.reports ?? [])
+      .filter((report) => report.state === 'failed' && report.read === false)
+      .map((report) => report.atMs ?? 0),
+  );
 }
