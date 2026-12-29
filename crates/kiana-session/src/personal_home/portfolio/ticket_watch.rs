@@ -445,6 +445,8 @@ mod tests {
         assert!(refresh_ticket_unlocks(root, None, Some("other-profile"), &visible).is_err());
         let current = refresh_ticket_unlocks(root, None, Some(&owner), &visible).unwrap();
         assert_eq!(current[0].unlocked, [notice.clone()]);
+        let repeated = refresh_ticket_unlocks(root, None, Some(&owner), &visible).unwrap();
+        assert_eq!(repeated[0].unlocked, [notice.clone()]);
         let watched = ticket_watch_command(root, &["watches"]).unwrap();
         assert!(watched.contains("第 3 版") && watched.contains("第 1 版"));
         assert!(poll_ticket_unlocks(root, None).unwrap().is_empty());
@@ -455,6 +457,13 @@ mod tests {
             assert!(row.reserved_run_id.is_none());
         }
         put(root, &left, None);
+        assert!(
+            refresh_ticket_unlocks(root, None, Some(&owner), &visible)
+                .unwrap()
+                .is_empty()
+        );
+        // A successful empty revalidation withdraws the old entry. Supplying
+        // the retained event again cannot make the stale event visible.
         assert!(
             refresh_ticket_unlocks(root, None, Some(&owner), &visible)
                 .unwrap()
