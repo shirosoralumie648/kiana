@@ -55,3 +55,5 @@ mod qwen_token_plan_models;
 mod text_verbosity;
 mod xiaomi_models;
 mod xiaomi_token_plan_ams_anthropic_empty_signature_smoke;
+
+mod anthropic_tool_id_collision;
