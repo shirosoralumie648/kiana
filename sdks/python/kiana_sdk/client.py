@@ -445,7 +445,9 @@ class KianaQuery:
     """Streaming handle for a single turn returned by KianaSession.query.
 
     Iteration and collection methods consume the same event stream and reuse
-    the cached terminal result once it arrives.
+    the cached terminal result once it arrives. Concurrent readers raise
+    KianaSdkError before consuming an event. Close retained iterators when
+    stopping early to release the reader.
     """
 
     def __init__(
@@ -460,6 +462,7 @@ class KianaQuery:
         self._finished = False
         self._abandon_error: Optional[KianaSdkError] = None
         self._state_lock = threading.Lock()
+        self._reader_lock = threading.Lock()
         self._owner: Optional[KianaSession] = None
 
     def cancel(self) -> None:
@@ -485,39 +488,45 @@ class KianaQuery:
         The optional timeout is measured in seconds for the entire iteration.
         Expiry interrupts the turn and raises KianaTimeoutError.
         """
-        deadline = time.monotonic() + timeout if timeout is not None else None
-        while True:
-            with self._state_lock:
-                if self._abandon_error is not None:
-                    raise self._abandon_error
-                if self._finished:
-                    return
-            remaining = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+        if not self._reader_lock.acquire(blocking=False):
+            raise KianaSdkError("This query already has an active event reader")
+        try:
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            while True:
+                with self._state_lock:
+                    if self._abandon_error is not None:
+                        raise self._abandon_error
+                    if self._finished:
+                        return
+                remaining = None
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        error = KianaTimeoutError()
+                        self._abandon(error)
+                        raise error
+                try:
+                    item = self._queue.get(timeout=remaining)
+                except queue.Empty:
                     error = KianaTimeoutError()
                     self._abandon(error)
-                    raise error
-            try:
-                item = self._queue.get(timeout=remaining)
-            except queue.Empty:
-                error = KianaTimeoutError()
-                self._abandon(error)
-                raise error from None
-            with self._state_lock:
-                if self._abandon_error is not None:
-                    raise self._abandon_error
-                if item is _END_OF_STREAM:
-                    self._finished = True
-                    return
-                if isinstance(item, KianaSdkError):
-                    self._finished = True
-                    raise item
-                if isinstance(item, dict) and item.get("type") == "result":
-                    self._result = ResultObject.from_dict(item)
-                    self._finished = True
-            yield item
+                    raise error from None
+                with self._state_lock:
+                    if self._abandon_error is not None:
+                        raise self._abandon_error
+                    if item is _END_OF_STREAM:
+                        self._finished = True
+                        return
+                    if isinstance(item, KianaSdkError):
+                        self._finished = True
+                        raise item
+                    if isinstance(item, dict) and item.get("type") == "result":
+                        self._result = ResultObject.from_dict(item)
+                        self._finished = True
+                yield item
+
+        finally:
+            self._reader_lock.release()
 
     def iter_text_deltas(self, *, timeout: Optional[float] = None) -> Iterator[str]:
         """Yield assistant text fragments within the optional timeout in seconds."""

@@ -73,6 +73,8 @@ LSP 配置指定命令、参数、环境、文件匹配规则、项目根标记�
 
 从标签源码接入项目时，按[三语言 SDK 安装和示例](user/headless.md#三语言-sdk)操作。TypeScript 的 `npm pack` 会编译源码，CI 会在新项目里从生成的压缩包导入客户端。
 
+Python 和 TypeScript 同一查询同时只允许一个事件读取者，第二个读取调用在消费事件前抛出 `KianaSdkError`；读取结束后可再次读取或取缓存结果。保留迭代器提前退出时应显式关闭它，释放读取资格。Rust 借用规则限制同一查询并发读取。超时和取消仍中断当前轮次。
+
 三个 SDK 共用协议能力，但语言包装、取消方式和错误类型不完全相同。新增字段或事件时，先在 `kiana-protocol` 更新协议和 schema，再更新所有 SDK 的解码、语义错误与测试夹具。结果终态、退出码、权限拒绝、取消和超时必须保持可区分。
 
 `protocol/manifest.json`、`protocol/*.schema.json` 和 `protocol/schema.d.ts` 是面向机器的协议产物，属于版本契约，不是 Wiki 中的手写副本。`protocol/fixtures/` 用于稳定样本。生成产物变化时应由协议源生成并复核差异。

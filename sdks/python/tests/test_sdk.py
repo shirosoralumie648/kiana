@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 from pathlib import Path
 import stat
 import sys
@@ -42,7 +43,8 @@ from kiana_sdk import (  # noqa: E402
     build_cli_args,
     validate_options,
 )
-from kiana_sdk.errors import to_ci_exit_code  # noqa: E402
+from kiana_sdk.client import KianaQuery, _END_OF_STREAM
+from kiana_sdk.errors import KianaSdkError, to_ci_exit_code  # noqa: E402
 
 FAKE_SCRIPT = Path(__file__).resolve().parent / "fake_kiana.py"
 
@@ -192,6 +194,75 @@ class KianaPythonSdkTests(unittest.TestCase):
             KianaClient.connect(fixture_options("startup_exit_crash"))
         self.assertEqual(exit_ctx.exception.exit_code, 42)
         self.assertIn("fatal python fixture startup failure", exit_ctx.exception.stderr or "")
+
+    def test_query_rejects_overlapping_readers_before_consuming(self) -> None:
+        for first_is_collect in (True, False):
+            with self.subTest(first_is_collect=first_is_collect):
+                entered, release = threading.Event(), threading.Event()
+                seen: list[str] = []
+                outcomes: list[object] = []
+
+                class PausedQueue(queue.Queue[object]):
+                    def get(self, *args: object, **kwargs: object) -> object:
+                        item = super().get(*args, **kwargs)
+                        if isinstance(item, dict) and item.get("type") == "result":
+                            entered.set()
+                            if not release.wait(2):
+                                raise AssertionError("test release timed out")
+                        return item
+
+                events = PausedQueue()
+                query = KianaQuery(events, lambda: None)
+                for text in "ABC":
+                    events.put({"type": "text_delta", "delta": text})
+                events.put({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "failure", "error_code": "original"})
+                events.put(_END_OF_STREAM)
+
+                def run() -> None:
+                    try:
+                        if first_is_collect:
+                            outcomes.append(query.collect_turn(lambda event: seen.append(str(event.get("delta", "")))))
+                        else:
+                            outcomes.append(query.result())
+                    except BaseException as exc:
+                        outcomes.append(exc)
+
+                reader = threading.Thread(target=run)
+                reader.start()
+                self.assertTrue(entered.wait(2))
+                try:
+                    with self.assertRaisesRegex(KianaSdkError, "active event reader"):
+                        if first_is_collect:
+                            query.result()
+                        else:
+                            query.collect_turn()
+                finally:
+                    release.set()
+                    reader.join(2)
+                self.assertFalse(reader.is_alive())
+                self.assertEqual(len(outcomes), 1)
+                result = query.result()
+                self.assertEqual(result.error_code, "original")
+                self.assertTrue(result.is_error)
+                if first_is_collect:
+                    self.assertEqual("".join(seen), "ABC")
+
+    def test_query_reports_actual_end_without_result(self) -> None:
+        events: queue.Queue[object] = queue.Queue()
+        query = KianaQuery(events, lambda: None)
+        events.put(_END_OF_STREAM)
+        with self.assertRaisesRegex(KianaProtocolError, "before delivering a result"):
+            query.result()
+
+    def test_query_releases_reader_after_early_close(self) -> None:
+        events: queue.Queue[object] = queue.Queue()
+        query = KianaQuery(events, lambda: None)
+        events.put({"type": "text_delta", "delta": "A"})
+        events.put({"type": "result", "result": "done"})
+        iterator = query.iter_events()
+        self.assertEqual(next(iterator)["delta"], "A")
+        iterator.close()
+        self.assertEqual(query.result().result, "done")
 
     def test_streaming_text_deltas_session_id_and_stderr_callback(self) -> None:
         stderr_lines: list[str] = []
