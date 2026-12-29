@@ -7,7 +7,7 @@
   "crates/kiana-agent-core/src/agent_loop.rs": {
     "max_fn_lines": 149,
     "max_inline_test_lines": 41,
-    "max_prod_lines": 1936
+    "max_prod_lines": 1917
   },
   "crates/kiana-agent-core/src/budget.rs": {
     "max_fn_lines": 83,
@@ -1320,9 +1320,9 @@
     "max_prod_lines": 618
   },
   "crates/kiana-session/src/agent_session/tool_policy.rs": {
-    "max_fn_lines": 116,
+    "max_fn_lines": 115,
     "max_inline_test_lines": 0,
-    "max_prod_lines": 1400
+    "max_prod_lines": 1393
   },
   "crates/kiana-session/src/agent_session/tool_registry.rs": {
     "max_fn_lines": 263,
@@ -1360,9 +1360,9 @@
     "max_prod_lines": 1353
   },
   "crates/kiana-session/src/checkpoint/mod.rs": {
-    "max_fn_lines": 157,
+    "max_fn_lines": 137,
     "max_inline_test_lines": 0,
-    "max_prod_lines": 1609
+    "max_prod_lines": 1412
   },
   "crates/kiana-session/src/continuity.rs": {
     "max_fn_lines": 55,
@@ -1535,9 +1535,9 @@
     "max_prod_lines": 735
   },
   "crates/kiana-tools/src/edit.rs": {
-    "max_fn_lines": 256,
+    "max_fn_lines": 254,
     "max_inline_test_lines": 0,
-    "max_prod_lines": 786
+    "max_prod_lines": 765
   },
   "crates/kiana-tools/src/edit_diff.rs": {
     "max_fn_lines": 150,

@@ -6,6 +6,11 @@ use std::process::{Output, Stdio};
 
 use super::*;
 
+mod history_plan;
+mod merge;
+mod operation;
+use history_plan::classify_history;
+
 /// One skipped file with a user-facing reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedFileDetail {
@@ -16,6 +21,8 @@ pub struct SkippedFileDetail {
 pub(super) struct RestorePlan {
     pub to_restore: Vec<String>,
     pub expected_disk_sha: HashMap<String, Option<String>>,
+    pub history_contents: HashMap<String, Option<Vec<u8>>>,
+    pub retain_in: HashMap<String, PathBuf>,
 }
 
 pub(super) fn classify(
@@ -34,10 +41,12 @@ pub(super) fn classify(
             .cloned()
             .chain(ledger.entries().keys().cloned())
             .collect::<Vec<_>>(),
-    );
+    )?;
     let mut plan = RestorePlan {
         to_restore: Vec::new(),
         expected_disk_sha: HashMap::new(),
+        history_contents: HashMap::new(),
+        retain_in: HashMap::new(),
     };
     let (present, missing) = classify_changed(git, workdir, ledger, &changed, &mut plan, report)?;
     pair_unledgered_renames(
@@ -315,7 +324,10 @@ fn snapshot_blobs(
     Ok(map)
 }
 
-fn ignored_paths(git: &GitRunner<'_>, candidates: &[String]) -> HashSet<String> {
+pub(super) fn ignored_paths(
+    git: &GitRunner<'_>,
+    candidates: &[String],
+) -> Result<HashSet<String>, CheckpointError> {
     let mut result = HashSet::new();
     for batch in candidates.chunks(128) {
         // `-z` only works together with `--stdin`; passing paths as arguments fails
@@ -325,19 +337,17 @@ fn ignored_paths(git: &GitRunner<'_>, candidates: &[String]) -> HashSet<String> 
             input.extend_from_slice(candidate.as_bytes());
             input.push(0);
         }
-        let Ok(out) = run_allow_status_with_stdin(
+        let out = run_allow_status_with_stdin(
             git,
             &["check-ignore", "--no-index", "-z", "--stdin"],
             &input,
             &[0, 1],
-        ) else {
-            continue;
-        };
+        )?;
         if out.status.success() {
             result.extend(split_nul(&out.stdout));
         }
     }
-    result
+    Ok(result)
 }
 
 fn run_allow_status_with_stdin(
@@ -382,56 +392,74 @@ pub(super) fn remove_empty_ancestors(workdir: &Path, mut dir: Option<&Path>) {
     }
 }
 
-impl CheckpointManager {
-    pub(super) fn restore_one_with_sync(
-        &self,
-        git: &GitRunner<'_>,
-        commit: &str,
-        workdir: &Path,
-        relative: &str,
-        report: &mut RestoreReport,
-        sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
-    ) -> Result<(), CheckpointError> {
-        let in_commit = git.run_allow_status(
-            &["cat-file", "-e", &format!("{commit}:{relative}")],
-            &[0, 1, 128],
-        )?;
-        let absolute = workdir.join(relative);
-        let installed = if in_commit.status.success() {
-            let blob = git.run(&["cat-file", "blob", &format!("{commit}:{relative}")])?;
-            let mode = git.file_mode(commit, relative)?;
-            ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
-            let new_mode = if mode == Some(0o100755) { 0o755 } else { 0o644 };
-            kiana_core::atomic_file::write_atomic_with(
-                &absolute,
-                &blob.stdout,
-                kiana_core::atomic_file::WritePolicy::PreserveOr(new_mode),
-                sync_file,
-            )?;
-            Some(super::RestoredFileRevision {
-                sha256: super::sha256_hex(&blob.stdout),
-                size: blob.stdout.len() as u64,
-                mode: super::file_mode(&absolute).map(|mode| mode & 0o7777),
-            })
-        } else {
-            // checkpoint 里没有这个文件：agent 在 checkpoint 之后创建了它，删除即恢复。
-            match fs::remove_file(&absolute) {
-                Ok(()) => remove_empty_ancestors(workdir, absolute.parent()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(CheckpointError::Io(error)),
+fn restore_one_with_sync(
+    git: &GitRunner<'_>,
+    commit: &str,
+    relative: &str,
+    contents: Option<Option<Vec<u8>>>,
+    retain_in: Option<&Path>,
+    report: &mut RestoreReport,
+    sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<(), CheckpointError> {
+    let workdir = git.workdir;
+    let bytes = match contents {
+        Some(bytes) => bytes,
+        None => {
+            let spec = format!("{commit}:{relative}");
+            let exists = git.run_allow_status(&["cat-file", "-e", &spec], &[0, 1, 128])?;
+            if exists.status.success() {
+                Some(git.run(&["cat-file", "blob", &spec])?.stdout)
+            } else {
+                None
             }
-            None
-        };
-        if let Some(backup) = report
-            .transaction
-            .backups
-            .iter_mut()
-            .find(|backup| backup.relative == relative)
-        {
-            backup.installed = installed;
         }
-        Ok(())
+    };
+    let absolute = undo::undo_target(workdir, relative)?;
+    let backup = report
+        .transaction
+        .backups
+        .iter_mut()
+        .find(|backup| backup.relative == relative)
+        .ok_or_else(|| CheckpointError::Metadata(format!("missing backup: {relative}")))?;
+    let expected = backup.bytes.as_ref().map(|previous| RestoredFileRevision {
+        sha256: sha256_hex(previous),
+        size: previous.len() as u64,
+        mode: backup.mode.map(|mode| mode & 0o7777),
+    });
+    let mode = if git.file_mode(commit, relative)? == Some(0o100755) {
+        0o755
+    } else {
+        0o644
+    };
+    let new_mode = expected
+        .as_ref()
+        .and_then(|revision| revision.mode)
+        .unwrap_or(mode);
+    if bytes.is_some() {
+        ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
     }
+    let output = bytes
+        .as_deref()
+        .map(|bytes| (bytes, WritePolicy::Exact(new_mode)));
+    let result = guarded::publish(&absolute, expected.as_ref(), output, retain_in, sync_file)?;
+    if let Some(recovery_path) = result.retained {
+        backup.retained_original = Some(recovery_path.clone());
+        report.retained_originals.push(RetainedOriginal {
+            path: relative.to_owned(),
+            recovery_path,
+        });
+    }
+    backup.installed = bytes.as_deref().map(|bytes| RestoredFileRevision {
+        sha256: sha256_hex(bytes),
+        size: bytes.len() as u64,
+        mode: if cfg!(unix) { Some(new_mode) } else { None },
+    });
+    backup.applied = true;
+    if bytes.is_none() {
+        remove_empty_ancestors(workdir, absolute.parent());
+    }
+    result.durability?;
+    Ok(())
 }
 
 #[cfg(test)]

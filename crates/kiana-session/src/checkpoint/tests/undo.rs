@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use crate::checkpoint::undo::apply_restore_undo_with_sync;
+use crate::checkpoint::undo::apply_restore_undo_report_with_sync;
 use crate::checkpoint::{
     AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, TakeOutcome,
     apply_restore_undo,
@@ -425,7 +425,7 @@ fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
     assert_eq!(paths, vec!["check.py", "src/a.py"]);
 
     // Inject an fsync failure while undoing the second file.
-    let error = apply_restore_undo_with_sync(&fx.workdir, &mut undo_files, |_| {
+    let error = apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
         Err(std::io::Error::other("injected fsync failure"))
     })
     .unwrap_err();
@@ -668,7 +668,7 @@ fn undo_keeps_restored_file_when_fsync_fails() {
         .restore(&fx.workdir, Some(&commit), &ledger)
         .unwrap();
     let mut undo_files = report.into_undo_files();
-    let error = apply_restore_undo_with_sync(&fx.workdir, &mut undo_files, |_| {
+    let error = apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
         Err(std::io::Error::other("injected fsync failure"))
     })
     .unwrap_err();
@@ -878,5 +878,247 @@ fn restore_and_undo_follow_symlink_target() {
             .file_type()
             .is_symlink(),
         "undo must leave the symlink in place"
+    );
+}
+
+fn observed_edit(path: &str, before: &str, after: &str) -> super::super::history::ToolFileChange {
+    use super::super::history::{FileRevision, ToolFileChange};
+    use crate::subagent::result::sha256_hex;
+
+    let revision = |text: &str| FileRevision {
+        sha: sha256_hex(text.as_bytes()),
+        text: Some(text.to_owned()),
+    };
+    ToolFileChange {
+        path: path.into(),
+        before: Some(revision(before)),
+        after: Some(revision(after)),
+        peer: None,
+        proven: true,
+        allow_merge: true,
+    }
+}
+
+#[test]
+fn sequential_branch_restores_reload_evidence_and_preserve_user_content() {
+    for mode in 0..3 {
+        let fx = fixture(mode);
+        let path = "src/a.py";
+        let values = ["a=1\n", "a=2\n", "a=3\n", "a=4\n"];
+        let mut steps = Vec::new();
+        for (index, revisions) in values.windows(2).enumerate() {
+            let checkpoint = fx.snapshot();
+            fs::write(fx.workdir.join(path), revisions[1]).unwrap();
+            let dispatch = format!("dispatch-{index}");
+            fx.manager
+                .store_tool_history(
+                    &fx.workdir,
+                    "session",
+                    &dispatch,
+                    vec![observed_edit(path, revisions[0], revisions[1])],
+                )
+                .unwrap();
+            steps.push((checkpoint, dispatch, revisions[0]));
+        }
+        let user = "def 我的函数():\n    return 42\n";
+        fs::write(fx.workdir.join(path), format!("{}{user}", values[3])).unwrap();
+        let reopened = CheckpointManager::new(fx.manager.state_dir(), CheckpointOptions::default());
+        for (checkpoint, dispatch, before) in steps.into_iter().rev() {
+            let history = reopened
+                .load_tool_history(&fx.workdir, "session", &[Some(dispatch)])
+                .unwrap();
+            let report = reopened
+                .restore_branch(&fx.workdir, &checkpoint, &history, false)
+                .unwrap();
+            assert_eq!(report.restored, [path]);
+            assert!(report.skipped_user_edits.is_empty());
+            assert_eq!(
+                fs::read_to_string(fx.workdir.join(path)).unwrap(),
+                format!("{before}{user}")
+            );
+        }
+    }
+}
+
+#[test]
+fn conflicting_branch_rewind_reports_lines_and_preserves_the_entire_file() {
+    let fx = fixture(2);
+    let path = "src/a.py";
+    let before = "a=1\n# middle\nb=2\n";
+    let after = "a=3\n# middle\nb=4\n";
+    let user = "a=99\n# middle\nb=4\n";
+    let file = fx.workdir.join(path);
+    fs::write(&file, before).unwrap();
+    let commit = fx.snapshot();
+    fs::write(&file, user).unwrap();
+    let history = vec![Some(vec![observed_edit(path, before, after)])];
+    let report = fx
+        .manager
+        .restore_branch(&fx.workdir, &commit, &history, false)
+        .unwrap();
+    assert_eq!(report.skipped_user_edits, [path]);
+    assert!(report.restored.is_empty());
+    assert!(
+        report.skipped_details[0]
+            .reason
+            .contains("工作区第 1 行冲突")
+    );
+    assert!(
+        report.skipped_details[0]
+            .reason
+            .contains("第 1 行、第 3 行")
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), user);
+}
+
+#[test]
+fn incomplete_or_ignored_branch_evidence_never_replaces_files() {
+    let fx = fixture(2);
+    let commit = fx.snapshot();
+    let path = "src/a.py";
+    fs::write(fx.workdir.join(path), "a=7\n").unwrap();
+    fs::write(fx.workdir.join(".env"), "SECRET=2\n").unwrap();
+    fx.manager
+        .store_tool_history(
+            &fx.workdir,
+            "session",
+            "with-history",
+            vec![
+                observed_edit(path, "a=1\n", "a=7\n"),
+                observed_edit(".env", "SECRET=1\n", "SECRET=2\n"),
+            ],
+        )
+        .unwrap();
+    let present = Some("with-history".into());
+    let history = fx
+        .manager
+        .load_tool_history(&fx.workdir, "session", &[present.clone()])
+        .unwrap();
+    let ignored = history[0]
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|file| file.path == ".env")
+        .unwrap();
+    assert!(!ignored.proven);
+    assert!(ignored.before.is_none() && ignored.after.is_none());
+    let history = fx
+        .manager
+        .load_tool_history(
+            &fx.workdir,
+            "session",
+            &[present, Some("interrupted".into())],
+        )
+        .unwrap();
+    let report = fx
+        .manager
+        .restore_branch(&fx.workdir, &commit, &history, false)
+        .unwrap();
+    assert!(report.restored.is_empty());
+    assert_eq!(fs::read_to_string(fx.workdir.join(path)).unwrap(), "a=7\n");
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join(".env")).unwrap(),
+        "SECRET=2\n"
+    );
+}
+
+#[test]
+fn rollback_keeps_a_user_edit_made_while_a_later_replacement_syncs() {
+    let fx = fixture(2);
+    let commit = fx.snapshot();
+    let first = fx.workdir.join("src/a.py");
+    let second = fx.workdir.join("src/b.py");
+    fs::write(&first, "agent first\n").unwrap();
+    fs::write(&second, "agent second\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(
+        &mut ledger,
+        &[
+            (FileChangeKind::Modify, "src/a.py", None),
+            (FileChangeKind::Modify, "src/b.py", None),
+        ],
+    );
+    let calls = std::cell::Cell::new(0);
+    let error = fx
+        .manager
+        .restore_inner_with_sync(&fx.workdir, Some(&commit), &ledger, false, |file| {
+            file.sync_all()?;
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::write(&second, "user concurrent edit\n")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        CheckpointError::RestoreFailed {
+            rolled_back: true,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(first).unwrap(), "agent first\n");
+    assert_eq!(
+        fs::read_to_string(second).unwrap(),
+        "user concurrent edit\n"
+    );
+}
+
+#[test]
+fn redo_does_not_recreate_a_file_the_user_deleted_during_preparation() {
+    let fx = fixture(2);
+    let commit = fx.snapshot();
+    let file = fx.workdir.join("src/a.py");
+    fs::write(&file, "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let mut pending = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap()
+        .into_undo_files();
+    let err = apply_restore_undo_report_with_sync(&fx.workdir, &mut pending, |stage| {
+        stage.sync_all()?;
+        fs::remove_file(&file)
+    })
+    .unwrap_err();
+    assert!(matches!(err, CheckpointError::RestoreRace { .. }));
+    assert!(!file.exists());
+    assert_eq!(pending.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_editor_that_kept_the_old_inode_can_still_save_after_undo_and_redo() {
+    use std::io::Write;
+
+    let fx = fixture(2);
+    let file = fx.workdir.join("src/a.py");
+    let commit = fx.snapshot();
+    fs::write(&file, "a=7\nuser line\n").unwrap();
+    let mut old_editor = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    let history = vec![Some(vec![observed_edit("src/a.py", "a=1\n", "a=7\n")])];
+    let report = fx
+        .manager
+        .restore_branch(&fx.workdir, &commit, &history, false)
+        .unwrap();
+    let old_archive = report.retained_originals[0].recovery_path.clone();
+    assert!(old_archive.starts_with(fx.manager.state_dir()));
+    writeln!(old_editor, "saved after undo").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a=1\nuser line\n");
+    assert_eq!(
+        fs::read_to_string(&old_archive).unwrap(),
+        "a=7\nuser line\nsaved after undo\n"
+    );
+
+    let mut redo_editor = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    let redo =
+        crate::checkpoint::apply_restore_undo_report(&fx.workdir, &mut report.into_undo_files())
+            .unwrap();
+    writeln!(redo_editor, "saved after redo").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a=7\nuser line\n");
+    assert_eq!(
+        fs::read_to_string(&redo.retained_originals[0].recovery_path).unwrap(),
+        "a=1\nuser line\nsaved after redo\n"
     );
 }

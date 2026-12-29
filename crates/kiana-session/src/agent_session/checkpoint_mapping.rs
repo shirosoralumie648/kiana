@@ -1,7 +1,7 @@
 //! Links checkpoint commits to the user entries that preceded tool execution.
 
 use super::*;
-use crate::checkpoint::CheckpointMetadata;
+use crate::checkpoint::CheckpointOutcome;
 
 pub const CHECKPOINT_CUSTOM_TYPE: &str = "kiana.checkpoint";
 
@@ -64,67 +64,150 @@ impl CheckpointMapping {
     }
 }
 
-pub(super) struct PendingCheckpoint {
-    session_id: String,
-    mapping: CheckpointMapping,
+fn last_user_entry(branch: &[SessionEntry]) -> Option<&str> {
+    branch.iter().rev().find_map(|entry| match entry {
+        SessionEntry::Message(entry) if entry.message.role() == "user" => Some(entry.id.as_str()),
+        _ => None,
+    })
+}
+
+fn write_path_scope(
+    project: &crate::workspace_confinement::WorkspaceConfinement,
+    paths: &[PathBuf],
+) -> (bool, bool) {
+    // Shell calls can have no statically known write targets. Keep a local
+    // snapshot when the command starts in this project.
+    let mut has_local = paths.is_empty();
+    let mut has_external = false;
+    for path in paths {
+        if project.contains(path) {
+            has_local = true;
+        } else {
+            has_external = true;
+        }
+    }
+    (has_local, has_external)
 }
 
 impl Core {
-    pub(super) fn queue_checkpoint_mapping(
+    pub(super) fn checkpoint_before_mutating_tool(
         &self,
-        session_id: String,
-        metadata: CheckpointMetadata,
-        tool_call: &kiana_agent_core::types::AgentToolCall,
-    ) {
-        let branch = self.branch();
-        let Some(turn_entry_id) = branch.iter().rev().find_map(|entry| match entry {
-            SessionEntry::Message(entry) if entry.message.role() == "user" => {
-                Some(entry.id.clone())
-            }
-            _ => None,
-        }) else {
-            return;
+        context: &BeforeToolCallContext,
+    ) -> Result<(), String> {
+        let Some(continuity) = &self.continuity else {
+            return Ok(());
         };
-        lock(&self.pending_checkpoints).push(PendingCheckpoint {
-            session_id,
-            mapping: CheckpointMapping {
-                commit_sha: metadata.commit,
-                turn_entry_id,
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                created_at_ms: metadata.last_touch_ms,
-                work_id: crate::work_context::active_work_from_entries(&branch),
-            },
+        if continuity.checkpoint_manager().is_none() {
+            return Ok(());
+        }
+        let tool_name = &context.tool_call.name;
+        if self.remote_tools.is_some() || !crate::checkpoint::is_mutating_tool(tool_name) {
+            return Ok(());
+        }
+
+        let workdir = Path::new(&self.cwd);
+        let canonical = workdir.canonicalize().map_err(|error| error.to_string())?;
+        // Rewind restores the session's project only. Never attach an isolated child
+        // workspace's commit or use a local snapshot for a remote project.
+        let scope = crate::workspace_confinement::current_workspace_root_override()
+            .or_else(crate::workspace_confinement::current_tool_root_override)
+            .unwrap_or_else(|| self.permission_project_root());
+        let request = self.tool_permission_request(tool_name, context.args.get());
+        let in_project = scope.canonicalize().as_deref().ok() == Some(canonical.as_path())
+            && request
+                .cwd
+                .canonicalize()
+                .is_ok_and(|cwd| cwd.starts_with(&canonical));
+        if !in_project {
+            self.warn_checkpoint_scope();
+            return Ok(());
+        }
+        let project = crate::workspace_confinement::WorkspaceConfinement::new(canonical);
+        let (has_local_writes, has_external_writes) = write_path_scope(&project, &request.paths);
+        if has_external_writes {
+            self.warn_checkpoint_scope();
+        }
+        if !has_local_writes {
+            return Ok(());
+        }
+        self.persist_checkpoint_before_tool(continuity, workdir, &context.tool_call)
+    }
+
+    fn warn_checkpoint_scope(&self) {
+        self.emit(AgentSessionEvent::HookNotification {
+            hook_event: "checkpoint".into(),
+            level: "warning".into(),
+            message: "这次工具调用涉及当前项目外的路径。回退只能恢复当前项目内有记录的修改。"
+                .into(),
         });
     }
 
-    pub(super) fn flush_checkpoint_mappings(&self) {
-        if self.is_streaming_active() || self.side_active() {
-            return;
-        }
-        let pending = std::mem::take(&mut *lock(&self.pending_checkpoints));
-        for PendingCheckpoint {
-            session_id,
-            mapping,
-        } in pending
+    fn persist_checkpoint_before_tool(
+        &self,
+        continuity: &ContinuityRuntime,
+        workdir: &Path,
+        tool_call: &kiana_agent_core::types::AgentToolCall,
+    ) -> Result<(), String> {
+        let (session_id, session_file, leaf_id, branch) = self.with_session(|manager| {
+            (
+                manager.get_session_id().to_owned(),
+                manager.get_session_file().map(str::to_owned),
+                manager.get_leaf_id().map(str::to_owned),
+                manager.get_branch(None),
+            )
+        });
+        let Some(turn_entry_id) = last_user_entry(&branch) else {
+            // Host-initiated tools can run without a user turn to restore.
+            return Ok(());
+        };
+        if branch
+            .iter()
+            .filter_map(CheckpointMapping::from_entry)
+            .any(|mapping| mapping.turn_entry_id == turn_entry_id)
         {
-            let result = self.with_session_mut(|manager| {
-                if manager.get_session_id() != session_id
-                    || manager.get_entry(&mapping.turn_entry_id).is_none()
-                {
-                    return Ok(());
-                }
-                // SessionManager writes custom entries through kiana_json::js_object::stringify.
-                manager
-                    .append_custom_entry(CHECKPOINT_CUSTOM_TYPE, Some(mapping.payload()))
-                    .map(|_| ())
-            });
-            if let Err(error) = result
-                && let Some(continuity) = &self.continuity
-            {
-                continuity.push_diagnostic(format!("checkpoint mapping failed: {error}"));
-            }
+            return Ok(());
         }
+        let turn_id = format!(
+            "{session_id}:{}:{}",
+            self.run_sequence.load(Ordering::SeqCst),
+            self.turn_index.load(Ordering::SeqCst)
+        );
+        let outcome = continuity
+            .checkpoint_before_tool(workdir, &turn_id, &tool_call.name)
+            .ok_or("工作区快照创建失败。")?;
+        let (CheckpointOutcome::Created(metadata) | CheckpointOutcome::Unchanged(metadata)) =
+            outcome
+        else {
+            return Ok(());
+        };
+        let mapping = CheckpointMapping {
+            commit_sha: metadata.commit,
+            turn_entry_id: turn_entry_id.to_owned(),
+            tool_call_id: tool_call.id.clone(),
+            tool_name: tool_call.name.clone(),
+            created_at_ms: metadata.last_touch_ms,
+            work_id: crate::work_context::active_work_from_entries(&branch),
+        };
+        // User and assistant tool-call messages have already completed their MessageEnd
+        // writes. The custom entry is a child of that same branch, invisible to the model.
+        // The writer lease revalidates the owner and parent after refreshing disk state.
+        let result = self.with_session_mut(|manager| {
+            manager.append_custom_if(CHECKPOINT_CUSTOM_TYPE, mapping.payload(), |current| {
+                current.get_session_id() == session_id
+                    && current.get_session_file() == session_file.as_deref()
+                    && current.get_leaf_id() == leaf_id.as_deref()
+            })
+        });
+        let result = result
+            .map_err(|error| error.to_string())
+            .and_then(|entry| entry.ok_or_else(|| "会话分支已变化，请重新发起操作。".into()));
+        if result.is_err()
+            && let Some(checkpoint_manager) = continuity.checkpoint_manager()
+        {
+            // A failed append cannot make the next tool skip the durable mapping.
+            checkpoint_manager.forget_checkpoint_turn(turn_id, metadata.workdir);
+        }
+        result.map(|_| ())
     }
 }
 
@@ -147,5 +230,43 @@ impl AgentSession {
             .iter()
             .filter_map(CheckpointMapping::from_entry)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_confinement::WorkspaceConfinement;
+
+    #[test]
+    fn classifies_local_external_mixed_and_unspecified_tool_targets() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let cwd = parent.join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let project = WorkspaceConfinement::new(cwd.clone());
+        let local = cwd.join("local.txt");
+        let external = parent.join("external.txt");
+        let write = PermissionRequest::from_tool_call(
+            "write",
+            &serde_json::json!({"path": external}),
+            cwd.clone(),
+        );
+        assert_eq!(write_path_scope(&project, &write.paths), (false, true));
+
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: local.txt\n+local\n*** Add File: {}\n+external\n*** End Patch",
+            external.display()
+        );
+        let args = Core::tool_permission_args(
+            "apply_patch",
+            true,
+            serde_json::json!({"patch": patch}),
+            None,
+        );
+        let mixed = PermissionRequest::from_tool_call("apply_patch", &args, cwd);
+        assert_eq!(write_path_scope(&project, &mixed.paths), (true, true));
+        assert_eq!(write_path_scope(&project, &[local]), (true, false));
+        assert_eq!(write_path_scope(&project, &[]), (true, false));
     }
 }

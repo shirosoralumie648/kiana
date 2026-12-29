@@ -457,7 +457,6 @@ impl Core {
             memory_resolution: Mutex::new(memory_resolution),
             output_language_override,
             continuity,
-            pending_checkpoints: Mutex::new(Vec::new()),
             side_session: Mutex::new(None),
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),
             recovery_lock: tokio::sync::Mutex::new(()),
@@ -1096,7 +1095,6 @@ impl Core {
             *will_retry = self.will_retry_fast_mode(message);
         }
         if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
-            self.flush_checkpoint_mappings();
             *lock(&self.fallback_turn) = post_run::FallbackTurn::default();
             lock(&self.last_fast_mode_request).take();
             lock(&self.fast_mode_retry).take();

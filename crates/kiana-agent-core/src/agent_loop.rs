@@ -54,6 +54,7 @@ use argument_repair::{
 };
 use tool_scheduler::{execute_tool_calls, wait_or_cancel, wait_or_cancel_with_grace};
 use tool_scope::PrepaidToolUsage;
+use tool_scope::drain_tool_updates;
 pub use tool_scope::{ToolExecutionScope, ToolHookLease};
 use tool_suggestions::unknown_tool_message;
 
@@ -1531,28 +1532,6 @@ impl Drop for ToolUpdateCallGuard {
     }
 }
 
-/// 在工具执行期间持续把 `onUpdate` 事件按提交顺序 await 掉。
-///
-/// 与 `execute()` 通过 `tokio::join!` 并发推进：长耗时工具（bash、编辑）的进度事件在
-/// 运行中就送达宿主，而不是等工具 settle 后一次性补发。事件之间仍保持提交顺序。
-async fn drain_tool_updates(updates: Arc<Mutex<ToolUpdateCollection>>) {
-    loop {
-        let (pending, done, notify) = {
-            let mut state = lock(&updates);
-            let pending = std::mem::take(&mut state.events);
-            let done = !state.accepting && state.in_flight == 0;
-            (pending, done, Arc::clone(&state.notify))
-        };
-        for event in pending {
-            event.await;
-        }
-        if done {
-            return;
-        }
-        notify.notified().await;
-    }
-}
-
 /// `executePreparedToolCall`：计时并执行工具，同时派发 `onUpdate` 回报。
 ///
 /// `durationMs` 只围绕 `execute()` 本身；工具抛错时同样保留（因此 `tool_execution_end`
@@ -1578,6 +1557,7 @@ async fn execute_prepared_tool_call(
         tool,
         args,
         repair_note,
+        lease,
         ..
     } = prepared
     else {
@@ -1637,7 +1617,8 @@ async fn execute_prepared_tool_call(
                 .await
         })
         .catch_unwind();
-        let result = match wait_or_cancel_with_grace(execution, signal.as_ref()).await {
+        let result = match wait_or_cancel_with_grace(lease.scope(execution), signal.as_ref()).await
+        {
             Some(Ok(result)) => result.map_err(|error| error.message),
             Some(Err(_)) => Err("Tool execution panicked".to_owned()),
             None => Err("Operation aborted".to_owned()),

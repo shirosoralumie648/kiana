@@ -59,8 +59,8 @@ pub(crate) struct AppendTransactionMarker {
 ///
 /// 职责：持有会话文件的全部条目（`file_entries`）与派生索引（`by_id`、标签表、leaf
 /// 指针），提供追加、投影、树遍历与分支操作。除显式调用 `set_session_file` 重新加载外，
-/// 读取都基于内存副本；写操作只有两种——`persist_last_entry` 追加一条，或
-/// `rewrite_file` 全量覆盖（迁移 / 分支切分）。
+/// 读取都基于内存副本。普通条目走 `persist_last_entry`，迁移和分支切分走
+/// `rewrite_file`，分支选择会原子发布完整的新记录。
 ///
 /// 并发：持久化写路径必须先持有 [`SessionWriterLease`]（见 `ensure_writer_lease`）。
 /// lease 是进程内共享、跨进程独占的；进程内同一 lease 的写入由 `SessionWriterLease::lock`
@@ -70,8 +70,8 @@ pub(crate) struct AppendTransactionMarker {
 /// - `file_entries` 的顺序与文件行序一致，header 是首个 `type:"session"` 的条目；
 /// - `by_id` 只含 id 为字符串的条目，同 id 后者覆盖前者；非字符串 id 由
 ///   `other_index_keys` / `undefined_index_key` 单独计数（供 `get_entry_count`）；
-/// - `leaf_id` 指向最后一条非 header 条目的 id（`build_index` 时重建），每次追加后前进到
-///   新条目；
+/// - `leaf_id` 由最后一条非 header 记录重建：普通条目推进到自身，分支选择记录指向
+///   其所选的父条目；
 /// - `persist == false` 时 `session_file` 为 `None`，所有写盘函数都是 no-op。
 ///
 /// 并发：`append_*` / `branch*` 需要 `&mut self`；跨线程共享由持有它的

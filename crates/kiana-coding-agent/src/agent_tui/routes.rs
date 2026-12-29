@@ -23,7 +23,7 @@ routes! {
     Trust => "/trust",
     Login => "/login" | "/logout",
     Compact => "/compact",
-    Rewind => "/rewind" | "/undo" | "/checkpoint",
+    Rewind => "/rewind" | "/undo" | "/redo" | "/checkpoint",
     Config => "/settings" | "/config" | "/hooks" | "/theme" | "/scoped-models" | "/reload" | "/autocompact" | "/fast",
     New => "/new",
     Resume => "/resume",

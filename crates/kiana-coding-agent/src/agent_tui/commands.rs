@@ -217,6 +217,9 @@ impl Ui {
             Action::Login => return self.provider_panel(name == "/logout", args).await,
             Action::Compact => return self.compact(args),
             Action::Rewind if args.is_empty() => {
+                if name == "/redo" {
+                    return self.redo_checkpoint(rpc).await;
+                }
                 return self.rewind_menu(rpc, name == "/undo").await;
             }
             Action::New if args.is_empty() => return Box::pin(self.switch_to(rpc, None)).await,
