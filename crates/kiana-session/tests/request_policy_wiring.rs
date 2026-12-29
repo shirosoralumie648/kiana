@@ -600,9 +600,9 @@ async fn compaction_prefix_request_keeps_the_same_prefix_bytes_and_cache_breakpo
             options.base.max_retries = Some(0);
             let inner = Arc::clone(&inner);
             Box::pin(async move {
-                inner(model, context, Some(options))
-                    .await
-                    .map(|_| reply_stream("## Objective\ncheckpoint"))
+                let stream = inner(model, context, Some(options)).await?;
+                stream.result().await.expect("summary request stream ended");
+                Ok(reply_stream("## Objective\ncheckpoint"))
             })
         });
     let preparation = CompactionPreparation {
