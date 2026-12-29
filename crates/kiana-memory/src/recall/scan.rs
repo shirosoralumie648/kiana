@@ -15,8 +15,7 @@ impl RecallSession {
             query,
             selector,
             config,
-            crate::service::now_millis(),
-            None,
+            (crate::service::now_millis(), None),
         )
         .await
     }
