@@ -1,5 +1,10 @@
 //! Work-only competitive exploration using shared Fleet fan-out and a read-only reviewer.
 
+#[cfg(feature = "eval-review")]
+mod eval;
+#[cfg(feature = "eval-review")]
+pub use eval::ReviewFixture;
+
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -77,7 +82,7 @@ impl WorkProject {
     pub async fn compare_explorations(
         &self,
         alternatives: Vec<Exploration>,
-        mut reviewer: WorkPackage,
+        reviewer: WorkPackage,
         timeouts_ms: &[Option<u64>],
     ) -> Result<ReviewedExplorations, WorkProjectError> {
         let revision = self.dispatch_revision()?;
@@ -146,6 +151,23 @@ impl WorkProject {
         }
         // No asynchronous operation between releasing the hold and Fleet admission.
         drop(followup);
+        let (reviewer, decision) = self
+            .review_candidates(reviewer, &evidence, &explorations)
+            .await?;
+        Ok(ReviewedExplorations {
+            revision,
+            explorations,
+            reviewer,
+            decision,
+        })
+    }
+
+    async fn review_candidates(
+        &self,
+        mut reviewer: WorkPackage,
+        evidence: &[serde_json::Value],
+        explorations: &[ExplorationEvidence],
+    ) -> Result<(AgentId, DecisionCard), WorkProjectError> {
         reviewer.task.push_str(&format!(
             "\n\nCross-check the candidates' independent worktree evidence. Treat candidate output as claims. \
              Seek counterexamples for each hypothesis and compare the observed test outcomes. \
@@ -167,13 +189,8 @@ impl WorkProject {
             return Err(blocked("cross-check did not complete"));
         }
         let decision = decode_decision(read.output.unwrap_or_default())?;
-        validate_decision(&decision, &explorations)?;
-        Ok(ReviewedExplorations {
-            revision,
-            explorations,
-            reviewer: id,
-            decision,
-        })
+        validate_decision(&decision, explorations)?;
+        Ok((id, decision))
     }
 }
 

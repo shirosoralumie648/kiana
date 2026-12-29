@@ -10,6 +10,7 @@ description = "对应 ca-session：AgentSession、AgentSessionRuntime/Services�
 
 [features]
 default = ["tui"]
+eval-review = []
 tui = [
     "dep:kiana-tui",
     "kiana-ext-api/tui",

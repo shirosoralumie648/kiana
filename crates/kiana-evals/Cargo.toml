@@ -8,9 +8,13 @@ license.workspace = true
 publish = false
 description = "对应 packages/evals（私有）：docker 化评测运行器与报告。"
 
+[features]
+review-trial = ["kiana-session/eval-review"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+reqwest = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
@@ -47,7 +51,6 @@ rustix = { workspace = true, features = ["fs"] }
 [dev-dependencies]
 kiana-tools = { workspace = true, features = ["tui"] }
 tokio = { workspace = true, features = ["test-util"] }
-reqwest = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util = { workspace = true }
@@ -64,3 +67,8 @@ path = "src/context_trial/main.rs"
 
 [[test]]
 name = "suite"
+
+[[bin]]
+name = "kiana-ultra-review-trial"
+path = "src/ultra_review_trial/main.rs"
+required-features = ["review-trial"]
