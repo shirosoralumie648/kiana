@@ -104,7 +104,7 @@ fn usage_token_count(value: &serde_json::Value) -> Option<u64> {
             && number >= 0.0
             && number.fract() == 0.0
             && number < 18_446_744_073_709_551_616.0)
-            .then(|| number as u64)
+            .then_some(number as u64)
     })
 }
 

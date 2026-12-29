@@ -3079,6 +3079,7 @@ async fn process_websocket_stream(
     let mut socket = acquired.socket.take().expect("acquire returns a socket");
     let _receipt =
         match send_websocket_model_frame(&mut socket, &request_body, options.base.signal.as_ref())
+            .map_err(|error| *error)
             .await
         {
             Ok(receipt) => receipt,
