@@ -1,0 +1,140 @@
+name: Temporary R10 targeted diagnostics
+on:
+  push:
+    branches: [diag/d29-r10-final]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  CARGO_BUILD_JOBS: "4"
+  TERM: xterm-256color
+  COLORTERM: truecolor
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install isolated test dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap poppler-utils python3-pytest openssh-client fd-find ripgrep
+          bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
+          mkdir -p "$RUNNER_TEMP/search-tools"
+          ln -s "$(command -v fdfind)" "$RUNNER_TEMP/search-tools/fd"
+          printf '%s\n' "$RUNNER_TEMP/search-tools" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned SSH fixture dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: -r scripts/ssh_fixture_requirements.txt
+          python3 -c 'import paramiko'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: kiana-sdk-ci-ubuntu22
+          save-if: "false"
+      - name: Build real binary
+        run: cargo build --locked -p kiana-coding-agent --bin kiana
+      - name: Package uninstrumented CLI and product identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/kiana-product"
+          cp target/debug/kiana "$RUNNER_TEMP/kiana-product/kiana"
+          git rev-parse HEAD^ > "$RUNNER_TEMP/kiana-product/product-commit.txt"
+          (cd "$RUNNER_TEMP/kiana-product" && sha256sum kiana > SHA256SUMS && tar -czf "$RUNNER_TEMP/kiana-product.tar.gz" kiana product-commit.txt SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r10-uninstrumented-kiana-linux
+          path: ${{ runner.temp }}/kiana-product.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+      - name: Original 160-step and idle performance
+        if: always()
+        env:
+          KIANA_TEST_BIN: ${{ github.workspace }}/target/debug/kiana
+        run: python3 -B .github/diagnostics/r10-python.py test_runtime_performance.RuntimePerformance.test_idle_cpu_and_per_step_overhead_after_160_tool_calls
+      - name: Real loopback SSH
+        if: always()
+        env:
+          KIANA_TEST_BIN: ${{ github.workspace }}/target/debug/kiana
+        run: python3 -B .github/diagnostics/r10-python.py test_ssh_terminal.SshAuto.test_ssh_short_disconnect_auto_mode_reconnects_with_enter
+      - name: Work repair loopback
+        if: always()
+        env:
+          KIANA_TEST_BIN: ${{ github.workspace }}/target/debug/kiana
+        run: python3 -B .github/diagnostics/r10-python.py test_work_team_tui.Desk.test_dispatch_card_and_reports_from_another_directory
+  linux-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install gate test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fd-find ripgrep bubblewrap poppler-utils openssh-server
+          mkdir -p "$RUNNER_TEMP/search-tools"
+          ln -s "$(command -v fdfind)" "$RUNNER_TEMP/search-tools/fd"
+          printf '%s\n' "$RUNNER_TEMP/search-tools" >> "$GITHUB_PATH"
+      - name: Check isolated namespaces
+        run: bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        if: always()
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: always()
+        with:
+          shared-key: kiana-ci
+          save-if: "false"
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        if: always()
+        with:
+          tool: nextest@0.9.154
+      - name: Build CLI for integration tests
+        if: always()
+        run: cargo build --locked -p kiana-coding-agent --bin kiana
+      - name: Exact Linux regression cases
+        if: always()
+        run: python3 -B .github/diagnostics/r10.py
+      - name: Apply reviewed temporary diagnostics
+        id: apply_diag
+        if: always()
+        run: |
+          for encoded in .github/diagnostics/r10-{ckpt,side,skill,sdk}.b64; do
+            base64 -d "$encoded" > "$RUNNER_TEMP/r10.patch"
+            git apply --check "$RUNNER_TEMP/r10.patch" || { echo "DIAGNOSTIC MISSED: $encoded"; exit 1; }
+            git apply "$RUNNER_TEMP/r10.patch" || exit 1
+          done
+      - name: Repeat five cases with diagnostics
+        if: always() && steps.apply_diag.outcome == 'success'
+        run: python3 -B .github/diagnostics/r10.py diagnostic
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: kiana-ci-windows
+          save-if: "false"
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        with:
+          tool: nextest@0.9.154
+      - name: Exact Windows regressions
+        run: python -B .github/diagnostics/r10.py windows
