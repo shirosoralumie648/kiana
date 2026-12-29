@@ -497,7 +497,8 @@ async fn execute_headless_outputs_permissions_and_tasks_text_without_a_model() {
             .await
             .expect("panel command")
             .expect("text");
-        assert_eq!(tasks, "Background tasks are not enabled for this session.");
+        assert!(tasks.contains("Background tasks are not enabled for this session."));
+        assert!(tasks.contains("当前 Work"));
 
         match execute_headless(&session, "/tasks all").await {
             Some(Err(message)) => assert_eq!(message, "Usage: /tasks"),
