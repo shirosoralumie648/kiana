@@ -119,6 +119,8 @@ if ((Get-FileHash -Algorithm SHA256 $package.FullName).Hash -ne $expected) { thr
 | “撤销上次还原” | 撤销最近一次文件还原，期间又有编辑时拒绝覆盖 |
 | “写意见”和“发送审查意见” | 在若干文件或行旁记录意见，再汇总为一条 Agent 消息 |
 
+审批中可安全展示的多行文件写入和编辑显示逐行内容预览，保留完整原始参数供核对；无法解析时只显示原始参数。编辑预览不是完整文件差异，允许一次之前仍需读完整参数。
+
 ### 影响范围无法静态确认的 shell 命令
 
 在 IDE 的已授权项目（Space）里，`python3 -m pytest`、`node index.js`、`python3 main.py`、`source .venv/bin/activate && pytest` 这类静态分析无法确定读写范围的命令不再被直接静默拒绝：
