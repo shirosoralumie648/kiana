@@ -622,7 +622,14 @@ async fn permission_mcp_allow_deny_hidden_and_invalid_results() {
     if !node_available() {
         return;
     }
-    for mode in ["allow_updated", "deny", "non_text", "bad_json"] {
+    for mode in [
+        "allow",
+        "allow_updated",
+        "deny",
+        "non_text",
+        "bad_json",
+        "error_allow",
+    ] {
         let server = MockServer::start().await;
         let project = Project::new();
         project.model(&server);
@@ -646,11 +653,15 @@ async fn permission_mcp_allow_deny_hidden_and_invalid_results() {
         assert_result(&result, "success", "stop");
         let denials = result["permission_denials"].as_array().unwrap();
         let cwd = project.root().join("project");
-        assert!(!cwd.join("a.txt").exists());
-        if mode == "allow_updated" {
+        if mode == "allow" {
+            assert!(cwd.join("a.txt").exists());
+            assert!(denials.is_empty());
+        } else if mode == "allow_updated" {
+            assert!(!cwd.join("a.txt").exists());
             assert_eq!(fs::read(cwd.join("b.txt")).unwrap(), b"approved by mcp");
             assert!(denials.is_empty());
         } else {
+            assert!(!cwd.join("a.txt").exists());
             assert!(!cwd.join("b.txt").exists());
             assert_eq!(denials.len(), 1);
             let reason = denials[0]["reason"].as_str().unwrap();
@@ -660,7 +671,7 @@ async fn permission_mcp_allow_deny_hidden_and_invalid_results() {
                     reason,
                     r#"Permission prompt tool returned an invalid result. Expected a single text block param with type="text" and a string text value."#
                 ),
-                "bad_json" => assert!(
+                "bad_json" | "error_allow" => assert!(
                     reason.starts_with("Tool permission request failed: "),
                     "{reason}"
                 ),
