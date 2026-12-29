@@ -558,7 +558,7 @@ impl Core {
                 .map_err(|error| error.to_string())?;
             Ok(manager.get_entry(&id).cloned())
         })?;
-        if entry_type != "kiana.work.compile" {
+        if entry_type != super::request_compile::WORK_COMPILE_ENTRY {
             self.invalidate_work_scope();
         }
         if entry_type == crate::work_context::ACTIVE_WORK_CUSTOM_TYPE {
