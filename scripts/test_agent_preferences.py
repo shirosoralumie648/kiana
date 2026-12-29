@@ -192,11 +192,15 @@ class Sandbox(mouse.Mouse):
 
 
 class Models(catalog.Online):
+    def move_to_model(self, model_id):
+        self.key(DOWN, f"› {model_id}")
+
     def test_available_models_and_unconfigured_catalog_entry(self):
         self.size(24, 80)
         self.send("/model", "显示全部")
         view = "\n".join(self.rows().values())
-        self.assertIn("1 / 2", view)
+        self.assertIn("fresh-a", view)
+        self.assertIn("fresh-b", view)
         self.assertNotIn("未配置", view)
         self.assertNotIn("amazon-bedrock", view)
         self.key("\x1b[F", "› high")
@@ -228,7 +232,7 @@ class Models(catalog.Online):
         settings = self.root / "agent" / "settings.json"
         before = settings.read_bytes() if settings.exists() else None
         self.send("/model", "fresh-b")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.key("\t", "● 设为默认")
         self.key("\r", "Enter 确认切换")
         self.assertFalse(self.requests)
@@ -242,7 +246,7 @@ class Models(catalog.Online):
 
     def test_non_reasoning_default_sends_no_effort_after_restart(self):
         self.send("/model", "fresh-b")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.key("\t", "● 设为默认")
         self.key("\r", "Enter 确认切换")
         self.key("\r", "已设为默认")
@@ -265,7 +269,7 @@ class Models(catalog.Online):
         self.assertNotIn("low", row)
         self.key(RIGHT, "› 思考强度")
         self.key("\t", "● 设为默认")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.assertIn("这个模型不支持调整思考强度", "".join(self.rows().values()))
         self.assertFalse(any("←→ 强度" in s for s in self.rows().values()))
         self.key("\x1b", "描述任务")
@@ -285,7 +289,7 @@ class Models(catalog.Online):
         path = self.root / "agent" / "settings.json"
         before = path.read_bytes()
         self.send("/model", "fresh-b")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.key("\t", "● 设为默认")
         self.server.models.pop()
         self.key("\x12", "所选模型或强度已不可用")

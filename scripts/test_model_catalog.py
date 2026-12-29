@@ -572,7 +572,7 @@ class WorkCatalog(Online):
         self.update()
         self.point("Ctrl+R 刷新", "正在刷新模型目录")
         self.assertTrue(self.server.entered.wait(timeout=5))
-        self.key("\x1b[B", "2 / 2")
+        self.key("\x1b[B", "› fresh-b")
         self.server.release.set()
         self.expect("fresh-c")
         self.key("\r", "切换模型报价")

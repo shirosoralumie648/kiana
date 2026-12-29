@@ -119,11 +119,13 @@ class Onboarding(agent.Terminal):
         self.assertIn("非对话",view)
         self.assertIn("[ ] vector",view)
         self.assertIn("上游返回",view)
-        self.assertEqual(self.save()["contextWindow"],46080)
+        model = self.save()
+        self.assertEqual(model["contextWindow"],46080)
         self.assertNotIn("local", json.loads((self.agent/"auth.json").read_text()) if (self.agent/"auth.json").exists() else {})
-        self.send("/model","1 / 1")
-        self.key("\x1b","描述任务")
+        self.send(f"/model local/{model['id']}","切换模型报价")
+        self.key("\r",f"已切换至 local/{model['id']}")
         self.chat("CATALOG-REPLY-1","/v1/chat/completions")
+        self.assertEqual(self.server.requests[-1]["model"],model["id"])
 
     def test_responses(self):
         self.connect(1)
