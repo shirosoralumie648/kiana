@@ -1011,3 +1011,306 @@ async fn legacy_job_json_without_new_fields_loads_and_runs() {
     assert_eq!(executions[0].reason, None);
     assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
 }
+
+struct InterleavingDispatcher {
+    other: Arc<FileCronStore>,
+    operation: u8,
+    fail: bool,
+    now: i64,
+}
+
+#[async_trait]
+impl JobDispatcher for InterleavingDispatcher {
+    async fn dispatch(&self, request: DispatchRequest) -> Result<(), String> {
+        let scheduler = CronScheduler::new(
+            self.other.clone(),
+            ProcessFingerprint::current(),
+            CronConfig::default(),
+            Arc::new(RecordingDispatcher::default()),
+        );
+        if self.operation == 3 {
+            self.other
+                .update_execution(&request.execution_id, |execution| {
+                    execution.owner = ProcessFingerprint::for_pid(999_999_999);
+                    Some(())
+                })
+                .expect("replace owner");
+        } else if self.operation == 2 {
+            scheduler
+                .cancel_execution(&request.execution_id, self.now)
+                .expect("cancel");
+        } else {
+            scheduler
+                .claim_delivery(&request.execution_id, "first")
+                .expect("claim");
+            if self.operation == 1 {
+                scheduler
+                    .mark_delivered(&request.execution_id, "first", self.now)
+                    .expect("delivered");
+            }
+        }
+        if self.fail {
+            Err("failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn dispatch_completion_preserves_concurrent_delivery_and_cancellation() {
+    for operation in 0..4 {
+        for fail in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(FileCronStore::new(dir.path()).expect("store"));
+            let other = Arc::new(FileCronStore::new(dir.path()).expect("other"));
+            let now = at("2026-11-07T10:00:00Z");
+            store
+                .save_job(&job("race", ScheduleSpec::duration("1h"), now))
+                .expect("save");
+            let dispatcher = Arc::new(InterleavingDispatcher {
+                other,
+                operation,
+                fail,
+                now,
+            });
+            let scheduler = CronScheduler::new(
+                store,
+                ProcessFingerprint::current(),
+                CronConfig::default(),
+                dispatcher,
+            )
+            .with_clock(move || now);
+            scheduler.tick(now).await.expect("tick");
+            let reopened = FileCronStore::new(dir.path()).expect("reopen");
+            let execution = reopened
+                .list_executions()
+                .expect("executions")
+                .pop()
+                .expect("execution");
+            if operation >= 2 {
+                assert_eq!(
+                    execution.status,
+                    if operation == 2 {
+                        ExecutionStatus::Cancelled
+                    } else {
+                        ExecutionStatus::Running
+                    }
+                );
+                let job = reopened.get_job("race").expect("job").expect("exists");
+                assert_eq!(job.run_count, 0);
+                assert!(job.pending_slot.is_some());
+            } else {
+                let delivery = execution.delivery.expect("delivery retained");
+                assert_eq!(delivery.claim_token, "first");
+                assert_eq!(
+                    delivery.delivered_at,
+                    if operation == 1 { Some(now) } else { None }
+                );
+                assert!(
+                    reopened
+                        .claim_delivery(&execution.id, "second", now)
+                        .expect("claim")
+                        .is_none()
+                );
+                assert_eq!(
+                    execution.status,
+                    if fail {
+                        ExecutionStatus::Failed
+                    } else {
+                        ExecutionStatus::Completed
+                    }
+                );
+            }
+        }
+    }
+}
+
+struct CancelBeforeStartStore {
+    inner: FileCronStore,
+    other: FileCronStore,
+    now: i64,
+    supports_updates: bool,
+}
+
+impl CronStore for CancelBeforeStartStore {
+    fn list_jobs(&self) -> Result<Vec<CronJob>, CronStoreError> {
+        self.inner.list_jobs()
+    }
+    fn get_job(&self, id: &str) -> Result<Option<CronJob>, CronStoreError> {
+        self.inner.get_job(id)
+    }
+    fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
+        self.inner.save_job(job)
+    }
+    fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
+        self.inner.compare_and_swap_job(expected, job)
+    }
+    fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError> {
+        self.inner.save_execution(execution)?;
+        if execution.status == ExecutionStatus::Claimed {
+            let scheduler = CronScheduler::new(
+                Arc::new(FileCronStore::new(self.other.root())?),
+                ProcessFingerprint::current(),
+                CronConfig::default(),
+                Arc::new(RecordingDispatcher::default()),
+            );
+            scheduler
+                .cancel_execution(&execution.id, self.now)
+                .expect("cancel before start");
+        }
+        Ok(())
+    }
+    fn supports_atomic_execution_updates(&self) -> bool {
+        self.supports_updates
+    }
+
+    fn update_execution<R, F>(&self, id: &str, update: F) -> Result<Option<R>, CronStoreError>
+    where
+        F: FnOnce(&mut CronExecution) -> Option<R>,
+    {
+        self.inner.update_execution(id, update)
+    }
+    fn get_execution(&self, id: &str) -> Result<Option<CronExecution>, CronStoreError> {
+        self.inner.get_execution(id)
+    }
+    fn list_executions(&self) -> Result<Vec<CronExecution>, CronStoreError> {
+        self.inner.list_executions()
+    }
+    fn claim_delivery(
+        &self,
+        id: &str,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<DeliveryRecord>, CronStoreError> {
+        self.inner.claim_delivery(id, token, now)
+    }
+}
+
+#[tokio::test]
+async fn cancellation_between_claim_and_start_prevents_dispatch_and_recovers_pending() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: true,
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now))
+        .expect("save");
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    )
+    .with_clock(move || now);
+    scheduler.tick(now).await.expect("tick");
+    assert!(dispatcher.seen.lock().expect("seen").is_empty());
+    assert_eq!(
+        store.list_executions().expect("executions")[0].status,
+        ExecutionStatus::Cancelled
+    );
+    scheduler.tick(now).await.expect("recover");
+    assert!(
+        store
+            .get_job("race")
+            .expect("job")
+            .expect("exists")
+            .pending_slot
+            .is_none()
+    );
+    assert!(dispatcher.seen.lock().expect("seen").is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_store_fails_before_persisting_a_claim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: false,
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now))
+        .expect("save");
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    );
+    assert!(scheduler.tick(now).await.is_err());
+    assert!(store.list_executions().expect("executions").is_empty());
+    assert!(
+        store
+            .get_job("race")
+            .expect("job")
+            .expect("exists")
+            .pending_slot
+            .is_none()
+    );
+    assert!(dispatcher.seen.lock().expect("seen").is_empty());
+}
+
+#[tokio::test]
+async fn delivery_can_be_confirmed_after_dispatch_completion() {
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = at("2026-11-07T10:00:00Z");
+        let store = Arc::new(FileCronStore::new(dir.path()).expect("store"));
+        store
+            .save_job(&job("race", ScheduleSpec::duration("1h"), now))
+            .expect("save");
+        let dispatcher = Arc::new(RecordingDispatcher {
+            fail,
+            ..RecordingDispatcher::default()
+        });
+        let scheduler = CronScheduler::new(
+            store,
+            ProcessFingerprint::current(),
+            CronConfig::default(),
+            dispatcher,
+        )
+        .with_clock(move || now);
+        scheduler.tick(now).await.expect("tick");
+        let reopened = Arc::new(FileCronStore::new(dir.path()).expect("reopen"));
+        let execution = reopened
+            .list_executions()
+            .expect("executions")
+            .pop()
+            .expect("execution");
+        let observer = CronScheduler::new(
+            reopened.clone(),
+            ProcessFingerprint::current(),
+            CronConfig::default(),
+            Arc::new(RecordingDispatcher::default()),
+        );
+        observer
+            .claim_delivery(&execution.id, "first")
+            .expect("claim");
+        observer
+            .mark_delivered(&execution.id, "first", now)
+            .expect("delivered");
+        let reopened = FileCronStore::new(dir.path()).expect("reopen");
+        let delivery = reopened
+            .get_execution(&execution.id)
+            .expect("execution")
+            .expect("exists")
+            .delivery
+            .expect("delivery");
+        assert_eq!(delivery.delivered_at, Some(now));
+        assert!(
+            reopened
+                .claim_delivery(&execution.id, "second", now)
+                .expect("claim")
+                .is_none()
+        );
+    }
+}

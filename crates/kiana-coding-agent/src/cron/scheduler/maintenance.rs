@@ -12,18 +12,31 @@ impl<S: CronStore> CronScheduler<S> {
 
     pub(super) fn recover_orphaned(store: &S, now: i64) -> Result<Vec<String>, CronStoreError> {
         let mut recovered = Vec::new();
-        for mut execution in store.list_executions()? {
+        for execution in store.list_executions()? {
             if !execution.status.is_active() || execution.owner.is_alive() {
                 continue;
             }
-            execution.status = ExecutionStatus::Unknown;
-            execution.finished_at = Some(now);
-            execution.error = Some("owner process died".to_string());
-            if let Some(delivery) = execution.delivery.as_mut() {
-                delivery.unknown = true;
+            let id = execution.id.clone();
+            if store
+                .update_execution(&id, |current| {
+                    if !current.status.is_active()
+                        || current.owner != execution.owner
+                        || current.owner.is_alive()
+                    {
+                        return None;
+                    }
+                    current.status = ExecutionStatus::Unknown;
+                    current.finished_at = Some(now);
+                    current.error = Some("owner process died".to_string());
+                    if let Some(delivery) = current.delivery.as_mut() {
+                        delivery.unknown = true;
+                    }
+                    Some(())
+                })?
+                .is_some()
+            {
+                recovered.push(id);
             }
-            store.save_execution(&execution)?;
-            recovered.push(execution.id);
         }
         Ok(recovered)
     }
@@ -57,37 +70,38 @@ impl<S: CronStore> CronScheduler<S> {
         token: &str,
         now: i64,
     ) -> Result<(), CronError> {
-        let mut execution = self
-            .store
-            .get_execution(execution_id)?
-            .ok_or_else(|| CronError::ExecutionNotFound(execution_id.to_string()))?;
-        let delivery = execution
-            .delivery
-            .as_mut()
-            .ok_or_else(|| CronError::DeliveryAlreadyClaimed(execution_id.to_string()))?;
-        if delivery.unknown {
-            return Err(CronError::DeliveryUnknown(execution_id.to_string()));
-        }
-        if delivery.claim_token != token {
-            return Err(CronError::DeliveryTokenMismatch(execution_id.to_string()));
-        }
-        delivery.delivered_at = Some(now);
-        self.store.save_execution(&execution)?;
-        Ok(())
+        let result = self.store.update_execution(execution_id, |execution| {
+            let Some(delivery) = execution.delivery.as_mut() else {
+                return Some(Err(CronError::DeliveryAlreadyClaimed(
+                    execution_id.to_string(),
+                )));
+            };
+            if delivery.unknown {
+                return Some(Err(CronError::DeliveryUnknown(execution_id.to_string())));
+            }
+            if delivery.claim_token != token {
+                return Some(Err(CronError::DeliveryTokenMismatch(
+                    execution_id.to_string(),
+                )));
+            }
+            delivery.delivered_at = Some(now);
+            Some(Ok(()))
+        })?;
+        result.unwrap_or_else(|| Err(CronError::ExecutionNotFound(execution_id.to_string())))
     }
 
     /// 显式取消一次执行；终态保持不变。
     pub fn cancel_execution(&self, execution_id: &str, now: i64) -> Result<(), CronError> {
-        let mut execution = self
-            .store
-            .get_execution(execution_id)?
+        self.store
+            .update_execution(execution_id, |execution| {
+                if execution.status.is_active() {
+                    execution.status = ExecutionStatus::Cancelled;
+                    execution.finished_at = Some(now);
+                    execution.error = Some("cancelled".to_string());
+                }
+                Some(())
+            })?
             .ok_or_else(|| CronError::ExecutionNotFound(execution_id.to_string()))?;
-        if execution.status.is_active() {
-            execution.status = ExecutionStatus::Cancelled;
-            execution.finished_at = Some(now);
-            execution.error = Some("cancelled".to_string());
-            self.store.save_execution(&execution)?;
-        }
         Ok(())
     }
 
@@ -109,23 +123,47 @@ impl<S: CronStore> CronScheduler<S> {
             .max_by_key(|execution| execution.claimed_at);
 
         if let Some(existing) = existing {
-            let mut execution = existing.clone();
+            let execution = existing.clone();
             let mut final_status = execution.status;
             if execution.status.is_active() {
                 if execution.owner.is_alive() {
                     report.skipped.push(job.id);
                     return Ok(());
                 }
-                execution.status = ExecutionStatus::Unknown;
-                final_status = ExecutionStatus::Unknown;
-                execution.finished_at = Some(now);
-                execution.error = Some("owner process died".to_string());
-                if let Some(delivery) = execution.delivery.as_mut() {
-                    delivery.unknown = true;
-                }
                 let id = execution.id.clone();
-                self.save_execution(execution).await?;
-                report.unknown.push(id);
+                let expected_owner = execution.owner.clone();
+                let update_id = id.clone();
+                let status = self
+                    .store
+                    .run_async(move |store| {
+                        store.update_execution(&update_id, |current| {
+                            if current.status.is_active()
+                                && current.owner == expected_owner
+                                && !current.owner.is_alive()
+                            {
+                                current.status = ExecutionStatus::Unknown;
+                                current.finished_at = Some(now);
+                                current.error = Some("owner process died".to_string());
+                                if let Some(delivery) = current.delivery.as_mut() {
+                                    delivery.unknown = true;
+                                }
+                            }
+                            Some(current.status)
+                        })
+                    })
+                    .await?;
+                let Some(status) = status else {
+                    report.skipped.push(job.id);
+                    return Ok(());
+                };
+                if status.is_active() {
+                    report.skipped.push(job.id);
+                    return Ok(());
+                }
+                final_status = status;
+                if status == ExecutionStatus::Unknown {
+                    report.unknown.push(id);
+                }
             }
             // 已有 execution（无论刚才标 unknown 还是终态）都绝不重派。
             let mut updated = job.clone();
