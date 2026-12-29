@@ -4,7 +4,7 @@ use super::*;
 use std::path::PathBuf;
 
 use crate::encoding::{self, DetectedEncoding};
-use crate::read::{ReadScope, sandbox_denied_error};
+use crate::read::{PriorReadStatus, ReadScope, sandbox_denied_error};
 
 pub(super) async fn default_write_bytes<O: EditOperations + ?Sized>(
     operations: &O,
@@ -119,4 +119,48 @@ fn encoding_failure(error: encoding::DetectError) -> AgentToolError {
         name: Some("EditError".to_string()),
         stack: None,
     }
+}
+
+pub(super) fn verify_edit_baseline(
+    prior: PriorReadStatus,
+    real_path: &Path,
+    display_path: &str,
+) -> Result<Option<ReadRecord>, AgentToolError> {
+    match prior {
+        PriorReadStatus::Fresh(record) => Ok(Some(record)),
+        PriorReadStatus::Missing => Err(read_before_write_error(real_path)),
+        PriorReadStatus::Changed(reason) => Err(multi_edit_error(MultiEditError::FileChanged {
+            path: display_path.to_string(),
+            reason,
+        })),
+        PriorReadStatus::Unverifiable(reason) => {
+            Err(prior_read_verification_error(real_path, &reason))
+        }
+        PriorReadStatus::NotText => Err(read_not_text_error(real_path)),
+    }
+}
+
+pub(super) async fn verify_remote_edit_baseline(
+    remote: &crate::remote::tool_operations::RemoteToolOperations,
+    operations: &dyn EditOperations,
+    absolute_path: &Path,
+    real_path: &Path,
+    before: &[u8],
+    display_path: &str,
+) -> Result<(), AgentToolError> {
+    let target = remote
+        .write_target(absolute_path)
+        .await
+        .map_err(operation_error)?;
+    let current = operations
+        .read_file(&target)
+        .await
+        .map_err(operation_error)?;
+    if target != real_path || fingerprint_bytes(before) != fingerprint_bytes(&current) {
+        return Err(multi_edit_error(MultiEditError::FileChanged {
+            path: display_path.to_owned(),
+            reason: "file changed before writing the edit".to_owned(),
+        }));
+    }
+    Ok(())
 }

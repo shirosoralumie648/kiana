@@ -47,6 +47,7 @@ struct ActiveMutator {
     actor_id: String,
     started_at_ms: u64,
     observed_concurrency: bool,
+    overlapped: bool,
 }
 
 #[derive(Debug)]
@@ -134,14 +135,16 @@ impl ToolCapture {
         args: &JsonValue,
         details: &JsonValue,
         error: bool,
+        history: Option<&mut Option<Vec<crate::checkpoint::history::ToolFileChange>>>,
     ) -> Vec<FileProvenanceRecord> {
-        self.tracker.finish_tool_capture(
+        self.tracker.finish_with_history(
             name,
             &self.token,
             args,
             details,
             error,
             self.identity.clone(),
+            history,
         )
     }
 }
@@ -272,10 +275,10 @@ impl WorkspaceProvenanceTracker {
         let mut active = lock(&self.active_mutators);
         prune_stale_mutators(&mut active, now);
         let has_other_actor = active.values().any(|entry| entry.actor_id != actor_id);
-        if has_other_actor {
-            for entry in active.values_mut() {
-                entry.observed_concurrency = true;
-            }
+        let overlapped = !active.is_empty();
+        for entry in active.values_mut() {
+            entry.observed_concurrency |= has_other_actor;
+            entry.overlapped = true;
         }
         active.insert(
             key,
@@ -283,15 +286,22 @@ impl WorkspaceProvenanceTracker {
                 actor_id,
                 started_at_ms: now,
                 observed_concurrency: has_other_actor,
+                overlapped,
             },
         );
         has_other_actor
     }
 
     fn release_mutator(&self, key: &str) -> bool {
+        self.release_tool_mutator(key).0
+    }
+
+    fn release_tool_mutator(&self, key: &str) -> (bool, bool) {
         lock(&self.active_mutators)
             .remove(key)
-            .is_some_and(|entry| entry.observed_concurrency)
+            .map_or((false, true), |entry| {
+                (entry.observed_concurrency, entry.overlapped)
+            })
     }
 
     /// Records a mutation directly through an active [`SharedMutationGuard`], automatically

@@ -263,6 +263,7 @@ fn checkpoint_undo_validates_every_file_before_writing_and_restores_original_byt
             sha256: kiana_session::subagent::result::sha256_hex(after),
             mode: None,
         }),
+        retained_original: None,
     };
     let mut files = vec![record("one"), record("two")];
     let restore = |files: &mut Vec<_>| {

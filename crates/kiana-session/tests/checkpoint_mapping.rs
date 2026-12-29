@@ -1,14 +1,15 @@
 use crate::common;
 
 use common::*;
+use kiana_agent_core::AgentMessage;
 use kiana_ai::providers::faux::faux_tool_call;
-use kiana_ai::types::StopReason;
+use kiana_ai::types::{Message, StopReason};
 use kiana_session::agent_session::checkpoint_mapping::CHECKPOINT_CUSTOM_TYPE;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 
 #[tokio::test]
-async fn checkpoint_mapping_is_written_once_after_streaming_and_has_stable_payload() {
+async fn checkpoint_mapping_is_durable_before_the_tool_and_reuses_unchanged_snapshot() {
     run(async {
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -46,12 +47,18 @@ async fn checkpoint_mapping_is_written_once_after_streaming_and_has_stable_paylo
         .expect("checkpoint created before the blocked tool runs");
         let file = session.session_file().unwrap();
         assert!(session.is_streaming());
-        assert!(session.checkpoint_mappings().is_empty());
-        assert!(!std::fs::read_to_string(&file).unwrap().contains(CHECKPOINT_CUSTOM_TYPE));
+        let early_mappings = session.checkpoint_mappings();
+        assert_eq!(early_mappings.len(), 1);
+        let while_tool_runs = SessionManager::open(&file, None, None).unwrap();
+        assert!(matches!(
+            while_tool_runs.get_leaf_entry(),
+            Some(SessionEntry::Custom(custom)) if custom.custom_type == CHECKPOINT_CUSTOM_TYPE
+        ));
         notify.notify_one();
         prompt.await.unwrap().unwrap();
 
         let mappings = session.checkpoint_mappings();
+        assert_eq!(mappings, early_mappings);
         let [mapping] = mappings.as_slice() else { panic!("{mappings:?}") };
         let branch = session.session_manager().get_branch(None);
         let user = branch.iter().find(|entry| {
@@ -74,8 +81,13 @@ async fn checkpoint_mapping_is_written_once_after_streaming_and_has_stable_paylo
         let reloaded = SessionManager::open(&file, None, None).unwrap();
         assert!(matches!(
             reloaded.get_leaf_entry(),
-            Some(SessionEntry::Custom(custom)) if custom.custom_type == CHECKPOINT_CUSTOM_TYPE
+            Some(SessionEntry::Message(message)) if message.message.role() == "assistant"
         ));
+        assert_eq!(
+            reloaded.get_branch(None).iter().filter_map(SessionEntry::message)
+                .map(|message| message.role()).collect::<Vec<_>>(),
+            ["user", "assistant", "toolResult", "assistant"]
+        );
 
         call.id = "write-two".into();
         harness.set_responses(vec![
@@ -84,7 +96,60 @@ async fn checkpoint_mapping_is_written_once_after_streaming_and_has_stable_paylo
         ]);
         notify.notify_one();
         session.prompt("No workspace changes".to_owned(), Default::default()).await.unwrap();
-        assert_eq!(session.checkpoint_mappings(), mappings);
+        let latest_mappings = session.checkpoint_mappings();
+        assert_eq!(latest_mappings.len(), 2);
+        assert_eq!(latest_mappings[0], mappings[0]);
+        assert_eq!(latest_mappings[1].commit_sha, mappings[0].commit_sha);
+        assert_ne!(latest_mappings[1].turn_entry_id, mappings[0].turn_entry_id);
+        assert_eq!(latest_mappings[1].tool_call_id, "write-two");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failure_to_save_checkpoint_blocks_the_tool_before_it_can_run() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let state = data.path().join("state");
+        // The manager cannot create a project repository under a regular file.
+        let checkpoints = state.join("checkpoints");
+        std::fs::create_dir_all(&checkpoints).unwrap();
+        std::fs::write(checkpoints.join("projects"), "unavailable").unwrap();
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(ContinuityOptions::checkpoints_only(state)),
+            ..Default::default()
+        })
+        .await;
+        harness
+            .session
+            .add_permission_rules([kiana_policy::PermissionRule::tool(
+                "write",
+                kiana_policy::RuleDecision::Allow,
+            )]);
+        let args = [
+            ("path".to_owned(), "must-not-exist.txt".into()),
+            ("content".to_owned(), "unexpected".into()),
+        ]
+        .into_iter()
+        .collect();
+        harness.set_responses(vec![
+            faux_tool_response(faux_tool_call("write", args), StopReason::ToolUse),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("Write one file".to_owned(), Default::default())
+            .await
+            .unwrap();
+        let result = get_tool_result(&harness, "write");
+        assert!(result.is_error);
+        assert!(
+            get_message_text(&AgentMessage::Standard(Message::ToolResult(result)))
+                .contains("无法保存回退快照")
+        );
+        assert!(!harness.temp_dir.path().join("must-not-exist.txt").exists());
+        assert!(harness.session.checkpoint_mappings().is_empty());
         harness.cleanup();
     })
     .await;
