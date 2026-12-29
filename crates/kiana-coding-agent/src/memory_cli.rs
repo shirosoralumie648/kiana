@@ -204,7 +204,7 @@ pub(crate) async fn terminal(
 ) -> Result<String, String> {
     if matches!(
         args.split_whitespace().next(),
-        Some("history" | "history-use" | "history-cancel")
+        Some("history" | "history-use" | "history-cancel" | "history-source")
     ) {
         return session.memory_history_command(args).await;
     }
