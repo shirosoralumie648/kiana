@@ -92,11 +92,13 @@ pub(super) fn loop_guard_and_turn_reminder(
     )));
     let turn_limit_reminded = Arc::new(AtomicBool::new(false));
     let turn_limit_runtime = Arc::clone(runtime);
+    let token_limit_reminded = Arc::new(AtomicBool::new(false));
     let prepare_next_turn: AgentPrepareNextTurnWithContextFn = Arc::new(
         move |_turn: kiana_agent_core::types::PrepareNextTurnContext,
               signal: Option<CancellationToken>| {
             let runtime = Arc::clone(&turn_limit_runtime);
             let reminded = Arc::clone(&turn_limit_reminded);
+            let token_reminded = Arc::clone(&token_limit_reminded);
             Box::pin(async move {
                 if runtime.terminal().is_some() {
                     return None;
@@ -132,6 +134,20 @@ pub(super) fn loop_guard_and_turn_reminder(
                         })));
                     }
                 }
+                if should_warn_token_budget(
+                    runtime.budget().remaining(),
+                    runtime.budget().used(),
+                    runtime.turns_used(),
+                ) && !token_reminded.swap(true, Ordering::SeqCst)
+                {
+                    messages.push(AgentMessage::Standard(Message::User(UserMessage {
+                        role: UserRole::User,
+                        content: UserContent::Text(
+                            "Token budget is running low. Wrap up now: explain what you have done and what remains unverified. Do not call more tools unless essential. The limit will not be increased automatically.".to_string(),
+                        ),
+                        timestamp: now_ms(),
+                    })));
+                }
                 if messages.is_empty() {
                     return None;
                 }
@@ -143,6 +159,19 @@ pub(super) fn loop_guard_and_turn_reminder(
         },
     );
     (loop_guard, prepare_next_turn)
+}
+
+// Estimate only from observed usage, never change the hard cap. A sudden large
+// request can still exhaust the budget before this warning can be delivered.
+fn should_warn_token_budget(remaining: Option<u64>, used: u64, turns: u64) -> bool {
+    let Some(remaining) = remaining else {
+        return false;
+    };
+    if remaining == 0 || used == 0 || turns == 0 {
+        return false;
+    }
+    let average = used / turns + u64::from(used % turns != 0);
+    remaining <= average.saturating_mul(2)
 }
 
 /// 这一轮准备完之后是否马上会被中止（abort 或墙钟 deadline 已到）。那种情况下
@@ -281,6 +310,15 @@ mod tests {
     use super::*;
     use crate::subagent::follow_up::FollowUpInbox;
     use crate::subagent::{SubagentParentContext, SubagentRuntimeOptions, ToolPool};
+
+    #[test]
+    fn warns_from_observed_usage_without_changing_the_cap() {
+        assert!(should_warn_token_budget(Some(8_000), 12_000, 3));
+        assert!(!should_warn_token_budget(Some(8_001), 12_000, 3));
+        assert!(!should_warn_token_budget(None, 12_000, 3));
+        assert!(!should_warn_token_budget(Some(0), 12_000, 3));
+        assert!(!should_warn_token_budget(Some(100), 0, 0));
+    }
 
     fn runtime_with_inbox(inbox: Arc<FollowUpInbox>) -> Arc<SubagentRuntime> {
         let definition = crate::agent_definition::builtin_agent_definitions()

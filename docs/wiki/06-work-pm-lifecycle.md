@@ -29,6 +29,8 @@ Personal PM 的任务路由已经有一条确定性观测路径。`task_tool::en
 Project PM 当前阶段规划，规划回执通过后才启动原 Worker。路由事件仍保留“待交接”状态，
 Project PM 规划完成后追加 project_pm_planned 事件，避免把建议误报成已执行。
 
+子助手有独立 token 上限时，在剩余量不超过此前每轮平均用量的两倍时提示尽快收尾；提醒不增加预算，也不保证有足够 token 完成结论。
+
 Project PM 回执使用 kiana.work.project-pm.v1，包含 owner、Work UID、稳定
 projectPmId、leadSessionId、workerSessionId、revision、phase 和 milestones。Worker
 结束后会追加同一项目的 worker_result 回执，带 Run、终态和 workerSucceeded。后台路径会先追加
