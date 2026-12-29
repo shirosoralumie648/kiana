@@ -373,6 +373,12 @@ class AutoSessionBase(Shell):
         settings.write_text(json.dumps(config))
         super().start()
 
+    def terminate(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            # A busy TUI can block shutdown while its PTY output is undrained.
+            work.wait_for_pty_exit(self.proc, self.master, 10)
+
     def auto_name(self):
         socks = sorted(self.terminals.glob("*.sock"))
         self.assertEqual(len(socks), 1, socks)
@@ -497,19 +503,44 @@ class AutoSessionBase(Shell):
         self.fail("批准 SLEEP_COMMAND 后 sleep 没有启动")
 
     def wait_sleep_pid(self, timeout=10):
+        # The PID written by the command is inside bubblewrap's PID namespace.
+        # Resolve it through NSpid and the live terminal child's descendant tree.
         deadline = time.monotonic() + timeout
+        child = self.session_meta(self.auto_name())["child_pid"]
         while time.monotonic() < deadline:
             try:
-                pid = int((self.project / "sleep.pid").read_text().strip())
-                with open(f"/proc/{pid}/cmdline", "rb") as file:
-                    if b"sleep" in file.read():
-                        return pid
+                inner_pid = int((self.project / "sleep.pid").read_text().strip())
             except (OSError, ValueError):
-                pass
-            time.sleep(0.05)
-        self.fail("sleep 进程没有启动")
+                time.sleep(0.05)
+                continue
+            processes = {}
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    status = Path(f"/proc/{entry}/status").read_text()
+                    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+                    processes[int(entry)] = (int(fields["PPid"]),
+                                             [int(pid) for pid in fields["NSpid"].split()])
+                except (OSError, KeyError, ValueError):
+                    continue
+            for pid, (_, namespace_pids) in processes.items():
+                if namespace_pids[-1] != inner_pid:
+                    continue
+                ancestor = pid
+                while ancestor in processes and ancestor != child:
+                    ancestor = processes[ancestor][0]
+                if ancestor != child:
+                    continue
+                try:
+                    if Path(f"/proc/{pid}/cmdline").read_bytes() == b"sleep\x0030\x00":
+                        return pid, os.getpgid(pid)
+                except (OSError, ProcessLookupError):
+                    pass
+            work.drain_pty(self.master, lambda: False, min(deadline, time.monotonic() + 0.05))
+        self.fail("sleep 进程没有启动或无法解析宿主 PID")
 
-    def assert_gone(self, pid, timeout=5):
+    def assert_gone(self, pid, timeout=5, *, pgid=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -522,12 +553,12 @@ class AutoSessionBase(Shell):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                os.killpg(pid, 0)
+                os.killpg(pid if pgid is None else pgid, 0)
             except ProcessLookupError:
                 break
             time.sleep(0.05)
         else:
-            self.fail(f"停止后 {timeout} 秒内进程组 {pid} 还在")
+            self.fail(f"停止后 {timeout} 秒内进程组 {pgid if pgid is not None else pid} 还在")
 
     def kill_child(self, name):
         child = self.session_meta(name)["child_pid"]
@@ -659,14 +690,14 @@ class AutoSession(AutoSessionBase):
         name = self.auto_name()
         self.send("SLEEP_COMMAND", ("请求运行命令", "运行命令前确认"))
         self.approve_sleep_command()
-        sleep_pid = self.wait_sleep_pid()
+        sleep_pid, sleep_pgid = self.wait_sleep_pid()
         self.wait_session_record(b"kiana.tool-dispatch")
         self.kill_child(name)
         self.args = ["--continue"]
         self.launch_agent()
         view = self.wait_view("上次在这里中断", "结果未知，请核对")
         self.assertNotIn("已有成功回执", view)
-        self.assert_gone(sleep_pid)
+        self.assert_gone(sleep_pid, pgid=sleep_pgid)
         self.send("/recover discard", "已停止之前的任务")
         self.quit()
 
@@ -725,11 +756,11 @@ class AutoSession(AutoSessionBase):
         name = self.auto_name()
         self.send("SLEEP_COMMAND", ("请求运行命令", "运行命令前确认"))
         self.approve_sleep_command()
-        sleep_pid = self.wait_sleep_pid()
+        sleep_pid, sleep_pgid = self.wait_sleep_pid()
         child = self.session_meta(name)["child_pid"]
         stopped = self.terminal("--stop", "--name", name)
         self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        self.assert_gone(sleep_pid)
+        self.assert_gone(sleep_pid, pgid=sleep_pgid)
         self.assert_gone(child)
         code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
         self.assertEqual(code, 0)
@@ -772,14 +803,14 @@ class AutoSession(AutoSessionBase):
     def test_ctrl_d_busy_stop_choice_ends_the_session(self):
         self.send("SLEEP_COMMAND", ("请求运行命令", "运行命令前确认"))
         self.approve_sleep_command()
-        sleep_pid = self.wait_sleep_pid()
+        sleep_pid, sleep_pgid = self.wait_sleep_pid()
         self.press("\x04")
         self.expect("还有任务在运行")
         self.press("2")
         self.press("\r")
         code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
         self.assertEqual(code, 0)
-        self.assert_gone(sleep_pid)
+        self.assert_gone(sleep_pid, pgid=sleep_pgid)
         deadline = time.monotonic() + 5
         while list(self.terminals.glob("*.sock")) and time.monotonic() < deadline:
             time.sleep(0.05)
