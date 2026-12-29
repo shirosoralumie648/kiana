@@ -761,10 +761,12 @@ async fn v2_plan_state_isolated_between_concurrent_sessions() {
     let script = vec![
         FauxResponseStep::message_factory(|input| {
             let context = serde_json::to_string(&input.context).unwrap();
-            let (id, step) = if context.contains("alpha") {
+            let (id, step) = if context.contains("fixture-acp-plan-alpha-866") {
                 ("alpha-plan", "Alpha")
-            } else {
+            } else if context.contains("fixture-acp-plan-beta-866") {
                 ("beta-plan", "Beta")
+            } else {
+                panic!("unexpected ACP test context: {context}");
             };
             async move {
                 faux_assistant_message(
@@ -821,7 +823,7 @@ async fn v2_plan_state_isolated_between_concurrent_sessions() {
                         "session/prompt",
                         json!({
                             "sessionId": alpha_id.clone(),
-                            "prompt": [{"type": "text", "text": "alpha"}]
+                            "prompt": [{"type": "text", "text": "fixture-acp-plan-alpha-866"}]
                         }),
                     ),
                     raw_request(
@@ -829,7 +831,7 @@ async fn v2_plan_state_isolated_between_concurrent_sessions() {
                         "session/prompt",
                         json!({
                             "sessionId": beta_id.clone(),
-                            "prompt": [{"type": "text", "text": "beta"}]
+                            "prompt": [{"type": "text", "text": "fixture-acp-plan-beta-866"}]
                         }),
                     ),
                 );
