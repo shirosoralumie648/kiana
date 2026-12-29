@@ -242,6 +242,32 @@ class UsageRollup(unittest.TestCase):
         db.execute("UPDATE model_requests SET finish='completed',search_uses=1,search_cost_micros=0 WHERE id='inflight'")
         self.assertEqual(db.execute(query, args).fetchone()[18:], (0, 1))
 
+    def test_hourly_periods_and_expired_partial_day(self):
+        db = database()
+        db.execute("INSERT INTO accounts VALUES('period','5',0)")
+        hour = DAY // 24
+        db.executemany(
+            "INSERT INTO model_requests (id,account_id,model,started_ms) VALUES (?,'period','demo',?)",
+            [(f'period-{i}', START + i * hour + hour // 2) for i in range(180 * 24)],
+        )
+        end = START + 180 * DAY
+        now = end - DAY // 2
+        sql = usage_query()
+
+        def requests(start, stop):
+            rows = db.execute(sql, ('period', start, stop, ((start+DAY-1)//DAY)*DAY, stop//DAY*DAY)).fetchall()
+            return sum(row[5] for row in rows)
+
+        for days in (7, 30, 90):
+            start = end-days*DAY
+            self.assertEqual(requests(start, now), (days-1)*24+12)
+            self.assertEqual(requests(start-days*DAY, start-days*DAY + now-start), (days-1)*24+12)
+            self.assertEqual(requests(start-days*DAY, start), days*24)
+        db.execute("DELETE FROM model_requests WHERE account_id='period' AND started_ms<?", (now-31*DAY,))
+        start = end-90*DAY
+        self.assertEqual(requests(start-90*DAY, start-90*DAY + now-start), 2136)
+        self.assertEqual(requests(start-90*DAY, start), 2160)
+
     def test_partial_days_are_neither_doubled_nor_dropped(self):
         db = database()
         db.executemany("INSERT INTO model_requests (id,account_id,model,started_ms) VALUES (?,'owner','demo',?)",
