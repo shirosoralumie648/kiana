@@ -1,12 +1,13 @@
 use crate::AgentSession;
 use crate::work_d0::WorkUid;
 use crate::work_engine::rework_handoff::{
-    CheckSampleCandidate, CheckSampleDraft, CheckSampleSaveRequest, UsageFeedbackRequest,
+    CheckSampleCandidate, CheckSampleDraft, CheckSampleSaveRequest, FollowupConfirm,
+    FollowupTarget, UsageFeedbackRequest,
 };
 use crate::work_engine::{ComparisonRequest, HistoryLocation, HistoryNote, WorkEngine};
 use serde::Serialize;
 
-const HELP: &str = "Usage: /work run-log <work> [revision] | /work run-log <work> goal <goal> [revision] | /work run-original <work> <run> <sequence> | /work run-compare <work> <JSON request> | /work rework-brief <work> | /work rework-brief <work> usage | /work rework-brief <work> usage <run> [delivery-version] | /work rework-brief <work> samples | /work run-annotate <work> <view revision> <JSON note> | /work run-annotate <work> usage <JSON feedback> | /work run-annotate <work> sample preview <JSON draft> | /work run-annotate <work> sample save <JSON {previewId,sample,consent}> | /work run-annotate <work> sample delete <sample-id> | /work run-annotate <work> sample retest <sample-id> <JSON candidate>";
+const HELP: &str = "Usage: /work run-log <work> [revision] | /work run-log <work> goal <goal> [revision] | /work run-original <work> <run> <sequence> | /work run-compare <work> <JSON request> | /work rework-brief <work> | /work rework-brief <work> usage | /work rework-brief <work> usage <run> [delivery-version] | /work rework-brief <work> samples | /work run-annotate <work> <view revision> <JSON note> | /work run-annotate <work> usage <JSON feedback> | /work run-annotate <work> followup preview <JSON target> | /work run-annotate <work> followup confirm <JSON confirmation> | /work run-annotate <work> sample preview <JSON draft> | /work run-annotate <work> sample save <JSON {previewId,sample,consent}> | /work run-annotate <work> sample delete <sample-id> | /work run-annotate <work> sample retest <sample-id> <JSON candidate>";
 
 fn output(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_value(value)
@@ -130,6 +131,24 @@ pub(super) async fn with_json(
             output(
                 &engine
                     .compare_history(&uid(&engine, raw).await?, &request)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "followup", "preview", ..] => {
+            let request: FollowupTarget = serde_json::from_str(remainder(args, 4))
+                .map_err(|_| format!("Invalid follow-up target JSON. {HELP}"))?;
+            output(
+                &engine
+                    .preview_feedback_followup(&uid(&engine, raw).await?, request)
+                    .await?,
+            )
+        }
+        ["run-annotate", raw, "followup", "confirm", ..] => {
+            let request: FollowupConfirm = serde_json::from_str(remainder(args, 4))
+                .map_err(|_| format!("Invalid follow-up confirmation JSON. {HELP}"))?;
+            output(
+                &engine
+                    .confirm_feedback_followup(&uid(&engine, raw).await?, request)
                     .await?,
             )
         }

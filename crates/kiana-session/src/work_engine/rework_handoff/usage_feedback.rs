@@ -3,6 +3,7 @@
 //! 反馈只保存在本地 Work 账本目录下，不修改 Work 的验收记录和交付结构。
 //! 没有反馈的交付维持“未知”，不能计成满意。
 
+pub(super) mod link;
 mod recovery;
 mod storage;
 mod submission;
@@ -26,7 +27,8 @@ pub(super) use view::{
     feedback_overview_value, preview_feedback_target, project_feedback, response_text,
 };
 
-const FEEDBACK_VERSION: u32 = 2;
+const FEEDBACK_VERSION: u32 = 3;
+const PREVIOUS_FEEDBACK_VERSION: u32 = 2;
 const LEGACY_FEEDBACK_VERSION: u32 = 1;
 const MAX_FEEDBACK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FEEDBACK_RECORDS: usize = 256;
@@ -175,10 +177,16 @@ pub(crate) struct UsageFeedback {
     pub(crate) newer_delivery_version_at_submit: Option<String>,
     pub(crate) baseline_tip_run_id: Option<String>,
     pub(crate) baseline_tip_run_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) complete_run_baseline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rework_owner_epoch: Option<u64>,
     pub(crate) original_acceptance: OriginalAcceptance,
     pub(crate) outcome: FeedbackOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_rework: Option<PendingRework>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) follow_up_evidence: Option<link::FollowupEvidence>,
 }
 
 fn feedback_version() -> u32 {
@@ -193,6 +201,8 @@ pub(crate) struct UsageFeedbackFile {
     version: u32,
     #[serde(default)]
     pub(crate) feedback: Vec<UsageFeedback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    followup_previews: Vec<link::PreviewSlot>,
 }
 
 impl Default for UsageFeedbackFile {
@@ -200,6 +210,7 @@ impl Default for UsageFeedbackFile {
         Self {
             version: FEEDBACK_VERSION,
             feedback: Vec::new(),
+            followup_previews: Vec::new(),
         }
     }
 }
@@ -277,6 +288,7 @@ pub(crate) struct UsageFeedbackView {
     pub(crate) outcome: FeedbackOutcome,
     pub(crate) status_label: &'static str,
     pub(crate) correspondence: Option<FeedbackCorrespondence>,
+    pub(crate) follow_up_evidence: Option<link::FollowupEvidence>,
     pub(crate) text: String,
 }
 

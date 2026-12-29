@@ -63,7 +63,7 @@ fn rework_reason(kind: UsageIssueKind, expected: &str, actual: &str) -> String {
     )
 }
 
-fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAcceptance {
+pub(super) fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAcceptance {
     let result = run.terminal_result().filter(|result| {
         result.work_id == header.work_id && result.run_id.as_ref() == Some(&run.run_id)
     });
@@ -112,6 +112,22 @@ fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAccepta
             .map(|criterion| safe_text(criterion, MAX_CRITERION_CHARS))
             .collect(),
     }
+}
+
+pub(super) fn complete_run_baseline(header: &WorkHeader) -> Option<u64> {
+    let mut sequences = std::collections::BTreeSet::new();
+    if header.runs.is_empty()
+        || header.runs.iter().any(|(id, run)| {
+            run.run_seq == 0
+                || !sequences.insert(run.run_seq)
+                || id != &run.run_id.0
+                || run.work_id != header.work_id
+                || run.parent_session_id != header.owner_conversation_id
+        })
+    {
+        return None;
+    }
+    header.runs.values().map(|run| run.run_seq).max()
 }
 
 pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
@@ -167,6 +183,8 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
             record.outcome.follow_up_run_seq = None;
             record.baseline_tip_run_id = latest.map(|run| run.run_id.0.clone());
             record.baseline_tip_run_seq = latest.map(|run| run.run_seq).unwrap_or(0);
+            record.complete_run_baseline = complete_run_baseline(header);
+            record.rework_owner_epoch = Some(header.owner_epoch);
             return Ok(FeedbackPlan {
                 action: FeedbackAction::Upgrade { index, record },
                 rework_reason: Some(reason),
@@ -207,6 +225,9 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
         newer_delivery_version_at_submit: newer_version,
         baseline_tip_run_id: latest.map(|run| run.run_id.0.clone()),
         baseline_tip_run_seq: latest.map(|run| run.run_seq).unwrap_or(0),
+        complete_run_baseline: complete_run_baseline(header),
+        rework_owner_epoch: (handling == FeedbackHandling::RequestRework)
+            .then_some(header.owner_epoch),
         original_acceptance: original_acceptance(header, target),
         outcome: FeedbackOutcome {
             status: if handling == FeedbackHandling::RequestRework {
@@ -221,6 +242,7 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
             follow_up_run_seq: None,
         },
         pending_rework,
+        follow_up_evidence: None,
     };
     Ok(FeedbackPlan {
         action: FeedbackAction::Create(record),

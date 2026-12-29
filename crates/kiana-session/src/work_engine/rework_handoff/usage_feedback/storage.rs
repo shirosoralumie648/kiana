@@ -8,7 +8,7 @@ use crate::work_engine::WorkEngineError;
 
 use super::{
     FEEDBACK_VERSION, FeedbackHandling, LEGACY_FEEDBACK_VERSION, MAX_FEEDBACK_BYTES, OutcomeStatus,
-    UsageFeedbackFile,
+    PREVIOUS_FEEDBACK_VERSION, UsageFeedbackFile,
 };
 
 pub(in crate::work_engine::rework_handoff) fn feedback_path(
@@ -31,8 +31,21 @@ pub(in crate::work_engine::rework_handoff) fn load_feedback_file(
             let mut file: UsageFeedbackFile = serde_json::from_str(&data).map_err(|_| {
                 WorkEngineError::State("The usage feedback file is invalid.".into())
             })?;
+            if file.version < FEEDBACK_VERSION
+                && (!file.followup_previews.is_empty()
+                    || file.feedback.iter().any(|record| {
+                        record.follow_up_evidence.is_some()
+                            || record.complete_run_baseline.is_some()
+                    }))
+            {
+                return Err(WorkEngineError::State(
+                    "Old feedback contains unsupported association data.".into(),
+                ));
+            }
             match file.version {
-                LEGACY_FEEDBACK_VERSION => file.version = FEEDBACK_VERSION,
+                LEGACY_FEEDBACK_VERSION | PREVIOUS_FEEDBACK_VERSION => {
+                    file.version = FEEDBACK_VERSION
+                }
                 FEEDBACK_VERSION => {}
                 _ => {
                     return Err(WorkEngineError::State(
@@ -40,16 +53,52 @@ pub(in crate::work_engine::rework_handoff) fn load_feedback_file(
                     ));
                 }
             }
-            if file.feedback.iter().any(|record| {
-                record.work_uid != uid.as_str()
-                    || (record.outcome.status == OutcomeStatus::ReworkPending)
-                        != record.pending_rework.is_some()
-                    || record.pending_rework.as_ref().is_some_and(|pending| {
-                        pending.command_id != format!("usage-feedback:{}", record.id)
-                            || record.handling != FeedbackHandling::RequestRework
-                            || record.outcome.rework_reason.is_none()
-                    })
-            }) {
+            let mut preview_ids = std::collections::HashSet::new();
+            if file.followup_previews.len() > 128
+                || file
+                    .followup_previews
+                    .iter()
+                    .any(|slot| !slot.valid() || !preview_ids.insert(slot.id.as_str()))
+                || file.feedback.iter().any(|record| {
+                    record.work_uid != uid.as_str()
+                        || record.follow_up_evidence.as_ref().is_some_and(|link| {
+                            record.rework_owner_epoch != Some(link.owner_epoch)
+                                || !preview_ids.insert(link.preview_id.as_str())
+                                || !link.user_confirmed
+                                || link.association_type != "user_declared"
+                                || !uuid::Uuid::parse_str(&link.preview_id).is_ok_and(|id| {
+                                    !id.is_nil() && id.to_string() == link.preview_id
+                                })
+                                || link.preview_digest.len() != 64
+                                || !link
+                                    .preview_digest
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                                || link.run_id.is_empty()
+                                || link.run_id == record.run_id
+                                || link.acceptance_proof.as_ref().is_some_and(|proof| {
+                                    proof.run_id.as_deref() != Some(link.run_id.as_str())
+                                })
+                                || record.complete_run_baseline.is_none_or(|baseline| {
+                                    baseline == 0 || link.run_seq <= baseline
+                                })
+                                || link.result_digest.len() != 64
+                                || !link
+                                    .result_digest
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                                || record.outcome.status != OutcomeStatus::ReworkRequested
+                                || record.pending_rework.is_some()
+                        })
+                        || (record.outcome.status == OutcomeStatus::ReworkPending)
+                            != record.pending_rework.is_some()
+                        || record.pending_rework.as_ref().is_some_and(|pending| {
+                            pending.command_id != format!("usage-feedback:{}", record.id)
+                                || record.handling != FeedbackHandling::RequestRework
+                                || record.outcome.rework_reason.is_none()
+                        })
+                })
+            {
                 return Err(WorkEngineError::State(
                     "The usage feedback file has inconsistent Work or rework identity.".into(),
                 ));
