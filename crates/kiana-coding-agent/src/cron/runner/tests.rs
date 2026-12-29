@@ -46,6 +46,76 @@ fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
     job
 }
 
+#[tokio::test]
+async fn midnight_tick_passes_slot_and_start_to_real_dispatcher_and_skips_expired() {
+    const SLOT: i64 = 1_767_311_940; // 2026-01-01 23:59 UTC
+    const START: i64 = 1_767_312_060; // 2026-01-02 00:01 UTC
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FileCronStore::new(temp.path()).unwrap());
+    for (id, prompt, grace) in [
+        ("planned", "按计划日汇总", 5),
+        ("current", "按执行时刻汇总", 5),
+        ("expired", "过期任务", 1),
+    ] {
+        let mut job = CronJob::new(id, prompt, ScheduleSpec::every("24h"));
+        job.grace_minutes = grace;
+        job.next_run_at = Some(SLOT);
+        job.timezone = "UTC".into();
+        job.workdir = Some(temp.path().to_string_lossy().into_owned());
+        store.save_job(&job).unwrap();
+    }
+    let runner = Arc::new(RecordingRunner::default());
+    let dispatcher =
+        SessionJobDispatcher::new(runner.clone(), None).with_turn_clock(Arc::new(|| START));
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        crate::cron::store::ProcessFingerprint::current(),
+        CronConfig::default(),
+        Arc::new(dispatcher),
+    )
+    .with_clock(|| START);
+    let report = scheduler.tick(START).await.unwrap();
+    assert_eq!(report.dispatched.len(), 2);
+    assert_eq!(report.missed, vec!["expired"]);
+    assert!(report.failed.is_empty());
+    let requests = runner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (id, prompt) in [("planned", "按计划日汇总"), ("current", "按执行时刻汇总")] {
+        let request = requests
+            .iter()
+            .find(|request| request.job_id == id)
+            .unwrap();
+        assert!(request.prompt.starts_with(prompt));
+        assert_eq!(request.slot, SLOT);
+        assert!(
+            request
+                .prompt
+                .contains("scheduled_slot_epoch_seconds: 1767311940")
+        );
+        assert!(
+            request
+                .prompt
+                .contains("scheduled_slot_utc: 2026-01-01T23:59:00Z")
+        );
+        assert!(
+            request
+                .prompt
+                .contains("turn_started_at_epoch_seconds: 1767312060")
+        );
+        assert!(
+            request
+                .prompt
+                .contains("turn_started_at_utc: 2026-01-02T00:01:00Z")
+        );
+        assert!(request.prompt.contains("configured_job_timezone: UTC"));
+        assert!(
+            request
+                .prompt
+                .contains("original scheduled time is unknown")
+        );
+    }
+}
+
 #[derive(Debug)]
 struct ScriptReadSteps {
     steps: std::collections::VecDeque<Result<Vec<u8>, std::io::ErrorKind>>,
@@ -94,21 +164,39 @@ async fn injected_script_result(
     stdout: ScriptReadSteps,
     stderr: ScriptReadSteps,
     max_bytes: usize,
-) -> Result<(Option<String>, DispatchOutcome, Option<std::io::Error>), std::io::Error> {
+) -> Result<
+    (
+        Option<String>,
+        DispatchOutcome,
+        Option<std::io::Error>,
+        ScriptOutput,
+    ),
+    std::io::Error,
+> {
     let mut stdout = Some(stdout);
     let mut stderr = Some(stderr);
-    let (bytes, truncated, _stderr_bytes, stderr_error) =
+    let (out, out_truncated, err, err_truncated, stderr_error) =
         drain_script_streams(&mut stdout, &mut stderr, max_bytes).await?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let protocol = (!truncated).then(|| parse_script_protocol(&text)).flatten();
-    let (input, outcome) = script_turn_input(Some(ScriptRun { text, protocol }));
-    Ok((input, outcome, stderr_error))
+    let output = ScriptOutput::from_streams(
+        true,
+        Some(0),
+        out,
+        out_truncated,
+        err,
+        err_truncated,
+        max_bytes,
+    );
+    let (input, outcome) = script_turn_input(Some(ScriptRun {
+        text: output.text.clone(),
+        protocol: output.protocol(),
+    }));
+    Ok((input, outcome, stderr_error, output))
 }
 
 #[tokio::test]
 async fn script_read_errors_never_turn_partial_stdout_into_protocol_or_prompt() {
     let skip = br#"{"decision":"skip","finish":true}"#;
-    let (input, outcome, stderr_error) =
+    let (input, outcome, stderr_error, _) =
         injected_script_result(read_steps(&[skip], None), read_steps(&[], None), 128)
             .await
             .unwrap();
@@ -128,7 +216,7 @@ async fn script_read_errors_never_turn_partial_stdout_into_protocol_or_prompt() 
         );
     }
 
-    let (input, outcome, _) = injected_script_result(
+    let (input, outcome, _, _) = injected_script_result(
         read_steps(&[skip, b" more"], None),
         read_steps(&[], None),
         128,
@@ -141,7 +229,7 @@ async fn script_read_errors_never_turn_partial_stdout_into_protocol_or_prompt() 
         Some("{\"decision\":\"skip\",\"finish\":true} more")
     );
 
-    let (input, outcome, stderr_error) = injected_script_result(
+    let (input, outcome, stderr_error, _) = injected_script_result(
         read_steps(&[skip], None),
         read_steps(&[], Some(std::io::ErrorKind::Other)),
         128,
@@ -157,7 +245,7 @@ async fn script_read_errors_never_turn_partial_stdout_into_protocol_or_prompt() 
         &[b"diagnostic prefix"],
         Some(std::io::ErrorKind::Other),
     ));
-    let (_, _, stderr_bytes, stderr_error) = drain_script_streams(&mut stdout, &mut stderr, 128)
+    let (_, _, stderr_bytes, _, stderr_error) = drain_script_streams(&mut stdout, &mut stderr, 128)
         .await
         .unwrap();
     assert_eq!(stderr_bytes, b"diagnostic prefix");
@@ -172,13 +260,14 @@ async fn script_output_interrupted_reads_retry_and_real_overflow_disables_protoc
         Ok(b" continued".to_vec()),
     ]));
     let mut stderr = Some(read_steps(&[], None));
-    let (bytes, truncated, _, stderr_error) = drain_script_streams(&mut stdout, &mut stderr, 128)
-        .await
-        .unwrap();
+    let (bytes, truncated, _, _, stderr_error) =
+        drain_script_streams(&mut stdout, &mut stderr, 128)
+            .await
+            .unwrap();
     assert!(!truncated && stderr_error.is_none());
     assert_eq!(String::from_utf8(bytes).unwrap(), "legacy text continued");
 
-    let (input, outcome, _) = injected_script_result(
+    let (input, outcome, _, _) = injected_script_result(
         read_steps(&[b"{\"decision\":\"skip\",\"finish\":true}"], None),
         read_steps(&[], None),
         8,
@@ -190,6 +279,73 @@ async fn script_output_interrupted_reads_retry_and_real_overflow_disables_protoc
         input.is_some(),
         "truncated output stays ordinary script text"
     );
+}
+
+#[tokio::test]
+async fn stderr_size_never_changes_protocol_or_wake_payload() {
+    let cap = DEFAULT_MAX_SCRIPT_OUTPUT_BYTES;
+    let skip = br#"{"decision":"skip","finish":true}"#;
+    assert_eq!(skip.len(), 33);
+
+    for stderr_len in [0, 65_502, 65_503, 65_536] {
+        let stderr = vec![b'x'; stderr_len];
+        let (input, outcome, error, output) =
+            injected_script_result(read_steps(&[skip], None), read_steps(&[&stderr], None), cap)
+                .await
+                .unwrap();
+        assert!(error.is_none());
+        assert!(!output.stdout_truncated);
+        assert!(!output.stderr_truncated);
+        assert_eq!(output.text_truncated, stderr_len >= 65_503);
+        assert!(input.is_none());
+        assert!(outcome.skipped && outcome.finish);
+    }
+
+    let wake = br#"{"decision":"wake","payload":"OK","finish":true}"#;
+    let stderr = vec![b'd'; cap];
+    let (input, outcome, _, output) =
+        injected_script_result(read_steps(&[wake], None), read_steps(&[&stderr], None), cap)
+            .await
+            .unwrap();
+    assert!(!output.stdout_truncated && !output.stderr_truncated && output.text_truncated);
+    assert_eq!(input.as_deref(), Some("OK"));
+    assert!(outcome.finish && !outcome.skipped);
+
+    let long_stdout = vec![b' '; cap + 1];
+    let (_, outcome, _, output) = injected_script_result(
+        read_steps(&[&long_stdout], None),
+        read_steps(&[b"stderr"], None),
+        cap,
+    )
+    .await
+    .unwrap();
+    assert!(output.stdout_truncated);
+    assert!(!outcome.skipped && !outcome.finish);
+
+    let large_stderr = vec![b'e'; cap];
+    let (input, _, _, output) = injected_script_result(
+        read_steps(&["普通输出🙂".as_bytes()], None),
+        read_steps(&[&large_stderr], None),
+        cap,
+    )
+    .await
+    .unwrap();
+    assert!(output.text_truncated);
+    assert!(output.text.contains("普通输出🙂"));
+    assert!(output.text.contains("[script output truncated]"));
+    assert!(input.is_some());
+
+    let output = ScriptOutput::from_streams(
+        true,
+        Some(0),
+        b"12345678901234".to_vec(),
+        false,
+        "汉字".as_bytes().to_vec(),
+        false,
+        17,
+    );
+    assert!(output.text_truncated);
+    assert_eq!(output.text, "12345678901234\n[script output truncated]");
 }
 
 #[tokio::test]
@@ -206,6 +362,7 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
     let now = now_secs();
     let mut job = job_due_now(&store, now);
     job.script = Some("run.sh".to_string());
+    job.timezone = "+08:00".to_string();
     job.schedule = ScheduleSpec::every("60s");
     store.save_job(&job).expect("save job");
 
@@ -229,7 +386,28 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
     assert_eq!(report.dispatched, vec!["daily".to_string()]);
     let requests = runner.requests.lock().expect("requests").clone();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].prompt, "review open PRs");
+    assert!(
+        requests[0]
+            .prompt
+            .starts_with("review open PRs\n\n<cron-run-context>")
+    );
+    assert!(
+        requests[0]
+            .prompt
+            .contains(&format!("scheduled_slot_epoch_seconds: {now}")),
+        "{}",
+        requests[0].prompt
+    );
+    assert!(
+        requests[0]
+            .prompt
+            .contains("configured_job_timezone: +08:00")
+    );
+    assert!(
+        requests[0]
+            .prompt
+            .contains("turn_started_at_epoch_seconds: ")
+    );
     assert_eq!(requests[0].skills, vec!["review".to_string()]);
     assert_eq!(requests[0].model.as_deref(), Some("fake/model"));
     assert_eq!(requests[0].context_from, vec!["session-1".to_string()]);

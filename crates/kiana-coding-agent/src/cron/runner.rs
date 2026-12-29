@@ -13,7 +13,7 @@ use kiana_sandbox::SandboxManager;
 use tokio::sync::{mpsc, oneshot};
 
 use super::scheduler::{CronConfig, CronScheduler, DispatchRequest, JobDispatcher, TickReport};
-use super::script_protocol::{ScriptDecision, ScriptProtocol, parse_script_protocol};
+use super::script_protocol::{ScriptDecision, ScriptProtocol};
 pub(super) use super::script_sandbox::resolve_cron_script_sandbox;
 pub(crate) use super::script_sandbox::restrict_sandbox_layers;
 #[cfg(all(test, unix))]
@@ -25,7 +25,7 @@ use super::store::{
 };
 use super::time::now_secs;
 mod script_output;
-use script_output::{drain_script_streams, stdout_read_error};
+use script_output::{ScriptOutput, drain_script_streams, stdout_read_error};
 
 /// 默认 tick 间隔（秒）。
 pub const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
@@ -167,6 +167,7 @@ pub struct SessionJobDispatcher {
     default_workdir: Option<PathBuf>,
     script_timeout_secs: u64,
     max_script_output_bytes: usize,
+    turn_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl std::fmt::Debug for SessionJobDispatcher {
@@ -194,6 +195,7 @@ impl SessionJobDispatcher {
             default_workdir: None,
             script_timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
             max_script_output_bytes: DEFAULT_MAX_SCRIPT_OUTPUT_BYTES,
+            turn_clock: Arc::new(now_secs),
         }
     }
 
@@ -232,6 +234,12 @@ impl SessionJobDispatcher {
     /// 覆盖脚本输出上限。
     pub fn with_max_script_output_bytes(mut self, bytes: usize) -> Self {
         self.max_script_output_bytes = bytes.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_turn_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.turn_clock = clock;
         self
     }
 
@@ -312,12 +320,9 @@ impl SessionJobDispatcher {
             extra_env,
         )
         .await?;
+        log_script_output_limits(&path, &output);
         if output.status_success {
-            let protocol = if output.stdout_truncated {
-                None
-            } else {
-                parse_script_protocol(&output.stdout)
-            };
+            let protocol = output.protocol();
             Ok(Some(ScriptRun {
                 text: output.text,
                 protocol,
@@ -340,6 +345,17 @@ impl SessionJobDispatcher {
 pub(super) struct ScriptRun {
     pub(super) text: String,
     pub(super) protocol: Option<ScriptProtocol>,
+}
+
+fn log_script_output_limits(path: &Path, output: &ScriptOutput) {
+    if output.stderr_truncated || output.text_truncated {
+        kiana_core::tracing::warn!(
+            script = %path.display(),
+            stderr_truncated = output.stderr_truncated,
+            text_truncated = output.text_truncated,
+            "managed script diagnostics exceeded the display limit"
+        );
+    }
 }
 
 /// 把脚本结果转成给模型的 `script_output` 和调度结果。
@@ -389,10 +405,12 @@ impl JobDispatcher for SessionJobDispatcher {
         if outcome.skipped {
             return Ok(outcome);
         }
+        let turn_started_at = (self.turn_clock)();
+        let prompt = cron_run_prompt(&job.prompt, request.slot, turn_started_at, &job.timezone);
         self.runner
             .run_turn(CronTurnRequest {
                 job_id: job.id.clone(),
-                prompt: job.prompt.clone(),
+                prompt,
                 skills: job.skills.clone(),
                 model: job.model.clone(),
                 context_from: job.context_from.clone(),
@@ -406,13 +424,20 @@ impl JobDispatcher for SessionJobDispatcher {
     }
 }
 
-#[derive(Debug)]
-struct ScriptOutput {
-    status_success: bool,
-    exit_code: Option<i32>,
-    text: String,
-    stdout: String,
-    stdout_truncated: bool,
+pub(super) fn cron_run_prompt(
+    prompt: &str,
+    slot: i64,
+    turn_started_at: i64,
+    timezone: &str,
+) -> String {
+    let slot_utc = super::time::format_iso8601(slot);
+    let started_utc = super::time::format_iso8601(turn_started_at);
+    let context = format!(
+        "scheduled_slot_epoch_seconds: {slot}\nscheduled_slot_utc: {slot_utc}\nturn_started_at_epoch_seconds: {turn_started_at}\nturn_started_at_utc: {started_utc}\nconfigured_job_timezone: {timezone}\nslot_provenance: scheduler slot; original scheduled time is unknown\ntime_interpretation: use the requested time basis; do not assume the slot is the original schedule"
+    );
+    let mut prompt = prompt.to_owned();
+    append_xml_data(&mut prompt, "cron-run-context", &context);
+    prompt
 }
 
 /// 兼容旧调用：不附加额外环境变量。
@@ -463,34 +488,17 @@ async fn run_script_with_cap_env(
         }
     };
     let status = status.map_err(|error| format!("cannot wait for managed script: {error}"))?;
-    let (out, out_truncated, err, _stderr_error) =
+    let (out, out_truncated, err, err_truncated, _stderr_error) =
         drained.map_err(|error| stdout_read_error(script, error))?;
-    let stdout_text = String::from_utf8_lossy(&out).into_owned();
-    let mut text = stdout_text.clone();
-    let stderr_text = String::from_utf8_lossy(&err);
-    if !stderr_text.trim().is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&stderr_text);
-    }
-    let mut combined_truncated = false;
-    if text.len() > max_bytes {
-        let mut cut = max_bytes;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push_str("\n[script output truncated]");
-        combined_truncated = true;
-    }
-    Ok(ScriptOutput {
-        status_success: status.success(),
-        exit_code: status.code(),
-        text,
-        stdout: stdout_text,
-        stdout_truncated: out_truncated || combined_truncated,
-    })
+    Ok(ScriptOutput::from_streams(
+        status.success(),
+        status.code(),
+        out,
+        out_truncated,
+        err,
+        err_truncated,
+        max_bytes,
+    ))
 }
 
 struct ManagedScriptChild(tokio::process::Child);
