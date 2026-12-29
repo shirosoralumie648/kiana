@@ -6,7 +6,7 @@ use crate::work_engine::rework_handoff::{
 use crate::work_engine::{ComparisonRequest, HistoryLocation, HistoryNote, WorkEngine};
 use serde::Serialize;
 
-const HELP: &str = "Usage: /work run-log <work> [revision] | /work run-log <work> goal <goal> [revision] | /work run-original <work> <run> <sequence> | /work run-compare <work> <JSON request> | /work rework-brief <work> | /work rework-brief <work> usage | /work rework-brief <work> usage <run> [delivery-version] | /work rework-brief <work> samples | /work run-annotate <work> <view revision> <JSON note> | /work run-annotate <work> usage <JSON feedback> | /work run-annotate <work> sample preview <JSON draft> | /work run-annotate <work> sample save <JSON request> | /work run-annotate <work> sample delete <sample-id> | /work run-annotate <work> sample retest <sample-id> <JSON candidate>";
+const HELP: &str = "Usage: /work run-log <work> [revision] | /work run-log <work> goal <goal> [revision] | /work run-original <work> <run> <sequence> | /work run-compare <work> <JSON request> | /work rework-brief <work> | /work rework-brief <work> usage | /work rework-brief <work> usage <run> [delivery-version] | /work rework-brief <work> samples | /work run-annotate <work> <view revision> <JSON note> | /work run-annotate <work> usage <JSON feedback> | /work run-annotate <work> sample preview <JSON draft> | /work run-annotate <work> sample save <JSON {previewId,sample,consent}> | /work run-annotate <work> sample delete <sample-id> | /work run-annotate <work> sample retest <sample-id> <JSON candidate>";
 
 fn output(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_value(value)

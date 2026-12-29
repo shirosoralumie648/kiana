@@ -7,8 +7,9 @@ use super::super::safe_text;
 use super::{
     FeedbackAction, FeedbackHandling, FeedbackOutcome, FeedbackPlan, MAX_CRITERIA,
     MAX_CRITERION_CHARS, MAX_FEEDBACK_RECORDS, MAX_REASON_CHARS, MAX_TEXT_CHARS,
-    OriginalAcceptance, OutcomeStatus, UsageFeedback, UsageFeedbackFile, UsageFeedbackRequest,
-    UsageIssueKind, delivery_version_for_run, find_target_run, normalize_version, terminal_runs,
+    OriginalAcceptance, OutcomeStatus, PendingRework, UsageFeedback, UsageFeedbackFile,
+    UsageFeedbackRequest, UsageIssueKind, delivery_version_for_run, find_target_run,
+    normalize_version, terminal_runs,
 };
 
 fn required_text(raw: &str, field: &str) -> Result<String, WorkEngineError> {
@@ -63,8 +64,15 @@ fn rework_reason(kind: UsageIssueKind, expected: &str, actual: &str) -> String {
 }
 
 fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAcceptance {
-    let result = run.terminal_result();
-    let proof = header.control.acceptance.proof.as_ref();
+    let result = run.terminal_result().filter(|result| {
+        result.work_id == header.work_id && result.run_id.as_ref() == Some(&run.run_id)
+    });
+    let proof = header
+        .control
+        .acceptance
+        .proof
+        .as_ref()
+        .filter(|proof| proof.run_id.as_deref() == Some(run.run_id.0.as_str()));
     let report_status = result
         .and_then(|result| result.acceptance.as_ref())
         .map(|acceptance| match acceptance.report.status {
@@ -73,7 +81,11 @@ fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAccepta
             crate::acceptance::AcceptanceStatus::Unverified => "unverified",
         });
     OriginalAcceptance {
-        lifecycle: header.state.as_str().to_owned(),
+        lifecycle: if header.tip_run().is_some_and(|tip| tip.run_id == run.run_id) {
+            header.state.as_str().to_owned()
+        } else {
+            "unknown".to_owned()
+        },
         run_terminal: result
             .map(|result| result.terminal.status().to_owned())
             .unwrap_or_else(|| "none".to_owned()),
@@ -92,7 +104,8 @@ fn original_acceptance(header: &WorkHeader, run: &WorkRecord) -> OriginalAccepta
             .unwrap_or_default(),
         decided_at_ms: proof.map(|proof| proof.decided_at_ms),
         proof_run_id: proof.and_then(|proof| proof.run_id.clone()),
-        acceptance_criteria: header
+        acceptance_criteria: run
+            .request
             .acceptance_criteria
             .iter()
             .take(MAX_CRITERIA)
@@ -141,9 +154,14 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
             let reason = rework_reason(kind, &expected, &actual);
             let mut record = existing.clone();
             record.handling = FeedbackHandling::RequestRework;
-            record.outcome.status = OutcomeStatus::ReworkRequested;
+            record.outcome.status = OutcomeStatus::ReworkPending;
+            record.pending_rework = Some(PendingRework {
+                command_id: format!("usage-feedback:{}", record.id),
+                expected_revision: header.revision,
+                owner_epoch: header.owner_epoch,
+            });
             record.outcome.rework_reason = Some(reason.clone());
-            record.outcome.rework_requested_at_ms = Some(now_ms);
+            record.outcome.rework_requested_at_ms = None;
             record.outcome.follow_up_run_id = None;
             record.outcome.follow_up_delivery_version = None;
             record.outcome.follow_up_run_seq = None;
@@ -167,8 +185,14 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
     let reason = (handling == FeedbackHandling::RequestRework)
         .then(|| rework_reason(kind, &expected, &actual));
     let newer_version = newer.map(|run| delivery_version_for_run(run, &file.feedback));
+    let id = uuid::Uuid::new_v4().to_string();
+    let pending_rework = reason.as_ref().map(|_| PendingRework {
+        command_id: format!("usage-feedback:{id}"),
+        expected_revision: header.revision,
+        owner_epoch: header.owner_epoch,
+    });
     let record = UsageFeedback {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         work_uid: header.work_uid.clone(),
         run_id: target.run_id.0.clone(),
         delivery_version,
@@ -186,16 +210,17 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
         original_acceptance: original_acceptance(header, target),
         outcome: FeedbackOutcome {
             status: if handling == FeedbackHandling::RequestRework {
-                OutcomeStatus::ReworkRequested
+                OutcomeStatus::ReworkPending
             } else {
                 OutcomeStatus::Recorded
             },
             rework_reason: reason.clone(),
-            rework_requested_at_ms: reason.as_ref().map(|_| now_ms),
+            rework_requested_at_ms: None,
             follow_up_run_id: None,
             follow_up_delivery_version: None,
             follow_up_run_seq: None,
         },
+        pending_rework,
     };
     Ok(FeedbackPlan {
         action: FeedbackAction::Create(record),

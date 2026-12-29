@@ -1,5 +1,6 @@
 //! A historical handoff, scoped to the exact Work and selected terminal Run.
 mod check_sample;
+mod owner_guard;
 mod usage_feedback;
 
 use std::path::Path;
