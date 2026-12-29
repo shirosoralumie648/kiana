@@ -561,7 +561,7 @@ async fn outside_directory_grant_and_mentioned_label_in_real_terminal() {
 async fn outside_read_escape_rejects_and_stops_turn_in_real_terminal() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("cancel_me.txt");
-    std::fs::write(&target, "do not read").unwrap();
+    std::fs::write(&target, "OUTSIDE_READ_SECRET_845").unwrap();
     let target_str = target.to_string_lossy().into_owned();
 
     let provider = MockServer::start().await;
@@ -580,11 +580,30 @@ async fn outside_read_escape_rejects_and_stops_turn_in_real_terminal() {
     terminal.first_frame();
     terminal.submit("read outside and cancel");
     terminal.wait_for_text("只读这个文件");
+    terminal.output.clear();
     terminal.send("\x1b");
-    // Esc 直接拒绝且没写理由：本轮停下，界面写明原因和停在哪一步，不再请求模型。
-    terminal.wait_for_text("Permission denied by the user.");
-    terminal.wait_for_text("本轮已停止");
-    terminal.wait_for_text("描述任务或提问");
+    // 验证同一完成帧中的目标、拒绝状态、本轮停止和可用输入框。
+    // 收起的工具输出只显示末尾几行，完整拒绝文本另在模型历史中验证。
+    terminal.wait_for("rejected outside read and stopped turn", |output| {
+        frames(output).any(|frame| {
+            let plain = strip_terminal_sequences(frame);
+            plain
+                .lines()
+                .any(|line| line.contains("cancel_me.txt") && line.contains("已拒绝"))
+                && plain.contains("停在第 1 步")
+                && plain.contains("本轮已停止")
+                && plain.contains("描述任务或提问")
+        })
+    });
+    assert_eq!(
+        provider.received_requests().await.unwrap().len(),
+        1,
+        "Esc 拒绝后等待下一条用户指令，不能自动再请求模型"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "OUTSIDE_READ_SECRET_845"
+    );
     // 光标回到输入框后，用户可以直接说下一步，不需要重新打开对话框。
     terminal.submit("continue after escape");
     terminal.wait_for_text("NEXT_STEP_DONE");
@@ -609,6 +628,7 @@ async fn outside_read_escape_rejects_and_stops_turn_in_real_terminal() {
         "{content}"
     );
     assert!(content.contains("continue after escape"), "{content}");
+    assert!(!content.contains("OUTSIDE_READ_SECRET_845"), "{content}");
 }
 
 #[test]
