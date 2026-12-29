@@ -351,7 +351,7 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
     let project = tempfile::tempdir().unwrap();
     let root = home.path();
     link(root, project.path(), "photos").unwrap();
-    let id = enqueue(
+    enqueue(
         root,
         "photos",
         "Check",
@@ -368,7 +368,6 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
     assert!(matches!(
         update(root, |state| apply_follow_up(
             state,
-            &id,
             0,
             quote(1, "排队时追加要求")
         ))
@@ -378,7 +377,6 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
     assert!(matches!(
         update(root, |state| apply_follow_up(
             state,
-            &id,
             0,
             quote(2, "排队时追加要求")
         ))
@@ -396,7 +394,7 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
     })
     .unwrap();
     match update(root, |state| {
-        apply_follow_up(state, &id, 0, quote(3, "运行中追加要求"))
+        apply_follow_up(state, 0, quote(3, "运行中追加要求"))
     })
     .unwrap()
     {
@@ -410,7 +408,7 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
         FollowUp::Appended => panic!("running follow-up must report the running branch"),
     }
     match update(root, |state| {
-        apply_follow_up(state, &id, 0, quote(4, "运行中追加要求"))
+        apply_follow_up(state, 0, quote(4, "运行中追加要求"))
     })
     .unwrap()
     {
@@ -436,7 +434,6 @@ fn follow_up_dedupes_the_same_text_across_timestamps() {
     assert!(
         update(root, |state| apply_follow_up(
             state,
-            &id,
             0,
             quote(5, "运行中追加要求")
         ))
