@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import date
 import io
 import json
 from pathlib import Path

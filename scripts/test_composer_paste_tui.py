@@ -6,7 +6,6 @@ clipboard or model service is used; the inherited fixture runs on loopback.
 """
 import base64
 import json
-import os
 import unittest
 
 import test_agent_tui as agent

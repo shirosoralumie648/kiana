@@ -891,7 +891,6 @@ impl BashOperations for LocalShellOperations {
                 )
             };
             let mut cleanup = ChildCleanupGuard::new(child);
-            let _pid = cleanup.child_mut().id();
 
             if command_from_stdin && let Some(mut stdin) = cleanup.child_mut().stdin.take() {
                 let command =

@@ -385,7 +385,7 @@ def build_plan(
         if provider not in catalog:
             raise ValueError(f"未知 provider：{provider}")
         selected_providers = [provider]
-    plan_date = _parse_date(today.isoformat() if isinstance(today, date) else today)
+    _parse_date(today.isoformat() if isinstance(today, date) else today)
     calls: list[tuple[str, str]] | None = None
     parse_note = ""
     if include_context_overflow:
