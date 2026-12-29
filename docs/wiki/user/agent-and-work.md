@@ -79,6 +79,7 @@ kiana work --model opencode-go/glm-5.3
 | 标为完成，或恢复成待办 | `:work agenda done 1` 或 `:work agenda reopen 1` |
 | 设置本机时间提醒 | `:work agenda remind 1 2027-01-15 09:30` |
 | 关闭该项提醒 | `:work agenda remind 1 off` |
+| 本机检查明确提供的估时与空档 | `:work agenda capacity show`（查看版本和用法；时刻须带时区） |
 | 从本机清单删除 | `:work agenda remove 1` |
 
 请将 `1` 换成清单上的实际编号。日期支持今天、明天、`YYYY-MM-DD` 和 `-`，以工作台所在电脑的本地日期为准。每项最多 512 字节，含已完成记录共 128 项。只写待办不会自动设置提醒，也不会代为订票或发消息。
