@@ -342,4 +342,23 @@ fn fallback_switch_is_announced_once_without_hook_duplicate() {
         1
     );
     assert!(!shown.contains("钩子 fallback_models"), "{shown}");
+    assert!(shown.contains("primary → backup"), "{shown}");
+
+    let mut old = Feed::default();
+    assert!(old.fallback_switched(&json!({
+        "type":"fallback_model_switched", "warning":"旧版切换提示"
+    })));
+    assert!(screen(&mut old).contains("旧版切换提示"));
+    let mut unsafe_text = Feed::default();
+    assert!(unsafe_text.fallback_switched(&json!({
+        "type":"fallback_model_switched", "from":"primary\u{1b}[31m\nforged\r\t\u{202e}", "to":"backup",
+        "warning":"主模型连不上，这次由备用模型回答"
+    })));
+    let Entry::Notice(_, body) = &unsafe_text.rows[0] else {
+        panic!("expected a fallback notice");
+    };
+    for character in ['\u{1b}', '\n', '\r', '\t', '\u{202e}'] {
+        assert!(!body.contains(character), "{body:?}");
+    }
+    assert!(body.contains("primary forged"), "{body:?}");
 }
