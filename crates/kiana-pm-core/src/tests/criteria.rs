@@ -120,9 +120,23 @@ fn mixed_success_receipt_reports_each_check_without_expanding_answer_claim() {
                 access: Access::Read,
                 network: false,
                 timeout_seconds: None,
+                time: None,
             },
         };
         let (submitted, frames) = apply(&store, &pool, request, 1).await.unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(
+            submitted.tickets[0].attention.as_deref(),
+            Some("choose_time")
+        );
+        let (submitted, frames) = confirm_no_time_and_choose(
+            &store,
+            &pool,
+            &submitted.tickets[0].task_id,
+            "receipt-time",
+            1,
+        )
+        .await;
         assert_eq!(frames.len(), 1);
         let result = Frame::TaskResult {
             task_id: submitted.tickets[0].task_id.clone(),
@@ -185,9 +199,23 @@ fn same_family_and_undecidable_receipt_rows_keep_each_condition_visible() {
                 access: Access::Read,
                 network: false,
                 timeout_seconds: None,
+                time: None,
             },
         };
         let (submitted, frames) = apply(&store, &pool, request, 1).await.unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(
+            submitted.tickets[0].attention.as_deref(),
+            Some("choose_time")
+        );
+        let (submitted, frames) = confirm_no_time_and_choose(
+            &store,
+            &pool,
+            &submitted.tickets[0].task_id,
+            "receipt-time",
+            1,
+        )
+        .await;
         assert_eq!(frames.len(), 1);
         let result = Frame::TaskResult {
             task_id: submitted.tickets[0].task_id.clone(),
