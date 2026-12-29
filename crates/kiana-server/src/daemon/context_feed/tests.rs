@@ -209,12 +209,13 @@ async fn daemon_context_uses_final_prompt_and_publishes_zero_hit_ledger_changes(
         json!({"requests": 1, "tokens": 16})
     );
     assert_eq!(frames[2]["cache_ledger"], frames[1]["cache_ledger"]);
-    assert_eq!(
-        frames[3]["cache_ledger"]["latest_reason"],
-        "normal_suffix_growth"
-    );
+    assert_eq!(frames[3]["cache_ledger"]["latest_reason"], "provider_miss");
     assert_eq!(
         frames[3]["cache_ledger"]["normal_suffix_growth"],
-        json!({"requests": 2, "tokens": 32})
+        json!({"requests": 1, "tokens": 16})
+    );
+    assert_eq!(
+        frames[3]["cache_ledger"]["provider_miss"],
+        json!({"requests": 1, "tokens": 16})
     );
 }
