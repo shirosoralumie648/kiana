@@ -873,7 +873,7 @@ fn large_window_control_before_a_routed_request() {
         );
         assert!(
             compacted_before_small.load(Ordering::SeqCst),
-            "compaction finished before the small request"
+            "provider reached for the routed request"
         );
         assert_eq!(
             routed.dispatched().last().map(String::as_str),
@@ -934,7 +934,7 @@ fn large_window_control_between_turns() {
         );
         assert!(
             compacted_before_small.load(Ordering::SeqCst),
-            "compaction finished between the turns"
+            "provider reached for the continuation"
         );
         assert_eq!(
             routed.dispatched(),
