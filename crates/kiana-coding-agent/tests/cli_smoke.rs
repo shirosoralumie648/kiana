@@ -1145,6 +1145,17 @@ fn help_pattern_table() -> Vec<HelpPattern> {
             "mcp list",
             vec![exec_case(&["mcp", "list"], 0).expect_stdout(&["No MCP servers configured."])],
         ),
+        run_cases(
+            "ide install jetbrains",
+            vec![
+                exec_case(&["ide", "install", "jetbrains", "--yes"], 0)
+                    .expect_stdout(&["状态：新增"]),
+            ],
+        ),
+        run_cases(
+            "ide uninstall jetbrains",
+            vec![exec_case(&["ide", "uninstall", "jetbrains", "--yes"], 0)],
+        ),
         parse_only("install <来源>", &["install", "some-source"]),
         run_cases(
             "packages",
