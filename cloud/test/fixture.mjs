@@ -83,7 +83,7 @@ async function github() {
   return server;
 }
 
-export async function startCloud(t, extraVars={},fixedPort, testScheduled=false, mapRuntimeConfig) {
+export async function startCloud(t, extraVars={},fixedPort, testScheduled=false, mapRuntimeConfig, configurePublicOrigin=false) {
   const issuer=await github();
   const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
   let origin;
@@ -122,7 +122,8 @@ export async function startCloud(t, extraVars={},fixedPort, testScheduled=false,
     const args=[wrangler,'dev',...common,'--ip',host,'--port',String(port),
       '--inspector-port','0','--show-interactive-dev-session=false',
       ...(testScheduled?['--test-scheduled']:[]),
-      ...Object.entries(vars).flatMap(([k,v])=>['--var',k+':'+v])];
+      ...Object.entries(configurePublicOrigin ? {PUBLIC_ORIGIN:origin,...vars} : vars)
+        .flatMap(([k,v])=>['--var',k+':'+v])];
     const child=proc=spawn(process.execPath,args,{cwd,env,stdio:['ignore','pipe','pipe']});
     for(const pipe of [child.stdout,child.stderr])pipe.on('data',chunk=>{
       if (child===proc) log=(log+chunk.toString()).slice(-32768);
