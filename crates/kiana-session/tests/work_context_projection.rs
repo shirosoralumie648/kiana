@@ -399,8 +399,7 @@ fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             provider: Some("mock-provider".to_string()),
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "mock-1".to_string(),
-                // Leave room for the layered prompt, the existing tool declarations and the
-                // 4096-token answer reserve (#433).
+                // The fixture has no tools; retain the 4096-token answer reserve (#433).
                 context_window: Some(9_600),
                 max_tokens: Some(100),
                 ..Default::default()
@@ -409,6 +408,9 @@ fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
                 "compaction": { "enabled": true, "keepRecentTokens": 1, "reserveTokens": 0 }
             }))),
             with_configured_auth: Some(true),
+            // Tool definitions are unrelated to Work checkpoint isolation and would
+            // consume the entire request budget before either small turn is sent.
+            initial_active_tool_names: Some(Vec::new()),
             ..Default::default()
         })
         .await;
