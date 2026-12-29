@@ -10,7 +10,7 @@ pub(super) struct QuestionChannel {
 }
 
 impl RpcUiContext {
-    pub(super) fn with_question_channel(
+    pub(in crate::rpc_mode) fn with_question_channel(
         mut self,
         enabled: Arc<Mutex<bool>>,
         pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
