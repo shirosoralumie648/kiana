@@ -34,6 +34,55 @@ struct Ceilings {
     monthly: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+enum CeilingUpdate {
+    Missing,
+    Present(Option<u64>),
+}
+
+impl Default for CeilingUpdate {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl CeilingUpdate {
+    fn value(self) -> Option<u64> {
+        match self {
+            Self::Missing => None,
+            Self::Present(value) => value,
+        }
+    }
+
+    fn present(self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+}
+
+fn deserialize_ceiling_update<'de, D>(deserializer: D) -> Result<CeilingUpdate, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(CeilingUpdate::Present)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CeilingPatch {
+    #[serde(default, deserialize_with = "deserialize_ceiling_update")]
+    five_hour: CeilingUpdate,
+    #[serde(default, deserialize_with = "deserialize_ceiling_update")]
+    weekly: CeilingUpdate,
+    #[serde(default, deserialize_with = "deserialize_ceiling_update")]
+    monthly: CeilingUpdate,
+}
+
+impl CeilingPatch {
+    fn values(&self) -> [CeilingUpdate; 3] {
+        [self.five_hour, self.weekly, self.monthly]
+    }
+}
+
 impl Ceilings {
     fn values(&self) -> [Option<u64>; 3] {
         [self.five_hour, self.weekly, self.monthly]
@@ -299,6 +348,49 @@ pub(super) async fn update_soft(
             number(limits.five_hour),
             number(limits.weekly),
             number(limits.monthly),
+        ],
+    )
+    .await?;
+    status(db, env, account).await
+}
+
+pub(super) async fn patch_soft(
+    req: &mut Request,
+    db: &D1Database,
+    env: &Env,
+    account: &str,
+) -> Api {
+    let settings = config(env)?.ok_or(NOT_FOUND)?;
+    let update: CeilingPatch = body(req, 1024).await?;
+    if update
+        .values()
+        .into_iter()
+        .zip(settings.ceilings().values())
+        .any(|(soft, hard)| {
+            soft.value()
+                .is_some_and(|soft| soft == 0 || hard.is_none_or(|hard| soft > hard))
+        })
+    {
+        return Err(INVALID);
+    }
+    let number = |field: CeilingUpdate| field.value().map_or(wasm_bindgen::JsValue::NULL, ms);
+    let present = |field: CeilingUpdate| ms(if field.present() { 1 } else { 0 });
+    run(
+        db,
+        "INSERT INTO model_quota_soft VALUES(?,?,?,?,?)
+        ON CONFLICT(account_id) DO UPDATE SET unit=excluded.unit,
+        five_hour=CASE WHEN model_quota_soft.unit<>excluded.unit OR ? THEN excluded.five_hour ELSE model_quota_soft.five_hour END,
+        weekly=CASE WHEN model_quota_soft.unit<>excluded.unit OR ? THEN excluded.weekly ELSE model_quota_soft.weekly END,
+        monthly=CASE WHEN model_quota_soft.unit<>excluded.unit OR ? THEN excluded.monthly ELSE model_quota_soft.monthly END",
+        &[
+            account.into(),
+            settings.unit.name().into(),
+            number(update.five_hour),
+            number(update.weekly),
+            number(update.monthly),
+            present(update.five_hour),
+            present(update.weekly),
+            present(update.monthly),
         ],
     )
     .await?;
