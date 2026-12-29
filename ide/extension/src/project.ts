@@ -2514,6 +2514,8 @@ export class Project {
           if (m.activate === true) {
             this.active = await host.selectModel(id, model);
             this.settings = await host.settings();
+            this.previousSessionModel = undefined;
+            this.scheduleSessionModelSync();
             notice = '已保存并设为默认模型。';
           }
         } else throw new HostError('E_CONFLICT');

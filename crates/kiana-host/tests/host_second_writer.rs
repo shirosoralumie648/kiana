@@ -45,21 +45,43 @@ fn switching_sessions_releases_the_previous_writer_lease() {
     for (previous, next) in [(&first, &second), (&second, &third)] {
         let mut writer = Host::spawn(command(next).arg("--offline"));
         writer.hello();
-        host.send(&json!({"type":"switch_session", "id":"busy", "sessionPath":next}));
-        let busy = host.response("busy", DEADLINE);
-        assert_eq!(busy["success"], false, "{busy}");
-        writer.shutdown();
-        assert!(writer.finish(DEADLINE).0.success());
-
-        host.send(&json!({"type":"switch_session", "id":"switch", "sessionPath":next}));
-        let switched = host.response("switch", DEADLINE);
-        assert_eq!(switched["success"], true, "{switched}");
-        assert_eq!(switched["data"]["cancelled"], false, "{switched}");
+        host.send(&json!({"type":"switch_session", "id":"follow", "sessionPath":next}));
+        let followed = host.response("follow", DEADLINE);
+        assert_eq!(followed["success"], true, "{followed}");
+        assert_eq!(
+            followed["data"],
+            json!({"cancelled": false, "readOnly": true})
+        );
 
         let mut released = Host::spawn(command(previous).arg("--offline"));
         released.hello();
         released.shutdown();
         assert!(released.finish(DEADLINE).0.success());
+
+        let active = Host::spawn(command(next).arg("--offline"));
+        assert_eq!(active.finish(DEADLINE).0.code(), Some(4));
+        writer.shutdown();
+        assert!(writer.finish(DEADLINE).0.success());
+
+        // The legacy rename reply does not report persistence failures. Verify the actual
+        // session state and file after the old writer has released its lease.
+        let original = fs::read(next).unwrap();
+        host.send(&json!({"type":"set_session_name", "id":"rename", "name":"follower rename"}));
+        host.response("rename", DEADLINE);
+        host.send(&json!({"type":"get_state", "id":"follow-state"}));
+        let state = host.response("follow-state", DEADLINE);
+        let followed_file = state["data"]["sessionFile"].as_str().expect("session file");
+        assert_eq!(
+            fs::canonicalize(followed_file).unwrap(),
+            fs::canonicalize(next).unwrap()
+        );
+        assert!(state["data"].get("sessionName").is_none(), "{state}");
+        assert_eq!(fs::read(next).unwrap(), original);
+
+        host.send(&json!({"type":"switch_session", "id":"switch", "sessionPath":next}));
+        let switched = host.response("switch", DEADLINE);
+        assert_eq!(switched["success"], true, "{switched}");
+        assert_eq!(switched["data"], json!({"cancelled": false}));
 
         let active = Host::spawn(command(next).arg("--offline"));
         assert_eq!(active.finish(DEADLINE).0.code(), Some(4));

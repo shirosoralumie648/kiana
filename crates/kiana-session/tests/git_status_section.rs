@@ -8,8 +8,12 @@ use async_trait::async_trait;
 use common::{
     Harness, HarnessOptions, create_harness, faux_text_response, run, settings_from_json,
 };
+use kiana_ai::compat::{ApiProvider, register_api_provider};
 use kiana_ai::types::Message;
-use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
+use kiana_ai::utils::{
+    text::get_system_message_text,
+    transcript::{get_current_system_message, get_current_system_prompt},
+};
 use kiana_config::settings::{FingerprintExpectation, SettingsScope};
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::integrations::git::{
@@ -82,6 +86,27 @@ async fn prompt(harness: &Harness) -> String {
         .unwrap();
     let messages = convert_to_llm(&harness.session.messages());
     get_system_message_text(&get_current_system_message(&messages).expect("system message"))
+}
+
+async fn captured_prompt(harness: &Harness) -> kiana_ai::types::Context {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = captured.clone();
+    harness.set_responses(vec![
+        kiana_ai::providers::faux::FauxResponseStep::message_factory(move |request| {
+            *sink.lock().unwrap() = Some(request.context.0);
+            std::future::ready(kiana_ai::providers::faux::faux_assistant_message(
+                "Done",
+                Default::default(),
+            ))
+        }),
+    ]);
+    harness
+        .session
+        .prompt("Hello".into(), PromptOptions::default())
+        .await
+        .unwrap();
+    let result = captured.lock().unwrap().take().expect("model request");
+    result
 }
 
 async fn collect(harness: &Harness, status: &str) -> String {
@@ -230,7 +255,9 @@ async fn reload_applies_the_new_enabled_setting_to_the_same_snapshot() {
     run(async {
         let snapshot = snapshot("M file.txt");
         let harness = setup(json!({}), Some(snapshot.clone())).await;
-        assert!(prompt(&harness).await.contains("<git_status>"));
+        let first = captured_prompt(&harness).await;
+        assert!(get_current_system_prompt(&first.messages).contains("<git_status>"));
+        let mut previous = first;
         for enabled in [false, true] {
             harness
                 .settings_manager
@@ -242,16 +269,81 @@ async fn reload_applies_the_new_enabled_setting_to_the_same_snapshot() {
                 )
                 .unwrap();
             harness.session.reload(None).await.unwrap();
+            register_api_provider(
+                ApiProvider::from_streams(
+                    harness.faux.api(),
+                    std::sync::Arc::new(harness.faux.clone()),
+                ),
+                None,
+            );
             assert_eq!(
                 harness.session.system_prompt().contains("<git_status>"),
                 enabled
             );
-            assert_eq!(prompt(&harness).await.contains("<git_status>"), enabled);
+            let request = captured_prompt(&harness).await;
+            assert!(request.messages.starts_with(&previous.messages));
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m, Message::System(_)))
+                    .count(),
+                previous
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m, Message::System(_)))
+                    .count()
+            );
+            assert_eq!(
+                get_current_system_prompt(&request.messages),
+                get_current_system_prompt(&previous.messages)
+            );
+            let notes: Vec<_> = common::user_texts_in_context(&request)
+                .into_iter()
+                .filter(|text| text.starts_with("Session context changed"))
+                .collect();
+            assert_eq!(notes.len(), if enabled { 2 } else { 1 }, "{notes:?}");
+            let latest = notes.last().unwrap();
+            if enabled {
+                assert!(latest.contains("Git status changed:"), "{latest}");
+                assert!(latest.contains(&snapshot), "{latest}");
+            } else {
+                assert!(
+                    latest.contains("Git status is no longer included."),
+                    "{latest}"
+                );
+            }
             assert_eq!(
                 harness.session.git_status_snapshot().as_deref(),
                 Some(snapshot.as_str())
             );
+            previous = request;
         }
+        let unchanged = captured_prompt(&harness).await;
+        assert!(unchanged.messages.starts_with(&previous.messages));
+        assert_eq!(
+            unchanged
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count(),
+            previous
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            get_current_system_prompt(&unchanged.messages),
+            get_current_system_prompt(&previous.messages)
+        );
+        assert_eq!(
+            common::user_texts_in_context(&unchanged)
+                .iter()
+                .filter(|text| text.starts_with("Session context changed"))
+                .count(),
+            2
+        );
         harness.cleanup();
     })
     .await;

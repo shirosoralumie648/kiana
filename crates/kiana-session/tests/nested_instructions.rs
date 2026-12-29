@@ -554,11 +554,53 @@ async fn reload_refreshes_instructions() {
 
         let after =
             prompt_requests(&harness, "after reload", vec![faux_text_response("done")]).await;
-        let system = get_current_system_prompt(&after[0].messages);
-        assert!(system.contains("updated root instructions"));
-        assert!(system.contains("added instructions"));
-        assert!(!system.contains("old root instructions"));
-        assert!(!system.contains("instructions to exclude"));
+        assert!(after[0].messages.starts_with(&before[1].messages));
+        assert_eq!(
+            after[0]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count(),
+            before[1]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            get_current_system_prompt(&after[0].messages),
+            get_current_system_prompt(&before[1].messages)
+        );
+        let notes: Vec<_> = user_texts_in_context(&after[0])
+            .into_iter()
+            .filter(|text| text.starts_with("Session context changed"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("updated root instructions"), "{notes:?}");
+        assert!(notes[0].contains("added instructions"), "{notes:?}");
+        assert!(!notes[0].contains("instructions to exclude"), "{notes:?}");
+        let unchanged =
+            prompt_requests(&harness, "unchanged", vec![faux_text_response("done")]).await;
+        assert!(unchanged[0].messages.starts_with(&after[0].messages));
+        assert_eq!(
+            unchanged[0]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count(),
+            after[0]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            user_texts_in_context(&unchanged[0])
+                .iter()
+                .filter(|text| text.starts_with("Session context changed"))
+                .count(),
+            1
+        );
         assert_eq!(
             overlays(&after[0]),
             [overlay(&nested, "nested instructions")]

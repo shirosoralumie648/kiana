@@ -54,14 +54,19 @@ impl RpcServer {
                 return Err(text_field_type_error(other, "normalized", "startsWith"));
             }
         };
-        let result = self.host.switch_session(session_path, None).await?;
+        let (result, read_only) = self.host.switch_session_with_access(session_path).await?;
+        let mut data = Map::new();
+        data.insert("cancelled".to_string(), Value::Bool(result.cancelled));
         if !result.cancelled {
             self.rebind_session().await;
+            if read_only {
+                data.insert("readOnly".to_string(), Value::Bool(true));
+            }
         }
         Ok(Some(success_response(
             id,
             "switch_session",
-            Some(cancelled_data(result.cancelled)),
+            Some(Value::Object(data)),
         )))
     }
 

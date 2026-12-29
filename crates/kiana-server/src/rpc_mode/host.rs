@@ -467,6 +467,18 @@ pub trait RpcSessionHost: Send + Sync {
         options: Option<SwitchSessionOptions>,
     ) -> Result<SessionReplacementResult, String>;
 
+    /// Switch sessions and report whether the replacement opened as a read-only follower.
+    ///
+    /// Hosts that only support writable switches can use the default implementation.
+    async fn switch_session_with_access(
+        &self,
+        session_path: String,
+    ) -> Result<(SessionReplacementResult, bool), String> {
+        self.switch_session(session_path, None)
+            .await
+            .map(|result| (result, false))
+    }
+
     /// `runtimeHost.fork(entryId, options?)`。
     async fn fork(
         &self,

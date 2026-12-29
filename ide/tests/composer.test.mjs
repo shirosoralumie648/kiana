@@ -321,7 +321,7 @@ let endpoint;
 const { Project } = createRequire(import.meta.url)('../extension/out/project.js');
 
 const catalog = {
-  providers: [],
+  providers: [{ id: 'fixture', label: 'fixture', configured: true }],
   models: [
     {
       provider: 'fixture',
@@ -480,7 +480,13 @@ async function open(t, options = {}) {
       stream = response;
       return;
     }
-    if (request.method === 'PUT' && url.pathname === '/api/v1/models/active') host.activePut += 1;
+    if (request.method === 'PUT' && url.pathname === '/api/v1/models/active') {
+      host.activePut += 1;
+      if (options.activateModel) {
+        const selected = JSON.parse(raw);
+        host.currentModel = { provider: selected.provider, id: selected.model_id, input: ['text'] };
+      }
+    }
     if (url.pathname === '/api/v1/models') {
       modelsCalls += 1;
       if (modelsFailures > 0) {
@@ -496,7 +502,7 @@ async function open(t, options = {}) {
       const out = rpc[call.method](call.params);
       body = out && out.__error ? { error: out.__error } : { result: out };
     } else {
-      body = rest[url.pathname];
+      body = url.pathname === '/api/v1/providers/fixture' ? catalog : rest[url.pathname];
     }
     response.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(body ?? {}));
@@ -547,6 +553,27 @@ async function open(t, options = {}) {
     settled: () => waitFor(() => state.ready && !state.busy, 'Still busy: ' + JSON.stringify(state)),
   };
 }
+
+test('saving a default model refreshes the current session model', async (t) => {
+  const { host, state, receive } = await open(t, { activateModel: true });
+  await waitFor(() => state().model === 'local-chat', 'Initial session model did not load');
+  await receive({ action: 'providers', op: 'list', seq: 1, id: 'fixture' });
+  await receive({
+    action: 'providers',
+    op: 'model',
+    seq: 2,
+    id: 'fixture',
+    model: 'local-vision',
+    label: 'Local Vision',
+    api: 'openai-completions',
+    contextWindow: null,
+    maxOutputTokens: null,
+    reasoning: false,
+    activate: true,
+  });
+  assert.equal(host.activePut, 1);
+  await waitFor(() => state().model === 'local-vision', 'Current session retained the old model');
+});
 
 test('a message typed while a turn runs is steered through the steer RPC', async (t) => {
   const { host, state, send, receive } = await open(t);
