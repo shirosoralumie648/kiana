@@ -914,3 +914,20 @@ fn changing_grid_to_relative_or_one_shot_clears_grid_policy() {
         assert!(saved.next_run_at.is_some());
     }
 }
+
+#[test]
+fn context_evidence_is_optional_for_legacy_and_preserves_future_versions() {
+    let execution =
+        CronExecution::claimed("run", &job("daily"), 42, ProcessFingerprint::current(), 42);
+    let mut legacy = serde_json::to_value(&execution).unwrap();
+    assert!(legacy.get("contextEvidence").is_none());
+    let restored: CronExecution = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(restored.context_evidence.is_none());
+    legacy["contextEvidence"] =
+        serde_json::json!({"version": 2, "report": {"futureStatus": [1, 2]}});
+    let future: CronExecution = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(future).unwrap()["contextEvidence"],
+        legacy["contextEvidence"]
+    );
+}

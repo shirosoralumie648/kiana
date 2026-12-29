@@ -34,6 +34,7 @@ const READ_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
 /// Creates a fresh, in-memory session for every unattended turn.
 pub struct CronSessionHost {
     agent_dir: PathBuf,
+    ledger_root: Option<PathBuf>,
     model_runtime: ModelRuntime,
     session_defaults: Settings,
     sandbox_settings: serde_json::Value,
@@ -42,7 +43,8 @@ pub struct CronSessionHost {
 }
 
 impl CronSessionHost {
-    /// Capture fallback model defaults, model services, and sandbox settings.
+    /// Capture model defaults and services. Standalone hosts do not persist evidence
+    /// unless configured with [`Self::with_ledger_root`].
     pub fn new(
         agent_dir: PathBuf,
         model_runtime: ModelRuntime,
@@ -51,6 +53,7 @@ impl CronSessionHost {
     ) -> Self {
         Self {
             agent_dir,
+            ledger_root: None,
             model_runtime,
             session_defaults: Settings {
                 default_provider: defaults.default_provider.clone(),
@@ -65,6 +68,12 @@ impl CronSessionHost {
             },
             config_paths: None,
         }
+    }
+
+    /// Require context evidence to be saved in this scheduler ledger before the turn.
+    pub fn with_ledger_root(mut self, root: PathBuf) -> Self {
+        self.ledger_root = Some(root);
+        self
     }
 
     pub(crate) fn with_settings_source(mut self, settings: &SettingsManager) -> Self {
@@ -224,6 +233,9 @@ pub async fn execute_cron_turn(
 ) -> Result<(), String> {
     tokio::time::timeout(TURN_TIMEOUT, async {
         let context = load_context(host.agent_dir.join("sessions"), &request.context_from).await?;
+        if let Some(root) = host.ledger_root.clone() {
+            persist_context_evidence(root, request, context.report.clone()).await?;
+        }
         // Session boundary events need an engine even with an empty extension set.
         let _extension_host = crate::app::extension_host::require_host()?;
         let session = host.create_turn_session(request).await?;
@@ -237,7 +249,7 @@ pub async fn execute_cron_turn(
         let result = session
             .0
             .prompt_scheduled(
-                render_prompt(request, &context),
+                render_prompt(request, &context.render()),
                 PromptOptions {
                     source: Some(kiana_ext_api::events::InputSource::Extension),
                     expand_prompt_templates: Some(false),
@@ -258,18 +270,52 @@ pub async fn execute_cron_turn(
     })?
 }
 
-async fn load_context(root: PathBuf, sources: &[String]) -> Result<String, String> {
+async fn load_context(
+    root: PathBuf,
+    sources: &[String],
+) -> Result<super::context::LoadedContext, String> {
     validate_context_sources(sources)?;
     if sources.is_empty() {
-        return Ok(String::new());
+        return Ok(super::context::LoadedContext::empty(MAX_CONTEXT_BYTES));
     }
     let sources = sources.to_vec();
     tokio::task::spawn_blocking(move || {
         context_report::load_context_report_with_budget(&root, &sources, MAX_CONTEXT_BYTES)
-            .map(|loaded| loaded.render())
     })
     .await
     .map_err(|error| format!("cannot load Cron context: {error}"))?
+}
+
+async fn persist_context_evidence(
+    root: PathBuf,
+    request: &CronTurnRequest,
+    report: super::ContextReport,
+) -> Result<(), String> {
+    use super::store::{ContextEvidence, CronStore, ExecutionStatus, FileCronStore};
+    let id = request.execution_id.clone();
+    let job_id = request.job_id.clone();
+    let slot = request.slot;
+    let report = serde_json::to_value(report)
+        .map_err(|_| "cannot encode Cron context evidence".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let store = FileCronStore::new(root)
+            .map_err(|_| "cannot open Cron execution ledger".to_string())?;
+        let saved = store
+            .update_execution(&id, |execution| {
+                if execution.status != ExecutionStatus::Running
+                    || execution.job_id != job_id
+                    || execution.slot != slot
+                {
+                    return None;
+                }
+                execution.context_evidence = Some(ContextEvidence { version: 1, report });
+                Some(())
+            })
+            .map_err(|_| "cannot write Cron context evidence".to_string())?;
+        saved.ok_or_else(|| "Cron execution is no longer running".to_string())
+    })
+    .await
+    .map_err(|e| format!("cannot persist Cron context evidence: {e}"))?
 }
 
 fn render_prompt(request: &CronTurnRequest, context: &str) -> String {

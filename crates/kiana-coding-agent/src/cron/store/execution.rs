@@ -46,6 +46,7 @@ impl CronExecution {
             reason: None,
             delivery: None,
             settlement: None,
+            context_evidence: None,
             attempts: 0,
         }
     }

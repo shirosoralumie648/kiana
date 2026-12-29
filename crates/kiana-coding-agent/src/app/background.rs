@@ -252,7 +252,8 @@ async fn start_cron_background(
         &services.settings_manager.get_global_settings(),
         sandbox,
     )
-    .with_settings_source(&services.settings_manager);
+    .with_settings_source(&services.settings_manager)
+    .with_ledger_root(root.clone());
 
     let state_root = root.join("state");
     let (runner, receiver) = cron_turn_channel();

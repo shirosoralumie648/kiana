@@ -781,3 +781,149 @@ async fn cron_turn_applies_managed_settings_and_runs_trusted_audit_hooks() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn context_evidence_survives_reopen_and_rejects_finished_execution() {
+    use crate::cron::ScheduleSpec;
+    use crate::cron::store::{
+        CronExecution, CronJob, CronStore, ExecutionStatus, FileCronStore, ProcessFingerprint,
+    };
+    let dir = kiana_test_support::temp::TempProject::with_prefix("cron-evidence-");
+    let agent = dir.path().join("agent");
+    write_session(&agent, "a", &[fixture_record(&"x".repeat(70_000))]);
+    write_session(&agent, "b", &[fixture_record(DECISION_TEXT)]);
+    let root = dir.path().join("ledger");
+    let store = FileCronStore::new(&root).unwrap();
+    let job = CronJob::new("daily", "summary", ScheduleSpec::duration("1h"));
+    let mut execution = CronExecution::claimed("run", &job, 42, ProcessFingerprint::current(), 42);
+    execution.status = ExecutionStatus::Running;
+    execution.original_schedule = Some(crate::cron::store::ScheduledOriginV1 {
+        version: 1,
+        slot: 42,
+        catch_up: true,
+        reason: Some("补跑".into()),
+    });
+    store.save_execution(&execution).unwrap();
+    let request = CronTurnRequest {
+        job_id: "daily".into(),
+        prompt: "summary".into(),
+        skills: vec![],
+        model: None,
+        context_from: vec!["a".into(), "b".into(), "missing".into()],
+        workdir: dir.path().to_path_buf(),
+        script_output: None,
+        execution_id: "run".into(),
+        slot: 42,
+    };
+    let loaded = load_context(agent.join("sessions"), &request.context_from)
+        .await
+        .unwrap();
+    assert!(loaded.render().contains(DECISION_TEXT));
+    assert!(!loaded.report.material_complete);
+    persist_context_evidence(root.clone(), &request, loaded.report.clone())
+        .await
+        .unwrap();
+    drop(store);
+    let store = FileCronStore::new(&root).unwrap();
+    let stored = store.get_execution("run").unwrap().unwrap();
+    assert_eq!(
+        stored.original_schedule.unwrap().reason.as_deref(),
+        Some("补跑")
+    );
+    let evidence = stored.context_evidence.unwrap();
+    assert_eq!(evidence.version, 1);
+    assert_eq!(
+        serde_json::from_value::<crate::cron::ContextReport>(evidence.report).unwrap(),
+        loaded.report
+    );
+    let bytes = std::fs::read_to_string(root.join("executions/run.json")).unwrap();
+    assert!(!bytes.contains(DECISION_TEXT));
+    assert!(!bytes.contains(&agent.display().to_string()));
+    store
+        .update_execution("run", |e| {
+            e.status = ExecutionStatus::Completed;
+            Some(())
+        })
+        .unwrap();
+    assert!(
+        persist_context_evidence(root, &request, loaded.report)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn context_five_regressions_without_a_model() {
+    let dir = kiana_test_support::temp::TempProject::with_prefix("cron-five-");
+    let agent = dir.path().join("agent");
+    let long = fixture_record(&"X".repeat(70_000));
+    let decision = fixture_record(DECISION_TEXT);
+    write_session(&agent, "short", &[fixture_record("short")]);
+    write_session(&agent, "long", std::slice::from_ref(&long));
+    write_session(&agent, "decision", std::slice::from_ref(&decision));
+    write_session(&agent, "combined", &[long, decision.clone()]);
+    let mut history = vec![decision];
+    history.extend((0..50).map(|i| fixture_record(&format!("short {i}"))));
+    write_session(&agent, "history", &history);
+    let root = agent.join("sessions");
+    let load = |ids: &[&str]| {
+        super::context_report::load_context_report_with_budget(
+            &root,
+            &ids.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            MAX_CONTEXT_BYTES,
+        )
+        .unwrap()
+    };
+    let short = load(&["short", "decision"]);
+    assert!(short.body.contains(DECISION_TEXT));
+    assert!(short.report.material_complete);
+    let long_first = load(&["long", "decision"]);
+    let decision_first = load(&["decision", "long"]);
+    assert!(long_first.body.contains(DECISION_TEXT));
+    assert_eq!(long_first.render(), decision_first.render());
+    assert!(!long_first.report.material_complete);
+    assert!(long_first.body.contains("cron_context_incomplete_record"));
+    let combined = load(&["combined"]);
+    assert!(combined.body.contains(DECISION_TEXT));
+    assert!(combined.body.contains("cron_context_incomplete_record"));
+    let history = load(&["history"]);
+    assert!(!history.body.contains(DECISION_TEXT));
+    assert_eq!(history.report.sources[0].omitted_by_count, 1);
+    assert_eq!(history.report.sources[0].selected_first, Some(2));
+    assert!(!history.report.material_complete);
+}
+
+#[tokio::test]
+async fn ledger_failure_stops_turn_before_session_or_model() {
+    let dir = kiana_test_support::temp::TempProject::with_prefix("cron-ledger-error-");
+    let root = dir.path().join("not-a-directory");
+    std::fs::write(&root, "file").unwrap();
+    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        refresh_on_create: Some(false),
+        ..CreateModelRuntimeOptions::with_credentials(Arc::new(AuthStorage::in_memory(
+            Default::default(),
+        )))
+    })
+    .await
+    .unwrap();
+    let host = CronSessionHost::new(
+        dir.path().to_path_buf(),
+        runtime,
+        &Settings::default(),
+        serde_json::json!({}),
+    )
+    .with_ledger_root(root);
+    let request = CronTurnRequest {
+        job_id: "daily".into(),
+        prompt: "summary".into(),
+        skills: vec![],
+        model: None,
+        context_from: vec![],
+        workdir: dir.path().to_path_buf(),
+        script_output: None,
+        execution_id: "run".into(),
+        slot: 42,
+    };
+    let error = execute_cron_turn(&host, &request).await.unwrap_err();
+    assert_eq!(error, "cannot open Cron execution ledger");
+}
