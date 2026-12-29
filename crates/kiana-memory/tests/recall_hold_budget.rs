@@ -727,6 +727,26 @@ async fn recall_with(
         .unwrap()
 }
 
+#[tokio::test]
+async fn priority_selector_returns_only_requested_available_candidates() {
+    let fixture = fixture(20);
+    let first = add(&fixture.service, "First", "first", "First body.");
+    let second = add(&fixture.service, "Second", "second", "Second body.");
+    let report = recall_with(
+        fixture.service.store(),
+        "first second",
+        &[first.as_str(), "missing"],
+        5,
+        now_millis(),
+    )
+    .await;
+    assert_eq!(selected_ids(&report), vec![first.as_str()]);
+    assert!(!selected_ids(&report).contains(&second.as_str()));
+    let content = report.message.unwrap().content;
+    assert!(content.contains("First body."));
+    assert!(!content.contains("Second body."));
+}
+
 fn sorted(ids: &[&str]) -> Vec<String> {
     let mut ids: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
     ids.sort();
@@ -991,23 +1011,9 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
         shared_a.as_str(),
         shared_b.as_str(),
     ];
-    let shared_internal = recall_with(
-        original_store,
-        INTERNAL_QUERY,
-        &[shared_a.as_str(), shared_b.as_str()],
-        5,
-        now,
-    )
-    .await;
+    let shared_internal = recall_with(original_store, INTERNAL_QUERY, &all_ids, 5, now).await;
     assert_eq!(sorted_selected(&shared_internal), sorted(&all_ids));
-    let shared_public = recall_with(
-        original_store,
-        PUBLIC_QUERY,
-        &[shared_a.as_str(), shared_b.as_str()],
-        5,
-        now,
-    )
-    .await;
+    let shared_public = recall_with(original_store, PUBLIC_QUERY, &all_ids, 5, now).await;
     assert_eq!(sorted_selected(&shared_public), sorted(&ids));
     for id in [shared_a.as_str(), shared_b.as_str()] {
         assert_eq!(
@@ -1161,7 +1167,18 @@ async fn mixed_internal_and_public_sources_block_and_mark_needs_review() {
             "Late internal blue cover.",
         ),
     ] {
-        let report = recall_with(late_store, query, &[late_mixed.as_str()], 5, now).await;
+        let report = recall_with(
+            late_store,
+            query,
+            &[
+                late_mixed.as_str(),
+                late_internal.as_str(),
+                late_public.as_str(),
+            ],
+            5,
+            now,
+        )
+        .await;
         assert_eq!(selected_ids(&report), vec![allowed.as_str()]);
         assert_eq!(
             dropped_reason(&report, &late_mixed),
