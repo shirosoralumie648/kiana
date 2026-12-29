@@ -221,6 +221,7 @@ impl Account {
         let desk = self.state.id().to_string();
         let mut batch = Vec::new();
         for table in [
+            "pm_console_snapshots_v4",
             "pm_console_snapshots_v3",
             "pm_console_snapshots_v2",
             "pm_console_snapshots",
@@ -343,6 +344,11 @@ impl Account {
             }
             path if path.starts_with("/pm/tickets/") => self.history_api(req).await,
             "/pm/plan" => self.pm_plan(req, &account).await,
+            "/pm/outcomes-v1" if req.method() == Method::Get => {
+                let _guard = self.pm_lock.lock().await;
+                let desk = self.read_pm_snapshot().await?;
+                json(desk.history_view())
+            }
             "/pm" => self.pm_request(req, &account).await,
             "/pm/grant" | "/pm/redeem" => self.proof(req, &account).await,
             "/online" => json(json!(self.online())),
