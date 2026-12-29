@@ -90,6 +90,13 @@ fn manual_accept_records_who_where_and_distinguishes_from_auto() {
                 .iter()
                 .any(|m| m.text.contains("已人工验收通过") && m.text.contains("phone"))
         );
+        let manual_notice = state
+            .conversation
+            .iter()
+            .find(|m| m.text.contains("已人工验收通过"))
+            .unwrap();
+        assert!(!manual_notice.text.contains("回答非空检查通过"));
+        assert!(!manual_notice.text.contains("验收回执："));
         let snapshot = state.snapshot(&pool);
         let view = snapshot["tickets"]
             .as_array()

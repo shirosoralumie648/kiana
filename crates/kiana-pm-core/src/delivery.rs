@@ -207,19 +207,107 @@ impl Ticket {
         if verified {
             self.reason_code = None;
             self.reason = None;
-            Ok(format!(
-                "{project} 已完成，{} 项验收通过。",
-                self.acceptance_criteria.len()
-            ))
+            Ok(self.finish_notice(&project, true, None))
         } else {
             let label = reason_code.and_then(super::reasons::label);
             self.reason_code = reason_code.map(str::to_owned);
             self.reason = label.map(str::to_owned);
-            Ok(match label {
+            Ok(self.finish_notice(&project, false, label))
+        }
+    }
+
+    fn finish_notice(&self, project: &str, verified: bool, label: Option<&str>) -> String {
+        let checks = self
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt["checkResults"].as_array());
+        if verified
+            && checks.is_some_and(|rows| rows.len() == 1 && rows[0]["family"] == "run_answered")
+        {
+            let criterion = display_criterion(&self.acceptance_criteria[0]);
+            return format!(
+                "{project} 执行已结束。第 1 项条件摘要“{criterion}”对应回执报告 family=run_answered、status=passed；该回执类型不独立证明条件语义已核实。回答非空，内容和完整性未核实。"
+            );
+        }
+        let base = if verified {
+            format!(
+                "{project} 已完成，{} 项验收通过。",
+                self.acceptance_criteria.len()
+            )
+        } else {
+            match label {
                 Some(label) => format!("{project} 需要复核：{label}。"),
                 None => format!("{project} 需要复核，请在项目中查看未完成的验收或审批。"),
-            })
+            }
+        };
+        let Some(summary) =
+            delivery_check_summary(&self.acceptance_criteria, checks.map(Vec::as_slice))
+        else {
+            return base;
+        };
+        if verified {
+            format!("{project} 已完成，验收结果：{summary}。")
+        } else {
+            format!("{base} 验收回执：{summary}。")
         }
+    }
+}
+
+fn delivery_check_summary(criteria: &[String], rows: Option<&[Value]>) -> Option<String> {
+    let rows = rows?;
+    if rows.len() != criteria.len() {
+        return None;
+    }
+    let labels = rows
+        .iter()
+        .zip(criteria)
+        .enumerate()
+        .map(|(index, (row, criterion))| {
+            let family = row["family"].as_str()?;
+            let check = match family {
+                "run_answered" => "回答非空检查",
+                "file_exists" => "文件存在检查",
+                "file_non_empty" => "文件非空检查",
+                "file_json_valid" => "JSON 格式检查",
+                "file_json_exact" => "JSON 内容检查",
+                "file_csv_columns" => "CSV 列检查",
+                "file_written" => "文件写入检查",
+                "tests_passed" => "测试结果检查",
+                "undecidable" => "自动验收未能判定",
+                _ => "验收检查",
+            };
+            let status = row["status"].as_str()?;
+            let status_label = match status {
+                "passed" => "通过",
+                "failed" => "未通过",
+                "unverified" => "无法核实",
+                _ => return None,
+            };
+            Some(format!(
+                "第 {} 项条件摘要“{}”：{check}{status_label}（回执 family={family}、status={status}）",
+                index + 1,
+                display_criterion(criterion),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!(
+        "按条件原顺序列出回执行；回执类型不证明其与条件语义相符。{}",
+        labels.join("；")
+    ))
+}
+
+fn display_criterion(criterion: &str) -> String {
+    let normalized = criterion
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let excerpt = chars.by_ref().take(160).collect::<String>();
+    if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
     }
 }
 
