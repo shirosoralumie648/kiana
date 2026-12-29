@@ -842,6 +842,10 @@ async fn assert_tui_signal_stops_command(signal: Option<i32>) {
     let status = terminal.wait_exit(Duration::from_secs(15));
     assert!(status.success(), "terminal did not exit cleanly: {status}");
     assert!(
+        !fixture.agent_file("terminals").exists(),
+        "foreground fixture must not launch a terminal broker"
+    );
+    assert!(
         wait_until_gone(&[shell, child], Duration::from_secs(1)),
         "command or child survived signal {signal:?}: shell={shell} child={child}"
     );

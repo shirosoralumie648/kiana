@@ -396,9 +396,19 @@ class AutoSessionBase(Shell):
 
     def stop_broker(self):
         for sock in self.terminals.glob("*.sock"):
-            subprocess.run([*self.cli[:2], "terminal", "--stop", "--name", sock.stem],
-                           cwd=self.project, env=self.env, capture_output=True, timeout=10,
-                           check=False)
+            if sock.exists():
+                self.terminal("--stop", "--name", sock.stem)
+            self.wait_clean(sock.stem)
+
+    def wait_clean(self, name):
+        artifacts = [self.terminals / f"{name}.{ext}" for ext in ("sock", "json", "lock", "json.lock")]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not any(path.exists() for path in artifacts) and self.session_processes(name) == (0, 0):
+                return
+            time.sleep(0.05)
+        self.assertEqual(self.session_processes(name), (0, 0))
+        self.assertEqual([path for path in artifacts if path.exists()], [])
 
     def session_meta(self, name):
         try:
@@ -541,6 +551,15 @@ class AutoSessionBase(Shell):
 
 
 class AutoSession(AutoSessionBase):
+    def test_fifty_empty_window_closes_remove_broker_and_child(self):
+        name = self.auto_name()
+        for attempt in range(50):
+            self.assertEqual(self.session_processes(name), (1, 1), f"第 {attempt + 1} 次")
+            self.close_window()
+            self.wait_clean(name)
+            if attempt < 49:
+                self.launch_agent()
+
     def test_close_window_keeps_draft(self):
         self.key("关窗草稿", "关窗草稿")
         self.close_window()
@@ -789,6 +808,37 @@ class AutoSession(AutoSessionBase):
         code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
         self.assertEqual(code, 0)
         self.assertTrue(list(self.terminals.glob("*.sock")))
+
+
+class AutoSessionExpiry(AutoSessionBase):
+    env_changes = {**AutoSessionBase.env_changes, "KIANA_TERMINAL_IDLE_TIMEOUT_SECS": "1"}
+
+    def test_hidden_active_task_completes_before_idle_expiry(self):
+        name = self.auto_name()
+        self.send("LONG_AGENT", "AGENT_FIRST")
+        self.key(SWITCH, "Kiana Work")
+        self.wait_meta(name, "status", "working")
+        self.close_window()
+        self.wait_meta(name, "attached", False)
+        self.server.release.set()
+        self.assertTrue(self.server.finished.wait(5))
+        self.wait_session_record(b"AGENT_LAST")
+        self.wait_clean(name)
+
+    def test_hidden_stashed_work_draft_can_reconnect(self):
+        name = self.auto_name()
+        self.key(SWITCH, "Kiana Work")
+        self.key("Work draft sentinel", "Work draft sentinel")
+        self.key("\x13", "取回暂存")
+        self.key(SWITCH, "Kiana Agent")
+        self.wait_meta(name, "status", "draft")
+        self.close_window()
+        self.wait_meta(name, "attached", False)
+        self.reconnect()
+        self.key(SWITCH, "取回暂存")
+        self.key("\x13", "Work draft sentinel")
+        self.key("\x15", "和管家聊聊")
+        self.quit()
 
 
 class AutoSessionArgs(AutoSessionBase):

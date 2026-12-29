@@ -2,6 +2,7 @@
 use super::{
     locale::Locale,
     mouse::{self, Capture, Input},
+    session_status::{SessionStatus, ViewStatus},
 };
 use kiana_tui::{keys::is_key_release, terminal::ProcessTerminal, terminal_colors::Terminal};
 use std::{cell::RefCell, rc::Rc, time::Instant};
@@ -58,6 +59,7 @@ struct Device {
     title: Option<String>,
     title_mux: Multiplexer,
     title_saved: bool,
+    session_status: Option<SessionStatus>,
 }
 
 impl Device {
@@ -96,6 +98,7 @@ impl Device {
             title: None,
             title_mux: Multiplexer::detect(),
             title_saved: false,
+            session_status: SessionStatus::from_env(),
         }
     }
     pub(crate) fn size(&self) -> (usize, usize) {
@@ -230,10 +233,18 @@ impl Screen {
         }
     }
     pub(super) fn child(&self, link: super::shell::Link) -> Self {
+        if let Some(status) = &mut self.device.borrow_mut().session_status {
+            status.update(link.tab() as usize, ViewStatus::Starting, 0, None);
+        }
         Self {
             device: self.device.clone(),
             link: Some(link),
             revision: 0,
+        }
+    }
+    pub(super) fn clear_session_view(&self, tab: super::shell::Tab) {
+        if let Some(status) = &mut self.device.borrow_mut().session_status {
+            status.clear(tab as usize);
         }
     }
     /// The focused Work conversation can yield to its desk without opening
@@ -303,6 +314,46 @@ impl Screen {
     pub(crate) fn active(&self) -> bool {
         self.link.as_ref().is_none_or(|l| l.active())
     }
+    /// Submitting a command may await work before its view can paint again.
+    pub(crate) fn protect_submission(&self, inputs: &[Input]) -> bool {
+        inputs.iter().any(|input| match input {
+            Input::Key(key) => super::matches_key(key, "enter"),
+            Input::Pointer(pointer) => pointer.gesture == mouse::Gesture::Click,
+            Input::Capture(_) => false,
+        }) && self.begin_submission()
+    }
+
+    pub(crate) fn begin_submission(&self) -> bool {
+        self.device
+            .borrow_mut()
+            .session_status
+            .as_mut()
+            .is_some_and(|status| status.begin_submission(self.session_view()))
+    }
+
+    fn session_view(&self) -> usize {
+        self.link.as_ref().map_or(0, |link| link.tab() as usize)
+    }
+
+    pub(crate) fn sync_session_status(
+        &self,
+        waiting: bool,
+        working: bool,
+        draft: bool,
+        history: bool,
+        minutes: u64,
+        title: Option<&str>,
+    ) {
+        if let Some(status) = &mut self.device.borrow_mut().session_status {
+            status.update(
+                self.session_view(),
+                ViewStatus::new(waiting, working, draft, history),
+                minutes,
+                title,
+            );
+        }
+    }
+
     pub(crate) fn size(&self) -> (usize, usize) {
         let size = self.device.borrow().size();
         if self.link.is_some() && super::shell::chrome::enabled(size) {

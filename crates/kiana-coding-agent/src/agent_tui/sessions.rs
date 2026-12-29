@@ -31,6 +31,19 @@ impl Drop for Sessions {
 }
 
 impl Sessions {
+    pub(super) fn has_drafts(&self) -> bool {
+        self.drafts.values().any(|input| {
+            !input.draft.text.is_empty()
+                || !input.images.is_empty()
+                || !input.references.is_empty()
+                || !input.queue.is_empty()
+                || input
+                    .stash
+                    .as_ref()
+                    .is_some_and(|draft| !draft.text.is_empty())
+        })
+    }
+
     pub(super) fn cancel(&mut self) {
         if let Some(job) = self.listing.take() {
             job.abort();

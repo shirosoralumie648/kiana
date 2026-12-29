@@ -295,6 +295,7 @@ struct Session {
     bytes: Vec<u8>,
     writes: Vec<u8>,
     touched: u64,
+    expiry: Option<super::lifecycle::DetachedExpiry>,
 }
 
 impl Session {
@@ -356,6 +357,9 @@ impl Session {
                 Ok(Incoming::Client(mut client, dims)) => {
                     if client.resume(&self.master, dims, &self.screen).is_ok() {
                         self.peer = Some(client);
+                        if let Some(expiry) = &mut self.expiry {
+                            expiry.reset();
+                        }
                         super::touch_meta(&self.status_path, |m| m.attached = true);
                     }
                 }
@@ -400,6 +404,17 @@ impl Session {
                 Err(e) => return Err(e),
             }
         }
+        if self.peer.is_none()
+            && let Some(expiry) = &mut self.expiry
+        {
+            let status = meta::read(&self.status_path);
+            if expiry.expired(
+                status.as_ref().map_or("", |meta| &meta.status),
+                Instant::now(),
+            ) {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 }
@@ -426,7 +441,7 @@ pub(super) fn run(listener: UnixListener, opts: &Options) -> io::Result<()> {
         attached: true,
         offline: opts.offline,
         work: opts.work,
-        status: "idle".into(),
+        status: "starting".into(),
         minutes: 0,
         title: String::new(),
     };
@@ -464,6 +479,10 @@ pub(super) fn run(listener: UnixListener, opts: &Options) -> io::Result<()> {
         bytes: vec![0u8; MAX_INPUT],
         writes: Vec::new(),
         touched: started,
+        expiry: opts
+            .inner
+            .as_ref()
+            .map(|_| super::lifecycle::DetachedExpiry::from_env()),
     };
     let mut result: io::Result<()> = Ok(());
     loop {
