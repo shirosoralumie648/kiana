@@ -209,6 +209,34 @@ fn process_fingerprint_detects_pid_reuse_via_start_time() {
 }
 
 #[test]
+fn file_store_preserves_large_pending_owner_fingerprint_for_execution_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let store = FileCronStore::new(root.path()).unwrap();
+    let owner = ProcessFingerprint {
+        pid: 1234,
+        start_time: Some(133_800_000_000_000_003),
+    };
+    let mut job = job("fingerprint");
+    job.pending_slot = Some(42);
+    job.pending_owner = Some(owner.clone());
+    store.save_job(&job).unwrap();
+    let stored = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(stored.pending_owner.as_ref(), Some(&owner));
+    let wrong_owner = ProcessFingerprint {
+        start_time: Some(133_800_000_000_000_004),
+        ..owner.clone()
+    };
+    let wrong = CronExecution::claimed("wrong", &stored, 42, wrong_owner, 42);
+    assert!(!store.start_execution_if_current(&stored, &wrong).unwrap());
+    let execution = CronExecution::claimed("run", &stored, 42, owner, 42);
+    assert!(
+        store
+            .start_execution_if_current(&stored, &execution)
+            .unwrap()
+    );
+}
+
+#[test]
 fn script_paths_cannot_escape_managed_directory() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().join("scripts");
