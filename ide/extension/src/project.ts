@@ -573,15 +573,15 @@ export class Project {
     }
   }
 
-  private async selectConversation(id: string) {
-    if (this.switching) return;
+  private async selectConversation(id: string): Promise<boolean> {
+    if (this.switching) return false;
     const record = findConversation(this.store, id);
-    if (!record) return;
+    if (!record) return false;
     const host = this.host;
     if (!host?.ready) {
       this.error = '还没连上 Host，无法切换对话。';
       this.render();
-      return;
+      return false;
     }
     if (record.archived) {
       record.archived = false;
@@ -622,6 +622,7 @@ export class Project {
         this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
         this.schedule();
       }
+      return false;
     } finally {
       this.switching = false;
       this.render();
