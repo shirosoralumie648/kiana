@@ -61,6 +61,10 @@ LSP 配置指定命令、参数、环境、文件匹配规则、项目根标记�
 
 旧版 `kiana-coding-agent::sdk_widgets` 及其组件再导出已移除；终端界面由原生 Agent 和 Work 维护。独立的 `kiana-tui` 共用控件仍保留。详见 [ADR-022](decisions/ADR-022-LEGACY-WIDGETS.md)。
 
+## RPC 普通问答
+
+旧版 RPC 的普通提问默认关闭。能够安全展示问题并接收回答的客户端可先发送 `{"type":"question.capability","enabled":true}`，等成功响应后接收 `extension_ui_request` 的 `ask_user` 消息，并用对应 `id` 发送 `extension_ui_response`；`value` 是按问题顺序排列的答案数组，元素为 `{"selectedIndices":[0],"other":null}`。阻塞问题不含 `pending`，可延后回答的问题含 `pending: true`；取消用 `cancelled: true`，服务端取消时发送 `extension_ui_closed`。客户端发送 `enabled: false`、断开或切换会话会使在途提问失效。开启表示同意问题正文和选项发送到该连接，应只在可信客户端使用。该能力不开放结构化权限卡、计划审批或 Work 审批，回答也不授予操作权限。未协商的旧客户端不收到这些提问。此接口属于旧版 RPC JSONL，不属于下述 `stream-json` 三语言 SDK。
+
 ## Headless 协议与 SDK
 
 `kiana-protocol` 声明 headless JSONL 的初始化、输入、事件、权限请求和终局结果，并可生成带版本的 JSON Schema 与 TypeScript 声明。`kiana-server` 的 print/headless 服务与 `kiana-coding-agent` CLI 构成服务端。Rust SDK、Python SDK 与 TypeScript SDK 均启动本地 `kiana` 可执行文件，通过其标准输入输出交换 `stream-json` 消息。

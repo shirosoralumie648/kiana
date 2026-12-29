@@ -62,6 +62,8 @@ impl RpcServer {
                 self.side_dispatch(command, id).await
             }
 
+            "question.capability" => self.question_capability(type_text, command, id),
+
             "work.approval_capability" => {
                 self.approval_capability(&session, type_text, command, id)
                     .await

@@ -28,6 +28,8 @@ use super::lock;
 
 mod permission;
 mod plan;
+mod question;
+use question::QuestionChannel;
 
 /// 登记了 pending 请求的清理守卫。
 ///
@@ -63,6 +65,7 @@ pub(super) struct RpcUiContext {
     send_request: Arc<SendUiRequest>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     send_dialog: Option<Arc<SendDialog>>,
+    question_channel: Option<QuestionChannel>,
     worker: bool,
     mcp_recovery_commands: bool,
 }
@@ -77,6 +80,7 @@ impl RpcUiContext {
             send_request,
             pending,
             send_dialog,
+            question_channel: None,
             worker: false,
             mcp_recovery_commands: false,
         }
@@ -319,36 +323,7 @@ impl ExtensionUiContext for RpcUiContext {
         request: AskUserRequest,
         opts: Option<ExtensionUIDialogOptions>,
     ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
-        let Some(send) = self.send_dialog.as_ref() else {
-            return Box::pin(async { Err(ASK_USER_REQUIRES_UI.into()) });
-        };
-        Box::pin(async move {
-            self.wait_for_dialog(
-                opts,
-                None,
-                |id| {
-                    // 只在挂起提问时带 pending：blocking 的老客户端（deny_unknown_fields）仍能解析。
-                    let mut packet = json!({
-                        "type":"extension_ui_request","method":"ask_user","id":id,
-                        "questions":request.questions,
-                    });
-                    if request.pending {
-                        packet["pending"] = json!(true);
-                    }
-                    send(&packet)
-                },
-                |reply| {
-                    if is_truthy(reply.get("cancelled")) {
-                        return None;
-                    }
-                    let answers: Vec<AskUserPromptAnswer> =
-                        serde_json::from_value(reply["value"].clone()).ok()?;
-                    (answers.len() == request.questions.len()).then_some(answers)
-                },
-            )
-            .await
-            .ok_or_else(|| ASK_USER_DECLINED.to_owned())
-        })
+        self.question_dialog(request, opts)
     }
 
     fn select(
