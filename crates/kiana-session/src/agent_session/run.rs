@@ -218,7 +218,12 @@ impl Core {
         };
         // TS: `hasConfiguredAuth(p) || (await checkAuth(p)) !== undefined` —— 短路求值，
         // 且 checkAuth 的 rejection 会原样 reject prompt()（不能当成“未配置”）。
-        let configured = if self.model_runtime.has_configured_auth(&model.provider) {
+        let configured = if self.account_bound {
+            self.model_runtime
+                .validate_account_model(&model)
+                .map_err(|error| AgentSessionError::other(error.message))?;
+            true
+        } else if self.model_runtime.has_configured_auth(&model.provider) {
             true
         } else {
             match self

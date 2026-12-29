@@ -70,6 +70,7 @@ async fn create_agent_session_from_services_inner(
         cwd: Some(options.services.cwd.clone()),
         agent_dir: Some(options.services.agent_dir.clone()),
         model_runtime: Some(options.services.model_runtime.clone()),
+        account_binding: extensions.account_binding,
         settings_manager: Some(options.services.settings_manager.clone()),
         resource_loader: Some(Arc::clone(&options.services.resource_loader)),
         session_manager: Some(options.session_manager),

@@ -145,6 +145,7 @@ impl SideSession {
             }),
             custom_tools: Vec::new(),
             model_runtime,
+            account_bound: false,
             cache_warmer: None,
             initial_active_tool_names: Some(Vec::new()),
             uses_default_tools: Some(false),

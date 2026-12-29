@@ -115,6 +115,7 @@ use crate::continuity::{CheckpointRetentionSettings, ContinuityOptions};
 
 mod extension_bridge;
 mod initial_overrides;
+mod request_stream;
 use extension_bridge::SdkExtensionBridge;
 
 // ============================================================================
@@ -206,6 +207,8 @@ pub struct CreateAgentSessionOptions {
     pub agent_dir: Option<String>,
     /// 模型/认证运行时。默认使用 `agentDir/auth.json` 与 `models.json`。
     pub model_runtime: Option<ModelRuntime>,
+    /// Account binding selected by the host for this Agent session.
+    pub account_binding: Option<kiana_config::auth::account_bindings::SessionAccountBinding>,
     /// 模型。默认来自设置或第一个可用模型。
     pub model: Option<Model>,
     /// 为真时不按设置/恢复记录/偏好模型自动发现模型，留给宿主在界面里让用户选。
@@ -352,6 +355,7 @@ pub(crate) async fn create_agent_session_with_env(
         cwd: cwd_option,
         agent_dir: agent_dir_option,
         model_runtime: model_runtime_option,
+        account_binding,
         model: explicit_model,
         skip_default_model_discovery,
         thinking_level: explicit_thinking_level,
@@ -472,6 +476,20 @@ pub(crate) async fn create_agent_session_with_env(
             .await?
         }
     };
+
+    let account_bound = account_binding.is_some();
+    request_stream::validate_account_session(request_stream::AccountSessionCheck {
+        binding: account_binding.as_ref(),
+        agent_dir: &agent_dir,
+        session_id: session_manager.get_session_id(),
+        no_tools,
+        model: explicit_model.as_ref(),
+        runtime: &model_runtime,
+        continuity: continuity.as_ref(),
+        continuity_default: continuity_default.as_ref(),
+        continuity_setting: continuity_setting.as_ref(),
+    })
+    .await?;
 
     // B8-B11：会话恢复。顺序敏感：先试"上次会话用的模型"（还要有配置好的认证），
     // 再按 settings 发现默认模型；两段失败都只产生提示，不中断创建。
@@ -724,61 +742,16 @@ pub(crate) async fn create_agent_session_with_env(
     //    判定语义见 cache_context_is_current；
     // 2. 无论是否预热，最终都交给 model_runtime.stream_simple（TS 的 streamSimple）。
     let session_id = session_manager.get_session_id().to_string();
-    let stream_extensions = extensions;
-    let stream_settings = settings_manager.clone();
-    let stream_model_runtime = model_runtime.clone();
-    let stream_cache_warmer = cache_warmer.clone();
-    let stream_agent_ref = Arc::clone(&agent_ref);
-    let stream_session_id = session_id.clone();
-    let stream_fn: StreamFn = Arc::new(move |model, context, options| {
-        let request_session_id = options
-            .as_ref()
-            .and_then(|options| options.base.session_id.as_deref());
-        let session_matches = request_session_id == Some(stream_session_id.as_str());
-        let extensions = stream_extensions.clone();
-        let settings_manager = stream_settings.clone();
-        let model_runtime = stream_model_runtime.clone();
-        let cache_warmer = stream_cache_warmer.clone();
-        let agent_ref = Arc::clone(&stream_agent_ref);
-        Box::pin(async move {
-            let request_options =
-                build_request_options(&settings_manager, &extensions, &model, options)?;
-            if session_matches && settings_manager.get_cache_warming_mode() != CacheWarmingMode::Off
-            {
-                let agent = agent_ref
-                    .get()
-                    .cloned()
-                    .expect("Agent is set before its stream function runs");
-                let messages = agent.state().messages;
-                let request_model = model.clone();
-                let is_current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    // 在 state 锁内做前缀比较，避免每次查询都深拷贝整条 transcript
-                    // （`agent.state()` 还会重算 system prompt）。
-                    agent.with_state(|state| {
-                        cache_context_is_current(
-                            &request_model,
-                            &messages,
-                            state.model.as_ref(),
-                            &state.messages,
-                        )
-                    })
-                });
-                let mut warm_options = request_options.duplicate();
-                if let Ok(fetch) = ORIGINAL_FAST_MODE_FETCH.try_with(Clone::clone) {
-                    warm_options.base.base.fetch = fetch;
-                }
-                cache_warmer.start(
-                    CacheWarmRequest {
-                        model: model.clone(),
-                        context: context.as_context().clone(),
-                        options: warm_options,
-                    },
-                    is_current,
-                );
-            }
-            Ok(model_runtime.stream_simple(&model, context.as_context(), request_options))
-        })
-    });
+    let stream_fn = request_stream::SessionStream {
+        extensions,
+        settings: settings_manager.clone(),
+        runtime: model_runtime.clone(),
+        cache_warmer: cache_warmer.clone(),
+        agent: Arc::clone(&agent_ref),
+        session_id: session_id.clone(),
+        account: account_binding,
+    }
+    .into_stream_fn();
 
     // H32：Agent 构造。initial_state.tools 恒为空、system_prompt 恒为 ""（spec 阶段 H
     // 的显式注意项）：工具由 AgentSession 在初始化时按名单注入，实际系统提示词来自
@@ -836,7 +809,8 @@ pub(crate) async fn create_agent_session_with_env(
         resource_loader: Arc::clone(&resource_loader),
         custom_tools,
         model_runtime,
-        cache_warmer: Some(cache_warmer),
+        account_bound,
+        cache_warmer: (!account_bound).then_some(cache_warmer),
         initial_active_tool_names: Some(initial_active_tool_names),
         uses_default_tools: Some(
             (tools.is_none() || tool_modifiers.is_some()) && no_tools.is_none(),
@@ -927,8 +901,10 @@ pub(crate) async fn create_agent_session_with_env(
         }
     }
     // CacheWarmer 的会话写入口在 AgentSession 构造后注入（见 CacheWarmerSessionSlot）。
-    lock(&warmer_session_slot).set_session(session.clone());
-    register_cache_warmer_session(&session_id, Arc::clone(&warmer_session_slot));
+    if !account_bound {
+        lock(&warmer_session_slot).set_session(session.clone());
+        register_cache_warmer_session(&session_id, Arc::clone(&warmer_session_slot));
+    }
 
     // J36：返回。
     let extensions_result = resource_loader.get_extensions();

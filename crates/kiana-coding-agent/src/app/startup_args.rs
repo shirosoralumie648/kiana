@@ -52,6 +52,10 @@ pub(super) fn parse_startup_args(
         return Err(CliExit::new(2));
     }
     validate_recover_args(&parsed, output)?;
+    super::session_runtime::account::check_explicit_selection(&parsed).map_err(|message| {
+        output.write_line_stderr(message);
+        CliExit::new(2)
+    })?;
     if !parsed.diagnostics.is_empty() {
         let style = Style::detect();
         for diagnostic in &parsed.diagnostics {

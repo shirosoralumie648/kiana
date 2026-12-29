@@ -3,11 +3,15 @@
 use kiana_ai::auth::account_binding::{
     ACCOUNT_BOOK_VERSION, AccountBookDocument, BindingPolicy, ScopeBinding,
 };
+use kiana_ai::auth::account_runtime::account_credential_key;
 use kiana_ai::auth::accounts::{AccountRecord, AccountState, AuthSource, UpstreamRoute};
-use kiana_ai::auth::types::AuthType;
+use kiana_ai::auth::credential_store::InMemoryCredentialStore;
+use kiana_ai::auth::types::{ApiKeyCredential, AuthType, Credential, CredentialStore};
+use std::sync::Arc;
 
 use crate::auth::account_bindings::{
-    ACCOUNT_BINDINGS_FILE_NAME, AccountBindingsStore, default_account_bindings_path,
+    ACCOUNT_BINDINGS_FILE_NAME, AccountBindingsStore, BOUND_ACCOUNT_PROVIDER,
+    SessionAccountBinding, default_account_bindings_path,
 };
 
 fn sample_record(account_id: &str, alias: &str) -> AccountRecord {
@@ -183,4 +187,165 @@ fn invalid_documents_are_rejected_before_write() {
     let error = store.save(&bad_scope).unwrap_err();
     assert!(error.message.contains("找不到账号"));
     assert_eq!(store.load().unwrap(), AccountBookDocument::default());
+}
+
+async fn save_fixture_accounts(
+    bindings: &AccountBindingsStore,
+    inner: Arc<dyn CredentialStore>,
+) -> (String, String) {
+    let work = bindings
+        .save_openrouter_key(Arc::clone(&inner), "work", "fixture-work".into())
+        .await
+        .unwrap();
+    let personal = bindings
+        .save_openrouter_key(Arc::clone(&inner), "personal", "fixture-personal".into())
+        .await
+        .unwrap();
+    bindings
+        .update(|document| {
+            for account in &mut document.accounts {
+                account.email = Some("shared@example.invalid".into());
+            }
+            document
+                .defaults
+                .insert(BOUND_ACCOUNT_PROVIDER.into(), work.account_id.clone());
+            Ok(())
+        })
+        .unwrap();
+    (work.account_id, personal.account_id)
+}
+
+async fn read_fixture_key(store: &dyn CredentialStore, key: &str) -> String {
+    store
+        .read(key, Default::default())
+        .await
+        .unwrap()
+        .unwrap()
+        .as_api_key()
+        .unwrap()
+        .key
+        .clone()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reopened_fixed_session_and_in_flight_write_keep_their_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = AccountBindingsStore::for_agent_dir(dir.path());
+    let inner: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let (work, personal) = save_fixture_accounts(&bindings, Arc::clone(&inner)).await;
+    let a = SessionAccountBinding::new(bindings.clone(), "a", Arc::clone(&inner));
+    let b = SessionAccountBinding::new(bindings.clone(), "b", Arc::clone(&inner));
+    a.select("work").unwrap();
+    b.select("personal").unwrap();
+    bindings
+        .update(|document| {
+            document
+                .defaults
+                .insert(BOUND_ACCOUNT_PROVIDER.into(), personal.clone());
+            Ok(())
+        })
+        .unwrap();
+    let reopened = SessionAccountBinding::new(
+        AccountBindingsStore::for_agent_dir(dir.path()),
+        "a",
+        Arc::clone(&inner),
+    );
+    let in_flight = reopened.pin_request().unwrap().credentials();
+    assert_eq!(
+        read_fixture_key(in_flight.as_ref(), BOUND_ACCOUNT_PROVIDER).await,
+        "fixture-work"
+    );
+    bindings.switch_openrouter_scope("a", "personal").unwrap();
+    in_flight
+        .modify(
+            BOUND_ACCOUNT_PROVIDER,
+            Box::new(|current| {
+                Box::pin(async move {
+                    assert_eq!(
+                        current.unwrap().as_api_key().unwrap().key.as_deref(),
+                        Some("fixture-work")
+                    );
+                    Ok(Some(Credential::ApiKey(ApiKeyCredential {
+                        key: Some("fixture-work-rotated".into()),
+                        ..Default::default()
+                    })))
+                })
+            }),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    for binding in [&reopened, &b] {
+        let request = binding.pin_request().unwrap();
+        assert_eq!(
+            read_fixture_key(request.credentials().as_ref(), BOUND_ACCOUNT_PROVIDER).await,
+            "fixture-personal"
+        );
+    }
+    assert_eq!(
+        read_fixture_key(
+            inner.as_ref(),
+            &account_credential_key(BOUND_ACCOUNT_PROVIDER, &work)
+        )
+        .await,
+        "fixture-work-rotated"
+    );
+    assert!(
+        !std::fs::read_to_string(bindings.path())
+            .unwrap()
+            .contains("fixture-work")
+    );
+}
+
+#[tokio::test]
+async fn missing_or_empty_bound_key_pauses_even_with_a_legacy_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = AccountBindingsStore::for_agent_dir(dir.path());
+    let inner: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let (work, _) = save_fixture_accounts(&bindings, Arc::clone(&inner)).await;
+    let binding = SessionAccountBinding::new(bindings.clone(), "a", Arc::clone(&inner));
+    binding.select("work").unwrap();
+    let key = account_credential_key(BOUND_ACCOUNT_PROVIDER, &work);
+    inner
+        .modify(
+            BOUND_ACCOUNT_PROVIDER,
+            Box::new(|_| {
+                Box::pin(async {
+                    Ok(Some(Credential::ApiKey(ApiKeyCredential {
+                        key: Some("fixture-legacy".into()),
+                        ..Default::default()
+                    })))
+                })
+            }),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    inner.delete(&key, Default::default()).await.unwrap();
+    let pinned = binding.pin_request().unwrap().credentials();
+    let missing = pinned
+        .read(BOUND_ACCOUNT_PROVIDER, Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(missing.name, "AccountPaused");
+    inner
+        .modify(
+            &key,
+            Box::new(|_| {
+                Box::pin(async { Ok(Some(Credential::ApiKey(ApiKeyCredential::default()))) })
+            }),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let empty = pinned
+        .read(BOUND_ACCOUNT_PROVIDER, Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(empty.name, "AccountPaused");
+    assert_eq!(
+        read_fixture_key(inner.as_ref(), BOUND_ACCOUNT_PROVIDER).await,
+        "fixture-legacy"
+    );
 }

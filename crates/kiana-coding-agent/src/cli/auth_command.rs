@@ -21,6 +21,7 @@ pub enum AuthCommandKind {
     Status,
     Login,
     Logout,
+    SwitchAccount,
 }
 
 impl AuthCommandKind {
@@ -36,6 +37,7 @@ impl AuthCommandKind {
             AuthCommandKind::Status => "status",
             AuthCommandKind::Login => "login",
             AuthCommandKind::Logout => "logout",
+            AuthCommandKind::SwitchAccount => "switch-account",
         }
     }
 }
@@ -88,6 +90,8 @@ impl std::fmt::Display for AuthCommandError {
 
 impl std::error::Error for AuthCommandError {}
 
+mod accounts;
+pub(crate) use accounts::{AccountAuthOptions, parse_account_auth_args};
 mod help;
 pub use help::{
     auth_command_help_text, get_auth_command_name, get_auth_command_usage, is_auth_command_help,
@@ -119,6 +123,7 @@ pub fn parse_auth_command(args: &[String]) -> Result<Option<AuthCommand>, AuthCo
         Some("status") => AuthCommandKind::Status,
         Some("login") => AuthCommandKind::Login,
         Some("logout") => AuthCommandKind::Logout,
+        Some("switch-account") => AuthCommandKind::SwitchAccount,
         _ => {
             let value = args.get(1).map(String::as_str).unwrap_or("");
             return Err(AuthCommandError::new(format!(
@@ -194,69 +199,11 @@ pub fn parse_auth_command(args: &[String]) -> Result<Option<AuthCommand>, AuthCo
 pub(crate) fn is_account_command(kind: AuthCommandKind) -> bool {
     matches!(
         kind,
-        AuthCommandKind::Status | AuthCommandKind::Login | AuthCommandKind::Logout
+        AuthCommandKind::Status
+            | AuthCommandKind::Login
+            | AuthCommandKind::Logout
+            | AuthCommandKind::SwitchAccount
     )
-}
-
-#[derive(Default)]
-pub(crate) struct AccountAuthOptions {
-    pub json: bool,
-    pub api_key_stdin: bool,
-    pub offline: bool,
-}
-
-pub(crate) fn parse_account_auth_args(
-    command: &AuthCommand,
-) -> Result<(Args, AccountAuthOptions), AuthCommandError> {
-    use AuthCommandKind::{Login, Logout, Status};
-
-    let mut options = AccountAuthOptions::default();
-    let mut common = Vec::new();
-    let mut args = command.args.iter();
-    let mut positional = None;
-    let mut explicit_provider = false;
-    while let Some(arg) = args.next() {
-        match (command.kind, arg.as_str()) {
-            (Status, "--json") => options.json = true,
-            (Status, "--text") => options.json = false,
-            (Login, "--api-key-stdin") => options.api_key_stdin = true,
-            (Login, "--console" | "--claudeai") => {
-                return Err(AuthCommandError::new(
-                    "Anthropic requires an API key. Use kiana auth login --provider anthropic --api-key-stdin",
-                ));
-            }
-            (Status, "--model")
-            | (_, "--provider" | "--settings" | "--config" | "--config-json" | "--profile") => {
-                let value = args
-                    .next()
-                    .filter(|value| !value.starts_with("--"))
-                    .ok_or_else(|| AuthCommandError::new(format!("{arg} requires a value")))?;
-                explicit_provider |= arg == "--provider";
-                common.extend([arg.clone(), value.clone()]);
-            }
-            (_, "--no-config" | "--approve" | "--no-approve" | "--offline" | "--ephemeral") => {
-                common.push(arg.clone())
-            }
-            (Logout, provider) if !provider.starts_with('-') && positional.is_none() => {
-                positional = Some(arg.clone());
-            }
-            _ => {
-                return Err(AuthCommandError::new(format!(
-                    "Invalid argument for {}. Usage: {}",
-                    get_auth_command_name(command.kind),
-                    get_auth_command_usage(command.kind)
-                )));
-            }
-        }
-    }
-    if explicit_provider && positional.is_some() {
-        return Err(AuthCommandError::new(
-            "Specify the provider either positionally or with --provider",
-        ));
-    }
-    let mut parsed = crate::cli::args::parse_args(&common);
-    parsed.provider = parsed.provider.or(positional);
-    Ok((parsed, options))
 }
 
 /// `/^(\d+)(ms|s|m|h)$/iu` + `Number(amount) * multiplier`。
