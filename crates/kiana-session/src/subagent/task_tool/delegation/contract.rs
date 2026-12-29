@@ -102,18 +102,15 @@ impl Assignment {
         // stricter check, but it cannot replace a user-confirmed check.
         let prompt = &mut self.prompt;
         let criteria = &mut self.runtime_options.acceptance_criteria;
-        if request.final_submission {
-            for criterion in &header.acceptance_criteria {
-                if !criteria.contains(criterion) {
-                    criteria.push(criterion.clone());
-                }
-            }
-        }
+        let manual_reply = request.final_submission && bind_final_criteria(&header, criteria);
         prompt.push_str("\n\n");
         prompt.push_str(&crate::work_context::work_header_attachment(&header));
         let checks = kiana_json::stringify_native(&json!(criteria));
         request.acceptance_criteria.clone_from(criteria);
-        let verification = if self.runtime_options.file_checks_only() {
+        let verification = if manual_reply {
+            "Return only the requested draft in your final reply. The user will review its wording. \
+             This assignment needs no tool calls or file edits."
+        } else if self.runtime_options.file_checks_only() {
             "The host checks the files after you finish. Do not run extra commands for these checks. \
              Once the requested work is complete, return the requested answer directly."
         } else {
@@ -231,4 +228,27 @@ impl Assignment {
             }
         }
     }
+}
+
+fn bind_final_criteria(header: &WorkHeader, criteria: &mut Vec<String>) -> bool {
+    use crate::work_d0::control::manual_acceptance::{
+        has_manual_review_contract, is_manual_review_criterion,
+    };
+    let manual = has_manual_review_contract(header);
+    if manual {
+        criteria.retain(|requested| {
+            !header.acceptance_criteria.iter().any(|frozen| {
+                is_manual_review_criterion(frozen) && frozen.trim() == requested.trim()
+            })
+        });
+    }
+    for criterion in &header.acceptance_criteria {
+        if !(criteria.contains(criterion) || (manual && is_manual_review_criterion(criterion))) {
+            criteria.push(criterion.clone());
+        }
+    }
+    manual
+        && criteria.iter().all(|criterion| {
+            criterion.trim() == kiana_protocol::mesh_sync::relay::work::RUN_ANSWERED_CRITERION
+        })
 }

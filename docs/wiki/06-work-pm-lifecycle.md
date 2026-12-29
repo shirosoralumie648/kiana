@@ -133,7 +133,7 @@ stateDiagram-v2
     Closed --> Archived
 ```
 
-生命周期实现还保留 `UserAcceptedUnverified`。该状态表示用户覆盖未通过或无法完成的自动验收，不能当作系统验证通过。当前 `/work accept` 与 `/work reject` 文本命令已移除。`accept`、`reject` 会提示使用独立 Acceptance Gate，v3 的用户覆盖数据操作受独立控制命令约束。
+生命周期实现还保留 `UserAcceptedUnverified`。该状态表示用户显式收下仍有主观条件待判的交付。系统验证通过继续单独记录；早期账本中的人工决定保留历史语义。当前 `/work accept` 与 `/work reject` 文本命令已移除。`accept`、`reject` 会提示使用独立 Acceptance Gate，v3 的用户覆盖数据操作受独立控制命令约束。
 
 `Open`、`Submitted` 和 `Rejected` 可以开始新 Run。`Running` 与 `AwaitingApproval` 要求存在活动 Run。`Accepted`、`UserAcceptedUnverified`、`NeedsManualReconciliation`、`Closed` 和 `Archived` 不会由普通完成事件自动推进。需要人工对账的状态不能自动重放。
 
@@ -217,6 +217,14 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 
 **部分实现**。账本包含用户未验证接受、变更控制、记忆候选、预算和审查状态等更丰富字段，但不能据此推断这些状态都有对应的终端交互或完整跨端验收。Acceptance 数据模型与用户可用命令必须分别核对。
 
+### 主观交付的人工确认
+
+项目 Work 会话可用 `/work create 写一段欢迎词 --accept run_answered:non_empty --accept manual_review:语气亲切` 冻结交付要求。管家提交时，Worker 仍须通过答复非空这一机器检查。这里的人工确认只覆盖账本保存的答复正文。用户运行 `/work review-delivery <id>` 可同时看到本次答复和需要判断的条目，再用 `/work accept-reviewed <id> <revision> <reason>` 确认所见版本。
+
+宿主只为创建时明确授权、当前意图仍与原合约一致的有界文本答复准备人工确认。旧合同中同名的文本条目需要新建合同才能获得人工确认授权。含文件或命令验收、工具回执、额外约束、强制审查、未知候选、过期证据或确定性失败的交付无法走这条确认路径。Owner 在一次账本提交内核对 Work、终态 Run、候选版本和核查证明，并保存操作者、时间、理由和证据引用。人工确认结论使用 `UserAcceptedUnverified`。历史账本仍可读。v3 的 `acceptance.accept_unverified` 使用同一事务，旧的不带版本的 `force_accept_work` 请求需要改用可核对的入口。
+
+Personal PM 的跨项目依赖选择、撤回与下游标记、网页和手机操作仍待接入（#294，最后核对 2026-12-29）。
+
 ## 持久化与恢复
 
 | 数据 | 当前归属 | 实现状态 |
@@ -246,7 +254,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 | PM Home 与列表 | `/work home`、`/work list` |
 | 建立工作或更换焦点 | `/work create <objective> [--accept <criterion>]`、`/work use <id>`、`/work focus <id>`、`/work clear` |
 | 查看状态和记录 | `/work status [id]`、`/work runs <id>`、`/work timeline`、`/work bench`、`/work approvals [--all]` |
-| 交付生命周期 | `/work submit <id>`、`/work verify <id>`、`/work rework <id> [reason]`、`/work close <id>`、`/work archive <id>`、`/work fork <id>` |
+| 交付生命周期 | `/work submit <id>`、`/work verify <id>`、`/work review-delivery <id>`、`/work accept-reviewed <id> <revision> <reason>`、`/work rework <id> [reason]`、`/work close <id>`、`/work archive <id>`、`/work fork <id>` |
 | 审批 | `/work approve <approvalId>`、`/work deny <approvalId> [--reason <text>]` |
 | 项目记忆 | `/work memory`、`/work memory approve <id> confirm`、`/work memory discard <id>` |
 | 批量只读资料（#557） | `/work batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N]`、`/work batch run <batch-id> [--only-failed] [--role <role>]`、`/work batch status <batch-id>`、`/work batch export <batch-id> [path]`、`/work batch pause\|resume <batch-id>`、`/work batch recheck <batch-id> <manifest>` |

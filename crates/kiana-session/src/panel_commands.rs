@@ -532,7 +532,7 @@ enum WorkDispatch {
 fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
     match subcommand {
         "run-log" | "run-original" | "rework-brief" | "run-compare" => Some(WorkDispatch::Read),
-        "run-annotate" => Some(WorkDispatch::Write),
+        "run-annotate" | "review-delivery" | "accept-reviewed" => Some(WorkDispatch::Write),
         "focus" if has_args => Some(WorkDispatch::Write),
         "profile" | "memory" | "personal" | "agenda" | "team" | "incoming" | "outbox"
             if !has_args =>

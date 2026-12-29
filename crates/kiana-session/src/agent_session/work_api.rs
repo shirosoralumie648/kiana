@@ -354,89 +354,13 @@ impl AgentSession {
         Ok(decision)
     }
 
-    /// 用户显式覆盖未通过的验收。
-    ///
-    /// 这不是验证成功：状态是 `UserAcceptedUnverified`，审计记录操作者、时间、
-    /// 关联 Work/Run、冻结 criteria 哈希、workspace revision 与用户给出的理由。
+    /// Retained for older callers whose request cannot identify the reviewed candidate.
     pub async fn force_accept_work(
         &self,
-        work_id: crate::subagent::WorkId,
-        reason: impl Into<String>,
+        _work_id: crate::subagent::WorkId,
+        _reason: impl Into<String>,
     ) -> Result<crate::subagent::work_store::WorkHeader, String> {
-        use crate::subagent::work_store::WorkLifecycle;
-        let reason = reason.into();
-        if reason.trim().is_empty() {
-            return Err("a user override must record a reason".to_string());
-        }
-        let Some(store) = self.durable_work_store() else {
-            return Err("Work ledger is not enabled for this session.".to_string());
-        };
-        let session_id = self.session_id();
-        let Some(header) = store
-            .load_work(&session_id, work_id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err(format!("Work {} was not found in this session.", work_id.0));
-        };
-        // 用户覆盖可以作用于「等待验证」或「独立验证已拒绝」的 Work；不能覆盖
-        // 正在运行/已接受/已关闭的状态。
-        if !matches!(
-            header.state,
-            WorkLifecycle::Submitted | WorkLifecycle::Rejected
-        ) {
-            return Err(format!(
-                "Work {} is {}; user acceptance requires submitted or rejected",
-                work_id.0,
-                header.state.as_str()
-            ));
-        }
-        let run = header.tip_run();
-        let workspace_revision = if let Some(run) = run {
-            let workdir = run
-                .request
-                .workdir
-                .clone()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&self.core.cwd));
-            git_workspace_revision(&workdir).await
-        } else {
-            None
-        };
-        let data = serde_json::json!({
-            "workId": work_id.0.to_string(),
-            "workUid": header.work_uid,
-            "runId": run.map(|run| run.run_id.0.clone()),
-            "decision": "user_accepted_unverified",
-            "criteria": header.acceptance_criteria,
-            "criteriaHash": crate::subagent::result::sha256_json(
-                &serde_json::json!(header.acceptance_criteria)
-            ),
-            "workspaceRevision": workspace_revision,
-            "reason": reason,
-            "operator": std::env::var("USER")
-                .or_else(|_| std::env::var("USERNAME"))
-                .unwrap_or_else(|_| "local-user".to_string()),
-            "decidedBy": "user",
-            "decidedAtMs": now_ms().max(0) as u64,
-            "source": "kiana.work.user_acceptance",
-        });
-        self.core
-            .with_session_mut(|manager| {
-                manager.append_custom_entry("kiana.work.user_acceptance", Some(data))
-            })
-            .map_err(|error| format!("failed to write user-acceptance audit entry: {error}"))?;
-        let header = store
-            .set_work_state(
-                &session_id,
-                work_id,
-                &[WorkLifecycle::Submitted, WorkLifecycle::Rejected],
-                WorkLifecycle::UserAcceptedUnverified,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        self.core.invalidate_work_scope();
-        Ok(header)
+        Err("Manual confirmation requires the reviewed revision. Use /work review-delivery.".into())
     }
 
     /// 验证审计条目。状态变更前写入；写入失败则整个验证失败（fail-closed）。

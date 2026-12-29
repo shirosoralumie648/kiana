@@ -410,56 +410,6 @@ impl LiveWork {
         snapshot
     }
 
-    fn acceptance_key(&self) -> Option<AcceptanceKey> {
-        let control = self.control();
-        if let Some(key) = &control.acceptance.key {
-            return Some(key.clone());
-        }
-        if control.acceptance.superseded {
-            return None;
-        }
-        if let Some(state) = &self.current {
-            return (control.acceptance.proof.is_some()
-                || matches!(
-                    state.lifecycle,
-                    WorkLifecycleV3::Submitted
-                        | WorkLifecycleV3::Rejected
-                        | WorkLifecycleV3::NeedsManualReconciliation
-                ))
-            .then(|| work_commands::ledger_acceptance_key(self, state));
-        }
-        let legacy = self.legacy.as_ref()?;
-        let tip = legacy.tip_run()?;
-        let criteria_hash = digest(&json!(legacy.acceptance_criteria));
-        let artifact_digest = digest(&json!({
-            "work_uid": legacy.work_uid,
-            "run_id": tip.run_id.0,
-            "run_seq": tip.run_seq,
-        }));
-        Some(AcceptanceKey {
-            work_uid: legacy.work_uid.clone(),
-            run_id: tip.run_id.0.clone(),
-            submission_seq: tip.run_seq,
-            epoch: legacy.owner_epoch,
-            criteria_version: 1,
-            criteria_hash,
-            base: String::new(),
-            head: String::new(),
-            artifact_digest,
-            test_source_hash: String::new(),
-            env: "local".into(),
-            runner_id: if legacy.state == StoredLifecycle::NeedsManualReconciliation {
-                "manual_reconciliation"
-            } else {
-                "local"
-            }
-            .into(),
-            verifier_id: None,
-            policy_version: 1,
-            hash_scheme: "sha256-kiana-json".into(),
-        })
-    }
-
     fn budget(&self) -> BudgetSnapshot {
         let limit_micro_usd = self.control().budget.limit();
         let used_micro_usd = self.results().fold(0u64, |total, (_, result)| {
@@ -804,10 +754,9 @@ impl ForegroundSource for LiveAdapter {
                 if lifecycle == WorkLifecycle::Submitted {
                     commands.insert("acceptance.prove".into(), params.clone());
                     commands.insert("acceptance.replan".into(), params.clone());
-                    let mut accept = params.clone();
-                    // Suggested reason only. A client must ask the user before supplying confirm=true.
-                    accept["payload"] = json!({"reason_code":"user_accepted_unverified"});
-                    commands.insert("acceptance.accept_unverified".into(), accept);
+                    if work.control().manual_review_key().is_some() {
+                        commands.insert("acceptance.accept_unverified".into(), params.clone());
+                    }
                 }
                 if matches!(
                     lifecycle,

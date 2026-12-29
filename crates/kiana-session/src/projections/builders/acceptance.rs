@@ -283,12 +283,20 @@ fn build_settlement_layer(
     let override_reason = control.and_then(|c| c.acceptance.override_reason.clone());
     let allowed_actions = match lifecycle {
         "open" | "rejected" => vec!["acceptance.submit".to_owned()],
-        "submitted" => vec![
-            "acceptance.verify".to_owned(),
-            "acceptance.replan".to_owned(),
-            "acceptance.accept_unverified".to_owned(),
-            "acceptance.close_or_reconcile".to_owned(),
-        ],
+        "submitted" => {
+            let mut actions = vec![
+                "acceptance.verify".to_owned(),
+                "acceptance.replan".to_owned(),
+                "acceptance.close_or_reconcile".to_owned(),
+            ];
+            if control
+                .and_then(|control| control.manual_review_key())
+                .is_some()
+            {
+                actions.push("acceptance.accept_unverified".to_owned());
+            }
+            actions
+        }
         "needs_manual_reconciliation" => vec!["acceptance.close_or_reconcile".to_owned()],
         "accepted" | "user_accepted_unverified" => vec!["work.close".to_owned()],
         _ => Vec::new(),

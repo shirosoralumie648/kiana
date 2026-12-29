@@ -189,10 +189,11 @@ impl ControlTransaction<'_> {
                 *at_ms
             }
             ControlOperation::Change(change) => {
-                let active_run = header.active_run().map(|run| run.run_id.0.clone());
+                let active_run = header.active_run_id.as_ref().map(|id| id.0.as_str());
+                check_manual_review(header, lifecycle, active_run, change)?;
                 header
                     .control
-                    .apply_legacy(&mut lifecycle, active_run.as_deref(), change)?;
+                    .apply_legacy(&mut lifecycle, active_run, change)?;
                 change.at_ms
             }
             ControlOperation::Verify { proof, at_ms } => {
@@ -218,6 +219,50 @@ impl ControlTransaction<'_> {
         }
         Ok(at_ms)
     }
+}
+
+pub(super) fn check_direct_state(header: &WorkHeader, next: WorkLifecycle) -> Result<(), BoxError> {
+    match next {
+        WorkLifecycle::UserAcceptedUnverified => {
+            Err(std::io::Error::other("Manual review requires an Owner decision").into())
+        }
+        WorkLifecycle::Running if header.active_run().is_none() => {
+            Err(std::io::Error::other(format!(
+                "work {} has no running run to mark running",
+                header.work_id.0
+            ))
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_manual_review(
+    header: &WorkHeader,
+    lifecycle: WorkLifecycleV3,
+    active_run: Option<&str>,
+    change: &WorkControlChange,
+) -> Result<(), CommitError> {
+    if change.command
+        == kiana_session_core::work_protocol::commands::WorkCommand::AcceptanceAcceptUnverified
+    {
+        let successful_run = header
+            .tip_run()
+            .filter(|run| {
+                run.terminal_result()
+                    .is_some_and(|result| result.terminal.status() == "success")
+            })
+            .map(|run| run.run_id.0.as_str());
+        header.control.check_manual_review(
+            lifecycle,
+            active_run,
+            successful_run,
+            &header.work_uid,
+            Some(header.owner_epoch),
+            change,
+        )?;
+    }
+    Ok(())
 }
 
 impl DurableWorkStore {

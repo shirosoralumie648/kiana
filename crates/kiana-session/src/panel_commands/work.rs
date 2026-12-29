@@ -3,6 +3,7 @@
 
 use super::*;
 mod batch_review;
+mod manual_review;
 mod run_log;
 use crate::work_engine::WorkEngine;
 use batch_review::batch_review_command;
@@ -19,7 +20,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | set-budget <id> <turns> <tokens> | skills [audit [id] | cases|diff|eval|replan|together|approve|rollback|review <id> | protect <id> <rounds> <case[,case]>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | run-log <work> [revision] | run-original <work> <run> <sequence> | run-compare <work> <JSON> | run-annotate <work> <revision> <JSON> | rework-brief <work> | submit <id> | verify <id>",
-    " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
+    " | review-delivery <id> | accept-reviewed <id> <revision> <reason> | rework <id> [reason] | close <id> | archive <id> | fork <id>",
     " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed [--index N]] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest> | batch review <batch-id> <index> <receipt-id> <null|missing> confirm | batch manual-review <batch-id> <index> <attempt> <receipt-id> <null|missing> confirm | batch settle <batch-id> <index> <attempt> <agent-id> <cost-usd> <tokens> <source> stopped confirm | batch source-review <batch-id> <index> <receipt-id> retry confirm",
     " | approvals [--all] | approve <approvalId>",
     " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
@@ -65,6 +66,9 @@ pub(super) async fn execute_desk_command(
             )),
         ["decision", id, rest @ ..] => {
             crate::personal_home::portfolio::decision(session, id, rest).await
+        }
+        [operation @ ("review-delivery" | "accept-reviewed"), id, rest @ ..] => {
+            manual_review::execute(&session.work_engine(), operation, id, rest).await
         }
         ["batch", rest @ ..] => batch_command(session, rest).await,
         _ => return None,
