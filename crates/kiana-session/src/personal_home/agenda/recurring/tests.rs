@@ -288,3 +288,71 @@ fn stale_end_keeps_new_occurrence_and_its_reminder() {
     assert_eq!(data.items[0].due.as_deref(), Some("2026-04-13"));
     run(root, &["end", "1", "4"], 9).unwrap();
 }
+
+#[test]
+fn ended_series_can_restart_with_history_then_be_deleted() {
+    let (tmp, _) = setup("fixed");
+    let root = tmp.path();
+    run(root, &["done", "1", "2"], 8).unwrap();
+    let ended = run(root, &["end", "1", "3"], 9).unwrap();
+    assert!(ended.contains(":work agenda repeat show 1") && ended.contains("删除系列历史"));
+    super::super::command(root, &["reopen", "1"]).unwrap();
+    run(root, &["start", "1", "after7", "UTC"], 9).unwrap();
+    let data = current(root);
+    assert!(data.series[0].active);
+    assert_eq!(data.series[0].history.len(), 1);
+    assert!(run(root, &["show", "1"], 9).unwrap().contains("记录 #3"));
+    assert!(
+        run(root, &["start", "1", "fixed", "UTC"], 9)
+            .unwrap_err()
+            .contains("已经是重复事项")
+    );
+    run(root, &["end", "1", "6"], 9).unwrap();
+    super::super::command(root, &["remove", "1"]).unwrap();
+    let data = current(root);
+    assert!(data.items.is_empty() && data.series.is_empty());
+}
+
+#[test]
+fn active_removal_reports_current_revision_and_editor_preserves_state() {
+    let (tmp, owner) = setup("fixed");
+    let root = tmp.path();
+    run(root, &["done", "1", "2"], 8).unwrap();
+    let error = super::super::command(root, &["remove", "1"]).unwrap_err();
+    assert!(error.contains(":work agenda repeat end 1 3"));
+    let before = editor(root, &owner).unwrap();
+    let error = edit(root, AgendaEdit::Remove { id: 1 }, Some((&owner, 3))).unwrap_err();
+    assert!(error.contains(":work agenda repeat end 1 3"));
+    assert_eq!(editor(root, &owner).unwrap(), before);
+    run(root, &["end", "1", "3"], 9).unwrap();
+    edit(root, AgendaEdit::Remove { id: 1 }, Some((&owner, 4))).unwrap();
+    let after = editor(root, &owner).unwrap();
+    assert_eq!(after["items"].as_array().unwrap().len(), 0);
+    assert_eq!(after["series"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn removing_ended_series_frees_item_and_series_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    prepare(root).unwrap();
+    for n in 0..LIMIT {
+        let text = format!("事项 {n}");
+        super::super::command(root, &["add", "2026-04-06", &text]).unwrap();
+        let id = current(root).version.to_string();
+        run(root, &["start", &id, "fixed", "UTC"], 6).unwrap();
+        let revision = current(root).version.to_string();
+        run(root, &["end", &id, &revision], 6).unwrap();
+    }
+    assert_eq!(current(root).series.len(), LIMIT);
+    super::super::command(root, &["reopen", "1"]).unwrap();
+    run(root, &["start", "1", "after7", "UTC"], 6).unwrap();
+    let revision = current(root).version.to_string();
+    run(root, &["end", "1", &revision], 6).unwrap();
+    assert!(super::super::command(root, &["add", "2026-04-06", "新的"]).is_err());
+    super::super::command(root, &["remove", "1"]).unwrap();
+    super::super::command(root, &["add", "2026-04-06", "新的"]).unwrap();
+    let id = current(root).version.to_string();
+    run(root, &["start", &id, "fixed", "UTC"], 6).unwrap();
+    assert_eq!(current(root).series.len(), LIMIT);
+}

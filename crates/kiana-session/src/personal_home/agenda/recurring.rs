@@ -155,6 +155,12 @@ pub(super) fn valid(data: &Agenda) -> bool {
             })
     })
 }
+pub(super) fn active_revision(data: &Agenda, id: u32) -> Option<u32> {
+    data.series
+        .iter()
+        .find(|s| s.id == id && s.active)
+        .map(|s| s.revision)
+}
 pub(super) fn active(data: &Agenda, id: u32) -> bool {
     data.series.iter().any(|s| s.id == id && s.active)
 }
@@ -472,8 +478,14 @@ fn command_at(root: &Path, args: &[&str], now: i64) -> Result<String, String> {
                 _ => return Err(HELP.into()),
             };
             let offset = offset(zone).ok_or(HELP)?;
-            if data.series.iter().any(|s| s.id == id) || data.series.len() >= LIMIT {
-                return Err("事项已有系列或系列已满。".into());
+            let existing = data.series.iter().position(|s| s.id == id);
+            if existing.is_some_and(|index| data.series[index].active) {
+                return Err("该事项已经是重复事项，请先结束当前系列。".into());
+            }
+            if existing.is_none() && data.series.len() >= LIMIT {
+                return Err(
+                    "重复系列已满；请移除不再需要的已结束事项以腾出位置（其历史也会删除）。".into(),
+                );
             }
             let item = &data.items[item_index(&data, id)?];
             if item.done {
@@ -483,16 +495,26 @@ fn command_at(root: &Path, args: &[&str], now: i64) -> Result<String, String> {
             if rule == Rule::Fixed && plus_week(&scheduled).is_none() {
                 return Err("下次日期超出支持范围。".into());
             }
-            data.series.push(Series {
-                id,
-                rule,
-                offset,
-                scheduled,
-                revision: next,
-                active: true,
-                history: vec![],
-                preview: None,
-            });
+            if let Some(index) = existing {
+                let series = &mut data.series[index];
+                series.rule = rule;
+                series.offset = offset;
+                series.scheduled = scheduled;
+                series.revision = next;
+                series.active = true;
+                series.preview = None;
+            } else {
+                data.series.push(Series {
+                    id,
+                    rule,
+                    offset,
+                    scheduled,
+                    revision: next,
+                    active: true,
+                    history: vec![],
+                    preview: None,
+                });
+            }
             format!("已启用系列 #{id}。{}", describe(&data, id)?)
         }
         ["done", id, revision] => {
@@ -521,7 +543,9 @@ fn command_at(root: &Path, args: &[&str], now: i64) -> Result<String, String> {
             data.series[si].active = false;
             data.series[si].revision = next;
             data.series[si].preview = None;
-            "系列已结束，当前提醒已撤销，历史仍可查看。".into()
+            format!(
+                "系列已结束，当前提醒已撤销。删除事项会同时删除系列历史；删除前可用 :work agenda repeat show {id} 查看。"
+            )
         }
         _ => return Err(HELP.into()),
     };
