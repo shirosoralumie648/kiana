@@ -42,11 +42,12 @@ pub(super) fn matches(content: &str, old_text: &str) -> Vec<CandidateMatch> {
     let mut candidates: Vec<(usize, f64)> = Vec::new();
     let stripped_search = non_whitespace(&search_block).collect::<String>();
     for (start, window) in normalized_lines.windows(window_size).enumerate() {
-        let last = window_size - 1;
-        // A fuzzy match replaces whole lines, so the boundary lines cannot contain
-        // a prefix or suffix that was omitted from oldText.
-        if !non_whitespace(&window[0]).eq(non_whitespace(&normalized_search[0]))
-            || !non_whitespace(&window[last]).eq(non_whitespace(&normalized_search[last]))
+        // Replacing a whole window must not silently erase substantive differences
+        // on any line, including lines between the boundaries.
+        if window
+            .iter()
+            .zip(&normalized_search)
+            .any(|(actual, expected)| !non_whitespace(actual).eq(non_whitespace(expected)))
         {
             continue;
         }

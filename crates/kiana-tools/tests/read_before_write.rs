@@ -703,6 +703,32 @@ async fn external_change_inside_the_target_is_still_rejected() {
     );
 }
 
+/// A near match must not replace a different middle line in an otherwise matching block.
+#[tokio::test]
+async fn fuzzy_edit_rejects_substantive_difference_on_middle_line() {
+    let harness = Harness::new();
+    let original = "if ready:\n    preserve_value()\n    finish()\n";
+    let path = harness.write_file("fixture.py", original);
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+    let error = execute(
+        &harness.edit_definition(),
+        edit_params(
+            &path,
+            "if ready:\n    preserve_valuE()\n    finish()",
+            "if ready:\n    replacement()\n    finish()",
+        ),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("the middle line differs in a non-whitespace character");
+    assert!(
+        error.message.contains("preserve_value()"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), original);
+}
+
 /// 宽松匹配成功时说明不是精确匹配，并附上改完的那几行；原文弯引号保持原样。
 #[tokio::test]
 async fn loose_match_reports_not_exact_and_changed_lines() {
