@@ -220,3 +220,28 @@ fn job_state_fields_round_trip_through_json() {
     let restored: CronJob = serde_json::from_value(value).expect("deserialize");
     assert_eq!(restored, job);
 }
+
+fn assert_declined_update_is_discarded(store: &impl CronStore) {
+    let job = job("discard");
+    let execution =
+        CronExecution::claimed("discard-run", &job, 1, ProcessFingerprint::current(), 1);
+    store.save_execution(&execution).expect("save");
+    let result: Option<()> = store
+        .update_execution(&execution.id, |current| {
+            current.status = ExecutionStatus::Cancelled;
+            None
+        })
+        .expect("update");
+    assert!(result.is_none());
+    assert_eq!(
+        store.get_execution(&execution.id).expect("get"),
+        Some(execution)
+    );
+}
+
+#[test]
+fn declined_execution_update_is_discarded_by_both_stores() {
+    assert_declined_update_is_discarded(&MemoryCronStore::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert_declined_update_is_discarded(&FileCronStore::new(dir.path()).expect("file store"));
+}

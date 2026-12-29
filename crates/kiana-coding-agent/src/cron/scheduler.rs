@@ -214,6 +214,16 @@ impl<S: CronStore> CronScheduler<S> {
 
     /// 执行一次 tick。
     pub async fn tick(&self, now: i64) -> Result<TickReport, CronError> {
+        if !self.store.supports_atomic_execution_updates() {
+            return Err(CronStoreError::Io {
+                path: std::path::PathBuf::from("executions"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "atomic execution update is not implemented",
+                ),
+            }
+            .into());
+        }
         let (unknown, jobs) = self
             .store
             .run_async(move |store| {
@@ -330,6 +340,10 @@ impl<S: CronStore> CronScheduler<S> {
         let execution = self
             .start_execution(job, slot, now, execution_id.clone())
             .await?;
+        if execution.status != ExecutionStatus::Running || execution.owner != self.owner {
+            report.skipped.push(job.id.clone());
+            return Ok(());
+        }
         report.dispatched.push(job.id.clone());
         if recovered {
             report.recovered.push(job.id.clone());

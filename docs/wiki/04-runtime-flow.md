@@ -89,6 +89,8 @@ sequenceDiagram
 
 ## 定时任务的会话上下文
 
+执行中的交付认领、确认、取消和收尾原子更新当前记录；取消保留为账本终态，不表示执行已停止。自定义 CronStore 须声明并实现锁内原子更新；旧实现默认在 tick 持久写之前报不支持，不能安全调度。
+
 定时任务通过 `contextFrom` 引用最多 8 个会话（会话 ID 或 `.jsonl` 文件名），每次触发的上下文总预算为 64 KiB，结构化报告、提示和会话正文都计入预算。来源先按 ID 排序，再分配预算，因此交换 `contextFrom` 顺序不会改变结果。每个来源最多保留最近 50 条记录；分配预算时先给所有来源保留最新的一条完整记录，再用余量放置更早的记录。放不下的超大单条不会输出半截 JSON，而是输出带 `incomplete: true` 的 `cron_context_incomplete_record` 标记（含来源、记录编号、总条数、原字节数和截断预览）。
 
 提示词中的 `<cron-session-context>` 以 `cron-context` 报告开头：逐来源标明 `included`、`empty`、`read_failed` 或 `not_selected`，选中的记录范围（如 `records=2-51/51`），完整与不完整条数，以及因条数或字节上限省略的数量。空会话、读取失败（只给出不含路径的错误类别）和读取成功但未选入分别表示；报告本身不写入本机路径或私聊正文。任一来源未选入、有省略或有不完整记录时，报告标为 `material_incomplete`（材料不全），提示模型仍可生成普通摘要，但不能把缺失材料说成“没有变化”，并给出用 `kiana sessions list --all --json` 回看、调整 `contextFrom` 后重跑的入口。来源完整时报告标为 `material_complete=true`。运行详情的持久化与界面展示尚未接入这份结构化报告。

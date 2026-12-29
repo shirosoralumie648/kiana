@@ -17,21 +17,26 @@ impl<S: CronStore> CronScheduler<S> {
         now: i64,
         execution_id: String,
     ) -> Result<CronExecution, CronError> {
-        let mut execution =
-            CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
+        let execution = CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
         let start_time = self.now();
         let execution = self
             .store
             .run_async(move |store| {
                 store.save_execution(&execution)?;
-                execution.status = ExecutionStatus::Running;
-                execution.started_at = Some(start_time);
-                execution.attempts = 1;
-                store.save_execution(&execution)?;
-                Ok(execution)
+                let id = execution.id.clone();
+                store.update_execution(&id, |current| {
+                    if current.status == ExecutionStatus::Claimed
+                        && current.owner == execution.owner
+                    {
+                        current.status = ExecutionStatus::Running;
+                        current.started_at = Some(start_time);
+                        current.attempts = 1;
+                    }
+                    Some(current.clone())
+                })
             })
             .await?;
-        Ok(execution)
+        execution.ok_or_else(|| CronError::ExecutionNotFound("started execution".to_string()))
     }
 
     /// 结算一次派发：写 execution，更新失败计数、状态原因和结束条件，再 CAS 回 job。
@@ -52,6 +57,7 @@ impl<S: CronStore> CronScheduler<S> {
         updated.stop_notified = false;
         let mut notice = None;
 
+        let dispatch_failed = result.is_err();
         match result {
             Ok(outcome) => {
                 let skipped = outcome.skipped;
@@ -90,7 +96,6 @@ impl<S: CronStore> CronScheduler<S> {
                 updated.last_error = Some(error);
                 updated.status = CronJobStatus::Failed;
                 updated.status_reason = Some(CronJobReason::ScriptFailed);
-                report.failed.push(job.id.clone());
                 if updated.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     stop_job(
                         &mut updated,
@@ -104,7 +109,32 @@ impl<S: CronStore> CronScheduler<S> {
             }
         }
         execution.finished_at = Some(finished_at);
-        self.save_execution(execution).await?;
+        let id = execution.id.clone();
+        let owner = execution.owner.clone();
+        let committed = self
+            .store
+            .run_async(move |store| {
+                store.update_execution(&id, |current| {
+                    if current.status != ExecutionStatus::Running || current.owner != owner {
+                        return None;
+                    }
+                    current.status = execution.status;
+                    current.outcome = execution.outcome;
+                    current.reason = execution.reason;
+                    current.error = execution.error;
+                    current.finished_at = execution.finished_at;
+                    Some(())
+                })
+            })
+            .await?;
+        if committed.is_none() {
+            report.skipped.push(job.id.clone());
+            return Ok(());
+        }
+
+        if dispatch_failed {
+            report.failed.push(job.id.clone());
+        }
 
         let one_shot = job
             .compile()

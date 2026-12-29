@@ -199,11 +199,6 @@
       "reason": "cron/mod.rs 导出 SessionJobDispatcher。方法供宿主限制脚本执行时间，改变其公开构造能力需另行确认。"
     },
     {
-      "path": "crates/kiana-coding-agent/src/cron/scheduler/maintenance.rs",
-      "name": "cancel_execution",
-      "reason": "cron/mod.rs 导出 CronScheduler。方法将活动执行的账本标记为取消且保留终态，不等同于停止进程。"
-    },
-    {
       "path": "crates/kiana-coding-agent/src/doctor/command.rs",
       "name": "render_headless_doctor",
       "reason": "公开重导出 crates/kiana-coding-agent/src/doctor.rs:5、crates/kiana-coding-agent/src/doctor/command.rs:231 编译依赖此定义。用途：Render doctor with arguments after the command name. Success contains the exact stdout bytes and exit code (including failed health checks). Usage errors are returned for stderr.。删除需同时修改导出和审查公开接口。此证据不代表生产路径实际调用。"

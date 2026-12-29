@@ -91,6 +91,17 @@ impl CronStore for FileCronStore {
         Ok(self.records.put("executions", &execution.id, execution)?)
     }
 
+    fn supports_atomic_execution_updates(&self) -> bool {
+        true
+    }
+
+    fn update_execution<R, F>(&self, id: &str, update: F) -> Result<Option<R>, CronStoreError>
+    where
+        F: FnOnce(&mut CronExecution) -> Option<R>,
+    {
+        Ok(self.records.update("executions", id, update)?)
+    }
+
     fn get_execution(&self, id: &str) -> Result<Option<CronExecution>, CronStoreError> {
         Ok(self.records.get("executions", id)?)
     }
