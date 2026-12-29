@@ -293,3 +293,42 @@ async fn submit_in_ultra_mode_sends_an_image_only_draft_to_the_attachment_check(
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn enter_saves_recalled_queue_item_at_its_position() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let (mut ui, session) = test_ui(dir.path()).await;
+            let runtime = test_runtime(&session, dir.path());
+            let mut rpc = Rpc::detached_for_test(runtime);
+            ui.queue.push(&session, "A").unwrap();
+            ui.queue.push(&session, "B").unwrap();
+            ui.compose_action(Action::Take(1)).unwrap();
+            ui.draft = Editor::new("A with attachment");
+            ui.images.push(json!({}));
+            assert!(ui.key(&mut rpc, "\r", 24).await.is_err());
+            assert_eq!(ui.draft.text, "A with attachment");
+            assert_eq!(ui.queue.next(&session).unwrap(), None);
+            ui.images.clear();
+            ui.draft = Editor::new("A2");
+            assert_eq!(ui.queue.next(&session).unwrap(), None);
+            ui.queue.toggle().unwrap();
+            let original_plan = session.plan_state();
+            let mut changed_plan = original_plan.clone();
+            changed_plan.plan_mode = !changed_plan.plan_mode;
+            session.set_plan_state(changed_plan);
+            assert!(ui.key(&mut rpc, "\r", 24).await.is_err());
+            assert_eq!(ui.draft.text, "A2");
+            session.set_plan_state(original_plan);
+            ui.key(&mut rpc, "\r", 24).await.unwrap();
+            assert!(ui.draft.text.is_empty());
+            assert_eq!(ui.queue.next(&session).unwrap(), None);
+            ui.queue.toggle().unwrap();
+            assert_eq!(ui.queue.next(&session).unwrap().as_deref(), Some("A2"));
+            ui.queue.sent();
+            assert_eq!(ui.queue.next(&session).unwrap().as_deref(), Some("B"));
+            session.dispose();
+        })
+        .await;
+}

@@ -294,8 +294,8 @@ impl Ui {
         let Some((input, editing)) = self.edit_send_input(&key) else {
             return Ok(());
         };
-        if input.is_empty() {
-            return Ok(());
+        if editing {
+            return self.save_queued_edit(&key, &input);
         }
         if self.route_team(&input)? {
             self.finish_send_draft(&key, editing);
