@@ -147,16 +147,13 @@ async fn includes_steering_queued_during_compaction_in_the_resumed_assistant_req
         release.notify_one();
         prompt.await.unwrap().unwrap();
 
+        let compactions = compaction_starts(&harness);
         assert_eq!(
             run_compactions.load(Ordering::SeqCst),
             1,
-            "expected exactly one threshold compaction; timeline={:?}",
-            harness.compaction_diagnostics()
+            "expected exactly one threshold compaction; reasons={compactions:?}"
         );
-        assert_eq!(
-            compaction_starts(&harness),
-            vec![CompactionReason::Threshold]
-        );
+        assert_eq!(compactions, vec![CompactionReason::Threshold]);
         let request = resumed_request.lock().unwrap();
         assert_eq!(
             request.matches("change direction").count(),
