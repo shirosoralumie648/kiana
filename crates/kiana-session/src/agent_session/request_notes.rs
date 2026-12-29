@@ -34,27 +34,42 @@ struct NotesUpdate<'a> {
 }
 
 impl Notes {
+    fn reanchor(
+        &mut self,
+        scope: &ScopedProjection,
+        owner: &str,
+        message_count: usize,
+        home: Option<&str>,
+    ) {
+        // A truncated or forked timeline must not see notes from a later turn.
+        if self.owner != owner
+            || !scope.included_entry_ids.starts_with(&self.ids)
+            || self.history.iter().any(|(at, _)| *at > message_count)
+            || (self.snapshot.is_some() && home.is_none())
+        {
+            *self = Self {
+                owner: owner.to_owned(),
+                ..Default::default()
+            };
+        }
+    }
+
     fn update(&mut self, update: NotesUpdate<'_>) {
+        self.reanchor(
+            update.scope,
+            &update.owner,
+            update.messages.len(),
+            update.home.as_deref(),
+        );
         let NotesUpdate {
             scope,
-            owner,
+            owner: _,
             messages,
             home,
             plan,
             extra,
             before_input,
         } = update;
-        // A truncated or forked timeline must not see notes from a later turn.
-        if self.owner != owner
-            || !scope.included_entry_ids.starts_with(&self.ids)
-            || self.history.iter().any(|(at, _)| *at > messages.len())
-            || (self.snapshot.is_some() && home.is_none())
-        {
-            *self = Self {
-                owner,
-                ..Default::default()
-            };
-        }
         self.ids.clone_from(&scope.included_entry_ids);
         let end = messages.len();
         if let Some(next) = home
@@ -181,6 +196,7 @@ impl Core {
         }
         let settings = self.settings_manager.get_planning_settings();
         let mut notes = lock(&self.request_notes);
+        notes.reanchor(scope, &owner, context.messages.len(), home.as_deref());
         let (reminder, extra) = {
             let declared = |name: &str| {
                 context

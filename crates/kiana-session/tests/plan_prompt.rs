@@ -526,6 +526,40 @@ async fn stale_plan_reminds_once_then_wraps_up_once() {
 }
 
 #[tokio::test]
+async fn initial_plan_wraps_up_after_two_tool_results() {
+    run(async {
+        let harness = ping_harness().await;
+        harness.session.set_plan_state(plan(true));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![
+            captured_step(&captured, true, 0),
+            captured_step(&captured, true, 1),
+            captured_step(&captured, false, 0),
+            captured_step(&captured, false, 0),
+        ]);
+        harness
+            .session
+            .prompt("Continue the plan".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[..3]
+                .iter()
+                .all(|request| reminder_texts(request).is_empty())
+        );
+        let reminders = reminder_texts(&requests[3]);
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].starts_with("<plan-reminder kind=\"wrap-up\""));
+        assert!(reminders[0].contains("Replace test fixtures"));
+        assert!(reminders[0].contains("Verify test fixtures"));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn topic_change_resets_stale_plan_state() {
     run(async {
         let harness = ping_harness().await;
