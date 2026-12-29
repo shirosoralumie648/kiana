@@ -74,6 +74,18 @@ fn records_survive_a_new_store_instance() {
 }
 
 #[test]
+fn nested_large_integers_round_trip_without_javascript_rounding() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = JsonRecordStore::new(temp.path()).unwrap();
+    let record = json!({"version": 1, "owner": {"startTime": 133_800_000_000_000_003_u64},
+        "values": [-9_007_199_254_740_993_i64, 9_007_199_254_740_991_u64, 1.25]});
+    store.put("jobs", "job", &record).unwrap();
+    let reopened = JsonRecordStore::new(temp.path()).unwrap();
+    let saved: Value = reopened.get("jobs", "job").unwrap().unwrap();
+    assert_eq!(saved, record);
+}
+
+#[test]
 fn stored_record_uses_javascript_property_order() {
     let dir = tempfile::tempdir().unwrap();
     let store = JsonRecordStore::new(dir.path()).unwrap();

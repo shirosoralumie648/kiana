@@ -28,7 +28,9 @@ use super::file_durability::{
     replace_file, sync_directory,
 };
 
-const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
+mod integer;
+
+use integer::contains_large_integer;
 const TEMP_RECORD: &str = ".tmp-record-store";
 
 /// 记录存储错误。
@@ -459,13 +461,12 @@ impl JsonRecordStore {
             .expect("record path has a collection directory");
         let payload =
             serde_json::to_value(value).map_err(|error| JsonRecordStoreError::json(path, error))?;
-        let text =
-            if record_version(&payload).is_some_and(|version| version > MAX_SAFE_JSON_INTEGER) {
-                // CAS versions must round-trip exactly even above JavaScript's safe integer range.
-                kiana_json::stringify_native(&kiana_json::sort_js_keys(&payload))
-            } else {
-                kiana_json::stringify_pretty(&payload, 2)
-            };
+        let text = if contains_large_integer(&payload) {
+            // Native records must preserve integer identities, including nested process fingerprints.
+            kiana_json::stringify_native(&kiana_json::sort_js_keys(&payload))
+        } else {
+            kiana_json::stringify_pretty(&payload, 2)
+        };
         self.prepare_collection(parent, false)?;
         publish_record(path, parent, &text)
     }
