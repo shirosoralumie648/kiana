@@ -75,6 +75,7 @@ function reportDecisionFailure(action,result){
 function controls(){
   $('#send').disabled=busy||!ready||!input.value.trim();
   $('#scope').disabled=busy;
+  $('#pm-draft-pending-continue').disabled=busy;
   $('#auto-read').disabled=$('#planner').disabled=$('#project').disabled=busy;
   input.readOnly=busy;
   $('#mode').textContent=busy?pmText("正在提交…","Submitting…"):
@@ -96,7 +97,7 @@ function leave(reason,login=true){
   chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
-  input.value=$('#criteria').value=''; options=fresh();scopeLabel();
+  input.value=$('#criteria').value=''; options=fresh();draftReview=null;draftPending=false;draftReviewNotice();draftPendingNotice();scopeLabel();
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=true;
   document.dispatchEvent(new CustomEvent('console-approvals',{detail:null}));
   $('#access').hidden=false;$('#login').hidden=!login;$('#retry').hidden=login;
@@ -227,8 +228,9 @@ async function send(action){
   const key=JSON.stringify(action);
   const id=retry?.key===key?retry.id:crypto.randomUUID();
   retry={key,id};
-  if(action.type==='message'){chatLatest();startPlanning(id,action.text);}
+  if(action.type==='message'){markDraftPending(true);chatLatest();startPlanning(id,action.text);}
   const result=await refresh({id,action});
+  if(action.type==='message'&&result.ok)markDraftPending(false);
   if(!result.ok){
     if(planning?.id===id)endPlanning(pmText('尚未确认提交。','Submission not confirmed.'));
     if(action.type==='decide')reportDecisionFailure(action,result);
@@ -347,6 +349,9 @@ $('#composer').onsubmit=e=>{
   e.preventDefault();
   const text=input.value.trim();
   if(!text||busy)return;
+  if(draftPending)return warn(pmText('上次提交未确认，请先核对工单。','The previous submission is unconfirmed. Check tickets first.'));
+  if(draftReview){draftReviewNotice();return warn(pmText('请先打开派工选项并核对恢复的草稿范围。','Review the restored draft scope before sending.'));}
+  if(options.device&&!view?.devices.some(d=>d.id===options.device&&d.online&&d.ceiling.projects.includes(options.project)))return warn(pmText('所选设备或项目不可用，请重新核对范围。','The selected device or project is unavailable. Review the scope.'));
   if(new TextEncoder().encode(text).length>4096)return warn('消息超过 4096 字节，请缩短后发送。');
   const action={type:'message',text,...options};
   if(action.access==='read')send(action);
@@ -374,6 +379,12 @@ mobile.onchange=()=>{
 };
 window.addEventListener('hashchange',openLink);
 
+function draftReviewNotice(){
+  const el=$('#pm-draft-review');
+  el.hidden=!draftReview;
+  el.textContent=draftReview?.legacy?pmText('旧草稿的项目、设备和验收条件未恢复。若曾发送且未收到回执，请先检查工单。打开派工选项，选择项目与设备并核对条件。','The old draft did not restore its project, device or criteria. Select a project and device and review the criteria.'):
+    pmText('已恢复上次项目、设备和验收条件，请打开派工选项核对。写入、执行和联网授权未恢复。','Review the restored project, device and criteria in dispatch options. Write, execute and network permissions were not restored.');
+}
 function scopeLabel(){
   const device=view?.devices.find(d=>d.id===options.device);
   const selected=options.project?options.project+' · '+(device?.name||pmText("离线","Offline")):pmText("自动选择","Automatic");
@@ -400,13 +411,15 @@ $('#scope').onclick=()=>{
 $('#options').onclose=()=>{
   const result=$('#options').returnValue;
   if(!view||!result)return;
-  if(result==='reset')options=fresh();
+  if(result==='reset'){options=fresh();if(draftReview?.legacy){draftReviewNotice();scopeLabel();return;}draftReview=null;}
   if(result==='ok'){
     const raw=$('#permission').value;
+    if(draftReview?.legacy&&!$('#target').value){draftReviewNotice();return warn(pmText('旧草稿请先选择项目与设备。','Select a project and device for the old draft.'));}
     options={...JSON.parse($('#target').value||'{}'),access:raw==='network'?'execute':raw,
       network:raw==='network',acceptanceCriteria:$('#criteria').value.split('\n').map(v=>v.trim()).filter(Boolean)};
+    draftReview=null;
   }
-  scopeLabel();
+  draftReviewNotice();saveDraft();scopeLabel();
 };
 function preferenceList(el,labels,current,fallback){
   el.replaceChildren(new Option(fallback,''));

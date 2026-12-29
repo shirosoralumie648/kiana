@@ -9,6 +9,15 @@ let historyGeneration=0;
 let draftOwner='';
 const draftMode='kiana.pm.draft.enabled';
 const draftKey=()=> 'kiana.pm.draft.'+draftOwner;
+const draftScopeKey=()=>draftKey()+'.scope';
+const draftPendingKey=()=>draftKey()+'.pending';
+let draftReview=null, draftPending=false;
+function markDraftPending(pending){
+  draftPending=pending;draftPendingNotice();
+  if(!draftOwner||!draftEnabled())return;
+  try{if(pending)sessionStorage.setItem(draftPendingKey(),'1');else sessionStorage.removeItem(draftPendingKey());}catch{}
+}
+function draftPendingNotice(){document.getElementById('pm-draft-pending').hidden=!draftPending;}
 const phase=()=>document.getElementById('pm-phase');
 const stopButton=()=>document.getElementById('pm-stop');
 
@@ -44,9 +53,13 @@ function draftEnabled(){
 function saveDraft(){
   if(!draftOwner||!draftEnabled())return;
   try{
-    if(input.value)sessionStorage.setItem(draftKey(),input.value);
-    else sessionStorage.removeItem(draftKey());
-  }catch{}
+    if(input.value){
+      sessionStorage.setItem(draftKey(),input.value);
+      // Keep the unconfirmed scope until the user has reviewed it.
+      if(!draftReview)sessionStorage.setItem(draftScopeKey(),JSON.stringify({version:1,text:input.value,project:options.project||'',device:options.device||'',criteria:options.acceptanceCriteria,hadRights:options.access!=='read'||options.network}));
+      else if(draftReview.saved)sessionStorage.setItem(draftScopeKey(),JSON.stringify({...draftReview.saved,text:input.value}));
+    }else{sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());draftReview=null;draftReviewNotice();}
+  }catch{try{sessionStorage.removeItem(draftScopeKey());}catch{}}
 }
 function setupComposer(owner){
   // Project completions use the current device list on each refresh. A
@@ -54,7 +67,20 @@ function setupComposer(owner){
   if(owner!==draftOwner){
     draftOwner=owner;
     document.getElementById('pm-draft').checked=draftEnabled();
-    try{input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';}catch{}
+    options=fresh();draftReview=null;draftPending=false;
+    try{
+      draftPending=draftEnabled()&&sessionStorage.getItem(draftPendingKey())==='1';
+      input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';
+      if(input.value){
+        const raw=sessionStorage.getItem(draftScopeKey());
+        let saved=null;try{saved=JSON.parse(raw);}catch{}
+        if(saved?.version===1&&saved.text===input.value&&typeof saved.project==='string'&&typeof saved.device==='string'&&Array.isArray(saved.criteria)&&saved.criteria.every(c=>typeof c==='string')&&typeof saved.hadRights==='boolean'&&Boolean(saved.project)===Boolean(saved.device)){
+          options={...fresh(),...(saved.project?{project:saved.project,device:saved.device}:{}),acceptanceCriteria:saved.criteria};
+          if(saved.project||saved.criteria.length||saved.hadRights)draftReview={legacy:false,saved};
+        }else draftReview={legacy:true};
+      }
+    }catch{input.value='';}
+    scopeLabel();draftReviewNotice();draftPendingNotice();
   }
   updateProjectControls();
 }
@@ -134,10 +160,11 @@ async function readHistory(reset=false){
 }
 
 stopButton().onclick=stopPlanning;
+document.getElementById('pm-draft-pending-continue').onclick=()=>{retry=null;markDraftPending(false);};
 document.getElementById('pm-draft').onchange=event=>{
   try{
     sessionStorage.setItem(draftMode,event.target.checked?'on':'off');
-    if(!event.target.checked&&draftOwner)sessionStorage.removeItem(draftKey());
+    if(!event.target.checked&&draftOwner){sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());sessionStorage.removeItem(draftPendingKey());}
     else saveDraft();
   }catch{}
 };
