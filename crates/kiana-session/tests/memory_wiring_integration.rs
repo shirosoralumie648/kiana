@@ -361,12 +361,7 @@ fn add_memory_args(name: &str) -> Value {
     })
 }
 
-async fn run_memory_tool(
-    harness: &Harness,
-    call_id: &str,
-    args: Value,
-    has_entries: bool,
-) -> (bool, String) {
+async fn run_memory_tool(harness: &Harness, call_id: &str, args: Value) -> (bool, String) {
     let tool_call = ToolCall {
         kind_tool_call: ToolCallKind::ToolCall,
         id: call_id.into(),
@@ -376,14 +371,11 @@ async fn run_memory_tool(
         namespace: None,
         arguments_error: None,
     };
-    let mut responses = Vec::new();
-    if has_entries {
-        responses.push(faux_text_response("[]"));
-    }
-    responses.extend([
+    // Recall uses the separate background model; these are main-model responses.
+    let responses = vec![
         faux_tool_response(tool_call, StopReason::ToolUse),
         faux_text_response("done"),
-    ]);
+    ];
     harness.set_responses(responses);
     harness
         .session
@@ -445,12 +437,12 @@ async fn allow_always_session_approves_subsequent_memory_writes() {
         .await;
         let ui = bind_session_approval_ui(&harness).await;
         let (is_error, text) =
-            run_memory_tool(&harness, "first", add_memory_args("first-note"), false).await;
+            run_memory_tool(&harness, "first", add_memory_args("first-note")).await;
         assert!(!is_error, "{text}");
         assert_eq!(ui.select_count(), 2);
         assert_eq!(ui.select_options.lock().unwrap()[1], ["This session"]);
         let (is_error, text) =
-            run_memory_tool(&harness, "second", add_memory_args("second-note"), true).await;
+            run_memory_tool(&harness, "second", add_memory_args("second-note")).await;
         assert!(!is_error, "{text}");
         assert_eq!(ui.select_count(), 2);
 
@@ -473,13 +465,8 @@ async fn allow_always_session_approves_subsequent_memory_writes() {
         })
         .await;
         let ui = bind_session_approval_ui(&second_session).await;
-        let (is_error, text) = run_memory_tool(
-            &second_session,
-            "third",
-            add_memory_args("third-note"),
-            true,
-        )
-        .await;
+        let (is_error, text) =
+            run_memory_tool(&second_session, "third", add_memory_args("third-note")).await;
         assert!(!is_error, "{text}");
         assert_eq!(ui.select_count(), 2);
         assert_eq!(fs::read(&settings_path).unwrap(), original_bytes);
@@ -509,7 +496,7 @@ async fn headless_memory_harness(writes: Value) -> (Harness, ScopePaths) {
 async fn memory_tool_fails_closed_without_ui() {
     run(async {
         let (harness, paths) = headless_memory_harness(json!({})).await;
-        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("blocked-note"), false).await;
+        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("blocked-note")).await;
         assert!(is_error, "{text}");
         assert_eq!(text, concat!(
             "memory write denied: memory write requires interactive approval, but no UI is available; ",
@@ -535,15 +522,13 @@ async fn memory_tool_allowed_when_tool_source_auto_approved() {
     run(async {
         let (harness, paths) =
             headless_memory_harness(json!({"autoApproveSources": ["extraction", "tool"]})).await;
-        let (is_error, text) =
-            run_memory_tool(&harness, "add", add_memory_args("auto-note"), false).await;
+        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("auto-note")).await;
         assert!(!is_error, "{text}");
         assert_applied_add(&paths, "auto-note", "tool");
         let (is_error, text) = run_memory_tool(
             &harness,
             "forget",
             json!({"action": "forget", "id": "auto-note"}),
-            true,
         )
         .await;
         assert!(!is_error, "{text}");
@@ -562,7 +547,7 @@ async fn memory_tool_allowed_when_approval_not_required() {
     run(async {
         let (harness, paths) = headless_memory_harness(json!({"requireApproval": false})).await;
         let (is_error, text) =
-            run_memory_tool(&harness, "add", add_memory_args("no-approval-note"), false).await;
+            run_memory_tool(&harness, "add", add_memory_args("no-approval-note")).await;
         assert!(!is_error, "{text}");
         assert_applied_add(&paths, "no-approval-note", "tool");
         harness.cleanup();

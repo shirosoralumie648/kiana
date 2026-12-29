@@ -74,7 +74,7 @@ fn session_tool(session: &AgentSession, name: &str) -> AgentTool {
 fn strip_cwd_notice(output: &str) -> &str {
     output
         .split_once("\nShell cwd is now ")
-        .map_or(output, |(before, _)| before)
+        .map_or(output, |(before, _)| before.trim_end_matches('\n'))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -195,9 +195,18 @@ async fn builtin_tools_keep_project_root_after_shell_cwd_change() {
         );
         assert_eq!(session.session_cwd(), expected.to_string_lossy());
 
-        let (is_error, text) =
-            run_tool_text(&read, "read-relative", json!({"path": "f.txt"})).await;
-        assert!(is_error, "{text}");
+        let error = read
+            .execute
+            .execute("read-relative", json!({"path": "f.txt"}), None, None)
+            .await
+            .expect_err("root-relative read must not find the subdirectory file");
+        assert!(error.message.contains("ENOENT"), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains(&project.join("f.txt").to_string_lossy().to_string()),
+            "{error:?}"
+        );
 
         let (is_error, text) = run_tool_text(
             &read,

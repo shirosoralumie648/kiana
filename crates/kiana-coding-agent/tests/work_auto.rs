@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,9 +37,13 @@ fn text_reply(text: &str) -> ResponseTemplate {
 }
 
 fn call(name: &str, arguments: Value, index: usize) -> Value {
+    // The index is local to one model response; call IDs must remain unique
+    // across successive responses in the same PM request.
+    static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
     json!({
         "index": index,
-        "id": format!("call_{index}"),
+        "id": format!("call_{id}"),
         "type": "function",
         "function": {"name": name, "arguments": arguments.to_string()}
     })
@@ -74,6 +79,19 @@ fn tool_turns(input: &Value) -> usize {
 
 fn messages_text(input: &Value) -> String {
     serde_json::to_string(&input["messages"]).unwrap_or_default()
+}
+
+// User-origin text can mention several deliverables. Route the fake worker by
+// the specific handoff's delivery field, and fail if it is missing or ambiguous.
+fn worker_target<'a>(input: &Value, first: &'a str, second: &'a str) -> &'a str {
+    let text = messages_text(input);
+    let first_match = text.contains(&format!("交付物：{first}.txt 文件"));
+    let second_match = text.contains(&format!("交付物：{second}.txt 文件"));
+    match (first_match, second_match) {
+        (true, false) => first,
+        (false, true) => second,
+        _ => panic!("worker request must identify exactly one handoff: {text}"),
+    }
 }
 
 fn tool_text(input: &Value) -> String {
@@ -297,12 +315,7 @@ async fn auto_waits_for_prerequisite_acceptance_before_dependent_handoff() {
                     _ => text_reply("已排好两张单。"),
                 };
             }
-            let text = messages_text(&input);
-            let label = if text.contains("two.txt") {
-                "two"
-            } else {
-                "one"
-            };
+            let label = worker_target(&input, "one", "two");
             seen_for_mock.lock().unwrap().push(label.to_owned());
             if tool_turns(&input) == 0 {
                 let path = project.join(format!("{label}.txt"));
@@ -451,8 +464,7 @@ async fn auto_denies_undeclared_commands_and_continues_other_handoffs() {
                     _ => text_reply("已排好两张单。"),
                 };
             }
-            let text = messages_text(&input);
-            if text.contains("alpha.txt") {
+            if worker_target(&input, "alpha", "beta") == "alpha" {
                 return tool_reply(vec![call(
                     "bash",
                     json!({"command": "touch forbidden.txt"}),
@@ -561,11 +573,7 @@ async fn auto_resumes_after_the_process_is_killed() {
                 };
             }
             let text = messages_text(&input);
-            let label = if text.contains("two.txt") {
-                "two"
-            } else {
-                "one"
-            };
+            let label = worker_target(&input, "one", "two");
             if label == "two" && !text.contains("退回原因") && tool_turns(&input) == 0 {
                 hang_for_mock.store(true, Ordering::SeqCst);
                 return text_reply("slow").set_delay(Duration::from_secs(60));

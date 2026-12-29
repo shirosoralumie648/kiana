@@ -56,9 +56,10 @@
 //! 本模块的错误经 `cli::CliError::Docker`（`#[from]`）传播到 `main`，最终打印到 stderr
 //! 并以退出码 1 结束（`main` 的实现见 `main.rs`）。
 
+#[path = "directory_builder.rs"]
+mod directory_builder;
+
 use std::ffi::{OsStr, OsString};
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -837,11 +838,7 @@ fn create_dir_all_inner(
 
 /// 单层 `mkdir`（`mode` 受 umask 约束，权限位只在 unix 上生效）。
 fn create_dir_once(path: &Path, mode: u32) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(mode);
-    #[cfg(not(unix))]
-    let _ = mode;
+    let builder = directory_builder::with_mode(mode);
     builder.create(path)
 }
 
