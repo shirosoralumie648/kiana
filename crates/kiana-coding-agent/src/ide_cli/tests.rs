@@ -345,7 +345,8 @@ fn help_prints_usage() {
     assert_eq!(code, 0);
     assert!(stderr.is_empty());
     assert!(stdout.contains("Usage: kiana ide install jetbrains"));
-    assert!(stdout.contains("Usage: kiana ide uninstall jetbrains"));
+    assert!(stdout.contains("\n       kiana ide uninstall jetbrains"));
+    assert!(!stdout.contains("Usage: kiana ide uninstall jetbrains"));
 }
 
 #[test]
