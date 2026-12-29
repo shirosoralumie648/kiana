@@ -81,9 +81,10 @@ kiana backup restore --dry-run
 kiana backup restore --dry-run atlas
 kiana backup restore --dry-run <完整会话 ID 或备份 ID>
 kiana backup restore --dry-run --json
+kiana backup restore --dry-run --map=<备份ID一>=/新电脑/atlas --map=<备份ID二>=/新电脑/garden
 ```
 
-报告逐项列出每份备份的状态、说明和下一步：
+报告逐项列出每份备份的状态、说明和下一步，并按备份 ID 列出来源项目、拟进入的当前项目目录和会话数。去向是计划，不代表已成功恢复；交付文件仍进入下面说明的恢复目录：
 
 | 状态 | 含义 |
 | --- | --- |
@@ -93,11 +94,13 @@ kiana backup restore --dry-run --json
 | 版本不兼容 | 备份由更新版本的 Kiana 写入，当前版本读不了；请先升级 Kiana |
 | 无法打开 | 备份损坏或分片不完整，可查看其他完整备份或回到原设备重新备份 |
 
-报告同时列出这份备份未包含的内容（例如只备了文字、没有工具记录、没有会话归档或交付文件，以及始终不备份的定时任务、审批权限、登录凭据、设置与仓库/工作树）和临时文件是否已清理。`--json` 输出 `items`、`notIncluded`、`hints`、`tempCleaned`、`notes`。
+报告同时列出这份备份未包含的内容（例如只备了文字、没有工具记录、没有会话归档或交付文件，以及始终不备份的定时任务、审批权限、登录凭据、设置与仓库/工作树）和临时文件是否已清理。`--json` 输出 `items`、`destinations`、`notIncluded`、`hints`、`tempCleaned`、`notes`；`destinations` 的 `stream` 是备份 ID，`directory` 是项目目录，`sessions` 是计划会话数。
 
 - 只备了文字：报告提示把 `backup.content` 设为 `full`、`backup.scope` 设为 `sessionsAndArtifacts` 或 `projects` 后在原设备重新执行 `kiana backup now`。
 - 本机没有恢复密钥：按提示在原设备执行 `kiana backup key export <新文件>`，通过私密渠道传到本机后执行 `kiana backup key import <新文件>`，再重跑试还原。
 - 旧版读不了新数据：按提示升级 Kiana，不要用当前版本直接恢复。
+
+试还原目前会在检查期间同时保留已读取的备份内容，大量大型备份可能占用较多内存；可按备份 ID 分次检查。
 
 试还原不执行历史命令、不启动定时任务、不重发外部请求。即使文件能打开，也不能据此推断外部动作曾经成功，或任务可以直接续跑；正式恢复后仍需自行核对并重新选择。确认报告后，再另行运行 `kiana backup restore` 正式恢复，冲突处理与原来一致。
 
@@ -114,9 +117,18 @@ kiana backup restore
 kiana --app agent
 ```
 
-`--dry-run` 只检查和报告，不改动本机目录；确认后再运行正式恢复。
+`--dry-run` 只检查和报告，不改动本机目录；确认后再运行正式恢复。多个会话备份可能来自不同的同名项目，因此正式恢复在写入前要求选择：终端可选只恢复一个备份、逐项指定已有项目目录，或有意合并到当前目录；取消不会新增会话。项目别名不会自动与本机目录配对。
+
+脚本可按试还原列出的备份 ID 指定每个会话的绝对项目目录，或明确合并：
+
+```sh
+kiana backup restore --map=<备份ID一>=/新电脑/atlas --map=<备份ID二>=/新电脑/garden --skip-existing
+kiana backup restore --merge --skip-existing
+```
+
+`--map` 需覆盖选中的每条会话备份，目录必须已经存在；多条会话指向同一目录表示有意合并。非交互运行未指定去向或合并时会在写入前失败。每条会话备份按备份 ID 分开列出，可能包含同一会话的历史版本；请选择需要的版本，冲突仍按原规则处理。 指定准确备份 ID 时，只读取该备份；按项目别名或会话 ID 筛选时，若其他备份的首片损坏、无法判断其归属，命令会在写入前说明并停止，可改用备份 ID 单独恢复。正式恢复逐条写入；若中途失败，错误会列出已恢复的文件，重试前可先核对这些文件。恢复文件内用已有的自定义会话条目记录来源项目别名和备份 ID；它不会进入模型上下文，重新备份会话时该条来源记录不会随之导出。
 
 3. 输入 `/resume` 选择恢复的会话。新设备独立选择模型、信任目录和批准工具操作。
 4. 在 Agent 输入 `/context` 查看当前上下文中的工具名、次数和结果数。`/context all` 可查看分段。已归档内容只有在备份条件满足并成功恢复时才能按引用取回。其他压缩内容以摘要为准。
 
-可用 `kiana backup restore atlas` 恢复一个项目，也可指定完整会话 ID 或 `status` 给出的备份 ID。默认恢复最新的完整版本。同名时终端询问是否创建副本，默认跳过。脚本可显式选择 `--copy` 或 `--skip-existing`。交付文件恢复到 `<agentDir>/restored/<项目别名>/`，可先检查再手动放入项目。恢复不会覆盖现有文件。新设备如需继续上传，要在该设备上单独开启备份。
+可用 `kiana backup restore atlas` 恢复一个项目，也可指定完整会话 ID 或 `status` 给出的备份 ID。可通过备份 ID 选择所需的完整版本。同名时终端询问是否创建副本，默认跳过。脚本可显式选择 `--copy` 或 `--skip-existing`。交付文件恢复到 `<agentDir>/restored/<项目别名>/`，可先检查再手动放入项目。恢复不会覆盖现有文件。新设备如需继续上传，要在该设备上单独开启备份。
