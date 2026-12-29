@@ -268,17 +268,27 @@ class Agent(Terminal):
     def test_files_and_history_do_not_send_early(self):
         docs = self.project / "docs"
         docs.mkdir()
-        (docs / "项目 说明.md").write_text("PRIVATE_FILE_BODY")
+        referenced = docs / "项目 说明.md"
+        referenced.write_text("BEFORE_SEND_BODY")
+        (docs / "不相关.md").write_text("UNRELATED_PRIVATE_BODY")
         self.key("请检查 @do", "项目 说明.md")
         self.key("\x14", "docs/")
         self.key("\r", "项目 说明.md")
         self.key("\r", '@"docs/项目 说明.md"')
         self.assertFalse(self.requests)
+        self.assertNotIn(b"BEFORE_SEND_BODY", self.output)
+        self.assertNotIn(b"UNRELATED_PRIVATE_BODY", self.output)
+        referenced.write_text("PRIVATE_FILE_BODY")
         self.key("\r", "确认完成")
         self.assertEqual(len(self.requests), 1)
-        request = json.dumps(self.requests[-1], ensure_ascii=False)
+        users = [message for message in self.requests[-1]["messages"]
+                 if message["role"] == "user"]
+        request = json.dumps(users[-1], ensure_ascii=False)
         self.assertIn("docs/项目 说明.md", request)
-        self.assertNotIn("PRIVATE_FILE_BODY", request)
+        self.assertIn("PRIVATE_FILE_BODY", request)
+        whole_request = json.dumps(self.requests[-1], ensure_ascii=False)
+        self.assertNotIn("BEFORE_SEND_BODY", whole_request)
+        self.assertNotIn("UNRELATED_PRIVATE_BODY", whole_request)
         self.key("第二个问题", "第二个问题")
         self.key("\x12", "输入历史")
         self.key("项目", "项目 说明.md")
