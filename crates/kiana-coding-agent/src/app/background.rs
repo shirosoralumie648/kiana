@@ -283,6 +283,9 @@ fn report_cron_tick(
 ) {
     match report {
         Ok(report) => {
+            for warning in &report.warnings {
+                output.write_line_stderr(&format!("cron warning: {warning}"));
+            }
             for notice in &report.notices {
                 output.write_line_stderr(&format!(
                     "cron notice: {} ({:?})",

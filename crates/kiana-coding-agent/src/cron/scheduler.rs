@@ -53,9 +53,10 @@ use super::store::{
     DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionStatus, JobNotice,
     ProcessFingerprint,
 };
-use super::time::now_secs;
+use super::time::{FixedOffset, now_secs};
 
 mod lifecycle;
+mod local;
 mod maintenance;
 
 /// missed 原因：扫描时已超宽限，或扫描时尚在宽限内、排队等待后被拖过截止时间。
@@ -160,6 +161,9 @@ pub struct TickReport {
     pub failed: Vec<String>,
     /// 因并发竞争/其他 owner 持有而跳过的 job。
     pub skipped: Vec<String>,
+    /// 需要用户处理的调度警告。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// 本次 tick 需要发给用户的通知（停止、自动暂停等，已按任务去重）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<JobNotice>,
@@ -173,6 +177,7 @@ pub struct CronScheduler<S: CronStore> {
     dispatcher: Arc<dyn JobDispatcher>,
     counter: AtomicU64,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    local_offset: Arc<dyn Fn() -> Option<FixedOffset> + Send + Sync>,
 }
 
 impl<S: CronStore> CronScheduler<S> {
@@ -190,6 +195,7 @@ impl<S: CronStore> CronScheduler<S> {
             dispatcher,
             counter: AtomicU64::new(0),
             clock: Arc::new(now_secs),
+            local_offset: Arc::new(|| FixedOffset::parse("Local")),
         }
     }
 
@@ -200,6 +206,15 @@ impl<S: CronStore> CronScheduler<S> {
         F: Fn() -> i64 + Send + Sync + 'static,
     {
         self.clock = Arc::new(clock);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_local_offset<F>(mut self, offset: F) -> Self
+    where
+        F: Fn() -> Option<FixedOffset> + Send + Sync + 'static,
+    {
+        self.local_offset = Arc::new(offset);
         self
     }
 
@@ -226,25 +241,29 @@ impl<S: CronStore> CronScheduler<S> {
             }
             .into());
         }
-        let (unknown, jobs, executions) = self
+        let jobs = self.store.run_async(|store| store.list_jobs()).await?;
+        let mut report = TickReport::default();
+        report
+            .warnings
+            .extend(jobs.iter().filter_map(Self::review_warning));
+        let (unknown, executions) = self
             .store
             .run_async(move |store| {
                 let unknown = Self::recover_orphaned(store, now)?;
-                Ok((unknown, store.list_jobs()?, store.list_executions()?))
+                Ok((unknown, store.list_executions()?))
             })
-            .await?;
-        let mut report = TickReport {
-            unknown,
-            ..TickReport::default()
-        };
-
+            .await
+            .map_err(|e| Self::tick_error(e.into(), &report.warnings))?;
+        report.unknown = unknown;
         for job in jobs {
             if !job.enabled {
-                self.classify_disabled_job(&job).await?;
+                self.classify_disabled_job(&job)
+                    .await
+                    .map_err(|e| Self::tick_error(e, &report.warnings))?;
                 report.skipped.push(job.id);
                 continue;
             }
-            let compiled = match job.compile() {
+            let mut compiled = match job.compile() {
                 Ok(compiled) => compiled,
                 Err(error) => {
                     report.skipped.push(format!("{}: {error}", job.id));
@@ -259,12 +278,24 @@ impl<S: CronStore> CronScheduler<S> {
                 report.skipped.push(job.id);
                 continue;
             }
-            if self.enforce_stop_conditions(&job, now, &mut report).await? {
+            if self
+                .enforce_stop_conditions(&job, now, &mut report)
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?
+            {
                 continue;
             }
+            let Some(job) = self
+                .prepare_local(job, &mut compiled, &mut report)
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?
+            else {
+                continue;
+            };
             if job.pending_slot.is_some() {
                 self.recover_pending(job, &compiled, now, &mut report)
-                    .await?;
+                    .await
+                    .map_err(|e| Self::tick_error(e, &report.warnings))?;
                 continue;
             }
             let Some(due) = job.next_run_at else {
@@ -277,7 +308,13 @@ impl<S: CronStore> CronScheduler<S> {
                 }
                 let mut updated = job.clone();
                 updated.next_run_at = compiled.initial_next(now);
-                if self.compare_and_swap_job(updated).await?.is_some() {
+                updated.local_schedule = updated.local_snapshot(&compiled);
+                if self
+                    .compare_and_swap_job(updated)
+                    .await
+                    .map_err(|e| Self::tick_error(e.into(), &report.warnings))?
+                    .is_some()
+                {
                     report.initialized.push(job.id);
                 } else {
                     report.skipped.push(job.id);
@@ -289,11 +326,13 @@ impl<S: CronStore> CronScheduler<S> {
             }
             if Self::exceeded_grace(&job, due, now) {
                 self.record_missed(&job, due, now, MissedReason::AtScan, &mut report)
-                    .await?;
+                    .await
+                    .map_err(|e| Self::tick_error(e, &report.warnings))?;
                 continue;
             }
             self.claim_and_dispatch(job, compiled, due, now, &mut report, false)
-                .await?;
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?;
         }
         Ok(report)
     }
@@ -449,7 +488,15 @@ impl<S: CronStore> CronScheduler<S> {
             };
         }
 
-        let compiled = job.compile()?;
+        let mut compiled = job.compile()?;
+        if job.timezone.trim().eq_ignore_ascii_case("local")
+            && let Some(snapshot) = &job.local_schedule
+            && snapshot.version == 1
+            && let Some(offset) = snapshot.offset_minutes.and_then(FixedOffset::from_minutes)
+            && let CompiledSchedule::Cron { timezone, .. } = &mut compiled
+        {
+            *timezone = offset;
+        }
         let mut updated = reserved;
         updated.pending_slot = None;
         updated.pending_owner = None;
