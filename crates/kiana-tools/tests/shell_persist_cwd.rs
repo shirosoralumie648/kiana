@@ -416,10 +416,19 @@ async fn workdir_accepts_absolute_path_and_does_not_update_persisted_cwd() {
     let other = fixture.project.join("other").canonicalize().expect("other");
     let absolute = other.to_string_lossy().into_owned();
 
+    let initial = fixture
+        .run_with(
+            &definition,
+            json!({ "command": PWD_COMMAND, "workdir": absolute }),
+        )
+        .await;
+    assert_pwd(&initial, &other);
+    assert_eq!(fixture.state.current(), fixture.project);
+
     let with_workdir = fixture
         .run_with(
             &definition,
-            json!({ "command": "cd .. && pwd -P", "workdir": absolute }),
+            json!({ "command": format!("cd .. && {PWD_COMMAND}"), "workdir": absolute }),
         )
         .await;
     assert_eq!(with_workdir.is_error, None);
