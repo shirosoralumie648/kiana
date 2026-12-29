@@ -33,6 +33,11 @@ async function approvalSnapshot(server,owner,taskId){
 }
 test('phone and desktop share real terminal Work, confirm a write and receive browser push',options,async t=>{
   const server=await pushFixture(t);
+  // Chromium allows WebAuthn on HTTP localhost, while numeric loopback
+  // addresses cannot serve as a relying party ID.
+  const browserUrl=new URL(server.origin);
+  browserUrl.hostname='localhost';
+  const browserOrigin=browserUrl.origin;
   const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
   const browser=await chromium.launch(browserOptions);
   t.after(()=>browser.close());
@@ -42,7 +47,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   site.model.action='write';
   const running=await site.start('--allow-write');
   const phone=await browser.newContext({viewport:{width:390,height:844},locale:'zh-CN',isMobile:true,hasTouch:true});
-  await phone.grantPermissions(['notifications'],{origin:server.origin});
+  await phone.grantPermissions(['notifications'],{origin:browserOrigin});
   // Substitute only the external subscription issuer. Keep the real
   // service worker, Notification API and CDP push delivery in Chromium.
   await phone.addInitScript(({endpoint,publicKey})=>{
@@ -58,7 +63,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   const p=await phone.newPage(),d=await browser.newPage({viewport:{width:1220,height:795},locale:'zh-CN'});
   const errors=[],signals=[];
   let desktopRefreshes=0,phoneRefreshes=0,phoneReadStatus=null;
-  const pmUrl=server.origin+'/api/pm';
+  const pmUrl=browserOrigin+'/api/pm';
   p.on('response',response=>{
     if(response.url()===pmUrl&&response.request().method()==='GET')phoneReadStatus=response.status();
   });
@@ -83,14 +88,14 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   }});
   let registrationId;
   cdp.on('ServiceWorker.workerRegistrationUpdated',({registrations})=>{
-    for(const r of registrations)if(r.scopeURL===server.origin+'/pm'&&!r.isDeleted)registrationId=r.registrationId;
+    for(const r of registrations)if(r.scopeURL===browserOrigin+'/pm'&&!r.isDeleted)registrationId=r.registrationId;
   });
   await cdp.send('ServiceWorker.enable');
   server.bridge.deliver=async()=>{
-    await cdp.send('ServiceWorker.deliverPushMessage',{origin:server.origin,registrationId,data:''});
+    await cdp.send('ServiceWorker.deliverPushMessage',{origin:browserOrigin,registrationId,data:''});
   };
   const login=async page=>{
-    await page.goto(server.origin+'/pm');
+    await page.goto(browserOrigin+'/pm');
     await page.locator('#login').click();
     await page.locator('#composer').waitFor();
     await fits(page);

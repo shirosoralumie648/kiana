@@ -44,18 +44,40 @@ pub fn value(env: &Env, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+pub(super) fn valid_local_github_origin(origin: &str) -> bool {
+    Url::parse(origin).is_ok_and(|url| {
+        loopback(&url) && url.scheme() == "http" && url.origin().ascii_serialization() == origin
+    })
+}
+
+pub(super) fn localhost_fixture_request(url: &Url, configured: Option<&str>) -> bool {
+    configured.is_none() && url.scheme() == "http" && url.host_str() == Some("localhost")
+}
+
+fn allowed_public_origin(url: &Url, configured: Option<&str>, local_github: Option<&str>) -> bool {
+    match configured {
+        Some(trusted) => {
+            trusted.trim_end_matches('/') == url.origin().ascii_serialization()
+                && (url.scheme() == "https" || loopback(url))
+        }
+        None => {
+            loopback(url)
+                || (localhost_fixture_request(url, configured)
+                    && local_github.is_some_and(valid_local_github_origin))
+        }
+    }
+}
+
 pub fn public_origin(req: &Request, env: &Env) -> Api<String> {
     let url = req.url()?;
-    let origin = url.origin().ascii_serialization();
-    match value(env, "PUBLIC_ORIGIN") {
-        Some(trusted)
-            if trusted.trim_end_matches('/') == origin
-                && (url.scheme() == "https" || loopback(&url)) =>
-        {
-            Ok(origin)
-        }
-        None if loopback(&url) => Ok(origin),
-        _ => Err(Fault(403, "unrecognized_origin")),
+    if allowed_public_origin(
+        &url,
+        value(env, "PUBLIC_ORIGIN").as_deref(),
+        value(env, "LOCAL_GITHUB_ORIGIN").as_deref(),
+    ) {
+        Ok(url.origin().ascii_serialization())
+    } else {
+        Err(Fault(403, "unrecognized_origin"))
     }
 }
 
@@ -224,4 +246,61 @@ pub async fn body<T: DeserializeOwned>(req: &mut Request, max: usize) -> Api<T> 
 pub fn query(url: &Url, key: &str) -> Option<String> {
     url.query_pairs()
         .find_map(|(k, v)| (k == key).then(|| v.into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_public_origin;
+    use url::Url;
+
+    #[test]
+    fn localhost_requires_a_numeric_loopback_github_fixture_and_no_public_origin() {
+        let fixture = Some("http://127.0.0.1:3000");
+        let allowed = |request, configured, issuer| {
+            allowed_public_origin(&Url::parse(request).unwrap(), configured, issuer)
+        };
+        assert!(allowed(
+            "http://localhost:8787/api/auth/github",
+            None,
+            fixture
+        ));
+        assert!(allowed(
+            "http://localhost:8787/api/auth/github/callback",
+            None,
+            fixture
+        ));
+        assert!(allowed("http://127.0.0.1:8787/pm", None, None));
+        for request in [
+            "https://localhost:8787/pm",
+            "http://foo.localhost:8787/pm",
+            "http://localhost.:8787/pm",
+            "http://localhost.example.com:8787/pm",
+        ] {
+            assert!(!allowed(request, None, fixture), "{request}");
+        }
+        for issuer in [
+            None,
+            Some("broken"),
+            Some("http://localhost:3000"),
+            Some("http://example.com:3000"),
+            Some("https://127.0.0.1:3000"),
+            Some("http://127.0.0.1:3000/path"),
+        ] {
+            assert!(
+                !allowed("http://localhost:8787/pm", None, issuer),
+                "{issuer:?}"
+            );
+        }
+        for configured in [
+            Some("https://service.example.com"),
+            Some("http://localhost:8787"),
+        ] {
+            assert!(!allowed("http://localhost:8787/pm", configured, fixture));
+        }
+        assert!(allowed(
+            "https://service.example.com/pm",
+            Some("https://service.example.com/"),
+            fixture
+        ));
+    }
 }

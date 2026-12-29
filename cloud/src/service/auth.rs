@@ -207,11 +207,10 @@ impl Github {
         if let Some(test_origin) = value(env, "LOCAL_GITHUB_ORIGIN") {
             // wrangler dev can use a real HTTP fixture. Never allow it for a
             // public request, nor send production credentials to a fixture.
-            let parsed = Url::parse(&test_origin).map_err(|_| configured)?;
-            if !loopback(&Url::parse(origin).map_err(|_| configured)?)
-                || !loopback(&parsed)
-                || parsed.scheme() != "http"
-                || parsed.origin().ascii_serialization() != test_origin
+            let caller = Url::parse(origin).map_err(|_| configured)?;
+            if !valid_local_github_origin(&test_origin)
+                || !(loopback(&caller)
+                    || localhost_fixture_request(&caller, value(env, "PUBLIC_ORIGIN").as_deref()))
             {
                 return Err(configured);
             }

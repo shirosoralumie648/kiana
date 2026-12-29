@@ -37,7 +37,7 @@ export async function waitFor(check, ms = 12000) {
   throw Error('Timed out waiting for ' + String(check).slice(0,100));
 }
 
-async function github() {
+async function github(workerOrigin) {
   const flows = new Map();
   const access = new Map();
   const server = createServer(async (req,res)=>{
@@ -49,8 +49,11 @@ async function github() {
       const code = randomUUID();
       const user = Number(req.headers['x-test-identity'] ?? 42);
       const redirect = new URL(url.searchParams.get('redirect_uri'));
+      const origin=workerOrigin();
+      const localhostCallback=origin && redirect.origin===`http://localhost:${new URL(origin).port}`;
       if (url.searchParams.get('code_challenge_method')!=='S256' ||
-          redirect.hostname !== host || url.searchParams.get('client_id')!=='local-fixture') {
+          (redirect.hostname !== host && !localhostCallback) ||
+          url.searchParams.get('client_id')!=='local-fixture') {
         res.writeHead(403).end(); return;
       }
       flows.set(code,{user, challenge:url.searchParams.get('code_challenge')});
@@ -84,9 +87,9 @@ async function github() {
 }
 
 export async function startCloud(t, extraVars={},fixedPort, testScheduled=false, mapRuntimeConfig, configurePublicOrigin=false) {
-  const issuer=await github();
-  const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
   let origin;
+  const issuer=await github(()=>origin);
+  const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
   const config=join(cwd,'.wrangler-test-'+randomUUID()+'.toml');
   // The suite consumes the compiled build rather than recompiling on every
   // Rust edit, and cannot access a developer's bindings or account secrets.
