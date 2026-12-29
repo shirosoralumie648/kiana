@@ -84,6 +84,8 @@
 
 ### 同名会话与跨项目恢复
 
+列表和继续最近会话使用相同的摘要活动时间：先取消息活动时间，再取会话头时间，最后取文件时间；无效时间排最后，同时间按路径倒序。列表与继续均跳过无法读取的摘要；继续和恢复选择器保留扫描时文件身份和头尾摘要，所选文件消失、清空、文件身份或已扫描窗口发生变化时报告错误并要求重新选择。长会话列表只检查头尾窗口，不承诺发现同一文件中段原位改写且修改时间被恢复的情况；打开后对所选文件计算完整前缀摘要。只读跟随接手前核验文件身份和已读取前缀，同一文件的追加可继续接手。大文件仍只扫描摘要窗口；打开旧会话继续走现有迁移和租约流程。
+
 以同一用户的两个项目 `a-b` 和 `a/b` 为例，默认目录编码会把路径分隔符转换成连字符。项目可能映射到相同目录。项目内的[列表和精确查找](../../crates/kiana-session-core/src/session_manager/manager/listing.rs)以及[继续最近会话](../../crates/kiana-session-core/src/session_manager/manager/construction.rs)还要核对头部的 `cwd`。显式文件路径和跨项目分叉另走 [CLI 会话选择](../../crates/kiana-coding-agent/src/app/session_selection.rs)。
 
 两个项目都能把新会话命名为 `daily`。[会话头](../../crates/kiana-session-core/src/session_manager/stored_entry.rs)另存 `workStorageId`，[运行时与离线查询](../../crates/kiana-session/src/continuity.rs)通过 `work_root_for_header` 把它映射到工作根下的 `instances/<摘要>`。即使还没有对话，`persist_work_owner` 也可先写入会话头。重开时应核对该身份是否保留。

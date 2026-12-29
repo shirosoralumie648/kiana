@@ -333,6 +333,8 @@ async fn resume_session(
     if output.is_capture() || !std::io::stdout().is_terminal() {
         return resume_session_without_tty(cwd, session_dir, output).await;
     }
+    let snapshots = super::resume_selection::ResumeSelections::default();
+    let current_snapshots = snapshots.clone();
     let current_cwd = cwd.to_string();
     let current_session_dir = session_dir.map(str::to_string);
     let current_loader_cwd = current_cwd.clone();
@@ -341,24 +343,34 @@ async fn resume_session(
         Arc::new(move |on_progress, signal| {
             let cwd = current_loader_cwd.clone();
             let session_dir = current_loader_dir.clone();
+            let snapshots = current_snapshots.clone();
             Box::pin(async move {
-                SessionManager::list(&cwd, session_dir.as_deref(), on_progress, signal.as_ref())
-                    .await
+                let progress = super::resume_selection::progress_without_partial(on_progress);
+                let sessions = SessionManager::list_selected(
+                    &cwd,
+                    session_dir.as_deref(),
+                    progress,
+                    signal.as_ref(),
+                )
+                .await?;
+                Ok(snapshots.record(sessions))
             })
         });
     let all_loader_dir = current_session_dir.clone();
+    let all_snapshots = snapshots.clone();
     let all_sessions_loader: kiana_selectors::components::session_selector::SessionsLoader =
         Arc::new(move |on_progress, signal| {
             let session_dir = all_loader_dir.clone();
+            let snapshots = all_snapshots.clone();
             Box::pin(async move {
-                // 同 `resolveSessionPath`：空 sessionDir 是 JS 假值，`listAll` 回退到
-                // 默认的全局 sessions 目录。
-                match session_dir.filter(|dir| !dir.is_empty()) {
+                let progress = super::resume_selection::progress_without_partial(on_progress);
+                let sessions = match session_dir.filter(|dir| !dir.is_empty()) {
                     Some(dir) => {
-                        SessionManager::list_all_in(&dir, on_progress, signal.as_ref()).await
+                        SessionManager::list_all_selected_in(&dir, progress, signal.as_ref()).await
                     }
-                    None => SessionManager::list_all(on_progress, signal.as_ref()).await,
-                }
+                    None => SessionManager::list_all_selected(progress, signal.as_ref()).await,
+                }?;
+                Ok(snapshots.record(sessions))
             })
         });
     let selected = select_session(
@@ -375,7 +387,20 @@ async fn resume_session(
         output.write_line_stdout(&Style::detect().dim("No session selected"));
         return Err(CliExit::new(0));
     };
-    open_path_handoff(&selected_path, cwd, session_dir, settings_manager, output).await
+    let Some(selected) = snapshots.get(&selected_path) else {
+        output.write_line_stderr(
+            &Style::detect().red("所选会话在加载期间发生变化。请重新打开会话选择器后重试。"),
+        );
+        return Err(CliExit::new(1));
+    };
+    super::session_handoff::open_selected_with_handoff(
+        &selected,
+        cwd,
+        session_dir,
+        settings_manager,
+        output,
+    )
+    .await
 }
 
 /// 非终端下的 `--resume`：列出当前项目会话后以退出码 0 结束，不创建选择器。

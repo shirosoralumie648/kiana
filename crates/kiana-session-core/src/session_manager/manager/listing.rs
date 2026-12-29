@@ -11,13 +11,13 @@ use super::super::discovery::{
 };
 use super::super::listing::{
     MapFuture, build_session_infos_with_concurrency, list_sessions_from_dir, map_with_concurrency,
-    read_jsonl_files, sort_session_infos, stat_candidates,
+    read_jsonl_files, sort_session_infos, sort_session_selections, stat_candidates,
 };
 use super::super::paths::{path_basename, path_join, resolve_path_default};
 use super::super::{
     ALL_SESSION_LIST_PUBLISH_INTERVAL, MAX_CONCURRENT_SESSION_DISCOVERY_LOADS, SessionInfo,
-    SessionListError, SessionListProgress, SessionManagerError, listing_call_probe,
-    throw_if_aborted,
+    SessionListError, SessionListProgress, SessionManagerError, SessionSelection,
+    listing_call_probe, throw_if_aborted,
 };
 use super::SessionManager;
 
@@ -141,6 +141,20 @@ impl SessionManager {
         on_progress: Option<SessionListProgress>,
         signal: Option<&AbortScope>,
     ) -> Result<Vec<SessionInfo>, SessionListError> {
+        Ok(Self::list_selected(cwd, session_dir, on_progress, signal)
+            .await?
+            .into_iter()
+            .map(|selected| selected.info)
+            .collect())
+    }
+
+    /// 列表与扫描时身份，供后续安全打开使用。
+    pub async fn list_selected(
+        cwd: &str,
+        session_dir: Option<&str>,
+        on_progress: Option<SessionListProgress>,
+        signal: Option<&AbortScope>,
+    ) -> Result<Vec<SessionSelection>, SessionListError> {
         listing_call_probe::LIST.fetch_add(1, Ordering::SeqCst);
         // TS 在 try/catch 之外计算 `dir`：目录解析/创建失败会让 list() 的 promise 拒绝，
         // 而不是返回空列表。默认目录解析可能 `create_dir_all`，放进阻塞线程池。
@@ -186,7 +200,7 @@ impl SessionManager {
             .into_iter()
             .filter(|session| include(session))
             .collect();
-        Ok(sort_session_infos(sessions))
+        Ok(sort_session_selections(sessions))
     }
 
     /// `SessionManager.listAll(onProgress?, signal?)`。
@@ -208,6 +222,18 @@ impl SessionManager {
         on_progress: Option<SessionListProgress>,
         signal: Option<&AbortScope>,
     ) -> Result<Vec<SessionInfo>, SessionListError> {
+        Ok(Self::list_all_selected(on_progress, signal)
+            .await?
+            .into_iter()
+            .map(|selected| selected.info)
+            .collect())
+    }
+
+    /// 跨项目列表和扫描时身份，供安全恢复使用。
+    pub async fn list_all_selected(
+        on_progress: Option<SessionListProgress>,
+        signal: Option<&AbortScope>,
+    ) -> Result<Vec<SessionSelection>, SessionListError> {
         listing_call_probe::LIST_ALL.fetch_add(1, Ordering::SeqCst);
         throw_if_aborted(signal)?;
         let sessions_dir = kiana_core::config::get_sessions_dir()
@@ -289,7 +315,9 @@ impl SessionManager {
             });
 
         let results = build_session_infos_with_concurrency(candidates, on_loaded, signal).await?;
-        Ok(sort_session_infos(results.into_iter().flatten().collect()))
+        Ok(sort_session_selections(
+            results.into_iter().flatten().collect(),
+        ))
     }
 
     /// `SessionManager.listAll(sessionDir?, onProgress?, signal?)`。
@@ -304,10 +332,23 @@ impl SessionManager {
         on_progress: Option<SessionListProgress>,
         signal: Option<&AbortScope>,
     ) -> Result<Vec<SessionInfo>, SessionListError> {
+        Ok(Self::list_all_selected_in(session_dir, on_progress, signal)
+            .await?
+            .into_iter()
+            .map(|selected| selected.info)
+            .collect())
+    }
+
+    /// 指定目录的列表和扫描时身份。
+    pub async fn list_all_selected_in(
+        session_dir: &str,
+        on_progress: Option<SessionListProgress>,
+        signal: Option<&AbortScope>,
+    ) -> Result<Vec<SessionSelection>, SessionListError> {
         listing_call_probe::LIST_ALL.fetch_add(1, Ordering::SeqCst);
         throw_if_aborted(signal)?;
         let dir = kiana_core::paths::normalize_path(session_dir, &Default::default());
         let sessions = list_sessions_from_dir(&dir, on_progress, signal).await?;
-        Ok(sort_session_infos(sessions))
+        Ok(sort_session_selections(sessions))
     }
 }

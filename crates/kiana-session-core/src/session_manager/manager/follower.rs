@@ -38,7 +38,24 @@ impl SessionManager {
             }
             return Ok(false);
         }
+        self.verify_selection_prefix(&session_file)?;
         let before = self.file_identity.clone();
+        if self.read_only && self.selected_snapshot.is_some() {
+            // Do not expose entries loaded from a file that fails the second check.
+            let mut refreshed = self.clone();
+            refreshed.refresh_file_identity()?;
+            self.verify_selection_prefix(&session_file)?;
+            let previous = self.selected_snapshot.as_ref().expect("checked above");
+            let snapshot =
+                super::super::SessionFileSnapshot::from_file(&std::fs::File::open(&session_file)?)?;
+            let digest = Self::hash_selected_prefix(&session_file, previous, snapshot.len())?;
+            Self::verify_selection_snapshot(&session_file, &snapshot)?;
+            refreshed.selected_snapshot = Some(snapshot);
+            refreshed.selected_digest = Some(digest);
+            let changed = refreshed.file_identity != before;
+            *self = refreshed;
+            return Ok(changed);
+        }
         self.refresh_file_identity()?;
         Ok(self.file_identity != before)
     }
@@ -86,6 +103,7 @@ impl SessionManager {
         self.writer_lease = Some(lease);
         self.read_only = false;
         let result: Result<(), SessionManagerError> = self.with_refreshed_writer(|manager| {
+            manager.verify_current_selection()?;
             let header_version = manager
                 .file_entries
                 .iter()
@@ -100,11 +118,15 @@ impl SessionManager {
                 manager.rewrite_current_file()?;
                 manager.needs_migration = false;
             }
+            manager.verify_current_file_identity()?;
             Ok(())
         });
         if result.is_err() {
             self.writer_lease = None;
             self.read_only = true;
+        } else {
+            self.selected_snapshot = None;
+            self.selected_digest = None;
         }
         result
     }
