@@ -128,6 +128,17 @@ fn warn_failed(what: &str, result: worker::Result<()>) {
     }
 }
 
+// Subrequest headers are immutable. Keep an upgraded socket untouched, but
+// give error responses writable headers for the public security policy.
+fn socket_response(response: Response) -> Api {
+    if response.status_code() == 101 {
+        return Ok(response);
+    }
+    let headers = worker::Headers::new();
+    headers.set("Content-Type", "application/json; charset=utf-8")?;
+    Ok(response.with_headers(headers))
+}
+
 pub(crate) async fn public(req: &mut Request, env: &Env, user: &Principal, origin: &str) -> Api {
     let path = req.path();
     let method = req.method();
@@ -142,7 +153,7 @@ pub(crate) async fn public(req: &mut Request, env: &Env, user: &Principal, origi
         {
             return Err(DENIED);
         }
-        return internal(env, user, &path[4..], None).await;
+        return socket_response(internal(env, user, &path[4..], None).await?);
     }
     if method == Method::Get && path.starts_with("/api/phone/watch/") {
         user.browser()?;
@@ -157,7 +168,7 @@ pub(crate) async fn public(req: &mut Request, env: &Env, user: &Principal, origi
         }
         let sid =
             crate::domain::digest(&cookie(req, crate::service::auth::COOKIE)?.ok_or(UNAUTHORIZED)?);
-        return internal(env, user, &path[4..], Some(sid)).await;
+        return socket_response(internal(env, user, &path[4..], Some(sid)).await?);
     }
     let response = match (method, path.as_str()) {
         (Method::Post, "/api/phone/pair/start") => {

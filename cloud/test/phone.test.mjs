@@ -41,6 +41,10 @@ function rejected(url, headers) {
     ws.once('unexpected-response', (_request, response) => {
       response.resume();
       ws.terminate();
+      if (response.headers['cache-control'] !== 'no-store') {
+        reject(new Error('websocket rejection must not be cached'));
+        return;
+      }
       resolve(response.statusCode);
     });
     ws.once('open', () => {
