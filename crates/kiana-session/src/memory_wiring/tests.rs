@@ -1685,3 +1685,69 @@ async fn phase1_skips_messages_that_do_not_fit_but_keeps_smaller_ones() {
     assert!(users[0].contains("keep me"));
     assert!(!users[0].contains("中"));
 }
+
+#[tokio::test]
+async fn ordinary_session_recall_backfills_expired_project_memory() {
+    let dir = tempdir().unwrap();
+    let mut config = MemoryConfig::default();
+    config.limits.scan_max_files = 2;
+    let memory = SessionMemory::new_with_config(
+        &options(dir.path()),
+        &config,
+        &MemoryWritePolicy::default(),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new()
+                .add(MemoryEntryDraft::new(
+                    "Long Workbook",
+                    "zircon editable workbook",
+                    MemoryType::User,
+                    "Keep the editable workbook.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Temporary PDF",
+                    "zircon editable workbook",
+                    MemoryType::User,
+                    "Use the temporary PDF.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Meeting",
+                    "unrelated",
+                    MemoryType::User,
+                    "Meeting notes.",
+                )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    let store = memory.project.as_ref().unwrap().service.store();
+    let mut expired = store.read_entry("temporary-pdf").unwrap();
+    expired.valid_until_ms = Some(now_millis().saturating_sub(1));
+    std::fs::write(
+        store.paths().entry_path("temporary-pdf"),
+        expired.to_file_bytes(),
+    )
+    .unwrap();
+    let now = SystemTime::now();
+    for (id, age) in [("meeting", 1), ("temporary-pdf", 2), ("long-workbook", 3)] {
+        std::fs::File::options()
+            .write(true)
+            .open(store.paths().entry_path(id))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(now - Duration::from_secs(age)))
+            .unwrap();
+    }
+    let scan = memory.merged_recall_scan().unwrap();
+    assert_eq!(scan.manifest.read_files, 3);
+    assert!(!scan.manifest.truncated);
+    let message = memory.recall("zircon editable workbook").await.unwrap();
+    assert!(message.contains("Keep the editable workbook."));
+    assert!(!message.contains("Use the temporary PDF."));
+}

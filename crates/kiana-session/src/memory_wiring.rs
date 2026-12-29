@@ -43,9 +43,9 @@ use kiana_memory::{
     ManifestEntry, MemoryConfig, MemoryEntry, MemoryEntryDraft, MemoryError, MemoryResult,
     MemoryScope, MemorySelector, MemoryService, MemorySession, MemoryType, MemoryWriteGate,
     NoHooks, Phase1Extractor, Phase2Consolidator, RawMemory, RecallCandidate, RecallReport,
-    RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript, SnapshotChange,
-    TranscriptMessage, WriteBatch, WriteIntent, WriteReport, WriteRequest, WriteSource, now_millis,
-    read_audit,
+    RecallScan, RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript,
+    SnapshotChange, TranscriptMessage, WriteBatch, WriteIntent, WriteReport, WriteRequest,
+    WriteSource, now_millis, read_audit,
 };
 use kiana_policy::{ActionKind, PermissionDecision, PermissionEngine, PermissionRequest};
 use serde_json::json;
@@ -53,6 +53,7 @@ use serde_json::json;
 use crate::memory_config::{MemoryResolution, MemoryWritePolicy};
 
 mod approval;
+mod recall_scan;
 
 /// 记忆接线的显式配置。
 ///
@@ -981,15 +982,15 @@ impl SessionMemory {
         if query.trim().is_empty() {
             return Ok(empty_recall_report());
         }
-        let manifest = self.merged_manifest()?;
+        let scan = self.merged_recall_scan()?;
         let mut recall = lock(&self.recall).clone();
         let selector = lock(&self.model)
             .clone()
             .filter(|bridge| bridge.available())
             .map(|bridge| ProviderMemorySelector { bridge });
         let report = recall
-            .recall_from_manifest(
-                manifest,
+            .recall_from_scan(
+                scan,
                 query,
                 selector
                     .as_ref()

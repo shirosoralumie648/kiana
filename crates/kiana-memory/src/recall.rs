@@ -31,6 +31,8 @@ mod preview;
 mod ranking;
 mod receipt;
 mod render;
+mod scan;
+use scan::{partition_recall_entries, stable_inactive};
 mod selection;
 mod token_budget;
 pub use anchors::check_state_anchors;
@@ -305,13 +307,14 @@ impl RecallSession {
         config: &RecallConfig,
         now: SystemTime,
     ) -> MemoryResult<RecallReport> {
-        let (manifest, paths) = if store.config().reads_enabled() {
-            (store.scan_manifest_at(now)?, Some(store.paths()))
+        let (scan, paths) = if store.config().reads_enabled() {
+            (store.scan_recall_at(now)?, Some(store.paths()))
         } else {
-            (Manifest::default(), None)
+            (crate::store::RecallScan::default(), None)
         };
         self.recall_manifest_at(
-            manifest,
+            scan.manifest,
+            &scan.inactive_paths,
             query,
             selector,
             config,
@@ -331,6 +334,7 @@ impl RecallSession {
     ) -> MemoryResult<RecallReport> {
         self.recall_manifest_at(
             manifest,
+            &[],
             query,
             selector,
             config,
@@ -342,7 +346,8 @@ impl RecallSession {
 
     async fn recall_manifest_at(
         &mut self,
-        manifest: Manifest,
+        mut manifest: Manifest,
+        inactive_paths: &[std::path::PathBuf],
         query: &str,
         selector: Option<&dyn MemorySelector>,
         config: &RecallConfig,
@@ -353,8 +358,7 @@ impl RecallSession {
         let fingerprint = paths
             .filter(|_| workspace.is_none())
             .and_then(crate::config::ScopePaths::reference_fingerprint);
-        let mut manifest = manifest;
-        apply_effective_aliases(&mut manifest.entries);
+        apply_effective_aliases(&mut manifest.entries, inactive_paths);
         let mut anchor_state = anchors::AnchorState::new(
             workspace
                 .as_deref()
@@ -365,7 +369,7 @@ impl RecallSession {
         let manifest_truncated = manifest.truncated;
         let scope_graph = derived_scope::ScopeGraph::new(&manifest.entries, now_ms);
         let (eligible, partition_dropped) =
-            partition_recall_entries(manifest.entries, &scope_graph, query);
+            partition_recall_entries(manifest.entries, &scope_graph, query, inactive_paths);
         let CandidateSet {
             candidates,
             entries,
@@ -465,42 +469,8 @@ impl RecallSession {
     }
 }
 
-/// 排除已归档条目和当前查询范围不匹配的条目，并记录丢弃原因。
-fn partition_recall_entries(
-    entries: Vec<ManifestEntry>,
-    scope_graph: &derived_scope::ScopeGraph,
-    query: &str,
-) -> (Vec<ManifestEntry>, Vec<DroppedMemory>) {
-    let (eligible, inactive): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|entry| entry.superseded_by.is_none());
-    let (eligible, outside): (Vec<_>, Vec<_>) = eligible.into_iter().partition(|entry| {
-        !matches!(
-            scope_graph.evaluate(
-                &entry.path,
-                &entry.derived_from,
-                entry.preference_scope.as_ref(),
-                query
-            ),
-            derived_scope::EffectiveScope::Blocked
-        )
-    });
-    let dropped = inactive
-        .into_iter()
-        .map(|entry| DroppedMemory {
-            id: entry.id,
-            reason: DropReason::Inactive,
-        })
-        .chain(outside.into_iter().map(|entry| DroppedMemory {
-            id: entry.id,
-            reason: DropReason::OutsideScope,
-        }))
-        .collect();
-    (eligible, dropped)
-}
-
 /// 每次召回都基于 manifest 全量条目重新核对别名，核对失败的别名直接丢弃。
-fn apply_effective_aliases(entries: &mut [ManifestEntry]) {
+fn apply_effective_aliases(entries: &mut [ManifestEntry], inactive_paths: &[std::path::PathBuf]) {
     if !entries.iter().any(|entry| !entry.aliases.is_empty()) {
         return;
     }
@@ -515,7 +485,7 @@ fn apply_effective_aliases(entries: &mut [ManifestEntry]) {
                 entry.superseded_by.clone(),
             ),
         );
-        if entry.superseded_by.is_none() {
+        if entry.superseded_by.is_none() && !stable_inactive(entry, inactive_paths) {
             active_names.push((entry.layer, entry.id.clone(), entry.name.to_lowercase()));
         }
     }

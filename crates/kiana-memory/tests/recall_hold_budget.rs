@@ -7,8 +7,9 @@ use filetime::FileTime;
 use kiana_memory::entry::{PreferenceScope, PreferenceUse};
 use kiana_memory::{
     DropReason, Manifest, MemoryConfig, MemoryEntryDraft, MemoryScope, MemorySelector,
-    MemoryService, MemoryStatus, MemoryStore, MemoryType, RecallCandidate, RecallConfig,
-    RecallReport, RecallSession, ScopePaths, WriteBatch, WriteSource, now_millis, slugify,
+    MemoryService, MemoryStatus, MemoryStore, MemoryType, MemoryWriteMetadata, RecallCandidate,
+    RecallConfig, RecallReport, RecallSession, RememberOptions, ScopePaths, WriteBatch,
+    WriteSource, now_millis, slugify,
 };
 
 struct Fixture {
@@ -925,6 +926,10 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
     assert_eq!(sorted_selected(&reopened_public), sorted(&ids));
 
     // 互相引用的派生条目不会无限递归，并保守沿用来源范围。
+    // Use a separate store so unrelated, eligible weekly entries do not fill the selection.
+    let cycle_fixture = self::fixture(20);
+    let service = &cycle_fixture.service;
+    let store = service.store();
     let cycle_a = add_derived(
         service,
         "Cycle Alpha",
@@ -943,6 +948,9 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
     assert_eq!(cycle_b, "cycle-beta");
     apply_scope(service, &cycle_a, Some(audience_scope("internal")));
     let cycle_ids = [cycle_a.as_str(), cycle_b.as_str()];
+    // The earlier weekly entries remain eligible in their original store.
+    let original = recall_with(fixture.service.store(), PUBLIC_QUERY, &ids, 5, now).await;
+    assert_eq!(sorted_selected(&original), sorted(&ids));
     let internal_cycle = recall_with(store, INTERNAL_QUERY, &cycle_ids, 5, now).await;
     assert_eq!(sorted_selected(&internal_cycle), sorted(&cycle_ids));
     let public_cycle = recall_with(store, PUBLIC_QUERY, &cycle_ids, 5, now).await;
@@ -950,6 +958,60 @@ async fn two_level_chain_follows_original_preference_scope_change_and_cycle_is_s
     for id in cycle_ids {
         assert_eq!(
             dropped_reason(&public_cycle, id),
+            Some(DropReason::OutsideScope)
+        );
+    }
+
+    // In a shared store, selection also includes the three eligible weekly entries.
+    let original_service = &fixture.service;
+    let original_store = original_service.store();
+    let shared_a = add_derived(
+        original_service,
+        "Shared Alpha",
+        "cycle a",
+        "Shared alpha body.",
+        &["shared-beta"],
+    );
+    let shared_b = add_derived(
+        original_service,
+        "Shared Beta",
+        "cycle b",
+        "Shared beta body.",
+        &["shared-alpha"],
+    );
+    apply_scope(
+        original_service,
+        &shared_a,
+        Some(audience_scope("internal")),
+    );
+    let all_ids = [
+        pref.as_str(),
+        checklist.as_str(),
+        outline.as_str(),
+        shared_a.as_str(),
+        shared_b.as_str(),
+    ];
+    let shared_internal = recall_with(
+        original_store,
+        INTERNAL_QUERY,
+        &[shared_a.as_str(), shared_b.as_str()],
+        5,
+        now,
+    )
+    .await;
+    assert_eq!(sorted_selected(&shared_internal), sorted(&all_ids));
+    let shared_public = recall_with(
+        original_store,
+        PUBLIC_QUERY,
+        &[shared_a.as_str(), shared_b.as_str()],
+        5,
+        now,
+    )
+    .await;
+    assert_eq!(sorted_selected(&shared_public), sorted(&ids));
+    for id in [shared_a.as_str(), shared_b.as_str()] {
+        assert_eq!(
+            dropped_reason(&shared_public, id),
             Some(DropReason::OutsideScope)
         );
     }
@@ -1085,13 +1147,30 @@ async fn mixed_internal_and_public_sources_block_and_mark_needs_review() {
         late_store.entry_status_at(&late_entry, now, None),
         MemoryStatus::NeedsReview
     );
-    for query in [INTERNAL_QUERY, PUBLIC_QUERY] {
+    for (query, allowed, expected_body, forbidden_body) in [
+        (
+            INTERNAL_QUERY,
+            &late_internal,
+            "Late internal blue cover.",
+            "Late public white cover.",
+        ),
+        (
+            PUBLIC_QUERY,
+            &late_public,
+            "Late public white cover.",
+            "Late internal blue cover.",
+        ),
+    ] {
         let report = recall_with(late_store, query, &[late_mixed.as_str()], 5, now).await;
-        assert!(report.selected.is_empty());
+        assert_eq!(selected_ids(&report), vec![allowed.as_str()]);
         assert_eq!(
             dropped_reason(&report, &late_mixed),
             Some(DropReason::OutsideScope)
         );
+        let message = report.message.unwrap();
+        assert!(message.content.contains(expected_body));
+        assert!(!message.content.contains(forbidden_body));
+        assert!(!message.content.contains("Late mixed checklist."));
     }
 }
 
@@ -1519,4 +1598,288 @@ async fn derived_entry_resolves_same_source_id_in_its_own_store_across_recall() 
         selected_body(&internal, &project_source).is_some_and(|body| body.contains("Project copy"))
     );
     assert!(selected_body(&internal, &checklist).is_some_and(|body| body.contains("blue cover")));
+}
+
+#[tokio::test]
+async fn expired_header_frees_a_bounded_candidate_slot_at_the_exclusive_end() {
+    let fixture = fixture(200);
+    let service = &fixture.service;
+    let store = service.store();
+    let end = now_millis() + 10_000;
+    let long = add(
+        service,
+        "Zircon Workbook",
+        "zircon editable workbook",
+        "Keep the editable workbook.",
+    );
+    service
+        .remember_with(
+            MemoryEntryDraft::new(
+                "Temporary PDF",
+                "zircon editable workbook",
+                MemoryType::User,
+                "Use a PDF.",
+            ),
+            RememberOptions {
+                metadata: MemoryWriteMetadata {
+                    valid_until_ms: Some(end),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let template = store.read_entry(&long).unwrap();
+    for index in 0..199 {
+        let mut row = template.clone();
+        row.id = format!("meeting-{index:03}");
+        row.name = format!("Meeting {index:03}");
+        row.description = "unrelated meeting".into();
+        row.body = "Unrelated minutes.".into();
+        fs::write(store.paths().entry_path(&row.id), row.to_file_bytes()).unwrap();
+        set_mtime(store, &row.id, end + 1_000 + index as u64);
+    }
+    set_mtime(store, "temporary-pdf", end + 500);
+    set_mtime(store, &long, end + 100);
+
+    let before = store.scan_recall_at(at(end - 1)).unwrap();
+    assert_eq!(before.manifest.read_files, 200);
+    assert!(before.manifest.truncated);
+    assert!(!before.manifest.entries.iter().any(|row| row.id == long));
+    let at_end = store.scan_recall_at(at(end)).unwrap();
+    assert_eq!(at_end.manifest.read_files, 201);
+    assert!(!at_end.manifest.truncated);
+    assert!(at_end.manifest.entries.iter().any(|row| row.id == long));
+    let (report, after_ms) = baseline_recall(store, "zircon editable workbook", end).await;
+    assert!(selected_ids(&report).contains(&long.as_str()));
+    assert!(!selected_ids(&report).contains(&"temporary-pdf"));
+    assert!(!report.message.unwrap().content.contains("Use a PDF."));
+    let (historical, before_ms) = baseline_recall(store, "zircon editable workbook", end - 1).await;
+    eprintln!("recall latency: before={before_ms:.2}ms at_end={after_ms:.2}ms");
+    assert!(selected_ids(&historical).contains(&"temporary-pdf"));
+}
+
+#[tokio::test]
+async fn recall_backfill_obeys_budget_and_rechecks_changed_candidates() {
+    let fixture = fixture(2);
+    let store = fixture.service.store();
+    let now = now_millis();
+    for index in 0..5 {
+        let id = add(
+            &fixture.service,
+            &format!("Expired {index}"),
+            "irrelevant",
+            "old",
+        );
+        let mut entry = store.read_entry(&id).unwrap();
+        entry.valid_until_ms = Some(now);
+        fs::write(store.paths().entry_path(&id), entry.to_file_bytes()).unwrap();
+        set_mtime(store, &id, now + 100 - index);
+    }
+    let scan = store.scan_recall_at(at(now)).unwrap();
+    assert_eq!(scan.manifest.read_files, 4);
+    assert!(scan.manifest.truncated);
+    assert_eq!(scan.inactive_paths.len(), 4);
+
+    let fresh = self::fixture(2);
+    let id = add(&fresh.service, "Zircon", "zircon", "before");
+    let store = fresh.service.store();
+    let scan = store.scan_recall_at(SystemTime::now()).unwrap();
+    let mut changed = store.read_entry(&id).unwrap();
+    changed.valid_until_ms = Some(now_millis());
+    fs::write(store.paths().entry_path(&id), changed.to_file_bytes()).unwrap();
+    set_mtime(store, &id, now + 10_000);
+    let report = RecallSession::new()
+        .recall_from_scan(scan, "zircon", None, &recall_config())
+        .await
+        .unwrap();
+    assert!(report.selected.is_empty());
+}
+
+#[tokio::test]
+async fn recall_scan_distinguishes_inactive_held_and_valid_headers() {
+    let fixture = fixture(5);
+    let store = fixture.service.store();
+    let now = now_millis();
+    for (index, kind) in ["expired", "future", "superseded", "held", "valid", "other"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = add(&fixture.service, kind, kind, kind);
+        let mut entry = store.read_entry(&id).unwrap();
+        match kind {
+            "expired" => entry.valid_until_ms = Some(now),
+            "future" => entry.valid_from_ms = Some(now + 1),
+            "superseded" => entry.superseded_by = Some("valid".into()),
+            "held" => entry.withheld_until_ms = Some(0),
+            _ => {}
+        }
+        fs::write(store.paths().entry_path(&id), entry.to_file_bytes()).unwrap();
+        set_mtime(store, &id, now + 100 - index as u64);
+    }
+    let scan = store.scan_recall_at(at(now)).unwrap();
+    assert_eq!(scan.manifest.read_files, 6);
+    assert!(!scan.manifest.truncated);
+    assert_eq!(scan.inactive_paths.len(), 2);
+    assert!(
+        scan.manifest
+            .entries
+            .iter()
+            .any(|entry| entry.id == "superseded")
+    );
+    assert!(!scan.manifest.entries.iter().any(|entry| entry.id == "held"));
+    assert!(
+        scan.manifest
+            .entries
+            .iter()
+            .any(|entry| entry.id == "valid")
+    );
+    assert!(
+        scan.manifest
+            .entries
+            .iter()
+            .any(|entry| entry.id == "other")
+    );
+
+    for excluded in ["expired", "future", "superseded", "held"] {
+        let (report, _) = baseline_recall(store, excluded, now).await;
+        assert!(!selected_ids(&report).contains(&excluded));
+    }
+    let (report, _) = baseline_recall(store, "valid", now).await;
+    assert!(selected_ids(&report).contains(&"valid"));
+
+    let all_valid = self::fixture(2);
+    for name in ["one", "two", "three"] {
+        add(&all_valid.service, name, name, name);
+    }
+    let scan = all_valid.service.store().scan_recall_at(at(now)).unwrap();
+    assert_eq!(scan.manifest.read_files, 2);
+    assert_eq!(scan.manifest.entries.len(), 2);
+    assert!(scan.manifest.truncated);
+}
+
+#[tokio::test]
+async fn expired_supplement_does_not_hide_a_validated_alias() {
+    let fixture = fixture(2);
+    let store = fixture.service.store();
+    let now = now_millis();
+    let kept_id = add(
+        &fixture.service,
+        "Annual Export",
+        "workbook",
+        "Keep the workbook.",
+    );
+    let archived_id = add(&fixture.service, "Zircon", "old name", "Keep the workbook.");
+    let expired_id = add(&fixture.service, "Old Conflict", "old conflict", "obsolete");
+    let filler = add(&fixture.service, "Filler", "unrelated", "unrelated");
+    let mut archived = store.read_entry(&archived_id).unwrap();
+    archived.superseded_by = Some(kept_id.clone());
+    fs::write(
+        store.paths().entry_path(&archived_id),
+        archived.to_file_bytes(),
+    )
+    .unwrap();
+    let mut kept = store.read_entry(&kept_id).unwrap();
+    kept.aliases.push(kiana_memory::MemoryAlias {
+        name: "Zircon".into(),
+        source_id: archived_id.clone(),
+        source_revision: archived.revision,
+    });
+    fs::write(store.paths().entry_path(&kept_id), kept.to_file_bytes()).unwrap();
+    let mut expired = store.read_entry(&expired_id).unwrap();
+    expired.name = "Zircon".into();
+    expired.valid_until_ms = Some(now);
+    fs::write(
+        store.paths().entry_path(&expired_id),
+        expired.to_file_bytes(),
+    )
+    .unwrap();
+    for (id, offset) in [
+        (&kept_id, 4),
+        (&archived_id, 3),
+        (&expired_id, 2),
+        (&filler, 1),
+    ] {
+        set_mtime(store, id, now + offset);
+    }
+    let scan = store.scan_recall_at(at(now)).unwrap();
+    assert_eq!(scan.base_count, 2);
+    assert_eq!(scan.manifest.read_files, 4);
+    let (report, _) = baseline_recall(store, "zircon", now).await;
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, kept_id);
+    assert_eq!(report.selected[0].matched_alias.as_deref(), Some("Zircon"));
+
+    // If the conflicting entry changes after the scan, its old inactive header
+    // cannot remove the conflict from alias validation.
+    let scan = store.scan_recall_at(at(now)).unwrap();
+    expired.valid_until_ms = None;
+    fs::write(
+        store.paths().entry_path(&expired_id),
+        expired.to_file_bytes(),
+    )
+    .unwrap();
+    set_mtime(store, &expired_id, now + 10_000);
+    let changed = RecallSession::new()
+        .recall_from_scan(scan, "zircon", None, &recall_config())
+        .await
+        .unwrap();
+    assert!(changed.selected.iter().all(|row| row.id != kept_id));
+}
+
+#[tokio::test]
+async fn malformed_validity_header_is_rechecked_instead_of_skipped() {
+    let fixture = fixture(1);
+    let store = fixture.service.store();
+    let now = now_millis();
+    let id = add(&fixture.service, "Zircon Invalid", "zircon invalid", "body");
+    let path = store.paths().entry_path(&id);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replacen("\n---\n", "\nvalid_until_ms: broken\n---\n", 1),
+    )
+    .unwrap();
+    let scan = store.scan_recall_at(at(now)).unwrap();
+    assert_eq!(scan.manifest.read_files, 1);
+    assert!(scan.inactive_paths.is_empty());
+    assert_eq!(scan.manifest.entries[0].id, id);
+    let (report, _) = baseline_recall(store, "zircon invalid", now).await;
+    assert!(report.selected.is_empty());
+    assert!(
+        report
+            .dropped
+            .iter()
+            .any(|row| row.id == id && matches!(&row.reason, DropReason::Corrupt(_)))
+    );
+}
+
+#[tokio::test]
+async fn expired_record_changed_after_scan_is_reconsidered_on_next_recall() {
+    let fixture = fixture(2);
+    let store = fixture.service.store();
+    let now = now_millis();
+    let id = add(
+        &fixture.service,
+        "Zircon Reopened",
+        "zircon reopened",
+        "Now valid again.",
+    );
+    let mut entry = store.read_entry(&id).unwrap();
+    entry.valid_until_ms = Some(now);
+    fs::write(store.paths().entry_path(&id), entry.to_file_bytes()).unwrap();
+    set_mtime(store, &id, now + 1);
+    let scan = store.scan_recall_at(at(now)).unwrap();
+    assert_eq!(scan.inactive_paths.len(), 1);
+    entry.valid_until_ms = None;
+    fs::write(store.paths().entry_path(&id), entry.to_file_bytes()).unwrap();
+    set_mtime(store, &id, now + 10_000);
+    let stale = RecallSession::new()
+        .recall_from_scan(scan, "zircon reopened", None, &recall_config())
+        .await
+        .unwrap();
+    assert!(stale.selected.is_empty());
+    assert_eq!(dropped_reason(&stale, &id), Some(DropReason::MtimeChanged));
+    let (fresh, _) = baseline_recall(store, "zircon reopened", now).await;
+    assert_eq!(selected_ids(&fresh), vec![id.as_str()]);
 }
