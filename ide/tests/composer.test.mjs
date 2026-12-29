@@ -387,14 +387,18 @@ async function open(t, options = {}) {
     steerCalls: [],
     interruptCalls: [],
     modelSetCalls: [],
+    modelGetCalls: 0,
     activePut: 0,
+    activeBodies: [],
     steerMode: 'ok',
-    currentModel: {
-      provider: 'fixture',
-      id: 'local-chat',
-      name: 'Local Chat',
-      input: options.imageModel ? ['text', 'image'] : ['text'],
-    },
+    currentModel: options.noModel
+      ? null
+      : {
+          provider: 'fixture',
+          id: 'local-chat',
+          name: 'Local Chat',
+          input: options.imageModel ? ['text', 'image'] : ['text'],
+        },
     visionModels: [],
     planning: undefined,
     planningCalls: [],
@@ -448,7 +452,10 @@ async function open(t, options = {}) {
       host.interruptCalls.push(params);
       return {};
     },
-    'session.model.get': () => ({ model: host.currentModel, visionModels: host.visionModels }),
+    'session.model.get': () => {
+      host.modelGetCalls += 1;
+      return { model: host.currentModel, visionModels: host.visionModels };
+    },
     'session.model.set': (params) => {
       host.modelSetCalls.push(params);
       const previous = host.currentModel;
@@ -462,7 +469,9 @@ async function open(t, options = {}) {
   };
   const rest = {
     '/api/v1/spaces': [{ space_id: 'space', root_path: root }],
-    '/api/v1/models/active': { configured: true, provider: 'p', model_id: 'm' },
+    '/api/v1/models/active': options.noModel
+      ? { configured: false }
+      : { configured: true, provider: 'p', model_id: 'm' },
     '/api/v1/models': catalog,
     '/events/latest': { events: [] },
     '/extension/ui/pending': { requests: [] },
@@ -482,6 +491,7 @@ async function open(t, options = {}) {
     }
     if (request.method === 'PUT' && url.pathname === '/api/v1/models/active') {
       host.activePut += 1;
+      host.activeBodies.push(JSON.parse(raw));
       if (options.activateModel) {
         const selected = JSON.parse(raw);
         host.currentModel = { provider: selected.provider, id: selected.model_id, input: ['text'] };
@@ -554,6 +564,14 @@ async function open(t, options = {}) {
   };
 }
 
+test('an unconfigured session exposes no placeholder model', async (t) => {
+  const { host, state } = await open(t, { noModel: true });
+  await waitFor(() => host.modelGetCalls > 0, 'Session model was not fetched');
+  await waitFor(() => state().sessionModelId === '', 'Unexpected session model');
+  assert.equal(state().sessionModelProvider, '');
+  assert.equal(state().model, '');
+});
+
 test('saving a default model refreshes the current session model', async (t) => {
   const { host, state, receive } = await open(t, { activateModel: true });
   await waitFor(() => state().model === 'local-chat', 'Initial session model did not load');
@@ -572,7 +590,37 @@ test('saving a default model refreshes the current session model', async (t) => 
     activate: true,
   });
   assert.equal(host.activePut, 1);
+  assert.equal(host.activeBodies[0].apply_to, 'unconfigured');
   await waitFor(() => state().model === 'local-vision', 'Current session retained the old model');
+});
+
+test('saving a default preserves the session model returned by the Host', async (t) => {
+  const { host, state, receive, posted } = await open(t);
+  await receive({ action: 'sessionModel', provider: 'fixture', id: 'local-vision' });
+  await waitFor(() => state().model === 'local-vision', 'Explicit session model did not load');
+  await receive({ action: 'providers', op: 'list', seq: 1, id: 'fixture' });
+  const reads = host.modelGetCalls;
+  const after = posted.length;
+  await receive({
+    action: 'providers',
+    op: 'model',
+    seq: 2,
+    id: 'fixture',
+    model: 'local-chat',
+    label: 'Local Chat',
+    api: 'openai-completions',
+    contextWindow: null,
+    maxOutputTokens: null,
+    reasoning: false,
+    activate: true,
+  });
+  assert.equal(host.activeBodies[0].apply_to, 'unconfigured');
+  const after = posted.length;
+  await waitFor(
+    () => host.modelGetCalls > reads && posted.length > after,
+    'Session model was not refreshed',
+  );
+  assert.equal(state().model, 'local-vision');
 });
 
 test('a message typed while a turn runs is steered through the steer RPC', async (t) => {

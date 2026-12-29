@@ -1116,7 +1116,12 @@ export class Host {
   async selectModel(provider: string, model_id: string, thinking_level?: string) {
     if (!this.ready) throw new HostError('E_UNAVAILABLE');
     return (await (
-      await this.request('/api/v1/models/active', { provider, model_id, thinking_level }, false, 'PUT')
+      await this.request(
+        '/api/v1/models/active',
+        { provider, model_id, thinking_level, apply_to: 'unconfigured' },
+        false,
+        'PUT',
+      )
     ).json()) as Active;
   }
   settings() {
