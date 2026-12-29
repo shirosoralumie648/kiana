@@ -429,7 +429,7 @@ fn takeover_waits_for_old_writer_to_downgrade_without_losing_entries() {
     let before = old.get_entries().len();
 
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_name!("child_writer_attempt")])
+        .args(["--exact", test_name!("child_writer_attempt"), "--nocapture"])
         .env(CHILD_ENV, "takeover-and-append")
         .env(PATH_ENV, &path)
         .stdout(std::process::Stdio::piped())
