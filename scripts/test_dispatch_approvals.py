@@ -17,14 +17,25 @@ class Approval(unittest.TestCase):
         work.Desk.start(self)
 
     size = work.Desk.size
-    terminate = work.Desk.terminate
     press = work.Desk.press
     expect = work.Desk.expect
     key = work.Desk.key
+    quit = work.Desk.quit
     tickets = work.Desk.tickets
     site_cli = work.Desk.site_cli
     linked_desk = work.Desk.linked_desk
     setup_site = work.Desk.setup_site
+
+    def terminate(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            work.wait_for_pty_exit(self.proc, self.master, 10)
+
+    def focus_approval(self, draft="x"):
+        # Paste always routes to the draft; the immediately following Tab
+        # engages the approval card even if the initial idle hold expired.
+        self.press(f"\x1b[200~{draft}\x1b[201~\t")
+        self.expect(f"草稿：{draft}")
 
     def launch_ticket(self, actions=None):
         settings = self.root / "agent" / "settings.json"
@@ -51,7 +62,8 @@ class Approval(unittest.TestCase):
             row, = self.tickets()
             if row["state"] not in ("queued", "running"):
                 return row
-            time.sleep(.2)
+            work.drain_pty(self.master, lambda: self.proc.poll() is not None,
+                           min(end, time.monotonic() + .2))
         self.fail("Executor did not release its reviewed ticket")
 
     def audit(self):
@@ -65,6 +77,7 @@ class Approval(unittest.TestCase):
         self.assertEqual(self.proc.wait(timeout=10), 0)
         self.start()
         self.open_approval()
+        self.focus_approval()
         self.key("3", "填写拒绝说明")
         self.key("\r", "请填写拒绝说明")
         self.key("\x1b[200~改用已有的本地结果\x1b[201~\r", "已拒绝")
@@ -88,9 +101,8 @@ class Approval(unittest.TestCase):
         self.launch_ticket([("bash", {"command": "printf FIRST_CALL"}),
                             ("bash", {"command": "printf SECOND_CALL"})])
         self.assertIn("本次派工都允许", self.open_approval())
-        time.sleep(0.45)
-        self.press("2")
-        time.sleep(0.05)
+        self.focus_approval()
+        self.key("2", "› 2")
         self.key("\r", "已允许本次派工")
         row = self.wait_for_receipt()
         self.assertEqual(row["state"], "accepted")
@@ -109,9 +121,8 @@ class Approval(unittest.TestCase):
         self.addCleanup(project.terminate)
         project.expect("需要你 1")
         project.key("\x1b[200~/approvals\x1b[201~\r", "允许这一次")
-        time.sleep(0.45)
-        project.press("a")
-        time.sleep(0.05)
+        project.focus_approval()
+        project.key("a", "› 1")
         project.key("\r", "已允许这一次")
         self.expect("审批已在其他窗口处理或已过期", 4)
         self.assertEqual(self.wait_for_receipt()["state"], "accepted")
@@ -148,6 +159,7 @@ class Approval(unittest.TestCase):
         self.assertNotIn("ticket:" + self.tickets()[0]["id"] + ":", audit)
         self.assertNotEqual(self.tickets()[0]["state"], "accepted")
         self.assertRegex(audit.lower(), r"(?:permission_denied|denied|拒绝|command:printf)")
+        self.quit()
 
     def test_sensitive_preview_only_offers_denial(self):
         self.launch_ticket([("bash", {"command": "printf -- '--token' 'FIXTURE_DO_NOT_EXPOSE'"})])
@@ -155,18 +167,20 @@ class Approval(unittest.TestCase):
         self.assertNotIn("FIXTURE_DO_NOT_EXPOSE", review)
         self.assertNotIn("允许这一次", review)
         self.assertNotIn("本次派工都允许", review)
+        self.focus_approval()
         self.press("12y")
         self.key("d", "填写拒绝说明")
         self.key("\x1b[200~请不要在参数中包含密钥\x1b[201~\r", "已拒绝")
-        self.wait_for_receipt()
+        row = self.wait_for_receipt()
+        self.assertNotEqual(row["state"], "accepted")
+        self.assertNotIn("ticket:" + row["id"] + ":", self.audit())
 
     def test_decide_live_command(self):
         self.launch_ticket()
         card = self.open_approval()
         self.assertIn("APPROVED_CMD", card)
-        time.sleep(0.45)
-        self.press("1")
-        time.sleep(0.05)
+        self.focus_approval()
+        self.key("1", "› 1")
         self.key("\r", "已允许这一次")
         self.expect("已通过验收", 40)
         self.assertEqual(self.tickets()[0]["state"], "accepted")
