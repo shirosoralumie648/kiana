@@ -5,8 +5,10 @@ let archivedTickets=[];
 let historyRevision=0;
 let exportAbort=null;
 let archiveCursor=null;
+let ticketCursor=null;
 let archiveFilters=null;
 let historyGeneration=0;
+let historyBusy=false;
 let draftOwner='';
 const draftMode='kiana.pm.draft.enabled';
 const draftKey=()=> 'kiana.pm.draft.'+draftOwner;
@@ -88,7 +90,7 @@ function setupComposer(owner){
 }
 function clearConversationMemory(){
   exportAbort?.abort();
-  historyGeneration++;archived=[];archivedTickets=[];historyRevision=0;archiveCursor=null;endPlanning('');
+  historyGeneration++;archived=[];archivedTickets=[];historyRevision=0;archiveCursor=null;ticketCursor=null;archiveFilters=null;endPlanning('');
   document.getElementById('pm-history-output').replaceChildren();
   document.getElementById('pm-completions').replaceChildren();
 }
@@ -109,13 +111,20 @@ function updateProjectControls(){
 
 function pmTicketLink(id){
   const link=document.createElement('a');
-  link.textContent=pmText('打开工单详情','Open ticket details');
+  link.textContent=pmText('打开工单详情（新标签页）','Open ticket details (new tab)');
   link.href='/ticket?'+new URLSearchParams({id});
+  link.target='_blank';link.rel='noopener';
   return link;
 }
 
-async function readHistory(reset=false){
-  if(!usable())return;
+function setHistoryBusy(busy){
+  historyBusy=busy;
+  document.getElementById('pm-history-more').disabled=busy;
+  document.getElementById('pm-history-tickets-more').disabled=busy;
+}
+
+async function readHistory(reset=false,kind='messages'){
+  if(!usable()||(!reset&&historyBusy))return;
   const generation=++historyGeneration;
   const host=document.getElementById('pm-history-output');
   if(reset||!archiveFilters){
@@ -128,13 +137,23 @@ async function readHistory(reset=false){
     const start=date?new Date(date+'T00:00:00'):null;
     const next=end?new Date(end+'T00:00:00'):null;
     if(next)next.setDate(next.getDate()+1);
-    archiveFilters={q,project,state,device,from:start?.getTime(),to:next?next.getTime()-1:undefined};
+    archiveFilters={q,project,state,device,from:start?.getTime(),to:next?next.getTime()-1:Date.now()+1000};
   }
   const {q,project,state,device,from,to}=archiveFilters;
   const params=new URLSearchParams({q,project,state,device});
   if(from!=null)params.set('from',String(from));
   if(to!=null)params.set('to',String(to));
-  if(!reset&&archiveCursor!=null)params.set('before',String(archiveCursor));
+  if(!reset){
+    if(kind==='messages'){
+      if(archiveCursor==null)return;
+      params.set('before',String(archiveCursor));params.set('tickets','0');
+    }else{
+      if(ticketCursor==null)return;
+      params.set('ticketBeforeUpdated',String(ticketCursor.updatedAt));
+      params.set('ticketBeforeId',ticketCursor.taskId);params.set('messages','0');
+    }
+  }
+  setHistoryBusy(true);
   try{
     const response=await fetch('/api/pm/history?'+params,{headers:accountHeaders(),signal:AbortSignal.timeout(8000),cache:'no-store'});
     if(generation!==historyGeneration)return;
@@ -142,9 +161,17 @@ async function readHistory(reset=false){
     if(!response.ok)throw Error();
     const data=await response.json();
     if(generation!==historyGeneration)return;
-    archived=reset?data.messages:archived.concat(data.messages);
-    if(reset){archivedTickets=data.tickets;historyRevision=data.revision;}
-    archiveCursor=data.before;
+    if(reset||kind==='messages'){
+      archived=reset?data.messages:archived.concat(data.messages);
+      archiveCursor=data.before;
+    }
+    if(reset||kind==='tickets'){
+      const rows=new Map((reset?[]:archivedTickets).map(ticket=>[ticket.taskId,ticket]));
+      for(const ticket of data.tickets)rows.set(ticket.taskId,ticket);
+      archivedTickets=[...rows.values()].sort((a,b)=>b.updatedAt-a.updatedAt||b.taskId.localeCompare(a.taskId));
+      ticketCursor=data.ticketBefore;
+    }
+    if(reset)historyRevision=data.revision;
     const content=document.createDocumentFragment();
     for(const message of archived){
       const row=document.createElement('article');
@@ -160,12 +187,15 @@ async function readHistory(reset=false){
         box.setAttribute('data-pm-queued','');
         label.append(box,ticket.objective);row.append(label);
       }else row.append(ticket.objective);
-      row.append(' · ',pmTicketLink(ticket.taskId));content.append(row);
+      const time=document.createElement('time');time.dateTime=new Date(ticket.updatedAt).toISOString();time.textContent=new Date(ticket.updatedAt).toLocaleString();
+      row.append(' · ',time,' · ',pmTicketLink(ticket.taskId));content.append(row);
     }
     host.replaceChildren(content);
     if(!host.childElementCount)host.textContent=pmText('没有匹配的对话或工单。','No matching messages or tickets.');
     document.getElementById('pm-history-more').hidden=archiveCursor==null;
+    document.getElementById('pm-history-tickets-more').hidden=ticketCursor==null;
   }catch{if(generation===historyGeneration)host.textContent=pmText('历史读取失败，请重试。','Could not load history. Try again.');}
+  finally{if(generation===historyGeneration)setHistoryBusy(false);}
 }
 
 stopButton().onclick=stopPlanning;
@@ -178,7 +208,16 @@ document.getElementById('pm-draft').onchange=event=>{
   }catch{}
 };
 document.getElementById('pm-history-form').onsubmit=event=>{event.preventDefault();void readHistory(true);};
-document.getElementById('pm-history-more').onclick=()=>void readHistory();
+document.getElementById('pm-history-more').onclick=()=>void readHistory(false,'messages');
+document.getElementById('pm-history-tickets-more').onclick=()=>void readHistory(false,'tickets');
+for(const id of ['search','project','state','device','from','to']){
+  document.getElementById('pm-history-'+id).addEventListener('input',()=>{
+    historyGeneration++;setHistoryBusy(false);archiveCursor=null;ticketCursor=null;archiveFilters=null;
+    document.getElementById('pm-history-more').hidden=true;
+    document.getElementById('pm-history-tickets-more').hidden=true;
+    document.getElementById('pm-history-output').textContent=pmText('筛选条件已更改，请重新搜索。','Filters changed. Search again.');
+  });
+}
 document.getElementById('pm-history-toggle').onclick=()=>{
   const dialog=document.getElementById('pm-history');
   dialog.showModal();void readHistory(true);

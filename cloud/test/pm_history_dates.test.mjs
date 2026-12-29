@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
 const source=readFileSync(process.env.PM_HISTORY_SOURCE || new URL('../web/pm-conversation.js',import.meta.url),'utf8');
-const functionSource=source.slice(source.indexOf('async function readHistory('),source.indexOf('\nstopButton().onclick'));
+const functionSource=source.slice(source.indexOf('function setHistoryBusy('),source.indexOf('\nstopButton().onclick'));
 
 async function queryLocal(from,to){
   const values={ 'pm-history-from':from, 'pm-history-to':to };
@@ -17,7 +17,7 @@ async function queryLocal(from,to){
   const context=vm.createContext({URLSearchParams,Date,AbortSignal,usable:()=>true,accountHeaders:()=>({}),pmText:a=>a,
     document:{getElementById:node,createDocumentFragment:()=>({append(){}})},
     fetch:async url=>{urls.push(new URL('http://localhost'+url));return {ok:true,json:async()=>({messages:[],tickets:[],before:5,revision:1})};}});
-  vm.runInContext('let historyGeneration=0, archived=[], archivedTickets=[], historyRevision=0, archiveCursor=null, archiveFilters=null;'+functionSource,context);
+  vm.runInContext('let historyGeneration=0, historyBusy=false, archived=[], archivedTickets=[], historyRevision=0, archiveCursor=null, archiveFilters=null;'+functionSource,context);
   await vm.runInContext('readHistory(true)',context);
   node('pm-history-from').value='2027-01-01';
   node('pm-history-search').value='new query';
@@ -52,5 +52,5 @@ test('midnight boundaries, month change, open ends and daylight saving',async()=
   const [end]=await query('UTC','','2026-02-28');
   assert.equal(end.has('from'),false);assert.equal(Number(end.get('to'))+1,Date.parse('2026-03-01T00:00:00Z'));
   const [start]=await query('UTC','2026-03-01','');
-  assert.equal(Number(start.get('from')),Date.parse('2026-03-01T00:00:00Z'));assert.equal(start.has('to'),false);
+  assert.equal(Number(start.get('from')),Date.parse('2026-03-01T00:00:00Z'));assert.ok(Number(start.get('to'))>=Date.now());
 });
