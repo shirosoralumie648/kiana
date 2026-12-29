@@ -249,6 +249,28 @@ fn powershell_whatif_false_and_value_parameters() {
 }
 
 #[test]
+fn powershell_literal_path_list_preserves_incomplete_authorization() {
+    let request = powershell("Remove-Item -Path a,b");
+    assert!(request.analysis_incomplete);
+    assert_eq!(
+        effects_for_request(&request),
+        vec![delete("a", false), delete("b", false)]
+    );
+    for command in [
+        "Remove-Item -Path a,,b",
+        "Remove-Item -Path a,b $target",
+        "Remove-Item -Path a,b; Remove-Item c",
+        "Remove-Item -Path a,b # comment",
+        "Remove-Item -Path a,b -WhatIf",
+    ] {
+        assert!(
+            effects_for_request(&powershell(command)).is_empty(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn powershell_false_switch_keeps_unknowns_and_authorization_incomplete() {
     let request = powershell("Remove-Item -WhatIf:$false a");
     assert!(request.analysis_incomplete);

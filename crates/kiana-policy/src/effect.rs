@@ -66,8 +66,11 @@ fn shell_delete_effects(request: &PermissionRequest) -> Vec<DeniedEffect> {
     let Some(shell) = request.shell.as_ref() else {
         return Vec::new();
     };
-    if (request.analysis_incomplete && !powershell_static_false_switches(request, shell))
-        || !shell.is_trustworthy()
+    let static_path_list = powershell_static_path_list(request, shell);
+    if (request.analysis_incomplete
+        && !powershell_static_false_switches(request, shell)
+        && !static_path_list)
+        || (!shell.is_trustworthy() && !static_path_list)
         || shell.has_command_substitution
         || shell.has_unclosed_quote
         || (crate::shell::has_dynamic_expansion(&shell.command, shell)
@@ -120,6 +123,54 @@ fn powershell_static_false_switches(request: &PermissionRequest, shell: &ShellAn
         return false;
     }
     *command = sanitized.into();
+    let checked = PermissionRequest::from_tool_call_with(
+        &request.tool_name,
+        &args,
+        request.cwd.clone(),
+        request.builtin,
+    );
+    !checked.analysis_incomplete
+}
+
+/// Recheck a narrow literal path list for effect detection only. Authorization keeps
+/// the original incomplete analysis, including the opaque comma syntax.
+fn powershell_static_path_list(request: &PermissionRequest, shell: &ShellAnalysis) -> bool {
+    if shell.kind != ShellKind::PowerShell || shell.truncated || shell.subcommands.len() != 1 {
+        return false;
+    }
+    let words: Vec<&str> = shell.command.split_whitespace().collect();
+    let mut list_seen = false;
+    for (index, word) in words.iter().enumerate() {
+        if !word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._/\\:,".contains(c))
+        {
+            return false;
+        }
+        if word.contains(',') {
+            if list_seen
+                || index == 0
+                || !["-path", "-literalpath"]
+                    .iter()
+                    .any(|flag| words[index - 1].eq_ignore_ascii_case(flag))
+                || !word.split(',').all(is_static_operand)
+            {
+                return false;
+            }
+            list_seen = true;
+        }
+    }
+    if !list_seen {
+        return false;
+    }
+    let mut args = request.args.clone();
+    let Some(command) = args.get_mut("command") else {
+        return false;
+    };
+    if command.as_str() != Some(shell.command.as_str()) {
+        return false;
+    }
+    *command = shell.command.replace(',', "_").into();
     let checked = PermissionRequest::from_tool_call_with(
         &request.tool_name,
         &args,
