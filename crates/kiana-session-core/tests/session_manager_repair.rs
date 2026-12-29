@@ -66,7 +66,8 @@ fn repair_preserves_restrictive_permissions_and_serializes_with_an_active_manage
 
     let temp = TempProject::with_prefix("kiana-session-repair-lock-");
     let path = temp.scratch_dir().join("session.jsonl");
-    write_file(&path, &format!("{HEADER_V3}\n{MESSAGE_1}\nnot-json\n"));
+    let header_v4 = HEADER_V3.replace("\"version\":3", "\"version\":4");
+    write_file(&path, &format!("{header_v4}\n{MESSAGE_1}\nnot-json\n"));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut manager = SessionManager::open(path.to_str().unwrap(), None, None).unwrap();
     manager.acquire_existing_writer_lease().unwrap();

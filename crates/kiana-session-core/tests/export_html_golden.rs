@@ -50,6 +50,23 @@ fn payload_of(html: &str) -> String {
 }
 
 #[test]
+fn export_legacy_session_migrates_payload_without_rewriting_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("legacy.jsonl");
+    let original = std::fs::read(GOLDEN_FIXTURE).expect("fixture");
+    std::fs::write(&source, &original).expect("write fixture");
+    let html_path = export(
+        source.to_str().expect("utf8 path"),
+        &dir.path().join("out.html"),
+        Some("dark"),
+    )
+    .expect("export");
+    let html = std::fs::read_to_string(html_path).expect("html");
+    assert_eq!(payload_of(&html), EXPECTED_PAYLOAD);
+    assert_eq!(std::fs::read(&source).expect("source"), original);
+}
+
+#[test]
 fn golden_session_html_matches_embedded_palette_and_payload() {
     let dir = tempfile::tempdir().expect("tempdir");
     let explicit = dir.path().join("explicit.html");
@@ -63,7 +80,7 @@ fn golden_session_html_matches_embedded_palette_and_payload() {
     assert_eq!(html, current_html);
     assert!(html.contains("--body-bg: var(--exportPageBg)"));
 
-    // 单独验证 base64 载荷：与 TS 的 `JSON.stringify(sessionData)` 逐字节相同。
+    // 单独验证 base64 载荷：在 v4 头部下保持其余 TS 载荷逐字节一致。
     let payload = payload_of(&html);
     assert_eq!(payload, EXPECTED_PAYLOAD);
     // 未提供 AgentState / toolRenderer 时三个键整体省略。

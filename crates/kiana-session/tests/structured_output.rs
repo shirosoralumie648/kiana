@@ -358,7 +358,7 @@ fn transcript(session: &AgentSession) -> Vec<String> {
 async fn session_format_rollback_and_truncated_session_tail() {
     session_support::run(async {
         let fixture = fixture().await;
-        assert_eq!(CURRENT_SESSION_VERSION, 3.0);
+        assert_eq!(CURRENT_SESSION_VERSION, 4.0);
         let path = fixture.temp_dir.path().join("legacy.jsonl");
         fs::write(&path, include_str!("fixtures/sessions/legacy_v1.json")).unwrap();
         let path = path.to_str().unwrap();

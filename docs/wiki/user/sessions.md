@@ -580,6 +580,7 @@ kiana --export session.jsonl output.html
 - 输出路径是 `--export <file>` 之后的第一个位置参数；省略时默认文件名为
   `kiana-session-<输入文件名去掉 .jsonl>.html`。相对路径相对进程 cwd。
 - 导出内容是完整会话文件（所有条目与 leaf），不是只导出当前分支。
+- 旧会话导出时在内存中迁移到当前格式，不改写源文件；旧记录中缺失的缓存读取证据仍为未知。
 
 ### `/export`
 
