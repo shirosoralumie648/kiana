@@ -321,13 +321,12 @@ fn tool_tokens(tool: &str) -> Vec<String> {
                 let next_is_lower = chars
                     .get(index + 1)
                     .is_some_and(|next| next.is_ascii_lowercase());
-                if previous.is_ascii_lowercase()
-                    || previous.is_ascii_digit()
-                    || (previous.is_ascii_uppercase() && next_is_lower)
+                if !current.is_empty()
+                    && (previous.is_ascii_lowercase()
+                        || previous.is_ascii_digit()
+                        || (previous.is_ascii_uppercase() && next_is_lower))
                 {
-                    if !current.is_empty() {
-                        tokens.push(std::mem::take(&mut current));
-                    }
+                    tokens.push(std::mem::take(&mut current));
                 }
             }
             current.push(character.to_ascii_lowercase());
@@ -403,13 +402,11 @@ fn posix_recursive(words: &[String]) -> bool {
             if long.len() >= 2 && "recursive".starts_with(long) {
                 return true;
             }
-        } else if word.starts_with('-') && word != "-" {
-            if word[1..]
-                .chars()
-                .any(|character| matches!(character, 'r' | 'R'))
-            {
-                return true;
-            }
+        } else if word
+            .strip_prefix('-')
+            .is_some_and(|flags| flags.chars().any(|flag| matches!(flag, 'r' | 'R')))
+        {
+            return true;
         }
     }
     false

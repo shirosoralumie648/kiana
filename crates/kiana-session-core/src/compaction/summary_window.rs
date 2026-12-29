@@ -31,7 +31,7 @@ use super::{
 };
 
 mod retry;
-use retry::{build_window_context, retry_after_context_overflow};
+use retry::{OverflowWindow, build_window_context, retry_after_context_overflow};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 64_000;
 const DEFAULT_SUMMARY_OUTPUT: u64 = 4_096;
@@ -530,18 +530,19 @@ pub(crate) async fn fold_summary(
             Err(error @ CompactionError::ContextOverflow { .. }) if retries < MAX_PTL_RETRIES => {
                 retry_after_context_overflow(
                     error,
-                    prefix_reused,
                     &mut request,
-                    sent_estimate,
-                    overhead,
-                    available,
+                    OverflowWindow {
+                        prefix_reused,
+                        sent_estimate,
+                        overhead,
+                        available,
+                        end,
+                    },
                     &history,
                     &mut cursor,
-                    end,
                     &mut payload_limit,
                     &mut retries,
                 )?;
-                continue;
             }
             Err(error) => return Err(error),
         }
