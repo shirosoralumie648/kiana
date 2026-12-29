@@ -7,7 +7,7 @@ import vm from 'node:vm';
 const source=readFileSync(new URL('../web/pm-sw.js',import.meta.url),'utf8');
 
 function loadService(options={}){
-  const shown=[],calls=[],listeners={};
+  const shown=[],calls=[],listeners={},attempts=[];
   const notifications=options.notifications??[];
   const opened=[];
   const posted=[];
@@ -15,7 +15,7 @@ function loadService(options={}){
     '/api/pm/push?pause=1':options.pause??{pauseUntil:0},
     '/api/notices/wake':options.notices??{notification:false},
     '/api/usage/quota/alert':options.quota??{notification:false},
-    '/api/pm/push?wake=2':options.push??{enabled:false}
+    '/api/pm/push?wake=2&partial=1':options.push??{enabled:false}
   };
   const sandbox={
     URL,URLSearchParams,AbortSignal,Response,
@@ -27,7 +27,7 @@ function loadService(options={}){
         return {ok:true,json:async()=>({})};
       }
       let reply=Array.isArray(replies[path])?replies[path].shift():replies[path];
-      if(path==='/api/pm/push?wake=2'&&reply?.enabled!==false){
+      if(path==='/api/pm/push?wake=2&partial=1'&&reply?.enabled!==false){
         reply={claimId:'claim-test',claimVersion:'version-test',wakeClaimed:true,...reply};
       }
       return {ok:true,json:async()=>reply};
@@ -38,7 +38,8 @@ function loadService(options={}){
       location:{origin:'https://kiana.example'},
       registration:{
         showNotification:async(title,body)=>{
-          if(options.showError)throw new Error('notification failed');
+          attempts.push(body.data?.requestId);
+          if(options.showError||options.failTag===body.tag||(options.failRequestId&&options.failRequestId===body.data?.requestId))throw new Error('notification failed');
           shown.push({title,...body,data:{...body.data}});
         },
         getNotifications:async()=>{
@@ -69,7 +70,7 @@ function loadService(options={}){
     await done;
     assert.equal(closed,true);
   };
-  return {shown,calls,opened,posted,push,click};
+  return {shown,calls,opened,posted,push,click,attempts};
 }
 
 const disabled={notification:false};
@@ -219,10 +220,91 @@ test('旧格式没有逐条事项时保留单类别通知和落地工单',async(
   assert.deepEqual(empty.shown[0].data,{tab:'chat',ticket:null});
 });
 
+test('一项失败不阻止其他项，仅将失败项留在租约中重试',async()=>{
+  const a={kind:'approval',ticketId:'task-a',requestId:'ask-a'};
+  const b={kind:'approval',ticketId:'task-b',requestId:'ask-b'};
+  const service=loadService({failRequestId:'ask-a',push:{enabled:true,partialAck:true,items:[a,b]}});
+  await service.push();
+  assert.deepEqual(service.attempts,['ask-a','ask-b']);
+  assert.deepEqual(service.shown.map(n=>n.data.requestId),['ask-b']);
+  assert.deepEqual(service.posted,[{partialClaim:'claim-test',partialVersion:'version-test',retryItems:[a]}]);
+});
+
+test('失败项重试时同批新到的 C 仍被尝试',async()=>{
+  const a={kind:'approval',ticketId:'task-a',requestId:'ask-a'};
+  const c={kind:'approval',ticketId:'task-c',requestId:'ask-c'};
+  const service=loadService({failRequestId:'ask-a',push:{enabled:true,partialAck:true,items:[a,c]}});
+  await service.push();
+  assert.deepEqual(service.attempts,['ask-a','ask-c']);
+  assert.deepEqual(service.shown.map(n=>n.data.requestId),['ask-c']);
+  assert.deepEqual(service.posted[0].retryItems,[a]);
+});
+
+test('旧服务端不支持部分确认时仍尝试后续项并保留整批',async()=>{
+  const service=loadService({failRequestId:'ask-a',push:{enabled:true,items:[
+    {kind:'approval',ticketId:'task-a',requestId:'ask-a'},
+    {kind:'approval',ticketId:'task-b',requestId:'ask-b'}
+  ]}});
+  await assert.rejects(service.push());
+  assert.deepEqual(service.attempts,['ask-a','ask-b']);
+  assert.deepEqual(service.posted,[]);
+});
+
+test('溢出提示链接到工作台，显示失败会单独重试',async()=>{
+  const item={kind:'approval',ticketId:'task',requestId:'ask'};
+  const push={enabled:true,partialAck:true,items:[item],overflow:true};
+  const service=loadService({push});
+  await service.push();
+  assert.deepEqual(service.shown.map(n=>n.tag),['kiana-work-approval-task-ask','kiana-work-overflow']);
+  assert.match(service.shown[1].body,/提醒未逐条显示/);
+  await service.click(service.shown[1].data);
+  assert.deepEqual(service.opened,['/pm#needs']);
+  const failure=loadService({push,failTag:'kiana-work-overflow'});
+  await failure.push();
+  assert.deepEqual(failure.posted,[{partialClaim:'claim-test',partialVersion:'version-test',retryItems:[],retryOverflow:true}]);
+});
+
+test('重放只跳过仍显示的同一审批实例，不关闭重新提出的审批',async()=>{
+  const a={kind:'approval',ticketId:'task',requestId:'ask',instanceId:'new'};
+  const shown={tag:'kiana-work-approval:task:ask:new',data:{ticket:'task',claimId:'claim-test',...a},close:()=>assert.fail('new instance closed')};
+  const service=loadService({notifications:[shown],push:{enabled:true,partialAck:true,items:[a],
+    resolved:[{...a,instanceId:'old'}]}});
+  await service.push();
+  assert.deepEqual(service.shown,[]);
+  assert.deepEqual(service.posted,[{partialClaim:'claim-test',partialVersion:'version-test',retryItems:[]}]);
+  const later=loadService({notifications:[shown],push:{enabled:true,partialAck:true,claimId:'next-claim',items:[a]}});
+  await later.push();
+  assert.equal(later.shown[0].data.claimId,'next-claim');
+});
+
+test('同一请求的两个审批实例有独立标签，关闭旧实例保留当前实例',async()=>{
+  const common={kind:'approval',ticketId:'task',requestId:'ask'};
+  const old={...common,instanceId:'old'};
+  const current={...common,instanceId:'new'};
+  const closed=[];
+  const notifications=[old,current,{...common}].map(item=>({
+    data:{ticket:item.ticketId,...item},close:()=>closed.push(item.instanceId??'legacy')
+  }));
+  const service=loadService({notifications,push:{enabled:true,partialAck:true,items:[old,current]}});
+  await service.push();
+  assert.deepEqual(service.shown.map(n=>n.tag),['kiana-work-approval:task:ask:old','kiana-work-approval:task:ask:new']);
+  const resolved=loadService({notifications,push:{enabled:true,wakeClaimed:false,resolved:[old]}});
+  await resolved.push();
+  assert.deepEqual(closed,['old']);
+});
+
+test('空唤醒不重复显示旧类别',async()=>{
+  const service=loadService({push:[{enabled:true,items:[{kind:'approval',ticketId:'task-a',requestId:'ask-a'}]},
+    {enabled:true,wakeClaimed:false,items:[],event:'approval',ticketId:'task-a'}]});
+  await service.push();
+  await service.push();
+  assert.deepEqual(service.shown.map(n=>n.data.requestId),['ask-a']);
+});
+
 test('通知中心和额度提醒纳入同一租约，展示后确认',async()=>{
   const service=loadService({push:{enabled:true,event:null,notice:true,quota:true,items:[]}});
   await service.push();
-  assert.deepEqual(service.calls,['/api/pm/push?pause=1','/api/pm/push?wake=2','/api/pm/push?pause=1','/api/pm/push?pause=1','/api/pm/push?pause=1','/api/pm/push?ack=1']);
+  assert.deepEqual(service.calls,['/api/pm/push?pause=1','/api/pm/push?wake=2&partial=1','/api/pm/push?pause=1','/api/pm/push?pause=1','/api/pm/push?pause=1','/api/pm/push?ack=1']);
   assert.deepEqual(service.shown.map(n=>n.tag),['kiana-notices','kiana-quota']);
   assert.deepEqual(service.posted,[{ackClaim:'claim-test',ackVersion:'version-test'}]);
 });
