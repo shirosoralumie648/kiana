@@ -5,7 +5,7 @@ use super::display::{format_notice, format_report};
 use super::*;
 
 fn add_confirmation(wait: &ReplyWait) -> String {
-    format!(
+    let mut text = format!(
         "已登记回信等待 #{}：账号 {} · 线程 {} · 等 {} 的回复 · 截止 {}（{}） · 事项：{} · 来源 {}。到期时只读核查原线程，不发送邮件，也不自动催促。用 :work agenda 查看；改期 :work agenda wait change {} <YYYY-MM-DD> <HH:MM> <时区>；取消 :work agenda wait cancel {}。",
         wait.id,
         wait.account,
@@ -17,14 +17,14 @@ fn add_confirmation(wait: &ReplyWait) -> String {
         wait.source,
         wait.id,
         wait.id
-    ) + if wait.mode == ReplyMode::Human {
-        &format!(
+    );
+    if wait.mode == ReplyMode::Human {
+        text.push_str(&format!(
             " 等待人工回复；来源须显式标注 reply_kind=human 或 automatic，缺失则为未知。{}。",
-            human::source_capability(&wait)
-        )
-    } else {
-        ""
+            human::source_capability(wait)
+        ));
     }
+    text
 }
 
 fn parse_id(raw: &str) -> Result<u32, String> {
