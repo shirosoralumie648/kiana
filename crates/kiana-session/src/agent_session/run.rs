@@ -363,6 +363,15 @@ impl Core {
         if message.content.is_null() {
             message.content = JsonValue::Array(Vec::new());
         }
+        if deliver_as != Some(DeliverAs::NextTurn) && self.prompt_queue_handoff.is_closed() {
+            let session = self.session_id();
+            self.wait_for_custom_message_delivery().await;
+            if self.session_id() != session {
+                return Err(AgentSessionError::other(
+                    "The session changed before the custom message could be sent.",
+                ));
+            }
+        }
         let agent_message = message.to_agent_message();
         let requirement_text = agent_message_text(&agent_message);
         if deliver_as == Some(DeliverAs::NextTurn) {
