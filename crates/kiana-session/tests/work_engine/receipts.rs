@@ -318,9 +318,9 @@ async fn pm_verifies_an_existing_submission_without_rerunning_it() {
 #[tokio::test]
 async fn a_successful_workflow_must_prove_tests_on_the_same_checkout() {
     common::run(async {
-        scenario("success", WorkVerdict::Accepted).await;
-        scenario("stale", WorkVerdict::Rejected).await;
-        scenario("no_git", WorkVerdict::Unverified).await;
+        Box::pin(scenario("success", WorkVerdict::Accepted)).await;
+        Box::pin(scenario("stale", WorkVerdict::Rejected)).await;
+        Box::pin(scenario("no_git", WorkVerdict::Unverified)).await;
     })
     .await;
 }
