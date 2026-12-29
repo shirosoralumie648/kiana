@@ -63,7 +63,11 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           cargo fmt --all --check
-          cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
+          cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings || {
+            clippy_status=$?
+            CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --lib --bins --no-deps --keep-going || echo 'Grouped Clippy diagnostics finished with errors.'
+            exit "$clippy_status"
+          }
           cargo check --locked --workspace --all-targets
 
   gate-contract:
