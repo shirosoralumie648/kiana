@@ -30,3 +30,5 @@ mod shell_timeout;
 mod ssh;
 mod ssh_external;
 mod terminal;
+
+mod bash_read_changes;

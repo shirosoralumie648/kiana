@@ -9,6 +9,16 @@ pub(super) struct DigestMeta {
 }
 
 impl ReadScope {
+    /// Paths recorded in this scope, without excerpts or historical content.
+    pub(crate) fn observed_paths(&self) -> Vec<PathBuf> {
+        if self.remote {
+            return Vec::new();
+        }
+        let mut paths: Vec<_> = self.lock_state().by_path.keys().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     pub(crate) fn check_remote_read(&self, path: &Path, contents: &[u8]) -> PriorReadStatus {
         let state = self.lock_state();
         let Some(entry) = state.remote.get(path) else {
