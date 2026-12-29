@@ -93,7 +93,7 @@ function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
   unwatch();reading=false;dirty=false;
   clearDecision();submissionAbort?.abort();
-  clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
+  chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
   input.value=$('#criteria').value=''; options=fresh();scopeLabel();
@@ -110,10 +110,12 @@ function usable(){
 }
 function showTab(name){
   if(!view||!Object.hasOwn(tabs,name))return;
+  if(mobile.matches&&mobileTab==='chat'&&name!=='chat')chatHide();
+  const returning=mobile.matches&&mobileTab!=='chat'&&name==='chat';
   mobileTab=name;
   if(name!=='chat')tab=name;
   $('#briefs').replaceChildren();renderCards();
-  if(name==='chat')$('#scroll').scrollTop=$('#scroll').scrollHeight;
+  if(returning)chatShow();
 }
 function openLink(){
   if(view&&location.hash)showTab(location.hash.slice(1));
@@ -225,7 +227,7 @@ async function send(action){
   const key=JSON.stringify(action);
   const id=retry?.key===key?retry.id:crypto.randomUUID();
   retry={key,id};
-  if(action.type==='message')startPlanning(id,action.text);
+  if(action.type==='message'){chatLatest();startPlanning(id,action.text);}
   const result=await refresh({id,action});
   if(!result.ok){
     if(planning?.id===id)endPlanning(pmText('尚未确认提交。','Submission not confirmed.'));
@@ -364,7 +366,12 @@ for(const item of document.querySelectorAll('#suggestions button'))item.onclick=
   input.value=item.textContent;input.focus();saveDraft();controls();
 };
 for(const item of document.querySelectorAll('[data-tab]'))item.onclick=()=>showTab(item.dataset.tab);
-mobile.onchange=()=>{if(view)renderCards();};
+mobile.onchange=()=>{
+  if(!view)return;
+  if(mobile.matches&&mobileTab!=='chat')chatHide();
+  renderCards();
+  if(!mobile.matches&&(chatDeferred||chatBookmark))chatShow();
+};
 window.addEventListener('hashchange',openLink);
 
 function scopeLabel(){
@@ -486,3 +493,8 @@ window.addEventListener('online',()=>{
   }
 });
 document.addEventListener('DOMContentLoaded',()=>{greet();void refresh();},{once:true});
+
+$('#pm-new-messages').onclick=chatLatest;
+$('#scroll').addEventListener('scroll',()=>{
+  if(chatUnread&&chatAtEnd()){chatUnread=false;chatNotice();}
+});

@@ -558,12 +558,94 @@ function renderCards(){
   startApprovalTicker();
   list.scrollTop=offset;
 }
+// A reading position belongs to the current signed-in page session only.
+let chatBookmark=null, chatDeferred=false, chatRendered=null, chatPending=null, chatUnread=false;
+function chatAtEnd(){
+  const scroll=$('#scroll');
+  return scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<80;
+}
+function chatCapture(){
+  const scroll=$('#scroll'), thread=$('#messages');
+  const saved={atEnd:chatAtEnd(),top:scroll.scrollTop};
+  if(saved.atEnd)return saved;
+  const bounds=scroll.getBoundingClientRect();
+  const x=Math.max(bounds.left+1,Math.min(bounds.right-1,bounds.left+bounds.width/2));
+  const y=bounds.top+1;
+  const point=document.caretPositionFromPoint?.(x,y);
+  const range=point?null:document.caretRangeFromPoint?.(x,y);
+  const target=point?.offsetNode??range?.startContainer;
+  const offset=point?.offset??range?.startOffset;
+  const element=target?.nodeType===1?target:target?.parentElement;
+  const message=element?.closest('[data-chat-key]');
+  if(!message||!thread.contains(message)||target.nodeType!==3)return saved;
+  const walker=document.createTreeWalker(message,NodeFilter.SHOW_TEXT);
+  let count=0,current;
+  while((current=walker.nextNode())){
+    if(current===target){
+      const marker=document.createRange();marker.setStart(current,offset);marker.collapse(true);
+      saved.key=message.dataset.chatKey;saved.offset=count+offset;
+      saved.y=marker.getBoundingClientRect().top-bounds.top;
+      break;
+    }
+    count+=current.length;
+  }
+  return saved;
+}
+function chatRestore(saved){
+  if(!saved)return;
+  const scroll=$('#scroll');
+  if(saved.atEnd){scroll.scrollTop=scroll.scrollHeight;return;}
+  const message=[...$('#messages').querySelectorAll('[data-chat-key]')].find(el=>el.dataset.chatKey===saved.key);
+  if(message){
+    const walker=document.createTreeWalker(message,NodeFilter.SHOW_TEXT);
+    let remaining=saved.offset,current;
+    while((current=walker.nextNode())){
+      if(remaining<=current.length){
+        const marker=document.createRange();marker.setStart(current,remaining);marker.collapse(true);
+        const delta=marker.getBoundingClientRect().top-scroll.getBoundingClientRect().top-saved.y;
+        if(delta)scroll.scrollTop+=delta;
+        return;
+      }
+      remaining-=current.length;
+    }
+  }
+  if(scroll.scrollTop!==saved.top)scroll.scrollTop=saved.top;
+}
+function chatNotice(){
+  const button=$('#pm-new-messages');
+  button.hidden=!chatUnread;
+  button.textContent=pmText('有新消息，查看最新','New messages, view latest');
+}
+function chatReset(){chatBookmark=null;chatDeferred=false;chatRendered=null;chatPending=null;chatUnread=false;chatNotice();}
+function chatLatest(){
+  chatUnread=false;chatBookmark={atEnd:true};chatNotice();
+  const scroll=$('#scroll');scroll.scrollTop=scroll.scrollHeight;
+}
+function chatHide(){chatBookmark=chatCapture();}
+function chatShow(){
+  if(chatDeferred){chatDeferred=false;renderChat();}
+  else chatRestore(chatBookmark);
+  chatBookmark=null;
+}
 function renderChat() {
   const scroll=$('#scroll'), thread=$('#messages');
-  const atEnd=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<80;
+  const next=JSON.stringify(view.conversation);
+  const previous=chatRendered===null?null:JSON.parse(chatRendered);
+  const appended=previous&&view.conversation.length>0&&(
+    JSON.stringify(previous.at(-1))!==JSON.stringify(view.conversation.at(-1))||
+    (view.conversation.length>previous.length&&previous.every((message,index)=>
+      JSON.stringify(message)===JSON.stringify(view.conversation[index]))));
+  if(appended&&!(chatBookmark?.atEnd??chatAtEnd()))chatUnread=true;
+  if(mobile.matches&&mobileTab!=='chat'){
+    chatDeferred=true;chatNotice();return;
+  }
+  const pendingText=planning?.text??null;
+  if(next===chatRendered&&pendingText===chatPending)return;
+  const saved=chatBookmark||chatCapture();
+  const atEnd=saved.atEnd;
   const fragment=document.createDocumentFragment();
   let lastRole;
-  for(const m of view.conversation){
+  for(const [index,m] of view.conversation.entries()){
     if(m.role==='user'){
       const row=node('article');row.append(node('div',m.text,'user'));fragment.append(row);
     }else if(lastRole==='pm'){
@@ -572,6 +654,9 @@ function renderChat() {
       const row=pair(null,'');
       (row.querySelector('.answer')??row).append(pmMarkdown(m.text));fragment.append(row);
     }
+    const item=fragment.lastElementChild;
+    const content=m.role==='user'?item.querySelector('.user'):[...item.querySelectorAll('.answer')].at(-1);
+    if(content)content.dataset.chatKey=JSON.stringify([m.role,m.at,m.text,view.conversation.slice(0,index).filter(previous=>previous.role===m.role&&previous.at===m.at&&previous.text===m.text).length]);
     lastRole=m.role;
   }
   if(planning&&!view.conversation.some(message=>message.role==='user'&&message.text===planning.text&&message.at>=Date.now()-3000)){
@@ -580,5 +665,8 @@ function renderChat() {
   }
   $('#welcome').hidden=view.conversation.length>0||!!planning;
   thread.replaceChildren(fragment);
-  if(atEnd)scroll.scrollTop=scroll.scrollHeight;
+  chatRendered=next;chatPending=pendingText;
+  if(atEnd){scroll.scrollTop=scroll.scrollHeight;chatUnread=false;}
+  else chatRestore(saved);
+  chatNotice();
 }

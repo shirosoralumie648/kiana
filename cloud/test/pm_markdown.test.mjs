@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 
 class Element {
-  constructor(tag='fragment') { this.tagName=tag; this.children=[]; this.listeners={}; this._text=''; this.attributes={}; }
+  constructor(tag='fragment') { this.tagName=tag; this.children=[]; this.listeners={}; this._text=''; this.attributes={}; this.dataset={}; }
   append(...items) { for (const item of items) { if(item?.tagName==='fragment') this.children.push(...item.children); else if(item!==undefined&&item!==null) this.children.push(item); } }
   replaceChildren(...items) { this.children=[]; this._text=''; this.append(...items); }
   addEventListener(name,fn) { this.listeners[name]=fn; }
@@ -12,6 +12,8 @@ class Element {
   set textContent(value) { this._text=String(value); this.children=[]; }
   get textContent() { return this._text+this.children.map(child=>child.textContent??String(child)).join(''); }
   get firstElementChild() { return this.children.find(child=>child instanceof Element); }
+  get lastElementChild() { return this.children.filter(child=>child instanceof Element).at(-1); }
+  querySelectorAll(selector) { const found=[]; const walk=el=>{for(const child of el.children)if(child instanceof Element){if(selector==='.answer'&&child.className==='answer')found.push(child);walk(child);}};walk(this);return found; }
   querySelector(selector) {
     const matches=el=>selector==='.answer'?el.className==='answer':false;
     for(const child of this.children) if(child instanceof Element){if(matches(child))return child;const nested=child.querySelector(selector);if(nested)return nested;}
@@ -31,7 +33,7 @@ async function harness({clipboard=async()=>{},writeError=false}={}) {
   vm.createContext(context);
   vm.runInContext(await readFile(new URL('../web/pm-rich.js',import.meta.url),'utf8'),context);
   const cardSource=await readFile(new URL('../web/pm-cards.js',import.meta.url),'utf8');
-  context.view={conversation:[],};context.planning=null;
+  context.view={conversation:[],};context.planning=null;context.mobile={matches:false};context.mobileTab='chat';
   const thread=new Element('section'),scroll={scrollHeight:0,scrollTop:0,clientHeight:0};
   context.$=selector=>selector==='#scroll'?scroll:selector==='#messages'?thread:{hidden:false};
   context.node=(tag,text='',className='')=>{const element=new Element(tag);element.className=className; if(text)element.textContent=text;return element;};
@@ -104,4 +106,23 @@ test('HTML remains text and language labels become safe class tokens',async()=>{
   const code=result.children[0].children[0];
   assert.equal(code.className,undefined);
   assert.equal(code.textContent,'<script>unsafe()</script>');
+});
+
+test('unchanged snapshots keep the existing message DOM',async()=>{
+  const h=await harness();
+  h.context.view.conversation=[{role:'pm',at:1,text:'A long reply'}];
+  h.context.renderChat();
+  const original=h.thread.firstElementChild;
+  h.context.renderChat();
+  assert.equal(h.thread.firstElementChild,original);
+});
+
+test('an identical appended message is marked unread when reading older text',async()=>{
+  const h=await harness();
+  h.context.view.conversation=[{role:'pm',at:1,text:'Repeated reply'}];
+  h.context.renderChat();
+  vm.runInContext("mobile.matches=true;mobileTab='active';chatBookmark={atEnd:false,top:100}",h.context);
+  h.context.view.conversation.push({...h.context.view.conversation[0]});
+  h.context.renderChat();
+  assert.equal(vm.runInContext('chatUnread',h.context),true);
 });
