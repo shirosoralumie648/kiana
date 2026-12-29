@@ -450,6 +450,9 @@ impl Desk {
             _ => return Err(Error::Invalid),
         };
         if let Some(reply) = text {
+            if matches!(frame, Frame::TaskResult { .. }) && t.receipt.is_some() {
+                t.receipt_received_at = Some(now);
+            }
             t.updated_at = now;
             self.record(now, "pm", reply, Some(id));
             return Ok(true);

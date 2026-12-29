@@ -55,7 +55,13 @@ pub(crate) async fn public(
             let value = body::<serde_json::Value>(req, 1024).await?;
             internal(env, user, &path[4..], Some(stringify_native(&value))).await
         }
-        (Method::Get, "/api/pm") => internal(env, user, "/pm", None).await,
+        (Method::Get, "/api/pm") => {
+            match req.headers().get("X-Kiana-Pm-History-Version")?.as_deref() {
+                None => internal(env, user, "/pm", None).await,
+                Some("1") => internal(env, user, "/pm/outcomes-v1", None).await,
+                Some(_) => Err(INVALID),
+            }
+        }
         (Method::Post, "/api/pm") => {
             let action = body::<core::Request>(req, 24 * 1024).await?;
             if let core::Action::Model {

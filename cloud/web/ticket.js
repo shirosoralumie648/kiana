@@ -49,11 +49,10 @@ function draw(next){
     host.append(heading('人工验收记录'),dataTable('人工验收',['发生时间','决定','操作人','来源','说明'],[
       [time(review.at),decisions[review.decision]??'—',review.actor??'—',source,review.reason??'—']
     ]));
-    if(review.executorChecked===false){
-      const note=document.createElement('p');
-      note.textContent=review.executorNote??'执行结果未在设备上复查';
-      host.append(note);
-    }
+    // Legacy true meant the device was online, not that it rechecked this run.
+    const note=document.createElement('p');
+    note.textContent='没有本次运行及产物的设备复查证据';
+    host.append(note);
     if(review.reworkTaskId)host.append(link(review.reworkTaskId,'查看返工单'));
   }
   host.append(heading('执行时间线'));
