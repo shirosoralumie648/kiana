@@ -439,6 +439,7 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### text
 
+- 离线运行 `--print "/work list"`、`--print "/work"` 和 `--print "/work bogus"`，分别显示账本状态、活动工作状态和用法，退出码为 0、0 和 1。三条命令均不请求模型。重新打开同一项目的 Work 后，`/work list` 仍会列出已有工单。Windows 上关闭写入会话后，`work list --json` 可以读取已有账本。会话仍在写入时会拒绝读取。
 - `kiana --print "/context"` 在 stdout 输出上下文摘要，`kiana --print "/context all"` 还显示请求分段和指令诊断。会话需有可用模型用于估算，报告本身无需请求模型。
 - `kiana --print "/init"` 在无界面模式展开提示模板，让模型分析仓库并创建 `AGENTS.md`，工具执行受当前权限限制；`/compact`、`/model`、`/plan` 等仍按无头命令规则拒绝。
 - 普通提示的 stdout 只写最后一条 assistant 消息的 text 块，每块后追加换行。

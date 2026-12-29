@@ -117,17 +117,20 @@ pub(super) async fn load_runtime_services(
     if let Some((sources, host)) = &extension_host {
         reload_options = sources.with_project_trust(host, reload_options);
     }
-    let create_services = create_agent_session_services(CreateAgentSessionServicesOptions {
-        cwd: cwd.to_owned(),
-        agent_dir: Some(agent_dir.to_owned()),
-        settings_manager: Some(runtime_settings_manager),
-        model_runtime,
-        model_runtime_signal: None,
-        model_runtime_signal_factory: Some(|| abort_scope_with_timeout(15_000)),
-        extension_flag_values: Some(captures.parsed.unknown_flags.clone()),
-        resource_loader_options: Some(runtime_resource_options(captures, extension_factories)),
-        resource_loader_reload_options: reload_options,
-    });
+    // Keep resource loading out of the credential scope's inline future state.
+    let create_services = Box::pin(create_agent_session_services(
+        CreateAgentSessionServicesOptions {
+            cwd: cwd.to_owned(),
+            agent_dir: Some(agent_dir.to_owned()),
+            settings_manager: Some(runtime_settings_manager),
+            model_runtime,
+            model_runtime_signal: None,
+            model_runtime_signal_factory: Some(|| abort_scope_with_timeout(15_000)),
+            extension_flag_values: Some(captures.parsed.unknown_flags.clone()),
+            resource_loader_options: Some(runtime_resource_options(captures, extension_factories)),
+            resource_loader_reload_options: reload_options,
+        },
+    ));
     let services = ModelRuntime::with_credential_settings(
         auth_path.clone(),
         credential_settings.clone(),
@@ -261,11 +264,7 @@ fn runtime_extensions(
                     let mut runtime = crate::web::WebToolRuntime::default_with_redirect_check(
                         Some(Arc::clone(&redirect_url_check)),
                     );
-                    if let Some(config) = runtime_settings_manager
-                        .get_settings()
-                        .web
-                        .and_then(|web| web.search)
-                    {
+                    if let Some(config) = runtime_settings_manager.get_web_search_settings() {
                         runtime.search_config = config.into();
                     }
                     runtime.remote_workspace = remote_workspace;

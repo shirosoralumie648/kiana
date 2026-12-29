@@ -4,7 +4,9 @@ use std::path::Path;
 
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkRecord};
 use crate::work_d0::control::{WorkAcceptanceProof, WorkControl, WorkControlChange};
-use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerEvent, WorkLedgerV3};
+use crate::work_d0::ledger::{
+    DurableWorkLedgerV3, LedgerChange, LedgerEvent, LedgerSnapshot, WorkLedgerV3,
+};
 use crate::work_d0::types::JournalSeq;
 use crate::work_d0::{CommitError, WorkUid};
 
@@ -246,9 +248,20 @@ pub(crate) async fn read_records(
 ) -> Result<Vec<WorkEngineRecord>, WorkEngineError> {
     // Read the legacy side first. A concurrent adoption can only advance this
     // read to v3, whose archive is from the same transaction as the cutover.
-    let legacy = store.legacy_headers(session_id).await?;
+    let legacy = Box::pin(store.legacy_headers(session_id)).await?;
     let ledger = DurableWorkLedgerV3::new(store.root(), session_id);
-    let Some(snapshot) = ledger.snapshot().await? else {
+    let snapshot = Box::pin(ledger.snapshot()).await?;
+    project_records(session_id, legacy, snapshot)
+}
+
+// Keep the by-value header and ledger-state projection out of the reader's
+// poll frame while either of the storage futures is running.
+fn project_records(
+    session_id: &str,
+    legacy: Option<Vec<WorkHeader>>,
+    snapshot: Option<LedgerSnapshot>,
+) -> Result<Vec<WorkEngineRecord>, WorkEngineError> {
+    let Some(snapshot) = snapshot else {
         let legacy =
             legacy.ok_or_else(|| CommitError::Storage("Work cutover has no v3 ledger".into()))?;
         return Ok(legacy

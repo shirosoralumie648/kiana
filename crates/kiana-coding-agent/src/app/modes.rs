@@ -488,7 +488,7 @@ use interactive::run_interactive_mode;
 
 async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     if dispatch.parsed.recover.is_some() {
-        return recover::run(dispatch).await;
+        return Box::pin(recover::run(dispatch)).await;
     }
     run_headless_mode_inner(dispatch).await
 }

@@ -133,13 +133,15 @@ pub(super) async fn create_runtime_factory(
         )
     });
     let xlsx_guard = kiana_host::xlsx_form_guard::XlsxFormGuardState::new(cwd.clone());
-    let (services, integrations) = load_runtime_services(
+    // Service loading owns the resource loader and its reload future. Keep that
+    // state out of the session factory, which also holds the session constructor.
+    let (services, integrations) = Box::pin(load_runtime_services(
         &mut captures,
         &mut project,
         &cwd,
         &agent_dir,
         Some(xlsx_guard.guard()),
-    )
+    ))
     .await?;
     let settings_manager = services.settings_manager.clone();
     let SessionPlanning {

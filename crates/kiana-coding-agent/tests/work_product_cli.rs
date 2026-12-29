@@ -1371,6 +1371,64 @@ fn default_work_home_reopens_the_same_workspace_without_a_session_selector() {
     let same = in_home("/work list");
     code(&same, 0);
     assert!(String::from_utf8_lossy(&same.stdout).contains("Review parser"));
+    #[cfg(windows)]
+    assert_windows_work_list_lease(&workspace, &home, id.trim(), &listing);
+}
+
+#[cfg(windows)]
+fn assert_windows_work_list_lease(workspace: &Workspace, home: &Path, id: &str, expected: &Value) {
+    let transcript = fs::read_to_string(home.join("session.jsonl")).unwrap();
+    let header = serde_json::from_str(transcript.lines().next().unwrap()).unwrap();
+    let root = kiana_session::continuity::work_root_for_header(
+        &workspace.root().join("continuity/work"),
+        &header,
+    );
+    let directory = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let lock_path = directory.join("owner.lock");
+    let marker_path = directory.join("owner.json");
+    let list = || invoke(workspace, &["work", "list", "--session", id, "--json"]);
+
+    assert!(lock_path.is_file());
+    assert!(!marker_path.exists());
+    let before = ledger_files(&root);
+    let output = list();
+    code(&output, 0);
+    assert_eq!(&json_output(&output), expected);
+    assert_eq!(ledger_files(&root), before);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let writer = DurableWorkStore::new(&root);
+    assert_eq!(
+        runtime
+            .block_on(writer.list_work_headers(id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(marker_path.is_file());
+    code(&list(), 3);
+    drop(writer);
+
+    assert!(!marker_path.exists());
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lease.try_lock().unwrap();
+    code(&list(), 3);
+    drop(lease);
+
+    fs::remove_file(&lock_path).unwrap();
+    let before = ledger_files(&root);
+    let output = list();
+    code(&output, 0);
+    assert_eq!(&json_output(&output), expected);
+    assert!(!lock_path.exists());
+    assert_eq!(ledger_files(&root), before);
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> String {

@@ -167,7 +167,8 @@ async fn main_entry(args: Vec<String>, options: Option<MainOptions>) -> i32 {
         && !flags.offline
         && !args.iter().any(|s| s == "--no-config");
     crate::product::allow_crash_recording(collect);
-    if let Some(code) = dispatch_top_level(command_args, flags).await {
+    // Keep independent subcommands out of the interactive and print startup state.
+    if let Some(code) = Box::pin(dispatch_top_level(command_args, flags)).await {
         return code;
     }
     let command_offset = args.len() - command_args.len();

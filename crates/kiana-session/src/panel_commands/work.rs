@@ -206,7 +206,9 @@ pub(super) async fn execute_log_json(
     args: &str,
     parts: &[&str],
 ) -> Result<String, String> {
-    run_log::with_json(session, args, parts).await
+    // Both Work routers await this wrapper. Keep run-report state behind
+    // the selected command so unrelated Work commands carry a small future.
+    Box::pin(run_log::with_json(session, args, parts)).await
 }
 
 pub(super) async fn execute_work_read(
@@ -234,7 +236,7 @@ pub(super) async fn execute_work_read(
                 None => "当前会话未连接持久化 Personal PM 档案。".into(),
             },
         ),
-        ["list"] => format_work_list(session).await,
+        ["list"] => Box::pin(format_work_list(session)).await,
         ["bench"] => engine.pm_workbench().await.map(|(_, text)| text),
         ["timeline"] => {
             let timeline = session.pm_timeline().await;
