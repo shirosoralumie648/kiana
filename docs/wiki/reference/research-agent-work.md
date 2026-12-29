@@ -152,6 +152,15 @@ KIANA_EVAL_MODEL=Qwen3-0.6B-Q8_0 KIANA_EVAL_PORT=14961 KIANA_EVAL_KEY_FILE=/path
 
 ## 时间点更正与交接对照
 
+可离线选择单个场景、已有提问时点和该场景的英文或中文版本，导出完整历史请求或从标准输入评分。导出和评分均不调用模型或替身，也不自动编译；调用方负责固定模型、预算并保护答案。下面两条命令分别输出请求和读取 JSON 答案（示例仅说明接口，实际答案由调用方在内存中传入）：
+
+```sh
+python3 -B evals/tools/correction_offline.py request --scenario deploy-staging-to-production --at 09:59:59 --variant zh-Hans
+python3 -B evals/tools/correction_offline.py grade --scenario deploy-staging-to-production --at 09:59:59 --variant zh-Hans
+```
+
+评分返回正确与否以及缺失、错误和额外字段；单题结果不能代替完整题组对照。也可导入 `request` 和 `grade` 函数，在内存中传递答案。此入口只支持 `full`，不支持真实 Work 交接输入或实际回执校验。
+
 2026-12-26 在 `context_trial` 上增加更正时点对照，参考 LangState（arXiv:2612.21429v1）第 3 页的分时点问法和第 4 页表 1。原论文覆盖英语、印地语和西班牙语；本对照额外加入中文更正句与 Work 回执归属。
 
 ### 场景与提问
@@ -167,7 +176,7 @@ KIANA_EVAL_MODEL=Qwen3-0.6B-Q8_0 KIANA_EVAL_PORT=14961 KIANA_EVAL_KEY_FILE=/path
 
 ### 两种条件与计分
 
-`full` 条件把时区、当前时刻、可见历史、提问和答案结构直接交给答题者。`handoff` 条件在相同历史前加上实际 `ReworkHandoff` 序列化的 `<rework-handoff source="user_data">` 块和旧结果不满足新 Run 的警告，用来比较同一历史经过交接后的回答。两种条件固定同一模型、同一系统提示、512 token 上限和种子基数。
+`full` 条件把时区、当前时刻、可见历史、提问和答案结构直接交给答题者。现有 `handoff` 提示由 Python 根据场景手工构造；桥接程序另行校验实际 `ReworkHandoff`，但没有将其捕获结果传入该提示，因此这不证明真实交接后的回答。两种条件固定同一模型、同一系统提示、512 token 上限和种子基数。
 
 四个场景生成八段历史（每题两版语言）和 26 个问题（13 个时点 × 2 版）。汇总按 `calibration`、`heldout` 和总体分别报告：
 
