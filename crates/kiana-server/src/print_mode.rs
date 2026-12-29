@@ -2220,15 +2220,11 @@ async fn run_signal_shutdown(
     shared: Arc<SharedState>,
     signal: PrintSignal,
 ) -> i32 {
+    let signal_exit_code = print_signal_exit_code(signal);
     let exit_code = shared
         .signal_exit_code
-        .compare_exchange(
-            0,
-            print_signal_exit_code(signal),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        )
-        .unwrap_or_else(|recorded| recorded);
+        .compare_exchange(0, signal_exit_code, Ordering::SeqCst, Ordering::SeqCst)
+        .map_or_else(|recorded| recorded, |_| signal_exit_code);
     shared.signal_triggered.store(true, Ordering::SeqCst);
     let session = host.session();
     session.request_abort();
