@@ -6,9 +6,11 @@ use kiana_ext_api::ui::{AskUserPromptAnswer, AskUserPromptQuestion};
 use std::task::Poll;
 use tokio::time::{Duration, timeout};
 
-async fn session_without_model(temp: &tempfile::TempDir) -> AgentSession {
+const UNREGISTERED_PROVIDER: &str = "handoff-test-unregistered";
+
+async fn session_without_provider(temp: &tempfile::TempDir) -> AgentSession {
     let cwd = temp.path().to_str().unwrap();
-    create_agent_session(CreateAgentSessionOptions {
+    let session = create_agent_session(CreateAgentSessionOptions {
         cwd: Some(cwd.to_string()),
         agent_dir: Some(cwd.to_string()),
         session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
@@ -19,7 +21,28 @@ async fn session_without_model(temp: &tempfile::TempDir) -> AgentSession {
     })
     .await
     .unwrap()
-    .session
+    .session;
+    // Agent still installs a placeholder model when SDK discovery is disabled.
+    // Pin an unregistered provider so an admitted prompt stops before dispatch.
+    assert!(
+        session
+            .core
+            .model_runtime
+            .get_providers()
+            .iter()
+            .all(|provider| provider.id() != UNREGISTERED_PROVIDER)
+    );
+    let mut model = session.core.agent.model();
+    model.provider = UNREGISTERED_PROVIDER.into();
+    session.core.agent.set_model(model);
+    session
+}
+
+fn assert_stopped_before_dispatch(result: Result<(), AgentSessionError>) {
+    assert!(
+        matches!(&result, Err(AgentSessionError::NoApiKey { provider }) if provider == UNREGISTERED_PROVIDER),
+        "expected rejection for the unregistered provider, got {result:?}",
+    );
 }
 
 async fn run_after_final_queue_drain(core: &Core) -> RunPromptDelivery<'_> {
@@ -45,7 +68,7 @@ async fn prompt_waits_when_final_queue_drain_has_closed() {
     let temp = tempfile::tempdir().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let session = session_without_model(&temp).await;
+            let session = session_without_provider(&temp).await;
             let delivery = run_after_final_queue_drain(&session.core).await;
             let mut prompt = Box::pin(session.core.prompt(
                 "late".to_string(),
@@ -60,7 +83,7 @@ async fn prompt_waits_when_final_queue_drain_has_closed() {
             let result = timeout(Duration::from_secs(10), prompt)
                 .await
                 .expect("prompt did not resume after the delivery boundary reopened");
-            assert!(matches!(result, Err(AgentSessionError::NoModelSelected)));
+            assert_stopped_before_dispatch(result);
             assert_eq!(session.pending_message_count(), 0);
             session.dispose();
         })
@@ -72,7 +95,7 @@ async fn pending_answer_waits_for_a_run_that_can_consume_it() {
     let temp = tempfile::tempdir().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let session = session_without_model(&temp).await;
+            let session = session_without_provider(&temp).await;
             let core = &session.core;
             core.agent.set_steering_mode(QueueMode::All);
             let response = |text: &str| AskUserPromptAnswer {
@@ -131,7 +154,7 @@ async fn non_triggering_custom_message_arriving_after_the_final_flush_is_persist
     let temp = tempfile::tempdir().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let session = session_without_model(&temp).await;
+            let session = session_without_provider(&temp).await;
             let core = &session.core;
             let previous_run = run_after_final_queue_drain(core).await;
             core.flush_pending_custom_messages();
@@ -168,7 +191,7 @@ async fn deferred_prompt_waits_if_another_run_started_first() {
     let temp = tempfile::tempdir().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let session = session_without_model(&temp).await;
+            let session = session_without_provider(&temp).await;
             let core = &session.core;
             lock(&core.deferred_settled_actions).push(DeferredSettledAction::Prompt {
                 text: "deferred".into(),
@@ -188,7 +211,7 @@ async fn deferred_prompt_waits_if_another_run_started_first() {
             let result = timeout(Duration::from_secs(10), deferred)
                 .await
                 .expect("deferred prompt did not resume once the competing run ended");
-            assert!(matches!(result, Err(AgentSessionError::NoModelSelected)));
+            assert_stopped_before_dispatch(result);
             assert_eq!(session.pending_message_count(), 0);
             session.dispose();
         })
