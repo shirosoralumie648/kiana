@@ -436,7 +436,7 @@ pub(super) fn quota_failure(request: RequestLog<'_>, window: crate::service::quo
     let mut response = crate::service::http::json(json!({"error": {
         "type":"insufficient_quota","code":"kiana_window_limit","window":window.name,
         "resetAt":window.end,
-        "message":"Kiana 托管模型额度已用完。请在该窗口恢复后再试，或用 /model 改用自己的渠道。"
+        "message":"本次请求所需额度超过 Kiana 托管模型该窗口剩余额度（金额按预占计算，次数按一次计算）。窗口恢复后可重试，在途请求结算也可能改变可用额度；或用 /model 改用自己的渠道。"
     }}))?
     .with_status(429);
     response
