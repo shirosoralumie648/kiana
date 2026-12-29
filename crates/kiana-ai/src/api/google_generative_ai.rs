@@ -59,7 +59,7 @@ use serde_json::Value;
 use crate::api::google_shared::{
     GoogleFailure, GoogleParamsOptions, GoogleStreamState, GoogleThinkingOption, build_params,
     build_simple_google_thinking, create_gemini_client, finish_google_block, handle_google_chunk,
-    read_google_events, request_stream,
+    read_google_events, request_stream_with_retry_hint,
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
@@ -185,10 +185,12 @@ fn stream_with_transport(
                 } else {
                     StopReason::Error
                 };
-                output.error_message = Some(
-                    hosted_failure
-                        .message(error.display(), output.stop_reason == StopReason::Aborted),
-                );
+                let retry = crate::utils::provider_retry::RateLimitRetry::from_message(&output);
+                output.error_message = Some(hosted_failure.message_with_retry(
+                    error.display(),
+                    output.stop_reason == StopReason::Aborted,
+                    retry,
+                ));
                 let reason = if output.stop_reason == StopReason::Aborted {
                     ErrorReason::Aborted
                 } else {
@@ -270,7 +272,13 @@ async fn run_stream(
     // 阶段 3：发请求并拿到响应体流。重试只覆盖“等到响应头”这一段（见 request_stream）；
     // 读 body 阶段的错误由 read_google_events 处理，不会重试。start 事件在拿到流之后
     // 才推，与 TS 的顺序一致。
-    let body = request_stream(&client, &params, &options.base).await?;
+    let mut retry = None;
+    let response =
+        request_stream_with_retry_hint(&client, &params, &options.base, &mut retry).await;
+    if let Some(hint) = retry {
+        hint.record(output);
+    }
+    let body = response?;
     let _ = event_stream.push(AssistantMessageEvent::Start {
         partial: Box::new(output.clone()),
     });

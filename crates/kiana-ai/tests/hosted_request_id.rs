@@ -221,6 +221,7 @@ async fn displays_only_known_quota_windows_and_normalized_times() {
             ("x-kiana-request-id".into(), REQUEST_ID.into()),
             ("x-kiana-quota-notice".into(), window.into()),
             ("x-kiana-quota-reset-at".into(), "1767225600000".into()),
+            ("retry-after".into(), "120".into()),
         ]
         .into();
         let message = error(
@@ -234,6 +235,7 @@ async fn displays_only_known_quota_windows_and_normalized_times() {
         .await;
         assert!(message.starts_with(&format!("Kiana Cloud {label} quota reached (HTTP 429)")));
         assert!(message.contains("Quota resets at 2026-01-01T00:00:00+00:00"));
+        assert!(!message.contains("Retry after"));
         assert!(!message.contains(UNTRUSTED));
     }
     let headers = [
@@ -256,4 +258,33 @@ async fn displays_only_known_quota_windows_and_normalized_times() {
         .await,
         "Kiana Cloud request failed (HTTP 429)"
     );
+}
+
+#[tokio::test]
+async fn hosted_rate_limits_add_validated_wait_to_sanitized_errors() {
+    for &api in APIS {
+        let message = error(
+            api,
+            true,
+            Response {
+                status: 429,
+                headers: [
+                    ("x-kiana-request-id".into(), REQUEST_ID.into()),
+                    ("retry-after".into(), "6".into()),
+                ]
+                .into(),
+            },
+        )
+        .await;
+        assert!(
+            message.contains("Kiana Cloud request failed (HTTP 429)"),
+            "{api}: {message}"
+        );
+        assert!(
+            message.contains(&format!("Kiana request ID: {REQUEST_ID}")),
+            "{api}: {message}"
+        );
+        assert!(message.contains("Retry after"), "{api}: {message}");
+        assert!(!message.contains(UNTRUSTED), "{api}: {message}");
+    }
 }

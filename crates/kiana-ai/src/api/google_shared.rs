@@ -104,9 +104,7 @@ use crate::types::{
 };
 use crate::utils::identity::{ClientIdentityTarget, get_identity_headers};
 use crate::utils::provider_env::get_provider_env_value;
-use crate::utils::provider_retry::{
-    ProviderError, get_retry_delay_ms, is_retryable_provider_error,
-};
+use crate::utils::provider_retry::RateLimitRetry;
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::transcript::{
     collapse_system_messages, get_initial_system_message, without_initial_system_message,
@@ -1454,9 +1452,13 @@ where
         },
         options,
         options.max_retries,
+        &mut None,
     )
     .await
 }
+
+mod retry;
+use retry::retry_google_attempt;
 
 struct GoogleAttemptFailure {
     error: GoogleFailure,
@@ -1474,97 +1476,6 @@ impl From<GoogleFailure> for GoogleAttemptFailure {
             transport_retryable: None,
         }
     }
-}
-
-async fn retry_google_attempt<T, F, Fut>(
-    mut request: F,
-    options: &StreamOptions,
-    max_retries: Option<u32>,
-) -> Result<T, GoogleFailure>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, GoogleAttemptFailure>>,
-{
-    let max_retries = max_retries.unwrap_or(0);
-    let mut retry_index = 0;
-    loop {
-        let attempt = match request().await {
-            Ok(value) => return Ok(value),
-            Err(attempt) => attempt,
-        };
-        if options.signal.as_ref().is_some_and(|s| s.is_cancelled()) {
-            return Err(GoogleFailure::new("Request aborted"));
-        }
-        let status = attempt.response_status.or(attempt.error.status);
-        let provider_error = ProviderError {
-            message: attempt.error.message.clone(),
-            status,
-            header: attempt.retry_after.map(|retry_after| {
-                std::sync::Arc::new(move |name: &str| {
-                    (name == "retry-after").then(|| retry_after.clone())
-                }) as _
-            }),
-        };
-        let retryable = if let Some(retryable) = attempt.transport_retryable {
-            retryable
-        } else if status.is_some() {
-            is_retryable_provider_error(&provider_error)
-        } else {
-            transient_google_transport(&attempt.error.message)
-        };
-        if retry_index == max_retries || !retryable {
-            return Err(attempt.error);
-        }
-        let delay_ms = get_retry_delay_ms(
-            &provider_error,
-            retry_index.min(4),
-            options.max_retry_delay_ms,
-        )
-        .map_err(|message| GoogleFailure {
-            message,
-            ..attempt.error
-        })?;
-        options.notify_retry(status, &provider_error.message, retry_index + 1, delay_ms);
-        let delay =
-            crate::timers::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64));
-        if let Some(signal) = options.signal.as_ref() {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => return Err(GoogleFailure::new("Request aborted")),
-                _ = delay => {}
-            }
-        } else {
-            delay.await;
-        }
-        retry_index += 1;
-    }
-}
-
-fn transient_google_transport(message: &str) -> bool {
-    use crate::http::reqwest_client::{TERMINATED_MESSAGE, TIMEOUT_MESSAGE};
-
-    // Compatibility for errors returned without a transport category.
-    if matches!(
-        message,
-        "fetch failed" | TERMINATED_MESSAGE | TIMEOUT_MESSAGE
-    ) {
-        return true;
-    }
-    let message = message.to_ascii_lowercase();
-    [
-        "network error",
-        "connection reset",
-        "connection closed",
-        "connection refused",
-        "econnreset",
-        "eai_again",
-        "socket hang up",
-        "broken pipe",
-        "epipe",
-        "timed out",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
 }
 
 /// `patchHttpOptions(base, request)`：请求级 `config.httpOptions` 覆盖客户端选项。
@@ -1703,6 +1614,15 @@ pub async fn request_stream(
     params: &Value,
     options: &StreamOptions,
 ) -> Result<ByteStream, GoogleFailure> {
+    request_stream_with_retry_hint(client, params, options, &mut None).await
+}
+
+pub(crate) async fn request_stream_with_retry_hint(
+    client: &GoogleClientConfig,
+    params: &Value,
+    options: &StreamOptions,
+    final_retry_hint: &mut Option<RateLimitRetry>,
+) -> Result<ByteStream, GoogleFailure> {
     // model 来自 params（on_payload 可改写），不是 model.id；非法 id 在这里就失败。
     let model = params.get("model").cloned().unwrap_or(Value::Null);
     let model_path = client.model_path(&model)?;
@@ -1813,6 +1733,7 @@ pub async fn request_stream(
         },
         options,
         max_retries,
+        final_retry_hint,
     )
     .await
 }

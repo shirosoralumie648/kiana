@@ -78,6 +78,28 @@ impl HostedFailure {
         Self(Some(response))
     }
 
+    pub(super) fn message_with_retry(
+        &self,
+        fallback: String,
+        aborted: bool,
+        retry: Option<crate::utils::provider_retry::RateLimitRetry>,
+    ) -> String {
+        let mut message = self.message(fallback, aborted);
+        if !aborted
+            && let Some(hint) = retry
+            && !self.0.as_ref().is_some_and(|response| {
+                response
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .is_some_and(|response| response.quota.is_some())
+            })
+        {
+            hint.append_retry_message(&mut message);
+        }
+        message
+    }
+
     pub(super) fn message(&self, fallback: String, aborted: bool) -> String {
         let Some(response) = &self.0 else {
             return fallback;

@@ -16,16 +16,26 @@ test('100 simultaneous calls respect the same quota window, and notices are clai
   const device=await f.enroll(owner.cookie,'Quota fixture');
   assert.equal((await f.send('/api/usage/quota/soft',{...owner,method:'PUT',headers:{origin:'https://outside.invalid'},data:{fiveHour:2}})).status,403);
   assert.equal((await f.send('/api/usage/quota/soft',{...owner,method:'PUT',data:{fiveHour:5}})).status,400);
+  const beforeWave=Date.now();
   const wave=await Promise.all(Array.from({length:100},()=>hosted(f,device.token)));
+  const afterWave=Date.now();
   const allowed=wave.filter(response=>response.status===200);
   assert.equal(allowed.length,4);
   assert.equal(wave.filter(response=>response.status===429).length,96);
   const resets=new Set(wave.filter(response=>response.status===429).map(response=>{
     assert.equal(response.headers.get('x-kiana-quota-notice'),'five_hour');
     assert.match(response.headers.get('x-kiana-request-id'),/^[A-Za-z0-9_-]{43}$/);
-    return Number(response.headers.get('x-kiana-quota-reset-at'));
+    const resetAt=Number(response.headers.get('x-kiana-quota-reset-at'));
+    const retryAfter=Number(response.headers.get('retry-after'));
+    assert.ok(retryAfter>=Math.ceil((resetAt-afterWave)/1000));
+    assert.ok(retryAfter<=Math.ceil((resetAt-beforeWave)/1000));
+    return resetAt;
   }));
   assert.equal(resets.size,1);
+  const callsBeforeRetry=f.calls.length;
+  const deniedAgain=await hosted(f,device.token);
+  assert.equal(deniedAgain.status,429);
+  assert.equal(f.calls.length,callsBeforeRetry);
   await Promise.all(wave.map(response=>response.text()));
   const notices=allowed.flatMap(response=>(response.headers.get('x-kiana-quota-notice')??'').split(',')).filter(Boolean).sort();
   assert.deepEqual(notices,['five_hour-75','five_hour-90']);

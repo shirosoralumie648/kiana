@@ -852,7 +852,7 @@ impl Core {
                         < kiana_core::content_retry::MAX_CONTENT_RETRY_ATTEMPTS;
                 }
                 return (retry_attempt as f64) < settings.max_retries
-                    && self.is_retryable_error(assistant);
+                    && self.can_retry_in_session(assistant);
             }
         }
         false

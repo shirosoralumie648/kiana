@@ -45,6 +45,10 @@
 use crate::utils::abort::AbortScope;
 use web_time::{SystemTime, UNIX_EPOCH};
 
+mod rate_limit;
+pub(crate) use rate_limit::exceeds_deadline;
+pub use rate_limit::{RateLimitRetry, RetryDeadline};
+
 /// `DEFAULT_MAX_RETRY_DELAY_MS`：`max_retry_delay_ms` 缺省时的服务端延迟上限（毫秒）。
 ///
 /// 它只约束服务端通过 `retry-after-ms` / `retry-after` 指定的延迟；指数退避的基值最大
@@ -1573,53 +1577,42 @@ fn now_ms() -> f64 {
         .map_or(f64::NAN, |duration| duration.as_millis() as f64)
 }
 
-/// `getRetryDelayMs(error, retryIndex, maxRetryDelayMs)`：按优先级计算本次退避（毫秒）。
-///
-/// 优先级：`retry-after-ms` → `retry-after`（秒数或 HTTP 日期）→ 指数退避。
-/// 服务端给出的值先过 [`validate_server_retry_delay_ms`]：超过上限时返回 `Err(消息)`
-/// （调用方据此立即失败）；解析不出有限数时继续尝试下一个来源，最后回落到指数退避。
-///
-/// `retry_index` 是 0 基的重试序号（第一次重试为 0）。指数退避的基值是
-/// `min(0.5 * 2^index, 8)` 秒（0.5s、1s、2s、4s，之后封顶 8s），再乘
-/// `(1 - random*0.25)`，所以实际延迟落在基值的 75%..100%。
+fn server_retry_delay_ms(error: &ProviderError) -> Option<f64> {
+    if error.status == Some(429) {
+        return RateLimitRetry::from_provider_error(error).map(|(_, delay)| delay);
+    }
+    if let Some(value) = error
+        .header("retry-after-ms")
+        .map(|value| parse_float(&value))
+        && value.is_finite()
+    {
+        return Some(value);
+    }
+    let value = error.header("retry-after")?;
+    let seconds = parse_float(&value);
+    let delay = if seconds.is_nan() {
+        parse_retry_after_date(&value) - now_ms()
+    } else {
+        seconds * 1000.0
+    };
+    delay.is_finite().then_some(delay)
+}
+
+fn local_retry_delay_ms(retry_index: u32) -> f64 {
+    let base_ms = (0.5 * 2f64.powi(retry_index.min(4) as i32)).min(8.0) * 1000.0;
+    base_ms * (1.0 - default_jitter() * 0.25)
+}
+
+/// Compute the provider backoff, rejecting server delays over the configured cap.
 pub(crate) fn get_retry_delay_ms(
     error: &ProviderError,
     retry_index: u32,
     max_retry_delay_ms: Option<u64>,
 ) -> Result<f64, String> {
-    // 第一优先级：`retry-after-ms`（毫秒）。空字符串按“头不存在”处理——对应 TS 里
-    // `if (retryAfterMs)` 的真值判断（`"0"` 非空，仍会被解析为 0）。
-    if let Some(retry_after_ms) = error
-        .header("retry-after-ms")
-        .filter(|value| !value.is_empty())
-    {
-        let value = parse_float(&retry_after_ms);
-        // `is_finite` 同时排除 NaN 与 ±Infinity（对应 TS 的 `Number.isFinite`）。
-        if value.is_finite() {
-            return validate_server_retry_delay_ms(value, max_retry_delay_ms, &error.message);
-        }
+    match server_retry_delay_ms(error) {
+        Some(delay) => validate_server_retry_delay_ms(delay, max_retry_delay_ms, &error.message),
+        None => Ok(local_retry_delay_ms(retry_index)),
     }
-
-    // 第二优先级：`retry-after`。先按秒数解析；不是数字时按 HTTP 日期解释，延迟为
-    // “服务端日期 - 现在”。日期在过去时延迟为负，后续睡眠会夹到 0。
-    if let Some(retry_after) = error
-        .header("retry-after")
-        .filter(|value| !value.is_empty())
-    {
-        let seconds = parse_float(&retry_after);
-        let delay_ms = if seconds.is_nan() {
-            parse_retry_after_date(&retry_after) - now_ms()
-        } else {
-            seconds * 1000.0
-        };
-        if delay_ms.is_finite() {
-            return validate_server_retry_delay_ms(delay_ms, max_retry_delay_ms, &error.message);
-        }
-    }
-
-    // 兜底：指数退避。`powi` 的指数是 i32，超过 2^31 的重试序号在实践中不可达。
-    let exponential_delay = (0.5 * 2f64.powi(retry_index as i32)).min(8.0) * 1000.0;
-    Ok(exponential_delay * (1.0 - default_jitter() * 0.25))
 }
 
 /// `createAbortError()`：`name = "AbortError"` 的 `"Request aborted"`。
@@ -1633,125 +1626,9 @@ pub fn create_abort_error() -> crate::error::AiError {
         .with_name("AbortError")
 }
 
-/// `abortableSleep(ms, signal)`：睡 `ms` 毫秒，期间可被 `signal` 打断。
-///
-/// 没有 signal 时退化为普通 `tokio::time::sleep`；有 signal 时先做一次“已中止”预检查
-/// （对应 TS 在 `new Promise` 里立即 reject），再用 `select!` 让取消与定时器赛跑。
-/// 唯一的错误是 `AbortError`；负延迟按 0 处理，小数毫秒向零截断为整毫秒
-/// （`Duration::from_millis` 只接受整数）。
-// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定。
-#[allow(clippy::result_large_err)]
-async fn abortable_sleep(
-    ms: f64,
-    signal: Option<&AbortScope>,
-) -> Result<(), crate::error::AiError> {
-    let Some(scope) = signal else {
-        crate::timers::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)).await;
-        return Ok(());
-    };
-    if scope.is_aborted() {
-        return Err(create_abort_error());
-    }
-    let token = scope.token();
-    // 预检查与 select 之间不存在丢唤醒：`CancellationToken::cancelled()` 在令牌已取消时
-    // 会立即完成，因此这里即使被抢先取消也会立刻返回 AbortError。
-    // 取消时 select 丢弃 sleep future，定时器随之中止；不需要额外的清理。
-    tokio::select! {
-        _ = crate::timers::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64)) => Ok(()),
-        _ = token.cancelled() => Err(create_abort_error()),
-    }
-}
-
-/// `retryProviderRequest(request, options)`。
-///
-/// 每次重试都是一次全新的 SDK 请求，因此 `X-Stainless-Retry-Count` 保持为 0。
-///
-/// # 参数与调用约定
-///
-/// - `request`：`FnMut`，每次尝试调用一次；它必须自己构造新请求（不得复用已被消费的
-///   body/流）。调用只会在上一次的 future 完成后发生，因此不会并发发起两次尝试。
-/// - `options`：见 [`ProviderRetryOptions`]；`max_retries` 缺省为 0，即只尝试一次。
-///
-/// # 返回与错误
-///
-/// - 任意一次尝试成功 → 立即返回 `Ok`（即使此时 signal 已中止）。
-/// - 重试预算耗尽、错误不可重试、或状态码命中 `no_retry_statuses` → 返回
-///   `AiErrorKind::Other`，消息是 provider 的原文。
-/// - 服务端要求的延迟超过上限 → `AiErrorKind::Other`，消息是
-///   `Server requested {n}s retry delay (max: {m}s). {message}`。
-/// - signal 在失败后被检测到已中止，或退避睡眠被打断 → `AiErrorKind::Aborted` 的
-///   `"Request aborted"`（`name = "AbortError"`）。
-///
-/// 本函数不设超时，也不主动取消已经发出的请求；这些由调用方的 HTTP 层负责。
-/// 注意取消**只在一次尝试失败之后**检查：signal 在首次请求前已中止时，首次请求仍会发出。
-// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
-#[allow(clippy::result_large_err)]
-pub async fn retry_provider_request<T, F, Fut>(
-    mut request: F,
-    options: ProviderRetryOptions,
-) -> Result<T, crate::error::AiError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, ProviderError>>,
-{
-    let max_retries = options.max_retries.unwrap_or(0);
-    let mut retries_remaining = max_retries;
-
-    loop {
-        match request().await {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                // 取消优先于重试策略：调用方主动中止时，不应该再看到服务端的错误。
-                if options
-                    .signal
-                    .as_ref()
-                    .is_some_and(|scope| scope.is_aborted())
-                {
-                    return Err(create_abort_error());
-                }
-                // 预算耗尽或错误本身不可重试：返回最后一次 provider 错误（消息原样）。
-                if retries_remaining == 0 || !is_retryable_provider_error(&error) {
-                    return Err(provider_error_to_ai_error(&error));
-                }
-                // 黑名单只在“默认可重试”之后生效；无 status 的错误不受它影响。
-                if let Some(status) = error.status
-                    && options.no_retry_statuses.contains(&status)
-                {
-                    return Err(provider_error_to_ai_error(&error));
-                }
-                // 序号必须在扣减预算之前算：0 表示第一次重试（对应指数退避的 0.5s 基数）。
-                let retry_index = (max_retries - retries_remaining) as u32;
-                retries_remaining -= 1;
-                let delay =
-                    match get_retry_delay_ms(&error, retry_index, options.max_retry_delay_ms) {
-                        Ok(delay) => delay,
-                        Err(message) => {
-                            // 服务端要求的等待超过上限：不睡眠，直接把消息作为错误返回。
-                            return Err(crate::error::AiError::new(
-                                crate::error::AiErrorKind::Other,
-                                message,
-                            ));
-                        }
-                    };
-                if let Some(observer) = &options.on_retry {
-                    let delay_ms = delay.max(0.0) as u64;
-                    observer.fire(error.status, &error.message, retry_index + 1, delay_ms);
-                }
-                // 睡眠被取消时返回 AbortError（`?` 直接向上传播）。
-                abortable_sleep(delay, options.signal.as_ref()).await?;
-            }
-        }
-    }
-}
-
-/// provider 错误 → `AiError`（保留 SDK 的 `error.message`）。
-///
-/// 只保留消息：`AiError` 没有 status/headers 字段，重试层也不向上传递它们。
-/// 需要完整失败的调用方应在闭包里另存一份（例如 `openai_responses_shared` 的
-/// `last_failure`），不要指望这个转换保留细节。
-fn provider_error_to_ai_error(error: &ProviderError) -> crate::error::AiError {
-    crate::error::AiError::new(crate::error::AiErrorKind::Other, error.message.clone())
-}
+mod request;
+pub use request::retry_provider_request;
+pub(crate) use request::retry_provider_request_before;
 
 #[cfg(test)]
 mod tests {

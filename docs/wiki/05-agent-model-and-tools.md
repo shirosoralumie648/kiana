@@ -60,6 +60,10 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 
 失败的命令工具结果若以 `Command aborted`、`Command timed out after … seconds`、`Command terminated without an exit code` 或 `Operation aborted` 结束，请求变换会追加固定说明，区分用户停止、超时与程序未提供退出码退出；成功输出、普通失败输出和带退出码的退出不加说明。
 
+### 模型限流后的等待
+
+Chat Completions、Responses、Anthropic Messages 和 Gemini 的 HTTP 429 支持 `Retry-After` 秒数与 HTTP 日期。模型接口层先按自己的设置串行重试。会话接到最终 429 后，以本地退避和服务端剩余等待时间中较长的值为准。等待超出配置上限或已配置的 Agent 剩余墙钟时间时，当前请求停止并显示还需等待多久。两个层次的等待都可取消。等待提示无效或缺失时使用本地退避。
+
 ### 空回答、纯思考与文字工具调用的重试
 
 非交互模式在空回答失败时保留已有的 `--output-last-message` 文件；有效的结构化输出仍可作为成功结果导出。
@@ -237,3 +241,7 @@ Work 模式的路由偏好由用户层 `workEngagement` 设置提供。`kiana-co
 - [ ] 更新 `crates/kiana-ai/data/` 时重建 manifest/hash，并验证 provider 顺序和编译生成表。
 - [ ] 改动 UI 可观察字段时核对协议桥接和用户可见说明，但不把 UI 的显示行为误当成后端策略。
 - [ ] 若公开 API、协议结构或稳定用户文案变化，同步更新相应协议/Wiki 页面和兼容契约。
+
+### 上游限流等待
+
+托管网关收到上游 429 时，只转交经过校验的 `Retry-After` 秒数或 HTTP 日期；缺失或无效时沿用两秒兜底。不转交上游错误正文或其他响应头，自有额度重置时间保持独立。
