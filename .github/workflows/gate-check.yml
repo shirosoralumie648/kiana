@@ -590,6 +590,12 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
+      - name: Install the Linux SSH fixture dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: -r scripts/ssh_fixture_requirements.txt
+          python3 -c 'import paramiko'
+          command -v ssh
+          command -v ssh-keygen
       - name: Build the Kiana CLI for SDK tests
         run: |
           cargo build --locked -p kiana-coding-agent --bin kiana

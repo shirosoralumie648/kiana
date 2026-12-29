@@ -1,0 +1,8 @@
+# Test-only dependencies for the Linux SSH fixture on CPython 3.12.
+bcrypt==5.1.0
+cffi==2.1.1
+cryptography==51.0.1
+invoke==3.0.3
+paramiko==5.1.0
+pycparser==3.12
+pynacl==1.6.2
