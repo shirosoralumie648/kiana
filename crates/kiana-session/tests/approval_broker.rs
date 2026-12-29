@@ -314,6 +314,22 @@ async fn expired_approval_fails_the_same_run_and_is_persisted() {
         let decision = view.decision.as_ref().expect("expired decision");
         assert_eq!(decision.decision.as_str(), "expired");
         assert_eq!(decision.decided_by, "policy");
+        let late = harness
+            .session
+            .approve_work(&view.record.approval_id)
+            .await
+            .unwrap();
+        assert_eq!(late.status, ApprovalStatus::Expired);
+        let decisions: Vec<_> = harness
+            .session
+            .session_manager()
+            .get_entries()
+            .iter()
+            .filter_map(parse_decision)
+            .filter(|decision| decision.approval_id == view.record.approval_id)
+            .collect();
+        assert_eq!(decisions.len(), 1, "late approval must not replace expiry");
+        assert_eq!(decisions[0].decided_by, "policy");
         harness.cleanup();
     })
     .await;
