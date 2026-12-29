@@ -58,7 +58,7 @@ use crate::api::google_generative_ai::parse_google_thinking;
 use crate::api::google_shared::{
     GoogleClientConfig, GoogleFailure, GoogleParamsOptions, GoogleStreamState,
     GoogleThinkingOption, build_params, build_simple_google_thinking, build_vertex_http_options,
-    finish_google_block, handle_google_chunk, read_google_events, request_stream,
+    finish_google_block, handle_google_chunk, read_google_events, request_stream_with_retry_hint,
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
@@ -133,7 +133,13 @@ pub fn stream(
                 } else {
                     StopReason::Error
                 };
-                output.error_message = Some(error.display());
+                let mut message = error.display();
+                if let Some(hint) =
+                    crate::utils::provider_retry::RateLimitRetry::from_message(&output)
+                {
+                    hint.append_retry_message(&mut message);
+                }
+                output.error_message = Some(message);
                 let reason = if output.stop_reason == StopReason::Aborted {
                     ErrorReason::Aborted
                 } else {
@@ -173,15 +179,11 @@ async fn run_stream(
     event_stream: &AssistantMessageEventStream,
     output: &mut AssistantMessage,
 ) -> Result<(), GoogleFailure> {
-    // 阶段 1：预检。与 Gemini 版一样，任何 `Some(fetch)` 都按自定义实现拒绝。
     if options.base.fetch.is_some() {
         return Err(GoogleFailure::new(
             "Custom fetch is not supported by the Google Vertex adapter",
         ));
     }
-    // 注意：Vertex 版本**没有** `No API key for provider` 检查；API key 只用于选客户端。
-    // `resolve_api_key` 会把空串/占位符/marker 归成 None，此时走 ADC：先解析项目与
-    // 位置，二者的失败同样变成流上的 error 事件（缺 key 本身不是错误）。
     let api_key = resolve_api_key(&options);
     let client = match &api_key {
         Some(api_key) => create_client_with_api_key(
@@ -222,7 +224,13 @@ async fn run_stream(
     let params = super::body_extensions::google_payload(params, model, &options.base).await;
 
     // 阶段 3：发请求；重试语义与 Gemini 版一致（只覆盖等响应头，读 body 不重试）。
-    let body = request_stream(&client, &params, &options.base).await?;
+    let mut retry = None;
+    let response =
+        request_stream_with_retry_hint(&client, &params, &options.base, &mut retry).await;
+    if let Some(hint) = retry {
+        hint.record(output);
+    }
+    let body = response?;
     let _ = event_stream.push(AssistantMessageEvent::Start {
         partial: Box::new(output.clone()),
     });

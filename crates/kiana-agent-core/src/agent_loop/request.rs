@@ -33,7 +33,7 @@ pub(super) async fn stream_assistant_response(
         .interruptible(open_stream(
             llm_context,
             config,
-            signal,
+            control,
             stream_fn,
             final_turn.is_some(),
         ))
@@ -107,7 +107,7 @@ async fn project_request_context(
 async fn open_stream(
     llm_context: TranscriptContext,
     config: &AgentLoopConfig,
-    signal: Option<CancellationToken>,
+    control: &RunControl,
     stream_fn: &StreamFn,
     final_turn: bool,
 ) -> Result<AssistantMessageEventStream, AgentLoopError> {
@@ -124,7 +124,8 @@ async fn open_stream(
         Some(default_agent_identity()),
         config.options.base.identity.clone(),
     ]);
-    options.base.signal = signal;
+    options.base.signal = control.signal.clone();
+    options.base.retry_deadline = control.deadline;
     if final_turn {
         options.tool_choice = Some(ToolChoice::None);
     }

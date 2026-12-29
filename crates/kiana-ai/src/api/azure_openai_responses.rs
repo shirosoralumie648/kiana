@@ -656,16 +656,7 @@ async fn run_azure_inner(
         timeout_ms: options.base.timeout_ms,
     };
     let client = azure_http_client(&options.base);
-    let (response, last_failure) = request_with_retry(
-        client,
-        request,
-        options.base.signal.clone(),
-        options.base.max_retries,
-        options.base.max_retry_delay_ms,
-        true,
-        options.base.on_retry.clone(),
-    )
-    .await;
+    let (response, last_failure) = request_with_retry(client, request, &options.base, true).await;
     let response = response.map_err(|error| AzureRunError {
         error,
         last_failure,
@@ -750,10 +741,9 @@ async fn run_azure(
         stream,
     )
     .await;
-    let Err(failure) = result else {
+    let Err(mut failure) = result else {
         return;
     };
-    // 失败快照与取消状态一起决定终态；error_message 在推送 error 事件前写入 output。
     let aborted = options
         .base
         .signal
@@ -764,11 +754,17 @@ async fn run_azure(
     } else {
         StopReason::Error
     };
-    output.error_message = Some(format_thrown_error(
+    let retry =
+        crate::utils::provider_retry::RateLimitRetry::import_error(output, &mut failure.error);
+    let mut message = format_thrown_error(
         failure.error,
         failure.last_failure,
         Some("Azure OpenAI API error"),
-    ));
+    );
+    if let Some(hint) = retry {
+        hint.append_retry_message(&mut message);
+    }
+    output.error_message = Some(message);
     let reason = if aborted {
         ErrorReason::Aborted
     } else {

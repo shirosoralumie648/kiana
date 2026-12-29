@@ -115,7 +115,8 @@ use crate::utils::openrouter_cost::{
 };
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::provider_retry::{
-    HeaderLookup, ProviderError, ProviderRetryOptions, retry_provider_request,
+    HeaderLookup, ProviderError, ProviderRetryOptions, RateLimitRetry,
+    retry_provider_request_before,
 };
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
@@ -2001,7 +2002,6 @@ async fn run_stream(
     };
     let mut usage_model = model.clone();
     let mut input_transformations: Option<Vec<Value>> = None;
-
     let result = run_stream_inner(
         model,
         normalized_context,
@@ -2015,7 +2015,7 @@ async fn run_stream(
 
     match result {
         Ok(()) => {}
-        Err(error) => {
+        Err(mut error) => {
             let aborted = options
                 .base
                 .signal
@@ -2026,7 +2026,9 @@ async fn run_stream(
             } else {
                 StopReason::Error
             };
-            output.error_message = Some(hosted_failure.message(error.message, aborted));
+            let retry = RateLimitRetry::import_error(&mut output, &mut error);
+            output.error_message =
+                Some(hosted_failure.message_with_retry(error.message, aborted, retry));
             let reason = if aborted {
                 ErrorReason::Aborted
             } else {
@@ -2304,10 +2306,7 @@ async fn run_stream_inner(
                         .collect::<Vec<_>>()
                 });
             let last_error_slot = Arc::new(Mutex::new(None::<AnthropicApiError>));
-            // SDK 在每次请求的 `authHeaders()` 里取 token cache 的 token；federation 交换失败
-            // 抛的是 `WorkloadIdentityError`（没有 `status`/`headers` 字段），`retryProviderRequest`
-            // 视为非 provider 错误**立即抛出**，不进入重试。这里在任何 HTTP 尝试之前交换一次，
-            // 失败直接冒泡（token 由模块级缓存复用）。
+            // Federation 鉴权失败在 HTTP 尝试之前直接返回。
             let token_auth = match client.federation.as_ref() {
                 Some(federation) => Some(
                     federation_access_token(
@@ -2334,7 +2333,7 @@ async fn run_stream_inner(
                 no_retry_statuses: Vec::new(),
                 on_retry: options.base.on_retry.clone(),
             };
-            let request_result = retry_provider_request(
+            let request_result = retry_provider_request_before(
                 || {
                     let client = &client;
                     let params = params.clone();
@@ -2370,6 +2369,7 @@ async fn run_stream_inner(
                     }
                 },
                 retry_options,
+                options.base.retry_deadline,
             )
             .await;
             match request_result {
@@ -2424,8 +2424,7 @@ async fn run_stream_inner(
                         );
                         continue;
                     }
-                    // 历史里的思考块或签名失效时剥掉后只重试一次，避免整段对话因为旧思考
-                    // 无法继续；已经剥过或没有可剥的内容则原样返回错误。
+                    // 历史思考签名失效时剥掉后只重试一次。
                     if !retried_invalid_thinking
                         && let Some(stripped) =
                             invalid_thinking_retry(&request_context, &last_error.message, output)
