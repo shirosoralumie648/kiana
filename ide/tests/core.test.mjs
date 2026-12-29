@@ -188,6 +188,25 @@ test('no tool inputs, private reasoning, system instructions or hidden approvals
     assert.equal(reviewable({ ...card, ...patch }), false);
 });
 
+test('multiline edit approvals show quoted lines and retain the exact raw request', () => {
+  const raw = JSON.stringify({ path: 'src/a', edits: [{ oldText: 'old\nline', newText: 'new\nline' }] });
+  const item = {
+    affected_resources: ['{"edit_preview_json":true}'],
+    args: { arguments_json: raw },
+    payload: { truncated: false },
+  };
+  const detail = displayArgs(item);
+  assert.match(detail, /- "old"\n- "line"\n\+ "new"\n\+ "line"/);
+  assert.ok(detail.endsWith(raw));
+  const write = JSON.stringify({ path: 'x', content: 'one\ntwo\t' });
+  assert.match(displayArgs({ ...item, args: { arguments_json: write } }), /\+ "one"\n\+ "two\\t"/);
+  const hidden = JSON.stringify({ path: 'x', content: 'a\u202eb\u200bc' });
+  assert.ok(displayArgs({ ...item, args: { arguments_json: hidden } }).includes('a\\u202eb\\u200bc'));
+  assert.equal(displayArgs({ ...item, args: { arguments_json: '{bad' } }), '{bad');
+  assert.equal(displayArgs({ ...item, payload: { truncated: true } }), '参数已隐藏或过长，无法放行。');
+  assert.equal(displayArgs({ ...item, affected_resources: [] }), JSON.stringify(item.args, null, 2));
+});
+
 test('Space high-risk command approvals show notice, full command and cwd without standing grants', () => {
   const command = 'python3 -c "' + 'x'.repeat(400) + '"';
   const item = {
