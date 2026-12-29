@@ -73,7 +73,11 @@ fn rule_read_only_question_dispatches_answer_check_and_auto_accepts() {
             notice.contains("family=run_answered、status=passed"),
             "{notice}"
         );
-        assert!(notice.contains("回答内容和完整性未核实"), "{notice}");
+        assert!(
+            notice.contains("回答非空，内容和完整性未核实。"),
+            "{notice}"
+        );
+        assert!(!notice.contains("回答内容已核实"), "{notice}");
 
         // 一张新只读工单收到失败回执时进入 needs_review。
         let fail_store = Memory::default();
