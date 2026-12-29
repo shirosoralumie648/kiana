@@ -1,7 +1,9 @@
 //! Builds print-mode result records and classifies terminal outcomes.
 
+use std::sync::Arc;
+
 use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
-use kiana_ai::types::StopReason;
+use kiana_ai::types::{AssistantContentBlock, StopReason};
 use kiana_protocol::ProtocolErrorCode;
 use kiana_protocol::result::{
     BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget,
@@ -10,7 +12,7 @@ use kiana_protocol::result::{
 use kiana_session::agent_session::{STRUCTURED_OUTPUT_MAX_ATTEMPTS, SessionStats};
 use tokio_util::sync::CancellationToken;
 
-use super::{PrintSession, lock};
+use super::{PrintErrorSink, PrintSession, RawStdout, lock};
 
 pub(super) fn last_stop_reason(session: &super::AgentSessionPrintSession) -> Option<StopReason> {
     use kiana_agent_core::AgentMessage;
@@ -202,6 +204,7 @@ pub(super) struct InvocationTerminal {
     structured_output: Option<serde_json::Value>,
     max_retries: bool,
     interrupted: bool,
+    refused: bool,
     no_answer: Option<kiana_core::content_retry::EmptyReplyKind>,
 }
 
@@ -230,9 +233,13 @@ impl InvocationTerminal {
                 budget = Some(result_budget(session, reason, snapshot.as_ref()));
             }
         }
+        let latest = latest_assistant_message(session);
+        let refused = latest
+            .as_ref()
+            .and_then(|message| message.as_assistant())
+            .is_some_and(|assistant| assistant.is_model_refusal());
         let mut no_answer = None;
         if !interrupted && budget.is_none() && stop_reason != Some(StopReason::Aborted) {
-            let latest = latest_assistant_message(session);
             if latest.as_ref().is_some_and(is_loop_guard_stop_message) {
                 stop_reason = Some(StopReason::Error);
             } else if !prompt_error && stop_reason == Some(StopReason::Stop) {
@@ -244,27 +251,33 @@ impl InvocationTerminal {
                 });
             }
         }
-        let structured_output = session.structured_output().or_else(|| {
-            per_turn_schema.and_then(|schema| {
-                let text = session.last_assistant_text()?;
-                extract_structured_output(&text, schema)
+        let structured_output = if refused {
+            None
+        } else {
+            session.structured_output().or_else(|| {
+                per_turn_schema.and_then(|schema| {
+                    let text = session.last_assistant_text()?;
+                    extract_structured_output(&text, schema)
+                })
             })
-        });
+        };
         if structured_output.is_some() {
             no_answer = None;
         }
-        let max_retries = session.structured_output_max_retries_exceeded()
-            || (reminders == STRUCTURED_OUTPUT_MAX_ATTEMPTS
-                && !prompt_error
-                && structured_output.is_none()
-                && budget.is_none()
-                && !matches!(stop_reason, Some(StopReason::Error | StopReason::Aborted)));
+        let max_retries = !refused
+            && (session.structured_output_max_retries_exceeded()
+                || (reminders == STRUCTURED_OUTPUT_MAX_ATTEMPTS
+                    && !prompt_error
+                    && structured_output.is_none()
+                    && budget.is_none()
+                    && !matches!(stop_reason, Some(StopReason::Error | StopReason::Aborted))));
         Self {
             stop_reason,
             budget,
             structured_output,
             max_retries,
             interrupted,
+            refused,
             no_answer,
         }
     }
@@ -272,6 +285,7 @@ impl InvocationTerminal {
     pub(super) fn stops_reminders(&self) -> bool {
         self.budget.is_some()
             || self.max_retries
+            || self.refused
             || self.structured_output.is_some()
             || self.no_answer.is_some()
             || matches!(
@@ -288,6 +302,7 @@ impl InvocationTerminal {
         } else if self.max_retries {
             ResultSubtype::ErrorMaxStructuredOutputRetries
         } else if prompt_error
+            || self.refused
             || self.no_answer.is_some()
             || matches!(
                 self.stop_reason,
@@ -379,7 +394,14 @@ fn result_budget(
 }
 
 /// 这条消息是不是 loop guard 硬停写下的 assistant 消息。
-pub(super) fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool {
+pub(super) fn is_retained_failure(message: &kiana_agent_core::AgentMessage) -> bool {
+    is_loop_guard_stop_message(message)
+        || message
+            .as_assistant()
+            .is_some_and(|assistant| assistant.is_model_refusal())
+}
+
+fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool {
     matches!(
         message,
         kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(assistant))
@@ -416,5 +438,92 @@ fn loop_guard_stop_message(session: &dyn PrintSession) -> Option<String> {
                 .unwrap_or_else(|| "Stopped by the loop guard (loopDetected).".to_string()),
         ),
         _ => None,
+    }
+}
+
+/// 标准 assistant 消息的文本分支（TS `assistantMsg.stopReason` 等）。
+///
+/// 返回退出码：`error`/`aborted` 与 `length` 都是 1（错误/警告写 stderr），正常结束写
+/// text 块后返回 0。text 块逐个写出（每块尾随一个 `\n`），非 text 块（如图片）跳过。
+pub(super) fn standard_assistant_exit_code(
+    assistant: &kiana_ai::types::AssistantMessage,
+    io: &Arc<dyn RawStdout>,
+    errors: &Arc<dyn PrintErrorSink>,
+) -> i32 {
+    if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
+        errors.write_line(&kiana_core::content_retry::no_answer_failure_message(0));
+        return 1;
+    }
+    if assistant.is_model_refusal() && assistant.stop_reason != StopReason::Length {
+        for block in &assistant.content {
+            if let AssistantContentBlock::Text(text) = block {
+                io.write_raw(&format!("{}\n", text.text));
+            }
+        }
+        errors.write_line(assistant.error_message.as_deref().unwrap_or("模型明确拒答"));
+        return 1;
+    }
+    match assistant.stop_reason {
+        StopReason::Error | StopReason::Aborted => {
+            // TS: `errorMessage || `Request ${stopReason}``；空串是 falsy。
+            let fallback = if assistant.stop_reason == StopReason::Error {
+                "Request error"
+            } else {
+                "Request aborted"
+            };
+            let message = match assistant.error_message.as_deref() {
+                Some(error_message) if !error_message.is_empty() => error_message,
+                _ => fallback,
+            };
+            use kiana_core::provider_diagnostic as diagnostic;
+            if let Some(quota) = diagnostic::kiana_quota_hint(message) {
+                errors.write_line(&quota);
+            } else if let Some(network) = diagnostic::endpoint_network_hint(message) {
+                errors.write_line(&network);
+            } else if let Some(mut explained) = diagnostic::classified_request_failure(message) {
+                // 上游自己说的原因才能区分“没开通这个模型”和“密钥错了”。仍写成一行，脚本好处理。
+                if diagnostic::status_code(message).is_some() {
+                    let detail = diagnostic::safe_detail(message);
+                    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+                    explained.push_str(&format!("上游原话：{detail}"));
+                }
+                errors.write_line(&explained);
+            } else {
+                if let Some(hint) = diagnostic::hint(message) {
+                    errors.write_line(&hint);
+                }
+                errors.write_line(message);
+            }
+            1
+        }
+        _ => {
+            for content in &assistant.content {
+                if let AssistantContentBlock::Text(text) = content {
+                    io.write_raw(&format!("{}\n", text.text));
+                }
+            }
+            if assistant.stop_reason == StopReason::Length {
+                errors.write_line(
+                    "Response was truncated: the model reached its output token limit.",
+                );
+                return 1;
+            }
+            // 本地预算 cap 是异常终止（不是模型自然结束）；文本仍照常写出，但退出码
+            // 与 `length` 一样为 1，并通过 raw_stop_reason 给出精确预算种类。
+            let budget_kind = match assistant.stop_reason {
+                StopReason::TurnCapped => Some("turn"),
+                StopReason::TokenCapped => Some("token"),
+                StopReason::CostCapped => Some("cost"),
+                StopReason::TimeCapped => Some("wall-clock"),
+                _ => None,
+            };
+            if let Some(kind) = budget_kind {
+                errors.write_line(&format!(
+                    "Request stopped: the {kind} budget was exhausted."
+                ));
+                return 1;
+            }
+            0
+        }
     }
 }

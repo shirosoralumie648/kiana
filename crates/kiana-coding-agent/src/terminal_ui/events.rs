@@ -91,6 +91,26 @@ pub(crate) fn content(message: &Value) -> String {
         .collect()
 }
 
+fn assistant_failure(message: &Value) -> Option<String> {
+    // An automatic retry may recover from a provider error.
+    let failure = (message["stopReason"] == "error").then(|| {
+        message["errorMessage"]
+            .as_str()
+            .unwrap_or("Model request failed")
+            .to_owned()
+    });
+    if message["stopReason"] == "length"
+        && message["diagnostics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["type"] == kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC)
+    {
+        return Some("模型拒答，输出达到长度上限".to_owned());
+    }
+    failure
+}
+
 fn cancelled(id: &str) -> Value {
     json!({"type":"extension_ui_response","id":id,"cancelled":true})
 }
@@ -348,13 +368,7 @@ impl Events {
                         self.announced.insert(id.to_owned(), call.clone());
                     }
                 }
-                // An automatic retry may recover from a provider error.
-                self.failure = (message["stopReason"] == "error").then(|| {
-                    message["errorMessage"]
-                        .as_str()
-                        .unwrap_or("Model request failed")
-                        .to_owned()
-                });
+                self.failure = assistant_failure(message);
                 self.interrupted = message["stopReason"] == "aborted";
             }
             // The scheduler can reject unknown or invalid tools before
