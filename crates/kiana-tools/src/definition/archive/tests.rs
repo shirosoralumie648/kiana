@@ -599,10 +599,12 @@ fn pruned_multimodal_preview_can_recover_original_in_same_scope() {
         timestamp: 0,
         duration_ms: None,
     };
-    let entries = vec![message_entry(
-        "entry",
-        None,
-        AgentMessage::Standard(Message::ToolResult(tool_result)),
+    let entries = vec![kiana_session_core::session_manager::SessionEntry::Message(
+        message_entry(
+            "entry",
+            None,
+            AgentMessage::Standard(Message::ToolResult(tool_result)),
+        ),
     )];
     let config = PruneConfig {
         archive: Some(archive.projection()),
