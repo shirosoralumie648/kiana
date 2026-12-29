@@ -4,6 +4,10 @@
 use super::*;
 
 mod condensation;
+mod handoff;
+
+pub(super) use handoff::PromptQueueHandoff;
+use handoff::RunPromptDelivery;
 
 use crate::integrations::ide::{IdeIntegrationError, IdeRuntimeHandle};
 use crate::requirements::RequirementSource;
@@ -34,6 +38,7 @@ struct IdeContextUpdate<'a>(&'a Core);
 impl Drop for IdeContextUpdate<'_> {
     fn drop(&mut self) {
         self.0.is_agent_run_active.store(false, Ordering::SeqCst);
+        self.0.prompt_queue_handoff.reopen();
         self.0.resolve_idle_wait_if_idle();
     }
 }
@@ -49,7 +54,7 @@ impl Drop for RewakePause<'_> {
 
 impl Core {
     /// `prompt()`（Core 版本；技能/prompt 模板来自命令快照）。分支顺序：
-    /// `agent_settled` 派发期间入 `deferred_settled_actions`；`/` 开头先试扩展命令
+    /// `agent_settled` 派发期间延后扩展发起的输入；`/` 开头先试扩展命令
     /// （命中即 Handled）；手动压缩进行中报 `CompactionInProgress`；流式时必须带
     /// `streaming_behavior`（入队返回 Queued）；否则检查模型与认证后进入 `start_run`
     /// （Started）。`preflight_result` 只在非错误的返回分支（Handled/Queued/Started）
@@ -91,7 +96,9 @@ impl Core {
             Ok(())
         };
         ensure_replay_session()?;
-        if self.is_emitting_agent_settled.load(Ordering::SeqCst) {
+        if options.source == Some(InputSource::Extension)
+            && self.is_emitting_agent_settled.load(Ordering::SeqCst)
+        {
             lock(&self.deferred_settled_actions).push(DeferredSettledAction::Prompt {
                 text,
                 options,
@@ -99,6 +106,10 @@ impl Core {
                 requirement_source: Some(req_source),
             });
             return Ok(());
+        }
+        if self.is_emitting_agent_settled.load(Ordering::SeqCst) {
+            self.prompt_queue_handoff.wait().await;
+            ensure_replay_session()?;
         }
         let expand = options.expand_prompt_templates.unwrap_or(true);
         let preflight = options.preflight_result.clone();
@@ -112,6 +123,7 @@ impl Core {
             return Err(AgentSessionError::CompactionInProgress);
         }
         let streaming = self.is_agent_run_active.load(Ordering::SeqCst);
+        let new_turn = !streaming && options.streaming_behavior.is_none();
         let direct_memory_intent = !streaming
             && replay_session_id.is_none()
             && options.source != Some(InputSource::Extension)
@@ -150,6 +162,7 @@ impl Core {
             }
             return Ok(());
         };
+        self.wait_for_prompt_delivery(new_turn).await;
         ensure_replay_session()?;
         let mut expanded = current_text;
         if expand {
@@ -160,7 +173,8 @@ impl Core {
             );
         }
         // 新回合从 deny 计数归零开始（保留 `KIANA_HOOK_DEPTH`）；流式期间排队的 steering/follow-up 属于当前回合，不重置上限。
-        if !streaming {
+        let submit_while_streaming = self.is_streaming_active();
+        if !submit_while_streaming {
             lock(&self.hook_turn).reset_turn();
             self.begin_async_hooks();
         }
@@ -183,13 +197,9 @@ impl Core {
             }
         }
         expanded = self.note_attached_reads(expanded).await;
+        self.wait_for_prompt_delivery(new_turn).await;
         ensure_replay_session()?;
-        let deliver_while_streaming = if replay_session_id.is_some() {
-            self.is_streaming_active()
-        } else {
-            streaming
-        };
-        if deliver_while_streaming {
+        if self.is_streaming_active() {
             return self.queue_streaming_prompt(expanded, current_images, &options, req);
         }
         if let Some(raw) = raw_memory_text
@@ -241,8 +251,15 @@ impl Core {
             });
         }
         ensure_replay_session()?;
-        if replay_session_id.is_some() && self.is_streaming_active() {
+        self.prepare_run_owner().await?;
+        self.wait_for_prompt_delivery(new_turn).await;
+        ensure_replay_session()?;
+        if self.is_streaming_active() {
             return self.queue_streaming_prompt(expanded, current_images, &options, req);
+        }
+        if submit_while_streaming {
+            lock(&self.hook_turn).reset_turn();
+            self.begin_async_hooks();
         }
         if let Some(runtime) = self.turn_context_runtime() {
             let cancel = &ide_cancel
@@ -255,6 +272,7 @@ impl Core {
             if self.is_agent_run_active.swap(true, Ordering::SeqCst) {
                 return self.queue_streaming_prompt(expanded, current_images, &options, req);
             }
+            self.prompt_queue_handoff.close();
             let _update = IdeContextUpdate(self);
             let trust = self.settings_manager.is_project_trusted();
             let update = tokio::select! {
@@ -288,6 +306,7 @@ impl Core {
             on_started,
             home_input,
             Some((original_text, req_source)),
+            None,
         )
         .await
     }
@@ -585,31 +604,43 @@ impl Core {
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
-        self.start_run_with_input(trigger, on_started, None, None)
+        let _follower_activity = self.follower_activity();
+        self.prepare_run_owner().await?;
+        self.start_run_with_input(trigger, on_started, None, None, None)
             .await
     }
 
-    async fn start_run_with_input(
+    fn ensure_run_writable(&self) -> Result<(), AgentSessionError> {
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "会话正在只读跟随，不能发送消息。请先接手这个会话。",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn prepare_run_owner(&self) -> Result<(), AgentSessionError> {
+        self.ensure_run_writable()?;
+        self.prepare_takeover_tools().await?;
+        self.ensure_run_writable()
+    }
+
+    pub(super) async fn start_run_with_input(
         &self,
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
         home_input: Option<String>,
         requirement: Option<(String, RequirementSource)>,
+        replay_seed: Option<RecoveryReplaySeed>,
     ) -> Result<(), AgentSessionError> {
-        let _follower_activity = self.follower_activity();
-        let _interruption = self.interruption_scope();
+        self.ensure_run_writable()?;
+        if self.is_streaming_active() || self.prompt_queue_handoff.is_closed() {
+            return Err(AgentSessionError::other(
+                "Cannot start a run while another run is active.",
+            ));
+        }
+        let interruption = self.interruption_scope();
         self.bind_async_hook_dispatch();
-        if self.with_session(SessionManager::is_read_only) {
-            return Err(AgentSessionError::other(
-                "会话正在只读跟随，不能发送消息。请先接手这个会话。",
-            ));
-        }
-        self.prepare_takeover_tools().await?;
-        if self.with_session(SessionManager::is_read_only) {
-            return Err(AgentSessionError::other(
-                "会话正在只读跟随，不能发送消息。请先接手这个会话。",
-            ));
-        }
         if let Some(refusal) = &self.execution_refusal {
             return Err(AgentSessionError::other(format!(
                 "Cannot start a run: {refusal}"
@@ -626,12 +657,12 @@ impl Core {
                 .begin_run(&self.session_id())
                 .map_err(AgentSessionError::other)?;
         }
+        let delivery = RunPromptDelivery(self);
+        self.prompt_queue_handoff.close();
+        *lock(&self.replay_seed) = replay_seed;
         let result = self
             .start_run_inner(trigger, on_started, home_input, requirement)
             .await;
-        // 重放 seed 只对一次 run 有效；即使没有收到 MessageEnd（早退/取消）也不能泄漏到
-        // 下一轮。
-        lock(&self.replay_seed).take();
         if let Some(continuity) = &self.continuity {
             let aborted = self.agent_run_abort_requested.load(Ordering::SeqCst);
             let status = if aborted {
@@ -644,7 +675,9 @@ impl Core {
             continuity.finish_run(status, result.as_ref().err().map(|error| error.to_string()));
         }
         self.rewake_ready.notify_one();
-        result
+        drop(interruption);
+        drop(delivery);
+        self.drain_deferred_settled_actions().await.and(result)
     }
 
     /// `_startRun`：一次完整 run 的驱动器。阶段划分：
@@ -652,8 +685,8 @@ impl Core {
     /// 2. 冲刷 bash/custom 待写消息，记录模型选择，再调用 `on_started`（preflight）；
     /// 3. 循环：`prompt_messages` / `continue_` 推进 agent，`handle_post_agent_run` 决定
     ///    重试/压缩/继续，`run_before_settle_boundary` 决定是否再续一轮；
-    /// 4. 收尾：清 failed_response、冲刷待写消息，派发 `agent_settled`（其错误优先于
-    ///    持久化错误、持久化错误优先于 run 本身的错误返回，对应 TS finally 的覆盖语义）。
+    /// 4. 收尾：清 failed_response、冲刷待写消息，派发 `agent_settled`。释放本轮所有权后，
+    ///    再执行该事件派发期间收集的动作。
     ///
     /// 错误来源：`prepare_run` 的检查（模型/认证/压缩）、`prompt_messages`/`continue_`
     /// 的 `AgentError`（经 `to_string` 包装为 `AgentSessionError::other`）、
@@ -763,6 +796,9 @@ impl Core {
                     .into_iter()
                     .map(|(_, message)| message.to_agent_message()),
             );
+            if !self.agent_run_abort_requested.load(Ordering::SeqCst) {
+                self.prompt_queue_handoff.reopen();
+            }
             self.agent
                 .prompt_messages(messages)
                 .await
@@ -799,6 +835,7 @@ impl Core {
         }
         .await;
 
+        self.prompt_queue_handoff.close();
         if self.agent_run_abort_requested.load(Ordering::SeqCst) {
             self.finish_cancelled_retry();
         }
@@ -812,14 +849,10 @@ impl Core {
         if let Some(share) = share {
             Box::pin(self.finish_pm_sync(share, run.is_ok() && persistence_error.is_none())).await;
         }
-        // TS 的 finally 里 `await _emitAgentSettled()` 抛错会覆盖原始结果。
-        let settled = self.emit_agent_settled().await;
-        match settled {
-            Err(error) => Err(error),
-            Ok(()) => match persistence_error {
-                Some(message) => Err(AgentSessionError::other(message)),
-                None => run,
-            },
+        self.emit_agent_settled().await;
+        match persistence_error {
+            Some(message) => Err(AgentSessionError::other(message)),
+            None => run,
         }
     }
 
@@ -833,7 +866,7 @@ impl Core {
     }
 
     /// `_emitAgentSettled`。
-    async fn emit_agent_settled(&self) -> Result<(), AgentSessionError> {
+    async fn emit_agent_settled(&self) {
         if let Some(warmer) = &self.cache_warmer {
             warmer.on_agent_settled();
         }
@@ -852,42 +885,6 @@ impl Core {
         self.is_emitting_agent_settled
             .store(false, Ordering::SeqCst);
         self.after_agent_settled(aborted);
-
-        // TS: `const deferred = this._deferredSettledActions.splice(0)` —— 一次性快照；
-        // 处理期间新入队的动作不会被同一批执行。动作的错误会向外抛出（最后 reject
-        // 原始 prompt/startRun），因此这里同样传播。
-        let deferred = std::mem::take(&mut *lock(&self.deferred_settled_actions));
-        if deferred.is_empty() {
-            self.resolve_idle_wait_if_idle();
-            return Ok(());
-        }
-        let result = async {
-            for action in deferred {
-                match action {
-                    DeferredSettledAction::Prompt {
-                        text,
-                        options: opts,
-                        replay_session_id: replay,
-                        requirement_source: req,
-                    } => {
-                        let call = self.prompt_with_replay_session(text, opts, replay, req);
-                        Box::pin(call).await?;
-                    }
-                    DeferredSettledAction::CustomMessage {
-                        message,
-                        trigger_turn,
-                        deliver_as,
-                    } => {
-                        Box::pin(self.send_custom_message(message, trigger_turn, deliver_as))
-                            .await?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        .await;
-        self.resolve_idle_wait_if_idle();
-        result
     }
 
     pub(super) fn is_streaming_active(&self) -> bool {
@@ -910,6 +907,7 @@ impl Core {
         }
         self.cancel_async_hooks();
         if self.is_agent_run_active.load(Ordering::SeqCst) {
+            self.prompt_queue_handoff.close();
             self.agent_run_abort_requested.store(true, Ordering::SeqCst);
         }
         self.abort_retry();

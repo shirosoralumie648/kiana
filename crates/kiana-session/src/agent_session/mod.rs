@@ -497,11 +497,11 @@ pub(crate) struct Core {
     event_listeners: SessionEventListeners,
     next_listener_id: AtomicU64,
     subscription: Mutex<Option<Subscription>>,
-
     // -- 运行状态标志 ------------------------------------------------------
     // 以下原子量只表达布尔/计数，不保护其它数据；它们用 `SeqCst` 读写，跨线程可见。
     /// 是否有 run（由 `prompt` / `continue_` 驱动）在执行；`is_streaming` 直接读它。
     is_agent_run_active: AtomicBool,
+    prompt_queue_handoff: run::PromptQueueHandoff,
     follower: follower::FollowerControl,
     /// run 期间收到的中止请求；`handle_agent_event` 在 `AgentStart` 时据此调用
     /// `agent.abort()`，`start_run` 的循环检查点也会直接读取。
