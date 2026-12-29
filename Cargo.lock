@@ -2931,6 +2931,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "chrono",
+ "chrono-tz",
  "ed25519-dalek",
  "encoding_rs",
  "filetime",
@@ -3336,6 +3337,7 @@ dependencies = [
 name = "kiana-pm-core"
 version = "0.1.0"
 dependencies = [
+ "chrono-tz",
  "futures",
  "kiana-json",
  "kiana-protocol",

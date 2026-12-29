@@ -118,7 +118,7 @@ test('real local D1 serves bounded history pages on ten thousand archived rows',
   const sql=`WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
    INSERT INTO pm_console_messages(desk,revision,position,at,role,text)
    SELECT desk,0,n,${Date.now()},'user',printf('synthetic archive row %05d',n)
-   FROM (SELECT desk FROM pm_console_snapshots LIMIT 1),numbers`;
+   FROM (SELECT desk FROM pm_console_snapshots_v2 LIMIT 1),numbers`;
   const cwd=fileURLToPath(new URL('..',import.meta.url));
   const wrangler=fileURLToPath(new URL('../node_modules/wrangler/bin/wrangler.js',import.meta.url));
   const env={...process.env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};

@@ -456,3 +456,41 @@ test('high-risk approvals open the review as high risk',()=>{
   block.querySelectorAll('button').find(b=>b.textContent==='允许一次').onclick();
   assert.equal(calls.review[0][4].highRisk,true);
 });
+
+test('ambiguous time requires an explicit choice and confirmation before sending',()=>{
+  const {context,briefs,calls}=sandbox(snapshot({attention:'choose_time',access:'read'}));
+  vm.runInContext('renderCards()',context);
+  const select=briefs.querySelector('select');assert.ok(select);
+  const action=briefs.querySelectorAll('button').find(b=>b.textContent==='核对时间要求');assert.ok(action);
+  assert.equal(briefs.querySelectorAll('button').some(b=>b.textContent.startsWith('派给 ')),false);
+  action.onclick();assert.match(calls.warn.at(-1),/选择/);assert.equal(calls.review.length,0);
+  select.value='none';select.onchange();action.onclick();
+  const request=calls.review.at(-1)[1];assert.equal(request.type,'set_time');assert.equal(request.time,null);assert.equal(request.confirmed,true);
+});
+test('future start hides device dispatch and explains manual follow-up',()=>{
+  const {context,briefs}=sandbox(snapshot({attention:'confirm_dispatch',access:'read',time:{earliestStart:Date.now()+60000,deadline:null,timezone:'UTC'}}));
+  vm.runInContext('renderCards()',context);
+  assert.equal(briefs.querySelectorAll('button').some(b=>b.textContent.startsWith('派给 ')),false);
+  const all=[];const visit=e=>{all.push(e.textContent);for(const child of e.children)visit(child);};visit(briefs);
+  assert.ok(all.some(t=>t.includes('自动派发暂不可用')));
+});
+
+test('clarifying a deadline sends only the chosen structured value for review',()=>{
+  const {context,briefs,calls}=sandbox(snapshot({attention:'choose_time',access:'read'}));
+  const js=readFileSync(new URL('../web/pm.js',import.meta.url),'utf8');
+  vm.runInContext(js.slice(js.indexOf('function parseTimeValues('),js.indexOf("for(const id of ['pm-earliest'")),context);
+  vm.runInContext('renderCards()',context);
+  const select=briefs.querySelector('select');select.value='deadline';select.onchange();
+  const end=briefs.querySelectorAll('input').find(el=>el.getAttribute('aria-label')==='最迟要交给我');end.value='2099-01-02T08:00';
+  briefs.querySelectorAll('button').find(b=>b.textContent==='核对时间要求').onclick();
+  const action=calls.review.at(-1)[1];assert.equal(action.time.earliestStart,null);assert.equal(action.time.deadline,new Date('2099-01-02T08:00').getTime());assert.ok(action.time.timezone);assert.equal(action.confirmed,true);
+});
+
+test('unverifiable time zone blocks dispatch and permits correcting time',()=>{
+  const {context,briefs}=sandbox(snapshot({attention:'confirm_dispatch',access:'read',time:{earliestStart:Date.now()-1000,deadline:null,timezone:'Not/A_Real_Zone'}}));
+  vm.runInContext('renderCards()',context);
+  assert.equal(briefs.querySelectorAll('button').some(b=>b.textContent.startsWith('派给 ')),false);
+  assert.ok(briefs.querySelectorAll('button').some(b=>b.textContent==='核对时间要求'));
+  const all=[];const visit=e=>{all.push(e.textContent);for(const child of e.children)visit(child);};visit(briefs);
+  assert.ok(all.some(t=>t.includes('无法在此浏览器核对')));assert.equal(all.some(t=>t.includes('Not/A_Real_Zone')),false);
+});

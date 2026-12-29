@@ -20,6 +20,7 @@ function page(storage,devices){
     input:element('input'),view:{devices},busy:false,ready:true,
   });
   vm.runInContext(`const fresh=()=>({access:'read',network:false,acceptanceCriteria:[]});let options=fresh();let draftOwner='';const draftMode='kiana.pm.draft.enabled';const draftKey=()=> 'kiana.pm.draft.'+draftOwner;const draftScopeKey=()=>draftKey()+'.scope';const draftPendingKey=()=>draftKey()+'.pending';let draftReview=null,draftPending=false;function draftPendingNotice(){document.getElementById('pm-draft-pending').hidden=!draftPending;}`,context);
+  vm.runInContext(between(pm,"let timeDraftZone=","$('#composer').onsubmit="),context);
   vm.runInContext(between(conversation,'function draftEnabled()','function clearConversationMemory()'),context);
   vm.runInContext(between(pm,'function draftReviewNotice()','function preferenceList('),context);
   return {context,element,run:source=>vm.runInContext(source,context)};
@@ -33,6 +34,12 @@ test('scope and criteria survive a reload and require review without restoring r
   b.element('scope').onclick();assert.equal(b.element('criteria').value,'file:proof.txt exists');b.element('options').returnValue='ok';b.element('options').onclose();assert.equal(b.run('!!draftReview'),false);
   const c=page(storage,devices);c.run("setupComposer('alice')");assert.equal(c.run('!!draftReview'),true);assert.equal(c.run('options.device'),'two');
   const other=page(storage,devices);other.run("setupComposer('bob')");assert.equal(other.run('input.value'),'');
+});
+test('time requirements survive draft reload and require time review',()=>{
+  const storage=new Map();const a=page(storage,devices);a.run("setupComposer('alice');input.value='明早检查';$('#pm-earliest').value='2099-01-02T08:00';$('#pm-deadline').value='2099-01-03T08:00';saveDraft()");
+  const b=page(storage,devices);b.run("setupComposer('alice')");
+  assert.equal(b.element('pm-earliest').value,'2099-01-02T08:00');assert.equal(b.element('pm-deadline').value,'2099-01-03T08:00');assert.ok(b.run('selectedTime().timezone'));
+  b.run("restoreTimeDraft({start:'2099-01-02T08:00',end:'',timezone:'changed-zone'})");assert.throws(()=>b.run('selectedTime()'),/时区已改变/);
 });
 test('old drafts require choosing a target; simple automatic drafts do not',()=>{
   const storage=new Map([['kiana.pm.draft.alice','old']]);const old=page(storage,devices);old.run("setupComposer('alice')");assert.equal(old.run('draftReview.legacy'),true);old.element('scope').onclick();old.element('options').returnValue='ok';old.element('options').onclose();assert.equal(old.run('draftReview.legacy'),true);

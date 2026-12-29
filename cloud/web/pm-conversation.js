@@ -56,8 +56,8 @@ function saveDraft(){
     if(input.value){
       sessionStorage.setItem(draftKey(),input.value);
       // Keep the unconfirmed scope until the user has reviewed it.
-      if(!draftReview)sessionStorage.setItem(draftScopeKey(),JSON.stringify({version:1,text:input.value,project:options.project||'',device:options.device||'',criteria:options.acceptanceCriteria,hadRights:options.access!=='read'||options.network}));
-      else if(draftReview.saved)sessionStorage.setItem(draftScopeKey(),JSON.stringify({...draftReview.saved,text:input.value}));
+      if(!draftReview)sessionStorage.setItem(draftScopeKey(),JSON.stringify({version:1,text:input.value,project:options.project||'',device:options.device||'',criteria:options.acceptanceCriteria,hadRights:options.access!=='read'||options.network,timeDraft:timeDraft()}));
+      else if(draftReview.saved)sessionStorage.setItem(draftScopeKey(),JSON.stringify({...draftReview.saved,text:input.value,timeDraft:timeDraft()}));
     }else{sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());draftReview=null;draftReviewNotice();}
   }catch{try{sessionStorage.removeItem(draftScopeKey());}catch{}}
 }
@@ -67,7 +67,7 @@ function setupComposer(owner){
   if(owner!==draftOwner){
     draftOwner=owner;
     document.getElementById('pm-draft').checked=draftEnabled();
-    options=fresh();draftReview=null;draftPending=false;
+    options=fresh();draftReview=null;draftPending=false;clearTime();
     try{
       draftPending=draftEnabled()&&sessionStorage.getItem(draftPendingKey())==='1';
       input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';
@@ -76,6 +76,7 @@ function setupComposer(owner){
         let saved=null;try{saved=JSON.parse(raw);}catch{}
         if(saved?.version===1&&saved.text===input.value&&typeof saved.project==='string'&&typeof saved.device==='string'&&Array.isArray(saved.criteria)&&saved.criteria.every(c=>typeof c==='string')&&typeof saved.hadRights==='boolean'&&Boolean(saved.project)===Boolean(saved.device)){
           options={...fresh(),...(saved.project?{project:saved.project,device:saved.device}:{}),acceptanceCriteria:saved.criteria};
+          restoreTimeDraft(saved.timeDraft);
           if(saved.project||saved.criteria.length||saved.hadRights)draftReview={legacy:false,saved};
         }else draftReview={legacy:true};
       }

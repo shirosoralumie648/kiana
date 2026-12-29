@@ -215,6 +215,7 @@ impl Account {
         let desk = self.state.id().to_string();
         let mut batch = Vec::new();
         for table in [
+            "pm_console_snapshots_v2",
             "pm_console_snapshots",
             "pm_console_messages",
             "pm_console_tickets",

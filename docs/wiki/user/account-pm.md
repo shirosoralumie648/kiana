@@ -58,6 +58,8 @@ kiana work pm send "检查项目说明" --project gallery --device Builder \
 kiana work pm status --json
 ```
 
+**在做**（#792，最后核对 2026-12-29）：未能确定有无时间要求时先澄清；网页可填写一次性最早开始和交付截止，终端可用 `kiana work pm time TASK_ID none --confirm` 确认没有时间要求，或用 `time TASK_ID 最早开始毫秒 截止毫秒 时区 --confirm` 设置 UTC 毫秒（不用的一项写 `-`）。定点自动派发尚不可用，需到时间后回来手动确认。
+
 `--wait` 和 `work -p` 最多等待 120 秒。需要选择设备、出现审批或任务结束时提前返回。查看 `tickets` 内的 `state`、`attention`、`choices` 和 `approvals` 确定下一步。命令成功代表成功访问了管家。只有 `accepted` 表示已取得执行设备的验收回执。无法自动确认的目标进入 `needs_review`，请回项目复核。
 
 从结果中复制对应的 `taskId` 与 `requestId`，只执行与你的决定相符的一条命令。

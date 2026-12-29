@@ -329,7 +329,8 @@ impl Store for Account {
         } else {
             None
         };
-        self.write_pm_snapshot(desk, uncompacted).await?;
+        self.write_pm_snapshot(desk, uncompacted, desk.revision.saturating_sub(1))
+            .await?;
         self.changed();
         if let Some(previous) = before {
             let _ = crate::service::push::notify(&self.state, &self.env, &previous, desk).await;

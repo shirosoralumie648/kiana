@@ -63,6 +63,34 @@ fn criteria_summary(task: &Value) -> String {
     }
 }
 
+fn time_gate(task: &Value, id: &str, title: &str) -> Option<Row> {
+    let time = time_view::summary(task);
+    if task["attention"] == "choose_time" {
+        let current = time
+            .as_ref()
+            .map_or_else(String::new, |(_, summary)| format!("\n{summary}"));
+        return Some(Row {
+            title: format!("确认没有时间要求 · {title}"),
+            details: format!(
+                "{id}{current}\n仅在确认没有开始时间或截止要求时选择。若有时间要求，请在网页设置或使用 kiana work pm time。"
+            ),
+            action: Some(json!({"type":"set_time","taskId":id,"time":null,"confirmed":true})),
+            criteria_for: None,
+            review: None,
+        });
+    }
+    if let Some((false, summary)) = time {
+        return Some(Row {
+            title: format!("时间无法核对 · {title}"),
+            details: format!("{id} · {summary}\n请在网页或用 kiana work pm time 重新设置。"),
+            action: None,
+            criteria_for: None,
+            review: None,
+        });
+    }
+    None
+}
+
 fn rows(view: &Value, page: usize) -> Vec<Row> {
     let mut items = Vec::new();
     if page == 0 {
@@ -102,7 +130,12 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                 .join("、");
             items.push(Row {
                 title: format!("{state}  {title}"),
-                details: format!("{id} · {checks}{}", planning_details(task)),
+                details: format!(
+                    "{id} · {checks}{}{}",
+                    planning_details(task),
+                    time_view::summary(task)
+                        .map_or_else(String::new, |(_, summary)| format!("\n{summary}"))
+                ),
                 action: None,
                 criteria_for: None,
                 review: None,
@@ -128,6 +161,12 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                 }
             }
         }
+        if let Some(row) = time_gate(task, id, &title) {
+            items.push(row);
+            continue;
+        }
+        let time_detail = time_view::summary(task)
+            .map_or_else(String::new, |(_, summary)| format!("\n{summary}"));
         let needs_criteria = task["attention"] == "needs_criteria";
         for option in array(task, "choices") {
             let target = (
@@ -138,7 +177,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
             if needs_criteria {
                 items.push(Row {
                     title: format!("补验收标准并派给 {} · {}", val(option, "name"), val(option, "project")),
-                    details: format!("{title}\n按 Enter 后输入验收条件（例如 file:README.md exists），再按 Enter 派工。"),
+                    details: format!("{title}{time_detail}\n按 Enter 后输入验收条件（例如 file:README.md exists），再按 Enter 派工。"),
                     action: None,
                     criteria_for: Some(target),
                     review: None,
@@ -146,7 +185,7 @@ fn rows(view: &Value, page: usize) -> Vec<Row> {
                 continue;
             }
             items.push(Row{title:format!("派给 {} · {}",val(option,"name"),val(option,"project")),
-                details:format!("{title}\n设备 {} · 权限 {} · 联网 {}\n验收 {}{}",val(option,"device"),val(task,"access"), if task["network"]==true{"允许"}else{"禁止"},criteria_summary(task),planning_details(task)),
+                details:format!("{title}{time_detail}\n设备 {} · 权限 {} · 联网 {}\n验收 {}{}",val(option,"device"),val(task,"access"), if task["network"]==true{"允许"}else{"禁止"},criteria_summary(task),planning_details(task)),
                 action:Some(json!({"type":"choose","taskId":id,"device":option["device"],"project":option["project"],"confirmed":true})),
                 criteria_for:None, review:None});
         }
@@ -547,6 +586,31 @@ fn abort(task: tokio::task::JoinHandle<Result<Value, CloudError>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_dispatch_shows_verified_time_and_blocks_invalid_zone() {
+        let mut view = json!({"conversation":[],"tickets":[{"taskId":"pm-r-0","project":"gallery","state":"queued","attention":"confirm_dispatch","objective":"检查 README","acceptanceCriteria":[],"time":{"earliestStart":0,"deadline":null,"timezone":"Asia/Shanghai"},"choices":[{"device":"dev-1","name":"本机","project":"gallery"}]}]});
+        let overview = rows(&view, 1);
+        assert!(overview[0].details.contains("Asia/Shanghai"));
+        let items = rows(&view, 2);
+        assert!(items[0].action.is_some());
+        assert!(items[0].details.contains("Asia/Shanghai"));
+        assert!(items[0].details.contains("+08:00"));
+        assert!(items[0].details.contains("UTC 1970-01-01"));
+        view["tickets"][0]["time"]["timezone"] = json!("Fake/Zone");
+        let items = rows(&view, 2);
+        assert!(items[0].action.is_none());
+        assert!(items[0].details.contains("无法核对"));
+    }
+
+    #[test]
+    fn unresolved_time_offers_clarification_instead_of_dispatch() {
+        let view = json!({"conversation":[],"tickets":[{"taskId":"pm-r-0","project":"gallery","state":"queued","attention":"choose_time","objective":"稍后检查","acceptanceCriteria":[],"choices":[{"device":"dev-1","name":"本机","project":"gallery"}]}]});
+        let rows = rows(&view, 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action.as_ref().unwrap()["type"], "set_time");
+        assert!(rows[0].action.as_ref().unwrap()["time"].is_null());
+    }
 
     #[test]
     fn needs_criteria_card_supplies_choose_with_entered_acceptance() {

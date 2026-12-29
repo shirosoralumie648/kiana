@@ -283,6 +283,7 @@ const waiting = t => !!t.attention || t.approvals.length > 0;
 const rights = t => t.network ? pmText("写入、执行和联网","Writes, commands and network") :
   ({read:pmText("只读","Read-only"),write:pmText("写入","Write"),execute:pmText("写入和执行","Write and run commands")})[t.access];
 const attention = {
+  choose_time:'请明确时间的含义；在确认之前不会派工。',
   confirm_dispatch:'请核对目标、权限与验收条件，选择设备后确认派工。',
   needs_criteria:'写入或执行类工单需要明确的验收标准。请补充验收条件后确认派工。',
   choose_project:'请选择项目与设备。', choose_device:'请选择接单设备。',
@@ -304,10 +305,36 @@ function button(text,action,primary=false) {
   const el=node('button',text,primary?'action positive':'action');
   el.type='button'; el.onclick=action; return el;
 }
+function timeVerifiable(time) {
+  if(!time)return true;
+  if(typeof time.timezone!=='string'||!time.timezone)return false;
+  const values=[time.earliestStart,time.deadline].filter(value=>value!=null);
+  if(!values.length||values.some(value=>typeof value!=='number'||!Number.isFinite(value)))return false;
+  try {
+    const format=new Intl.DateTimeFormat(document.documentElement.lang,{timeZone:time.timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,timeZoneName:'longOffset'});
+    for(const value of values)format.format(new Date(value));
+    return true;
+  }catch{return false;}
+}
+function timeFacts(time) {
+  if(!time)return [];
+  if(!timeVerifiable(time))return [fact(pmText('时间或时区无法在此浏览器核对，请重新设置时间后再派工。','The time or time zone cannot be verified in this browser. Set the time again before dispatch.'))];
+  const lines=[];
+  for(const [key,zh,en] of [['earliestStart','最早能动手','Earliest start'],['deadline','最迟要交给我','Delivery deadline']]){
+    if(time[key]==null)continue;
+    const date=new Date(time[key]);
+    const formatted=new Intl.DateTimeFormat(document.documentElement.lang,{timeZone:time.timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,timeZoneName:'longOffset'}).format(date);
+    lines.push(fact(pmText(zh,en)+'：'+formatted+' · '+(time.timezone||pmText('时区未知','Unknown time zone'))));
+  }
+  if(lines.length)lines.push(fact(pmText('夏令时回拨时本地时间可能出现两次；这里采用浏览器默认选择的时刻，请核对上方 UTC 偏移。如需另一次，目前请改用不重复的时间。','A local time can occur twice when daylight saving time ends. The browser selects one occurrence by default; check the UTC offset above. The other occurrence cannot currently be selected; choose a time outside the repeated hour.')));
+  if(lines.length)lines.push(fact(pmText('暂时估不准耗时，不能保证按时交付。定时自动派发暂不可用；到最早开始时间后，请回来选择设备并确认。','Duration is unknown; delivery by the deadline is not guaranteed. Automatic scheduled dispatch is unavailable; return after the earliest start to choose a device and confirm.')));
+  return lines;
+}
 function contract(task) {
   const device=view.devices.find(d=>d.id===task.device);
   const content=[fact(task.objective),fact((task.project||pmText("待选项目","Select a project"))+' · '+
     (device?.name||task.device||pmText("待选设备","Select a device"))+' · '+rights(task))];
+  content.push(...timeFacts(task.time));
   if(task.device) content.push(fact(pmText("设备编号 ","Device ID ")+task.device,true));
   if(task.plan){
     content.push(fact(task.plan.reason),fact(task.plan.routingNote));
@@ -457,6 +484,40 @@ function approvalQueueBlock() {
   block.append(approval(current.task,current.card));
   return block;
 }
+function timeChoice(task){
+  const box=node('section',undefined,'time-choice');
+  box.append(node('strong',pmText('明确时间要求','Clarify time requirements')));
+  const select=document.createElement('select');
+  select.setAttribute('aria-label',pmText('时间要求的含义','Meaning of the time requirement'));
+  for(const [value,zh,en] of [['','请选择','Choose'],['none','没有时间要求','No time requirement'],['start','最早能动手','Earliest start'],['deadline','最迟要交给我','Delivery deadline'],['both','同时指定开始和截止','Both start and deadline']]){
+    const option=node('option',pmText(zh,en));option.value=value;select.append(option);
+  }
+  const start=document.createElement('input'),end=document.createElement('input');
+  start.type=end.type='datetime-local';start.step=end.step='60';
+  start.setAttribute('aria-label',pmText('最早能动手','Earliest start'));
+  end.setAttribute('aria-label',pmText('最迟要交给我','Delivery deadline'));
+  const zone=Intl.DateTimeFormat().resolvedOptions().timeZone||'';
+  const startLabel=node('label',pmText('最早能动手','Earliest start'));startLabel.append(start);
+  const endLabel=node('label',pmText('最迟要交给我','Delivery deadline'));endLabel.append(end);
+  const sync=()=>{startLabel.hidden=!['start','both'].includes(select.value);endLabel.hidden=!['deadline','both'].includes(select.value);};
+  select.onchange=sync;sync();
+  box.append(select,startLabel,endLabel,fact(pmText('时间按本机时区填写：','Times use your device time zone: ')+(zone||pmText('无法确定','unknown'))));
+  box.append(button(pmText('核对时间要求','Review time requirements'),()=>{
+    if(!select.value)return warn(pmText('请先选择时间要求的含义。','Choose what the time requirement means first.'));
+    if((['start','both'].includes(select.value)&&!start.value)||(['deadline','both'].includes(select.value)&&!end.value))return warn(pmText('请填写所选的日期和时间。','Enter the selected date and time.'));
+    let time=null;
+    try{
+      if(select.value!=='none'){
+        if(zone!==Intl.DateTimeFormat().resolvedOptions().timeZone)throw new Error(pmText('本机时区已改变，请重新打开工单并选择时间。','Your time zone changed. Reopen the ticket and choose the time.'));
+        time=parseTimeValues(['start','both'].includes(select.value)?start.value:'',['deadline','both'].includes(select.value)?end.value:'',zone);
+      }
+    }catch(error){return warn(error.message);}
+    const label=pmText('确认时间要求','Confirm time requirements');
+    const details=[fact(label),...(time?timeFacts(time):[fact(pmText('没有时间要求','No time requirement'))]),fact(pmText('确认时间不会直接派工；之后仍需核对设备和权限。','Confirming the time does not dispatch; the device and permissions still need review.'))];
+    review(task,{type:'set_time',taskId:task.taskId,time,confirmed:true},label,details);
+  },true));
+  return box;
+}
 function ticket(task,opened) {
   const item=node('details'), summary=node('summary'), top=node('div',undefined,'item-head');
   item.dataset.task=task.taskId;
@@ -467,7 +528,14 @@ function ticket(task,opened) {
   summary.append(top,node('p',task.objective,'objective'),node('span',time+' · '+rights(task),'stamp'));
   const detail=node('div',undefined,'detail');
   if(task.attention&&(!task.plan||attention[task.attention]))detail.append(node('p',attention[task.attention]||'请核对设备和权限。'));
-  if(task.attention==='needs_criteria'){
+  const canSetTime=task.state==='queued'&&!task.device&&(!task.expiresAt||task.expiresAt>Date.now())&&(task.time?.deadline==null||task.time.deadline>Date.now());
+  if(canSetTime&&(task.attention==='choose_time'||task.time))detail.append(timeChoice(task));
+  if(task.time?.deadline!=null&&task.time.deadline<=Date.now())detail.append(fact(pmText('交付截止时间已过，请新建工单。','The deadline has passed. Create a new ticket.')));
+  const unverifiedTime=!timeVerifiable(task.time);
+  const futureStart=task.time?.earliestStart!=null&&task.time.earliestStart>Date.now();
+  const expiredDeadline=task.time?.deadline!=null&&task.time.deadline<=Date.now();
+  if(futureStart)detail.append(fact(pmText('定时自动派发暂不可用。请在最早开始时间后回来选择设备并确认。','Automatic scheduled dispatch is unavailable. Return after the earliest start to choose a device and confirm.')));
+  if(task.attention==='needs_criteria'&&!futureStart&&!expiredDeadline&&!unverifiedTime){
     const area=document.createElement('textarea');
     area.rows=3; area.className='criteria-input';
     area.placeholder='每行一条验收条件，例如 file:README.md exists';
@@ -488,7 +556,7 @@ function ticket(task,opened) {
             fact(pmText("确认后才会发送到执行设备。","Sent to the executor only after confirmation."))]);
       }));
     }
-  }else for(const option of task.choices||[]){
+  }else if(task.attention!=='choose_time'&&!futureStart&&!expiredDeadline&&!unverifiedTime)for(const option of task.choices||[]){
     const title=pmText("派给 ","Dispatch to ")+option.name+' · '+option.project;
     detail.append(button(title,()=>review(task,
       {type:'choose',taskId:task.taskId,device:option.device,project:option.project,confirmed:true},

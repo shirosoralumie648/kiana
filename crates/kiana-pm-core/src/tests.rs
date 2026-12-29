@@ -42,6 +42,30 @@ fn say(id: &str, text: &str) -> Request {
     serde_json::from_value(json!({"id":id,"action":{"type":"message","text":text}})).unwrap()
 }
 
+async fn clarify_no_time(
+    store: &Memory,
+    pool: &[Device],
+    task_id: &str,
+    request_id: &str,
+    now: u64,
+) -> Desk {
+    let clear: Request = serde_json::from_value(json!({"id":request_id,"action":{"type":"set_time","taskId":task_id,"time":null,"confirmed":true}})).unwrap();
+    apply(store, pool, clear, now).await.unwrap().0
+}
+
+async fn confirm_no_time_and_choose(
+    store: &Memory,
+    pool: &[Device],
+    task_id: &str,
+    request_id: &str,
+    now: u64,
+) -> (Desk, Vec<Outbound>) {
+    let clear: Request = serde_json::from_value(json!({"id":format!("{request_id}-time"),"action":{"type":"set_time","taskId":task_id,"time":null,"confirmed":true}})).unwrap();
+    apply(store, pool, clear, now).await.unwrap();
+    let choose: Request = serde_json::from_value(json!({"id":format!("{request_id}-choose"),"action":{"type":"choose","taskId":task_id,"device":pool[0].id,"project":pool[0].ceiling.projects[0],"confirmed":true}})).unwrap();
+    apply(store, pool, choose, now).await.unwrap()
+}
+
 #[test]
 fn devices_are_explicit_and_capability_bounded() {
     let a = device("laptop", "docs");
@@ -296,6 +320,238 @@ fn unready_device_is_not_offered_and_receipt_reason_is_classified() {
                 .unwrap()
                 .text
                 .contains("需要复核：模型鉴权失败")
+        );
+    });
+}
+
+#[test]
+fn saved_time_blocks_early_or_late_manual_choose() {
+    block_on(async {
+        let store = Memory::default();
+        let (mut desk, out) = apply(
+            &store,
+            &[],
+            say("time", "@gallery 检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        desk.tickets[0].time = Some(TicketTime {
+            earliest_start: Some(100),
+            deadline: Some(200),
+            timezone: "+08:00".into(),
+        });
+        store.save(&desk).await.unwrap();
+        let choose = |id| {
+            serde_json::from_value(json!({"id":id,"action":{"type":"choose","taskId":"pm-time-0","device":"runner","project":"gallery","confirmed":true}})).unwrap()
+        };
+        let devices = [device("runner", "gallery")];
+        assert!(matches!(
+            apply(&store, &devices, choose("early"), 99).await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            apply(&store, &devices, choose("late"), 200).await,
+            Err(Error::Conflict)
+        ));
+        let (_, out) = apply(&store, &devices, choose("on-time"), 100)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+    });
+}
+
+#[test]
+fn time_words_require_resolution_and_manual_dispatch() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let (state, out) = apply(
+            &store,
+            &devices,
+            say("words", "@gallery 明早八点才开始检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+        let choose = |id| {
+            serde_json::from_value(json!({"id":id,"action":{"type":"choose","taskId":"pm-words-0","device":"runner","project":"gallery","confirmed":true}})).unwrap()
+        };
+        assert!(matches!(
+            apply(&store, &devices, choose("unresolved"), 2).await,
+            Err(Error::Conflict)
+        ));
+        let set: Request = serde_json::from_value(json!({"id":"set","action":{"type":"set_time","taskId":"pm-words-0","confirmed":true,"time":{"earliestStart":100,"deadline":200,"timezone":"Asia/Shanghai"}}})).unwrap();
+        let (state, out) = apply(&store, &devices, set, 3).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(state.tickets[0].expires_at, 200);
+        assert!(matches!(
+            apply(&store, &devices, choose("early"), 99).await,
+            Err(Error::Conflict)
+        ));
+        assert!(advance(&store, 100).await.unwrap().1.is_empty());
+        let (_, out) = apply(&store, &devices, choose("ready"), 100).await.unwrap();
+        assert_eq!(out.len(), 1);
+    });
+}
+
+#[test]
+fn explicit_deadline_is_not_the_default_one_hour_expiry() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let request: Request = serde_json::from_value(json!({"id":"deadline","action":{"type":"message","text":"@gallery 检查 README.md 是否存在","time":{"earliestStart":null,"deadline":36_000_000u64,"timezone":"Asia/Shanghai"}}})).unwrap();
+        let (state, out) = apply(&store, &devices, request, 1).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(state.tickets[0].expires_at, 36_000_000);
+        assert_eq!(
+            state.tickets[0].attention.as_deref(),
+            Some("confirm_dispatch")
+        );
+    });
+}
+
+#[test]
+fn reschedule_and_cancel_survive_reload_without_old_wake_dispatch() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let request: Request = serde_json::from_value(json!({"id":"start","action":{"type":"message","text":"@gallery 检查 README.md 是否存在","time":{"earliestStart":100,"deadline":500,"timezone":"Asia/Shanghai"}}})).unwrap();
+        let (_, out) = apply(&store, &devices, request, 1).await.unwrap();
+        assert!(out.is_empty());
+        let move_time: Request = serde_json::from_value(json!({"id":"move","action":{"type":"set_time","taskId":"pm-start-0","confirmed":true,"time":{"earliestStart":300,"deadline":500,"timezone":"Asia/Shanghai"}}})).unwrap();
+        apply(&store, &devices, move_time, 2).await.unwrap();
+        assert!(advance(&store, 100).await.unwrap().1.is_empty());
+        assert!(advance(&store, 100).await.unwrap().1.is_empty());
+        let choose: Request = serde_json::from_value(json!({"id":"pick","action":{"type":"choose","taskId":"pm-start-0","device":"runner","project":"gallery","confirmed":true}})).unwrap();
+        assert!(matches!(
+            apply(&store, &devices, choose.clone(), 100).await,
+            Err(Error::Conflict)
+        ));
+        let cancel: Request = serde_json::from_value(
+            json!({"id":"cancel","action":{"type":"cancel","taskId":"pm-start-0"}}),
+        )
+        .unwrap();
+        apply(&store, &devices, cancel, 101).await.unwrap();
+        assert!(advance(&store, 300).await.unwrap().1.is_empty());
+        assert!(matches!(
+            apply(&store, &devices, choose, 300).await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            store
+                .load()
+                .await
+                .unwrap()
+                .ticket("pm-start-0")
+                .unwrap()
+                .state,
+            State::Cancelled
+        );
+    });
+}
+
+#[test]
+fn explicit_timeout_is_retained_when_deadline_is_later() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let request: Request = serde_json::from_value(json!({"id":"bound","action":{"type":"message","text":"@gallery 检查 README.md 是否存在","timeoutSeconds":30,"time":{"earliestStart":100_000,"deadline":900_000,"timezone":"Asia/Shanghai"}}})).unwrap();
+        let (state, out) = apply(&store, &devices, request, 1).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(state.tickets[0].timeout_seconds, Some(30));
+        assert_eq!(state.tickets[0].expires_at, 130_000);
+        let change: Request = serde_json::from_value(json!({"id":"change","action":{"type":"set_time","taskId":"pm-bound-0","confirmed":true,"time":{"earliestStart":200_000,"deadline":900_000,"timezone":"Asia/Shanghai"}}})).unwrap();
+        let (state, _) = apply(&store, &devices, change, 2).await.unwrap();
+        assert_eq!(state.tickets[0].expires_at, 230_000);
+    });
+}
+
+#[test]
+fn future_week_language_and_unknown_redispatch_require_time_choice() {
+    block_on(async {
+        let devices = [device("runner", "gallery")];
+        for (id, text) in [
+            ("zh", "@gallery 下周一再检查 README.md 是否存在"),
+            ("en", "@gallery check README.md next Monday at 8 am"),
+        ] {
+            let store = Memory::default();
+            let (state, out) = apply(&store, &devices, say(id, text), 1).await.unwrap();
+            assert!(out.is_empty());
+            assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+        }
+        let store = Memory::default();
+        let request: Request = serde_json::from_value(json!({"id":"redo","action":{"type":"redispatch","taskId":"archived","objective":"检查 README.md 是否存在","project":"gallery","acceptanceCriteria":["file:README.md exists"],"access":"read","network":false,"confirmed":true}})).unwrap();
+        let (state, out) = apply(&store, &devices, request, 1).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+    });
+}
+
+#[test]
+fn plain_read_can_dispatch_but_unclassified_instruction_must_clarify() {
+    block_on(async {
+        let devices = [device("runner", "gallery")];
+        let ordinary = Memory::default();
+        let (_, out) = apply(
+            &ordinary,
+            &devices,
+            say("ordinary", "@gallery 请检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        let unknown = Memory::default();
+        let (state, out) = apply(
+            &unknown,
+            &devices,
+            say("unknown", "@gallery 等太阳升起再检查 README.md"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+    });
+}
+
+#[test]
+fn rejects_unknown_timezones_and_impossible_offsets() {
+    block_on(async {
+        for zone in ["Fake/Zone", "+14:01", "+25:00"] {
+            let store = Memory::default();
+            let devices = [device("runner", "gallery")];
+            let request: Request = serde_json::from_value(json!({"id":"bad-zone","action":{"type":"message","text":"@gallery 检查 README.md 是否存在","time":{"earliestStart":100,"deadline":200,"timezone":zone}}})).unwrap();
+            assert!(matches!(
+                apply(&store, &devices, request, 1).await,
+                Err(Error::Invalid)
+            ));
+            assert!(store.load().await.unwrap().tickets.is_empty());
+        }
+    });
+}
+
+#[test]
+fn distant_deadline_keeps_delivery_time_but_bounds_device_lease() {
+    block_on(async {
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let request: Request = serde_json::from_value(json!({"id":"distant","action":{"type":"message","text":"@gallery 检查 README.md 是否存在","time":{"earliestStart":null,"deadline":900_000_000u64,"timezone":"Asia/Shanghai"}}})).unwrap();
+        let (_, out) = apply(&store, &devices, request, 1).await.unwrap();
+        assert!(out.is_empty());
+        let choose: Request = serde_json::from_value(json!({"id":"distant-pick","action":{"type":"choose","taskId":"pm-distant-0","device":"runner","project":"gallery","confirmed":true}})).unwrap();
+        let (state, out) = apply(&store, &devices, choose, 2).await.unwrap();
+        let Frame::TaskDispatch(frame) = &out[0].frame else {
+            panic!("expected dispatch");
+        };
+        assert_eq!(frame.expires_at, 2 + 7 * 86_400_000);
+        assert_eq!(
+            state.tickets[0].time.as_ref().unwrap().deadline,
+            Some(900_000_000)
         );
     });
 }

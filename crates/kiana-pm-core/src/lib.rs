@@ -17,6 +17,7 @@ pub mod reasons;
 mod review;
 mod routing;
 mod store;
+mod timing;
 
 pub use history::{Outcome, RecentRate, TaskKind, recent_rate};
 use kiana_protocol::mesh_sync::relay::{
@@ -79,6 +80,10 @@ pub fn valid_alias(alias: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn text_ok(value: &str, limit: usize) -> bool {
     !value.trim().is_empty()
         && value.len() <= limit
@@ -136,6 +141,13 @@ pub enum Action {
         network: bool,
         #[serde(default)]
         timeout_seconds: Option<u32>,
+        #[serde(default)]
+        time: Option<TicketTime>,
+    },
+    SetTime {
+        task_id: String,
+        time: Option<TicketTime>,
+        confirmed: bool,
     },
     Redispatch {
         task_id: String,
@@ -268,6 +280,16 @@ pub struct Message {
     pub task_id: Option<String>,
 }
 
+/// One-off time constraints. Instants are Unix milliseconds; timezone records
+/// the user's explicit zone for display and subsequent confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TicketTime {
+    pub earliest_start: Option<u64>,
+    pub deadline: Option<u64>,
+    pub timezone: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ticket {
@@ -282,6 +304,12 @@ pub struct Ticket {
     pub attention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TicketTime>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub time_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
     pub expires_at: u64,
     pub updated_at: u64,
     pub ticket_id: Option<String>,

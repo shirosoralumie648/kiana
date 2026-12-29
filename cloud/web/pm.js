@@ -98,7 +98,7 @@ function leave(reason,login=true){
   chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);delivery=null;showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
-  input.value=$('#criteria').value=''; options=fresh();draftReview=null;draftPending=false;draftReviewNotice();draftPendingNotice();scopeLabel();
+  input.value=$('#criteria').value='';clearTime(); options=fresh();draftReview=null;draftPending=false;draftReviewNotice();draftPendingNotice();scopeLabel();
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=true;
   document.dispatchEvent(new CustomEvent('console-approvals',{detail:null}));
   $('#access').hidden=false;$('#login').hidden=!login;$('#retry').hidden=login;
@@ -248,7 +248,7 @@ async function send(action){
     showDelivery(pmText("已送达设备，等待执行设备回报。","Delivered to the device. Waiting for the executor to report."));
   }
   if(action.type==='message'){
-    input.value='';saveDraft();options=fresh();scopeLabel();controls();
+    input.value='';clearTime();saveDraft();options=fresh();scopeLabel();controls();
     showTab('chat');
     if(view.tickets.some(t=>t.taskId.startsWith('pm-'+id+'-')&&waiting(t)))showTab('needs');
   }
@@ -346,6 +346,41 @@ $('#confirm').onclick=async()=>{
   clearDecision();
   send(p.action);
 };
+let timeDraftZone='';
+function timeDraft(){return {start:$('#pm-earliest').value,end:$('#pm-deadline').value,timezone:timeDraftZone||Intl.DateTimeFormat().resolvedOptions().timeZone||''};}
+function restoreTimeDraft(saved){
+  if(!saved||typeof saved.start!=='string'||typeof saved.end!=='string'||typeof saved.timezone!=='string')return;
+  $('#pm-earliest').value=saved.start;$('#pm-deadline').value=saved.end;timeDraftZone=saved.timezone;
+  $('#pm-time-options').open=!!(saved.start||saved.end);
+}
+function clearTime(){
+  $('#pm-earliest').value=$('#pm-deadline').value='';
+  $('#pm-time-options').open=false;timeDraftZone='';
+}
+function selectedTime(){
+  const start=$('#pm-earliest').value, end=$('#pm-deadline').value;
+  if(!start&&!end)return null;
+  const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if(timeDraftZone&&timeDraftZone!==timezone)throw new Error(pmText('本机时区已改变，请清空两项后重新选择时间。','Your time zone changed. Clear both fields and choose the times again.'));
+  return parseTimeValues(start,end,timezone);
+}
+function parseTimeValues(start,end,timezone){
+  if(!timezone)throw new Error(pmText('无法确定本机时区，请检查系统时区。','Cannot determine your time zone; check system settings.'));
+  const parse=value=>{
+    if(!value)return null;
+    const date=new Date(value);
+    const pad=n=>String(n).padStart(2,'0');
+    const local=[date.getFullYear(),pad(date.getMonth()+1),pad(date.getDate())].join('-')+'T'+pad(date.getHours())+':'+pad(date.getMinutes());
+    if(!Number.isFinite(date.getTime())||local!==value)throw new Error(pmText('时间无效或因夏令时不存在，请重新选择。','Invalid or nonexistent local time. Choose another time.'));
+    return date.getTime();
+  };
+  const earliestStart=parse(start),deadline=parse(end);
+  if(deadline!==null&&deadline<=Date.now())throw new Error(pmText('交付截止时间必须在未来。','The delivery deadline must be in the future.'));
+  if(earliestStart!==null&&deadline!==null&&earliestStart>=deadline)throw new Error(pmText('最早开始时间必须早于交付截止时间。','Earliest start must be before the deadline.'));
+  return {earliestStart,deadline,timezone};
+}
+for(const id of ['pm-earliest','pm-deadline'])$('#'+id).oninput=()=>{if(!timeDraftZone||(!$('#pm-earliest').value&&!$('#pm-deadline').value))timeDraftZone=Intl.DateTimeFormat().resolvedOptions().timeZone||'';saveDraft();};
+$('#pm-time-zone').textContent=pmText('时间按本机时区填写：','Times use your device time zone: ')+(Intl.DateTimeFormat().resolvedOptions().timeZone||pmText('无法确定','unknown'));
 $('#composer').onsubmit=e=>{
   e.preventDefault();
   const text=input.value.trim();
@@ -355,8 +390,9 @@ $('#composer').onsubmit=e=>{
   if(options.device&&!view?.devices.some(d=>d.id===options.device&&d.online&&d.ceiling.projects.includes(options.project)))return warn(pmText('所选设备或项目不可用，请重新核对范围。','The selected device or project is unavailable. Review the scope.'));
   if(new TextEncoder().encode(text).length>4096)return warn('消息超过 4096 字节，请缩短后发送。');
   const action={type:'message',text,...options};
-  if(action.access==='read')send(action);
-  else review(null,action,pmText("派工","Dispatch"),contract({...action,objective:text,project:action.project||pmText("自动选择","Automatic")}));
+  try {const time=selectedTime();if(time)action.time=time;}catch(error){return warn(error.message);}
+  if(action.access==='read'&&!action.time)send(action);
+  else review(null,action,action.time?pmText("提交时间要求","Submit time requirements"):pmText("派工","Dispatch"),contract({...action,objective:text,project:action.project||pmText("自动选择","Automatic")}));
 };
 input.oninput=()=>{saveDraft();controls();updateProjectControls();};
 input.addEventListener('compositionstart',()=>{composing=true;});
