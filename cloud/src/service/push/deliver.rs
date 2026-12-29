@@ -2,7 +2,7 @@ use super::*;
 use wasm_bindgen::JsValue;
 
 #[derive(Deserialize)]
-pub(super) struct Target {
+pub(crate) struct Target {
     pub(super) session_digest: String,
     pub(super) endpoint: String,
     #[serde(default)]

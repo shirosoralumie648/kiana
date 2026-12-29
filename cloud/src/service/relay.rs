@@ -310,9 +310,7 @@ impl Account {
                     &desk,
                     &snapshot,
                     now(),
-                    input.trusted,
-                    &input.sid,
-                    &input.claim_id,
+                    (input.trusted, &input.sid, &input.claim_id),
                 )
                 .await?;
                 crate::service::push::digest::arm(&self.state, &db, &desk).await?;
