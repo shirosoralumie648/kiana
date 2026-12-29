@@ -14,6 +14,15 @@ const targets = {
 const date = at => new Date(at).toLocaleString();
 const status = get('notice-status');
 let cursor = null;
+let listRevision = 0;
+let loadingMoreRevision = null;
+let activeCategory = '';
+let pendingRefreshRevision = null;
+const locallyRead = new Set();
+const rowsById = new Map();
+const readControls = new Map();
+const readBadges = new Map();
+const linksById = new Map();
 const hash = new URLSearchParams(location.hash.slice(1));
 const fragment = hash.get('verify');
 const challengeKey = 'kiana-notice-verification';
@@ -66,34 +75,96 @@ function button(label,handler) {
 }
 
 async function inbox(append=false) {
+  if (append && pendingRefreshRevision!==null) return;
+  const revision=append ? listRevision : ++listRevision;
+  if (append && loadingMoreRevision===revision) return;
+  const requestedCursor=append ? cursor : null;
+  const selectedCategory=get('notice-category').value;
   const query=new URLSearchParams();
-  if (get('notice-category').value) query.set('category',get('notice-category').value);
-  if (append && cursor) query.set('before',cursor);
-  const {items,before}=await api('?'+query);
-  const list=get('notice-items');
-  if (!append) list.replaceChildren();
-  for (const item of items) {
-    const li=make('li','');
-    const [label,path]=targets[item.kind]??['通知更新','/notices'];
-    const link=make('a',label);
-    link.href=path;
-    link.onclick=event=>{
-      if (item.readAt || event.metaKey || event.ctrlKey || event.shiftKey) return;
-      event.preventDefault();
-      api('/read','POST',{id:item.id}).then(
-        ()=>location.assign(path),
-        ()=>location.assign(path),
-      );
-    };
-    li.append(link,' · '+date(item.at));
-    if (!item.readAt) li.append(' ',button('标为已读',async()=>{
-      await api('/read','POST',{id:item.id}); await inbox();
-    }));
-    list.append(li);
+  if (selectedCategory) query.set('category',selectedCategory);
+  if (requestedCursor) query.set('before',requestedCursor);
+  if (append) loadingMoreRevision=revision;
+  else pendingRefreshRevision=revision;
+  try {
+    const {items,before}=await api('?'+query);
+    if (revision!==listRevision || (append && requestedCursor!==cursor)) return;
+    const list=get('notice-items');
+    let focusedId;
+    if (!append) {
+      for (const [id,row] of rowsById) {
+        if (row.contains(document.activeElement)) {focusedId=id;break;}
+      }
+      list.replaceChildren();
+      rowsById.clear();
+      readControls.clear();
+      readBadges.clear();
+      linksById.clear();
+    }
+    for (const item of items) {
+      const li=make('li','');
+      rowsById.set(item.id,li);
+      const isRead=Boolean(item.readAt)||locallyRead.has(item.id);
+      const [label,path]=targets[item.kind]??['通知更新','/notices'];
+      const link=make('a',label);
+      linksById.set(item.id,link);
+      link.href=path;
+      link.onclick=event=>{
+        if (item.readAt || locallyRead.has(item.id) || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        event.preventDefault();
+        api('/read','POST',{id:item.id}).then(
+          ()=>location.assign(path),
+          ()=>location.assign(path),
+        );
+      };
+      li.append(link,' · '+date(item.at));
+      if (!isRead) {
+        const control=button('标为已读',async()=>{
+          const startedRow=rowsById.get(item.id);
+          const startedWithFocus=Boolean(startedRow?.contains(document.activeElement));
+          await api('/read','POST',{id:item.id});
+          locallyRead.add(item.id);
+          const currentRow=rowsById.get(item.id);
+          const currentControl=readControls.get(item.id);
+          if (!currentRow || !list.contains(currentRow)) return;
+          const keepFocus=startedWithFocus&&currentRow.contains(document.activeElement);
+          if (!currentControl || !currentRow.contains(currentControl)) {
+            const currentLink=linksById.get(item.id);
+            if (keepFocus && currentLink && currentRow.contains(currentLink)) currentLink.focus();
+            return;
+          }
+          const read=make('span','已读');
+          read.tabIndex=-1;
+          read.setAttribute('role','status');
+          currentControl.replaceWith(read);
+          readControls.delete(item.id);
+          readBadges.set(item.id,read);
+          if (keepFocus) read.focus();
+        });
+        readControls.set(item.id,control);
+        li.append(' ',control);
+      } else if (locallyRead.has(item.id)) {
+        const read=make('span','已读');
+        read.tabIndex=-1;
+        read.setAttribute('role','status');
+        readBadges.set(item.id,read);
+        li.append(' ',read);
+      }
+      list.append(li);
+    }
+    if (focusedId!==undefined) {
+      (readBadges.get(focusedId)??readControls.get(focusedId)??linksById.get(focusedId))?.focus();
+    }
+    if (!append && items.length===0) list.append(make('li','暂无通知'));
+    cursor=before;
+    if (!append) activeCategory=selectedCategory;
+    get('notice-more').hidden=!before;
+  } catch (error) {
+    if (!append && revision===listRevision) get('notice-category').value=activeCategory;
+    throw error;
+  } finally {
+    if (append && loadingMoreRevision===revision) loadingMoreRevision=null;
+    if (!append && pendingRefreshRevision===revision) pendingRefreshRevision=null;
   }
-  if (!append && items.length===0) list.append(make('li','暂无通知'));
-  cursor=before;
-  get('notice-more').hidden=!before;
 }
 get('notice-category').onchange=safely(()=>inbox());
 get('notice-more').onclick=safely(()=>inbox(true));
