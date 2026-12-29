@@ -42,9 +42,13 @@ use super::time::now_secs;
 
 mod error;
 mod file;
+mod history;
 mod local;
 pub use error::CronError;
 pub use file::FileCronStore;
+pub use history::{
+    HistoryError, HistoryInterval, ScheduleHistoryV1, ScheduleRevision, query_history,
+};
 pub use local::LocalScheduleV1;
 
 /// store 错误。
@@ -201,6 +205,9 @@ pub struct CronJob {
     /// Local cron 槽位的偏移快照；缺失表示旧记录需要人工复核。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_schedule: Option<LocalScheduleV1>,
+    /// 版本化的计划变更记录；旧账本缺失时不能倒推。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_history: Option<ScheduleHistoryV1>,
     /// 已推进但尚未 dispatch 的槽位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_slot: Option<i64>,
@@ -251,6 +258,7 @@ impl CronJob {
             stop_notified: false,
             next_run_at: None,
             local_schedule: None,
+            schedule_history: None,
             pending_slot: None,
             pending_owner: None,
             last_run_at: None,
@@ -438,6 +446,14 @@ impl CronExecution {
 
 fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Option<CronJob> {
     let mut saved = job.clone();
+    if previous
+        .and_then(|old| old.schedule_history.as_ref())
+        .is_some_and(|history| {
+            !history::valid_history(history) || history.next_sequence == u64::MAX
+        })
+    {
+        return None;
+    }
     if previous.is_some_and(|old| old.version != job.version) {
         return None;
     }
@@ -468,6 +484,7 @@ fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Opt
     if let Some(old) = previous {
         saved.version = old.version.checked_add(1)?;
     }
+    history::record_revision(&mut saved, previous, now);
     Some(saved)
 }
 

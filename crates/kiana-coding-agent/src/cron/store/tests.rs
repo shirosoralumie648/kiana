@@ -418,3 +418,236 @@ fn confirmed_legacy_local_rejects_pending_and_active_execution() {
         Some(execution)
     );
 }
+
+#[test]
+fn schedule_history_reopens_and_rejects_conflict() {
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-cron-history-");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let mut job = CronJob::new("daily", "work", ScheduleSpec::cron("0 9 * * 1-5"));
+    store.save_job_at(&job, 1_700_000_000).expect("initial");
+    job = store.get_job("daily").expect("read").expect("job");
+    job.enabled = false;
+    assert!(
+        store
+            .compare_and_swap_job_at(0, &job, 1_700_000_001)
+            .expect("pause")
+    );
+    let mut stale = job.clone();
+    stale.schedule = ScheduleSpec::cron("0 10 * * 1-5");
+    assert!(
+        !store
+            .compare_and_swap_job_at(0, &stale, 1_700_000_002)
+            .expect("conflict")
+    );
+    drop(store);
+    let reopened = FileCronStore::new(dir.path()).expect("reopen");
+    let history = reopened
+        .get_job("daily")
+        .expect("read")
+        .expect("job")
+        .schedule_history
+        .expect("history");
+    assert_eq!(history.revisions.len(), 2);
+    assert!(history.revisions[0].enabled);
+    assert!(!history.revisions[1].enabled);
+    assert_eq!(history.revisions[1].job_version, 1);
+}
+
+#[test]
+fn schedule_history_reports_the_rule_that_applied_before_edit() {
+    const MONDAY: i64 = 1_699_833_600;
+    const SATURDAY: i64 = MONDAY + 5 * 86_400;
+    for (expression, enabled, expected_hour, expected_count) in [
+        ("0 9 * * 1-5", false, 9, 0),
+        ("0 9 * * 1-5", true, 9, 5),
+        ("0 10 * * 1-5", true, 10, 5),
+    ] {
+        let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-history-week-");
+        let store = FileCronStore::new(dir.path()).expect("store");
+        let mut job = CronJob::new("daily", "work", ScheduleSpec::cron(expression));
+        job.enabled = enabled;
+        store.save_job_at(&job, MONDAY - 1).expect("save");
+        let mut edited = store.get_job("daily").expect("get").expect("job");
+        edited.enabled = true;
+        edited.schedule = ScheduleSpec::cron("0 10 * * 1-5");
+        assert!(
+            store
+                .compare_and_swap_job_at(0, &edited, SATURDAY)
+                .expect("update")
+        );
+        drop(store);
+        let (job, executions) =
+            FileCronStore::read_history_snapshot(dir.path(), "daily").expect("snapshot");
+        let job = job.expect("job");
+        let before = serde_json::to_value(&job).expect("serialize");
+        let intervals =
+            query_history(&job, &executions, MONDAY, SATURDAY, 2_000_000_000).expect("query");
+        assert_eq!(intervals.len(), 1);
+        assert!(intervals[0].reliable);
+        assert_eq!(intervals[0].slots.len(), expected_count);
+        for (slot, records) in &intervals[0].slots {
+            assert_eq!((slot - MONDAY) % 86_400, expected_hour * 3600);
+            assert!(records.is_empty(), "absence is not an explanation");
+        }
+        assert_eq!(before, serde_json::to_value(&job).expect("unchanged"));
+    }
+}
+
+#[test]
+fn schedule_history_marks_legacy_local_and_clock_regression_unknown() {
+    let mut legacy = job("legacy");
+    assert!(!query_history(&legacy, &[], 1, 100, 100).expect("legacy")[0].reliable);
+    legacy.timezone = "Local".into();
+    let created = prepare_saved_job(&legacy, None, 10).expect("create");
+    assert!(!query_history(&created, &[], 10, 20, 20).expect("local")[0].reliable);
+    let mut modified = created.clone();
+    modified.timezone = "UTC".into();
+    let mut rolled_back = prepare_saved_job(&modified, Some(&created), 5).expect("update");
+    assert!(history::confirm_revisions(&mut rolled_back, 5));
+    let segments = query_history(&rolled_back, &[], 5, 15, 15).expect("query");
+    assert!(!segments[0].reliable);
+    assert_eq!(segments[0].end, 10);
+    assert!(!segments[1].reliable);
+    assert!(segments[2].reliable);
+}
+
+#[test]
+fn unconfirmed_commit_stays_unknown_after_reopen_and_recovers_on_next_write() {
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-history-confirm-");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let original = CronJob::new("daily", "work", ScheduleSpec::cron("0 9 * * 1-5"));
+    let committed = prepare_saved_job(&original, None, 10).expect("first phase");
+    assert_eq!(
+        committed
+            .schedule_history
+            .as_ref()
+            .expect("history")
+            .revisions[0]
+            .confirmed_at,
+        None
+    );
+    let records =
+        kiana_core::storage::record_store::JsonRecordStore::new(dir.path()).expect("records");
+    records
+        .put("jobs", "daily", &committed)
+        .expect("simulate commit before confirmation fails");
+    drop(store);
+    let reopened = FileCronStore::new(dir.path()).expect("reopen");
+    let loaded = reopened.get_job("daily").expect("read").expect("job");
+    assert!(!query_history(&loaded, &[], 10, 25, 25).expect("query")[0].reliable);
+    assert!(
+        reopened
+            .compare_and_swap_job_at(0, &loaded, 20)
+            .expect("next write")
+    );
+    let recovered = reopened.get_job("daily").expect("read").expect("job");
+    let segments = query_history(&recovered, &[], 10, 25, 25).expect("query");
+    assert_eq!(
+        (segments[0].start, segments[0].end, segments[0].reliable),
+        (10, 21, false)
+    );
+    assert_eq!(
+        (segments[1].start, segments[1].end, segments[1].reliable),
+        (21, 25, true)
+    );
+}
+
+#[test]
+fn missing_revision_is_unknown_and_cannot_be_silently_overwritten() {
+    let mut job = job("missing-history");
+    let mut created = prepare_saved_job(&job, None, 10).expect("create");
+    assert!(history::confirm_revisions(&mut created, 10));
+    job = created.clone();
+    job.enabled = false;
+    let mut updated = prepare_saved_job(&job, Some(&created), 20).expect("update");
+    let history = updated.schedule_history.as_mut().expect("history");
+    history.revisions.remove(0);
+    let result = query_history(&updated, &[], 10, 30, 30).expect("query");
+    assert_eq!(result.len(), 1);
+    assert!(!result[0].reliable);
+    assert!(prepare_saved_job(&updated, Some(&updated), 30).is_none());
+}
+
+#[test]
+fn changed_current_job_invalidates_retained_history_until_new_write() {
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-history-external-");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let original = CronJob::new("daily", "work", ScheduleSpec::cron("0 9 * * 1-5"));
+    store.save_job_at(&original, 10).expect("save");
+    let mut external = store.get_job("daily").expect("read").expect("job");
+    let mut version_only = external.clone();
+    version_only.version += 1;
+    assert!(!query_history(&version_only, &[], 10, 40, 40).expect("version mismatch")[0].reliable);
+    external.schedule = ScheduleSpec::cron("0 10 * * 1-5");
+    let records =
+        kiana_core::storage::record_store::JsonRecordStore::new(dir.path()).expect("records");
+    records
+        .put("jobs", "daily", &external)
+        .expect("external writer preserves history");
+    drop(store);
+    let reopened = FileCronStore::new(dir.path()).expect("reopen");
+    let changed = reopened.get_job("daily").expect("read").expect("job");
+    assert!(!query_history(&changed, &[], 10, 40, 40).expect("query")[0].reliable);
+    assert!(
+        reopened
+            .compare_and_swap_job_at(0, &changed, 30)
+            .expect("next write")
+    );
+    let recovered = reopened.get_job("daily").expect("read").expect("job");
+    let segments = query_history(&recovered, &[], 10, 40, 40).expect("query");
+    assert!(!segments[0].reliable);
+    assert_eq!(segments[0].end, 30);
+    assert!(!segments[1].reliable);
+    assert_eq!(segments[1].end, 31);
+    assert!(segments[2].reliable);
+}
+
+#[test]
+fn frequent_next_slots_are_bounded_and_reopen_reports_old_coverage_unknown() {
+    let mut original = job("frequent");
+    original.next_run_at = Some(10);
+    let mut saved = prepare_saved_job(&original, None, 1).expect("create");
+    assert!(history::confirm_revisions(&mut saved, 1));
+    let history = saved.schedule_history.as_mut().expect("history");
+    let template = history.revisions[0].clone();
+    history.revisions = (0..history::MAX_HISTORY_REVISIONS)
+        .map(|i| {
+            let mut revision = template.clone();
+            revision.sequence = i as u64;
+            revision.effective_at = i as i64 + 1;
+            revision.confirmed_at = Some(revision.effective_at);
+            revision
+        })
+        .collect();
+    history.next_sequence = history::MAX_HISTORY_REVISIONS as u64;
+    history.last_observed_at = Some(history::MAX_HISTORY_REVISIONS as i64);
+    let store = MemoryCronStore::new();
+    store.insert_legacy_job(&saved);
+    for i in 0..64 {
+        let mut next = store.get_job("frequent").expect("read").expect("job");
+        next.next_run_at = Some(100 + i);
+        assert!(
+            store
+                .compare_and_swap_job(next.version, &next)
+                .expect("tick")
+        );
+    }
+    let retained = store.get_job("frequent").expect("read").expect("job");
+    let history = retained.schedule_history.as_ref().expect("history");
+    assert_eq!(history.revisions.len(), history::MAX_HISTORY_REVISIONS);
+    assert_eq!(history.base_sequence, 64);
+    assert_eq!(history.revisions[0].effective_at, 65);
+    let dir = kiana_test_support::temp::TempProject::with_prefix("kiana-history-bound-");
+    let file_store = FileCronStore::new(dir.path()).expect("file store");
+    let records =
+        kiana_core::storage::record_store::JsonRecordStore::new(dir.path()).expect("records");
+    records
+        .put("jobs", "frequent", &retained)
+        .expect("persist retained job");
+    drop(file_store);
+    let reopened = FileCronStore::new(dir.path()).expect("reopen");
+    let loaded = reopened.get_job("frequent").expect("read").expect("job");
+    let intervals = query_history(&loaded, &[], 1, 65, now_secs()).expect("query");
+    assert_eq!(intervals.len(), 1);
+    assert!(!intervals[0].reliable);
+}

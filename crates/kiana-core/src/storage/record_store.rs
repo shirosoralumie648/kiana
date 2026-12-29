@@ -24,8 +24,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::file_durability::{
-    create_dir_all, is_path_link, lock_file, lock_file_blocking, open_lock, replace_file,
-    sync_directory,
+    create_dir_all, is_path_link, lock_file, lock_file_blocking, open_existing_lock, open_lock,
+    replace_file, sync_directory,
 };
 
 const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
@@ -113,6 +113,31 @@ impl JsonRecordStore {
             background: false,
             cleaned_collections: Arc::default(),
         })
+    }
+
+    /// Read one record and a collection together under an existing ledger lock.
+    /// Does not create directories, create the lock, or clean temporary files.
+    pub fn read_existing_pair<T: DeserializeOwned, U: DeserializeOwned>(
+        root: impl Into<PathBuf>,
+        collection: &str,
+        id: &str,
+        other_collection: &str,
+    ) -> Result<(Option<T>, Vec<U>), JsonRecordStoreError> {
+        let root = root.into();
+        let lock_path = root.join(".lock");
+        let file = open_existing_lock(&lock_path)
+            .map_err(|error| JsonRecordStoreError::io(&lock_path, error))?;
+        let _guard =
+            lock_file(file).map_err(|error| JsonRecordStoreError::io(&lock_path, error))?;
+        let store = Self {
+            root,
+            background: false,
+            cleaned_collections: Arc::default(),
+        };
+        Ok((
+            store.get_unlocked(collection, id)?,
+            store.list_unlocked(other_collection)?,
+        ))
     }
 
     /// 在 Tokio 后台线程创建根目录与锁文件。

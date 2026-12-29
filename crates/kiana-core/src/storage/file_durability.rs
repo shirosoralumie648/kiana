@@ -77,6 +77,28 @@ pub(crate) fn is_path_link(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Open an existing lock without creating or changing the ledger.
+pub(crate) fn open_existing_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_path_link(&metadata) {
+        return Err(io::Error::new(ErrorKind::InvalidData, "invalid lock file"));
+    }
+    Ok(file)
+}
+
 /// A concurrent fork can hold another descriptor until the child execs.
 /// Release the advisory lock at the end of the transaction even in that gap.
 #[derive(Debug)]

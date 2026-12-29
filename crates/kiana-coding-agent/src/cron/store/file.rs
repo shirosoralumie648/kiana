@@ -38,33 +38,79 @@ impl FileCronStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn save_job_at(&self, job: &CronJob, now: i64) -> Result<(), CronStoreError> {
-        if self
-            .records
-            .upsert("jobs", &job.id, |previous: Option<CronJob>| {
-                prepare_saved_job(job, previous.as_ref(), now)
-            })?
-        {
-            Ok(())
-        } else {
-            Err(stale_job_error(&job.id))
-        }
+        self.save_job_with_clock(job, Some(now))
     }
 
+    fn save_job_with_clock(&self, job: &CronJob, fixed: Option<i64>) -> Result<(), CronStoreError> {
+        let written = self
+            .records
+            .upsert("jobs", &job.id, |previous: Option<CronJob>| {
+                prepare_saved_job(job, previous.as_ref(), fixed.unwrap_or_else(now_secs))
+            })?;
+        if !written {
+            return Err(stale_job_error(&job.id));
+        }
+        self.confirm_after_write(&job.id, fixed);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn compare_and_swap_job_at(
         &self,
         expected: u64,
         job: &CronJob,
         now: i64,
     ) -> Result<bool, CronStoreError> {
+        self.compare_and_swap_with_clock(expected, job, Some(now))
+    }
+
+    fn compare_and_swap_with_clock(
+        &self,
+        expected: u64,
+        job: &CronJob,
+        fixed: Option<i64>,
+    ) -> Result<bool, CronStoreError> {
         let mut candidate = job.clone();
         candidate.version = expected;
-        Ok(self
+        let written = self
             .records
             .upsert("jobs", &job.id, |previous: Option<CronJob>| {
                 let previous = previous?;
-                prepare_saved_job(&candidate, Some(&previous), now)
-            })?)
+                prepare_saved_job(&candidate, Some(&previous), fixed.unwrap_or_else(now_secs))
+            })?;
+        if written {
+            self.confirm_after_write(&job.id, fixed);
+        }
+        Ok(written)
+    }
+
+    // The first write has already committed. A failed confirmation leaves the
+    // revision unknown and is safe to retry on a subsequent successful write.
+    fn confirm_after_write(&self, id: &str, fixed: Option<i64>) {
+        let result = self
+            .records
+            .upsert("jobs", id, |previous: Option<CronJob>| {
+                let mut job = previous?;
+                history::confirm_revisions(&mut job, fixed.unwrap_or_else(now_secs)).then_some(job)
+            });
+        if let Err(error) = result {
+            tracing::warn!(job_id = id, %error, "could not confirm schedule history; interval remains unknown");
+        }
+    }
+
+    /// Read a job and executions from an existing ledger without preparing it.
+    pub fn read_history_snapshot(
+        root: impl Into<PathBuf>,
+        id: &str,
+    ) -> Result<(Option<CronJob>, Vec<CronExecution>), CronStoreError> {
+        Ok(JsonRecordStore::read_existing_pair(
+            root,
+            "jobs",
+            id,
+            "executions",
+        )?)
     }
 
     /// 根目录。
@@ -101,11 +147,11 @@ impl CronStore for FileCronStore {
     }
 
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
-        self.save_job_at(job, now_secs())
+        self.save_job_with_clock(job, None)
     }
 
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
-        self.compare_and_swap_job_at(expected, job, now_secs())
+        self.compare_and_swap_with_clock(expected, job, None)
     }
 
     fn supports_fenced_execution_start(&self) -> bool {
