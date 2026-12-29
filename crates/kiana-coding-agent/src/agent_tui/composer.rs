@@ -104,6 +104,9 @@ impl Ui {
             self.notice = "已删除排队的消息。".into();
             return Ok(());
         }
+        if self.queue.is_editing() {
+            return self.enqueue();
+        }
         let text = self.draft.text.clone();
         if self.reclaim_paths && (files::has_inline_mention(&text) || self.images.is_empty()) {
             return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());

@@ -103,13 +103,18 @@ impl Ui {
         if text.starts_with(['/', ':', '!']) {
             return Err("管家只接收普通文字。请按 Ctrl+P 查看工作台命令。".into());
         }
+        if queue {
+            if self.page != Page::Home || addressed {
+                return Err("请在管家首页排队普通文字，草稿已保留。".into());
+            }
+            self.queue.push(&self.session, text)?;
+            return Ok(());
+        }
         if self.pending.is_some() {
             if self.page != Page::Home || addressed {
                 return Err("管家正在回复，草稿已保留。回到首页可以排队。".into());
             }
-            if queue {
-                self.queue.push(&self.session, text)?;
-            } else {
+            {
                 let turn = self.pending.as_ref().ok_or("当前对话已结束。")?;
                 if turn.job.is_finished() {
                     return Err("本轮已经结束，请再按 Enter 发送。".into());
@@ -337,5 +342,56 @@ mod tests {
         assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
         queue.sent();
         assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("C2"));
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn enter_saves_recalled_item_through_work_keys() {
+        use kiana_config::settings::SettingsManager;
+        use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+        use kiana_session_core::session_manager::SessionManager;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.clone()),
+                    agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+                    settings_manager: Some(SettingsManager::in_memory(Default::default())),
+                    session_manager: Some(SessionManager::in_memory(&cwd, None, None).unwrap()),
+                    no_tools: Some(NoTools::All),
+                    memory_enabled_override: Some(false),
+                    skip_default_model_discovery: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                let mut ui = Ui::new(session.clone(), projects::Local::new(None)).unwrap();
+                ui.queue.push(&session, "A").unwrap();
+                ui.queue.push(&session, "B").unwrap();
+                ui.compose_action(Action::Take(1)).unwrap();
+                *ui.draft() = Editor::new("/bad");
+                assert!(ui.key("\r").await.is_err());
+                assert_eq!(ui.draft().text, "/bad");
+                assert_eq!(ui.queue.next(&session).unwrap(), None);
+                *ui.draft() = Editor::new("A2");
+                assert_eq!(ui.queue.next(&session).unwrap(), None);
+                ui.queue.toggle().unwrap();
+                let original_plan = session.plan_state();
+                let mut changed_plan = original_plan.clone();
+                changed_plan.plan_mode = !changed_plan.plan_mode;
+                session.set_plan_state(changed_plan);
+                assert!(ui.key("\r").await.is_err());
+                assert_eq!(ui.draft().text, "A2");
+                session.set_plan_state(original_plan);
+                ui.key("\r").await.unwrap();
+                assert!(ui.draft().text.is_empty());
+                assert_eq!(ui.queue.next(&session).unwrap(), None);
+                ui.queue.toggle().unwrap();
+                assert_eq!(ui.queue.next(&session).unwrap().as_deref(), Some("A2"));
+                ui.queue.sent();
+                assert_eq!(ui.queue.next(&session).unwrap().as_deref(), Some("B"));
+                session.dispose();
+            })
+            .await;
     }
 }

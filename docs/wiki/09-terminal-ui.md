@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Agent 会话、Work 个人工作台、共享终端组件和可选外部客户端 |
 | 负责维护者 | `kiana-coding-agent`、`kiana-tui`、`kiana-server`、`kiana-session` |
-| 最后核对 | 2026-12-27，核对合一终端、共享快捷键、原生审批、对话内命令、技能执行、一次回车执行和扩展快捷键 |
+| 最后核对 | 2026-12-29，核对合一终端、共享快捷键、原生审批、对话内命令、技能执行、一次回车执行、扩展快捷键和队列取回编辑 |
 | 操作指南 | [Agent 与 Work](user/interactive-mode.md) · [团队交付](user/work-teams.md) |
 
 ## 会话缓存读取统计
@@ -123,7 +123,9 @@ Agent 和 Work 的主循环由事件和最近截止时间驱动，等待终端�
 
 `--tui-mode` 优先于显式 `tuiMode`。未设置时 Agent 使用普通屏幕，Work 使用全屏。主题根据当前明暗外观和终端色深选择，支持真彩色、256 色、16 色和无色。编辑器按字形簇和显示列处理中文、组合字符和多行粘贴。`Enter` 提交和 `Ctrl+J` 换行分开。屏幕渲染在右侧保留一列，避免终端自动折行滚屏。
 
-[本地队列](../../crates/kiana-coding-agent/src/terminal_ui/composer.rs)最多保留 16 条普通文字。Agent 用 `Tab` 加入，私人管家首页在回复时用 `Enter` 加入。队列保存目标会话、工作焦点、模型和计划模式，发送前复核。如果目标改变，先暂停并提示用户取回。队列内容不会当命令、审批决定或成员指令执行。暂存和撤销记录只跟随所在的草稿，退出终端时释放。
+[本地队列](../../crates/kiana-coding-agent/src/terminal_ui/composer.rs)最多保留 16 条普通文字。Agent 在运行中用 `Tab` 加入；私人管家首页回复时用 `Tab` 加入、用 `Enter` 追加当前回复。点队列项或输入框空时按 `↑` 取回，会在原位置留下编辑占位；轮到该项时旧文和其后的项都会等待。原轮仍在运行时按 `Tab` 可把改文替换回原位。按 `Enter` 也可将改文保存回原位，由队列依次发送；空闲时 `Tab` 保持原有功能，保存失败时草稿保留。按 `Ctrl+C` 取消编辑并恢复原文，手动删空后按 `Enter` 明确删除才会跳过。取回末项时排在它前面的任务仍可运行。手动暂停不会因编辑、取消或删除自动解除。队列保存目标会话、工作焦点、模型和计划模式，发送前复核；目标改变时先暂停并提示用户回原目标核对。队列内容不会当命令、审批决定或成员指令执行。暂存和撤销记录只跟随所在的草稿，退出终端时释放。
+
+共享队列的纯状态回归位于 [`terminal_ui/composer/tests.rs`](../../crates/kiana-coding-agent/src/terminal_ui/composer/tests.rs)：覆盖 A 编辑时 A、B 等待并按 A2、B 发送，取消恢复原 A，明确删除后发送 B，取回末项、手动暂停不自动恢复，以及切换目标后暂停并要求核对。Agent 和 Work 的按键回归还覆盖空闲时 Enter 保存编辑项、手动暂停及保存失败保留草稿。编译后二进制的 PTY 交互回归入口是 `python3 scripts/test_interaction_tui.py`；当前这轮只核对了源码与用例，没有运行编译或 PTY 测试。
 
 [鼠标输入](../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs)复用 `kiana-tui` 的 SGR 解析。普通屏幕和全屏都启用按键跟踪与 SGR 坐标，退出时先关闭跟踪。`Ctrl+\` 切换终端选字。`TERM=dumb` 或 `KIANA_TUI_MOUSE=0` 启动时关闭跟踪。
 

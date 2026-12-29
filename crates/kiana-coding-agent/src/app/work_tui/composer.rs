@@ -277,8 +277,17 @@ impl Ui {
             }
         }
         let input = self.draft().text.trim().to_owned();
+        if input.is_empty() {
+            return None;
+        }
         let editing = self.page == Page::Home && self.queue.is_editing();
         Some((input, editing))
+    }
+    pub(super) fn save_queued_edit(&mut self, key: &str, input: &str) -> Result<()> {
+        self.send_home(input, input.starts_with('@'), true)?;
+        self.finish_send_draft(key, false);
+        self.offset = 0;
+        Ok(())
     }
     pub(super) fn finish_send_draft(&mut self, key: &str, editing: bool) {
         self.drafts.remove(key);
