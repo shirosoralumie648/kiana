@@ -5,7 +5,7 @@
 #[path = "../src/phone_remote/mod.rs"]
 mod phone_remote;
 
-use phone_remote::e2ee::{self, MAX_CIPHERTEXT_BYTES};
+use phone_remote::e2ee::{self, Direction, MAX_CIPHERTEXT_BYTES, PairingKey};
 use phone_remote::gate::{
     CommandGate, PENDING_LIMIT, REPLAY_BYTES, REPLAY_LIMIT, ReplayBuffer, SEEN_LIMIT,
     phone_approval_allowed,
@@ -16,33 +16,75 @@ use serde_json::json;
 
 #[test]
 fn e2ee_seal_open_round_trip_binds_seq() {
-    let (alice_secret, alice_public) = e2ee::generate().unwrap();
+    let pairing = PairingKey::for_test([6; 32]);
+    let direction = Direction::DesktopToPhone;
     let (bob_secret, bob_public) = e2ee::generate().unwrap();
-    let envelope = e2ee::seal(&alice_secret, &bob_public, "pair-1", 7, b"hello").unwrap();
+    let envelope = e2ee::seal(&pairing, &bob_public, direction, "pair-1", 7, b"hello").unwrap();
     assert_eq!(envelope.aad_seq, 7);
     assert_eq!(
-        e2ee::open(&bob_secret, &bob_public, "pair-1", 7, &envelope).unwrap(),
+        e2ee::open(
+            &bob_secret,
+            &bob_public,
+            &pairing,
+            direction,
+            "pair-1",
+            7,
+            &envelope
+        )
+        .unwrap(),
         b"hello"
     );
-    assert!(e2ee::open(&bob_secret, &bob_public, "pair-1", 8, &envelope).is_err());
-    assert!(e2ee::open(&bob_secret, &bob_public, "pair-2", 7, &envelope).is_err());
-    let _ = alice_public;
+    assert!(
+        e2ee::open(
+            &bob_secret,
+            &bob_public,
+            &pairing,
+            direction,
+            "pair-1",
+            8,
+            &envelope
+        )
+        .is_err()
+    );
+    assert!(
+        e2ee::open(
+            &bob_secret,
+            &bob_public,
+            &pairing,
+            direction,
+            "pair-2",
+            7,
+            &envelope
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn e2ee_enforces_the_ciphertext_cap() {
-    let (alice_secret, _) = e2ee::generate().unwrap();
+    let pairing = PairingKey::for_test([6; 32]);
+    let direction = Direction::DesktopToPhone;
     let (bob_secret, bob_public) = e2ee::generate().unwrap();
     let largest = vec![7u8; MAX_CIPHERTEXT_BYTES - 16];
-    let envelope = e2ee::seal(&alice_secret, &bob_public, "p", 1, &largest).unwrap();
+    let envelope = e2ee::seal(&pairing, &bob_public, direction, "p", 1, &largest).unwrap();
     assert_eq!(
-        e2ee::open(&bob_secret, &bob_public, "p", 1, &envelope).unwrap(),
+        e2ee::open(
+            &bob_secret,
+            &bob_public,
+            &pairing,
+            direction,
+            "p",
+            1,
+            &envelope
+        )
+        .unwrap(),
         largest
     );
     assert!(
         e2ee::seal(
-            &alice_secret,
+            &pairing,
             &bob_public,
+            direction,
             "p",
             1,
             &vec![7u8; MAX_CIPHERTEXT_BYTES]
@@ -130,9 +172,9 @@ fn wire_parses_control_frames_and_commands() {
 
 #[test]
 fn event_frame_carries_the_bound_seq() {
-    let (secret, _) = e2ee::generate().unwrap();
+    let pairing = PairingKey::for_test([6; 32]);
     let (_, peer) = e2ee::generate().unwrap();
-    let envelope = e2ee::seal(&secret, &peer, "p", 1, b"x").unwrap();
+    let envelope = e2ee::seal(&pairing, &peer, Direction::DesktopToPhone, "p", 1, b"x").unwrap();
     let frame = wire::event_frame("p", 1, "snapshot", &envelope);
     let value: serde_json::Value = kiana_json::parse(&frame).unwrap();
     assert_eq!(value["t"], json!("event"));
@@ -317,7 +359,7 @@ fn phone_approval_checks_read_only_expiry_and_allowances() {
 
 #[test]
 fn encrypted_commands_round_trip_for_send_approve_and_stop() {
-    let (phone_secret, _phone_public) = e2ee::generate().unwrap();
+    let pairing = PairingKey::for_test([6; 32]);
     let (desktop_secret, desktop_public) = e2ee::generate().unwrap();
     let payloads = [
         r#"{"type":"send","text":"你好"}"#,
@@ -335,8 +377,9 @@ fn encrypted_commands_round_trip_for_send_approve_and_stop() {
     for (index, payload) in payloads.iter().enumerate() {
         let seq = index as u64 + 1;
         let envelope = e2ee::seal(
-            &phone_secret,
+            &pairing,
             &desktop_public,
+            Direction::PhoneToDesktop,
             "pair-1",
             seq,
             payload.as_bytes(),
@@ -365,6 +408,8 @@ fn encrypted_commands_round_trip_for_send_approve_and_stop() {
         let plain = e2ee::open(
             &desktop_secret,
             &desktop_public,
+            &pairing,
+            Direction::PhoneToDesktop,
             "pair-1",
             seq,
             &got_envelope,

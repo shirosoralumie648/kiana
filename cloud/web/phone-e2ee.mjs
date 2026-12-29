@@ -1,12 +1,14 @@
 // 手机和电脑之间的端到端加密：X25519 + ChaCha20-Poly1305，纯 JS，无第三方库。
 // 与 crates/kiana-coding-agent/src/phone_remote/e2ee.rs 的线格式一致：
-//   key = SHA-256(shared || eph_pub || peer_static_pub || "kiana-phone-v1" || pair_id)
+//   key = HKDF-SHA256(pairing_key, shared, "kiana-phone-v2" || direction || eph_pub || peer_static_pub || pair_id)
 //   AAD = pair_id || ":" || seq
 //   每帧发送方生成新的临时 X25519 密钥对。
 // peer_static_pub 指这一帧收件方的静态公钥：发送方传对端的公钥，接收方传自己的公钥，
 // 这样两边算出的 key 相同。
 
-export const ALGORITHM = 'x25519-chacha20poly1305-v1';
+export const ALGORITHM = 'x25519-chacha20poly1305-v2';
+export const DESKTOP_TO_PHONE = 'desktop-to-phone';
+export const PHONE_TO_DESKTOP = 'phone-to-desktop';
 
 /** 单帧密文（含 16 字节 tag）的硬上限：48 KiB。 */
 export const MAX_CIPHERTEXT_BYTES = 48 * 1024;
@@ -124,14 +126,18 @@ function concat(...parts) {
   return out;
 }
 
-async function sha256(bytes) {
-  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-}
-
-export async function deriveKey(shared, ephemeralPub, peerStaticPub, pairId) {
-  return sha256(
-    concat(shared, ephemeralPub, peerStaticPub, encoder.encode('kiana-phone-v1'), encoder.encode(pairId)),
-  );
+export async function deriveKey(pairingKey, shared, ephemeralPub, peerStaticPub, direction, pairId) {
+  if (!(pairingKey instanceof Uint8Array) || pairingKey.length !== 32) throw new Error('invalid pairing');
+  if (direction !== DESKTOP_TO_PHONE && direction !== PHONE_TO_DESKTOP) throw new Error('invalid direction');
+  if (!shared.some((byte) => byte !== 0)) throw new Error('invalid shared key');
+  const material = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+  const info = concat(encoder.encode('kiana-phone-v2'), encoder.encode(direction), ephemeralPub, peerStaticPub, encoder.encode(pairId));
+  return new Uint8Array(await crypto.subtle.deriveBits({
+    name: 'HKDF',
+    hash: 'SHA-256',
+    salt: pairingKey,
+    info,
+  }, material, 256));
 }
 
 function rotl(value, count) {
@@ -247,24 +253,31 @@ export function aeadOpen(key, nonce, sealed, aad) {
   return chacha20Xor(key, nonce, 1, ciphertext);
 }
 
-export async function seal(privateKey, peerPublicKey, pairId, seq, plaintext) {
+export async function seal(pairingKey, peerPublicKey, direction, pairId, seq, plaintext) {
   const ephemeral = generateKeyPair();
   const shared = x25519(ephemeral.privateKey, peerPublicKey);
-  const key = await deriveKey(shared, ephemeral.publicKey, peerPublicKey, pairId);
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const aad = encoder.encode(`${pairId}:${seq}`);
-  const sealed = aeadSeal(key, nonce, plaintext, aad);
-  if (sealed.length > MAX_CIPHERTEXT_BYTES) throw new Error('ciphertext too large');
-  return {
-    algorithm: ALGORITHM,
-    ephemeral_pub_b64: b64urlEncode(ephemeral.publicKey),
-    nonce_b64: b64urlEncode(nonce),
-    ciphertext_b64: b64urlEncode(sealed),
-    aad_seq: seq,
-  };
+  ephemeral.privateKey.fill(0);
+  let key;
+  try {
+    key = await deriveKey(pairingKey, shared, ephemeral.publicKey, peerPublicKey, direction, pairId);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const aad = encoder.encode(`${pairId}:${seq}`);
+    const sealed = aeadSeal(key, nonce, plaintext, aad);
+    if (sealed.length > MAX_CIPHERTEXT_BYTES) throw new Error('ciphertext too large');
+    return {
+      algorithm: ALGORITHM,
+      ephemeral_pub_b64: b64urlEncode(ephemeral.publicKey),
+      nonce_b64: b64urlEncode(nonce),
+      ciphertext_b64: b64urlEncode(sealed),
+      aad_seq: seq,
+    };
+  } finally {
+    shared.fill(0);
+    key?.fill(0);
+  }
 }
 
-export async function open(privateKey, ownPublicKey, pairId, envelope, expectedSeq) {
+export async function open(privateKey, ownPublicKey, pairingKey, direction, pairId, envelope, expectedSeq) {
   if (envelope.algorithm !== ALGORITHM) throw new Error('unsupported algorithm');
   if (envelope.aad_seq !== expectedSeq) throw new Error('seq mismatch');
   const ephemeralPub = b64urlDecode(envelope.ephemeral_pub_b64);
@@ -274,7 +287,13 @@ export async function open(privateKey, ownPublicKey, pairId, envelope, expectedS
   const sealed = b64urlDecode(envelope.ciphertext_b64);
   if (sealed.length < 16 || sealed.length > MAX_CIPHERTEXT_BYTES) throw new Error('bad ciphertext');
   const shared = x25519(privateKey, ephemeralPub);
-  const key = await deriveKey(shared, ephemeralPub, ownPublicKey, pairId);
-  const aad = encoder.encode(`${pairId}:${expectedSeq}`);
-  return aeadOpen(key, nonce, sealed, aad);
+  let key;
+  try {
+    key = await deriveKey(pairingKey, shared, ephemeralPub, ownPublicKey, direction, pairId);
+    const aad = encoder.encode(`${pairId}:${expectedSeq}`);
+    return aeadOpen(key, nonce, sealed, aad);
+  } finally {
+    shared.fill(0);
+    key?.fill(0);
+  }
 }

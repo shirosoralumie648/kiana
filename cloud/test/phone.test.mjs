@@ -6,11 +6,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import WebSocket from 'ws';
 import { startCloud, waitFor } from './fixture.mjs';
-import { b64urlEncode, generateKeyPair, open, seal } from '../web/phone-e2ee.mjs';
+import { ALGORITHM, DESKTOP_TO_PHONE, PHONE_TO_DESKTOP, b64urlEncode, generateKeyPair, open, seal } from '../web/phone-e2ee.mjs';
 
+const version = 2;
 const pub = () => randomBytes(32).toString('base64url');
 const envelope = (seq) => ({
-  algorithm: 'x25519-chacha20poly1305-v1',
+  algorithm: ALGORITHM,
   ephemeral_pub_b64: pub(),
   nonce_b64: randomBytes(12).toString('base64url'),
   ciphertext_b64: randomBytes(40).toString('base64url'),
@@ -74,49 +75,68 @@ test('phone pair is one-time, relays opaque encrypted frames, and revokes', { ti
   assert.equal((await send('/api/phone/send', { headers: { origin }, data: {} })).status, 401);
 
   const desktopPub = pub();
-  const start = await send('/api/phone/pair/start', {
+  const previousDesktop = await send('/api/phone/pair/start', {
     token: device.token,
     data: { desktop_pub_b64: desktopPub, ttl_s: 120 },
   });
+  assert.equal(previousDesktop.status, 410);
+  assert.equal((await previousDesktop.json()).error, 'phone_pair_update');
+
+  const start = await send('/api/phone/pair/start', {
+    token: device.token,
+    data: { version, desktop_pub_b64: desktopPub, ttl_s: 120 },
+  });
   assert.equal(start.status, 200);
   const pairing = await start.json();
+  assert.equal(pairing.version, version);
   assert.match(pairing.pair_id, /^[A-Za-z0-9_-]{43}$/);
   assert.match(pairing.token, /^[A-Za-z0-9_-]{43}$/);
   assert.ok(pairing.expires_at > Date.now(), 'expires_at is an absolute millisecond time');
   assert.ok(pairing.expires_at <= Date.now() + 121_000, 'pairing ttl is capped at two minutes');
 
+  const base = origin.replace('http:', 'ws:');
+  const relayUrl = base + '/api/phone/relay/' + pairing.pair_id;
+  const desktopHeaders = { authorization: 'Bearer ' + device.token };
+  assert.equal(await rejected(relayUrl, desktopHeaders), 409);
+  assert.equal(await rejected(base + '/api/phone/watch/' + pairing.pair_id, { cookie: owner.cookie, origin }), 403);
+
   assert.equal(
-    (await send('/api/phone/pair/claim', { headers: { origin }, data: { token: pairing.token, phone_pub_b64: pub() } })).status,
+    (await send('/api/phone/pair/claim', { headers: { origin }, data: { version, token: pairing.token, phone_pub_b64: pub() } })).status,
     401,
   );
   const stolen = await send('/api/phone/pair/claim', {
     cookie: stranger.cookie,
-    data: { token: pairing.token, phone_pub_b64: pub() },
+    data: { version, token: pairing.token, phone_pub_b64: pub() },
   });
   assert.equal(stolen.status, 410);
   assert.equal((await stolen.json()).error, 'phone_pair_expired');
 
   const phonePub = pub();
-  const claim = await send('/api/phone/pair/claim', {
+  const previousPhone = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
     data: { token: pairing.token, phone_pub_b64: phonePub },
+  });
+  assert.equal(previousPhone.status, 410);
+  assert.equal((await previousPhone.json()).error, 'phone_pair_update');
+
+  const claim = await send('/api/phone/pair/claim', {
+    cookie: owner.cookie,
+    data: { version, token: pairing.token, phone_pub_b64: phonePub },
   });
   assert.equal(claim.status, 200);
   const claimed = await claim.json();
   assert.equal(claimed.pair_id, pairing.pair_id);
   assert.equal(claimed.desktop_pub, desktopPub);
+  assert.equal(claimed.version, version);
   assert.ok(claimed.expires_at > Date.now() + 7 * 3600 * 1000, 'claimed session lasts about eight hours');
   const again = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: pairing.token, phone_pub_b64: pub() },
+    data: { version, token: pairing.token, phone_pub_b64: pub() },
   });
   assert.equal(again.status, 410);
   assert.equal((await again.json()).error, 'phone_pair_used');
 
-  const base = origin.replace('http:', 'ws:');
-  const desktop = socket(t, base + '/api/phone/relay/' + pairing.pair_id, {
-    authorization: 'Bearer ' + device.token,
-  });
+  const desktop = socket(t, relayUrl, desktopHeaders);
   await desktop.open;
   assert.equal((await desktop.next('claimed')).phone_pub_b64, phonePub);
 
@@ -225,7 +245,7 @@ test('phone pair is one-time, relays opaque encrypted frames, and revokes', { ti
   );
   const afterRevokeClaim = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: pairing.token, phone_pub_b64: pub() },
+    data: { version, token: pairing.token, phone_pub_b64: pub() },
   });
   assert.equal(afterRevokeClaim.status, 410);
   assert.equal((await afterRevokeClaim.json()).error, 'phone_pair_expired');
@@ -244,7 +264,7 @@ test('phone pairing expires quickly and enforces the frame shape', { timeout: 12
 
   const start = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: pub(), ttl_s: 9999 },
+    data: { version, desktop_pub_b64: pub(), ttl_s: 9999 },
   });
   assert.equal(start.status, 200);
   const pairing = await start.json();
@@ -252,27 +272,27 @@ test('phone pairing expires quickly and enforces the frame shape', { timeout: 12
 
   const badShape = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: 'too-short', ttl_s: 30 },
+    data: { version, desktop_pub_b64: 'too-short', ttl_s: 30 },
   });
   assert.equal(badShape.status, 400);
 
   const short = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: pub(), ttl_s: 1 },
+    data: { version, desktop_pub_b64: pub(), ttl_s: 1 },
   });
   assert.equal(short.status, 200);
   const shortPair = await short.json();
   await waitFor(() => Date.now() >= shortPair.expires_at, 5000);
   const late = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: shortPair.token, phone_pub_b64: pub() },
+    data: { version, token: shortPair.token, phone_pub_b64: pub() },
   });
   assert.equal(late.status, 410);
   assert.equal((await late.json()).error, 'phone_pair_expired');
 
   const live = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: pairing.token, phone_pub_b64: pub() },
+    data: { version, token: pairing.token, phone_pub_b64: pub() },
   });
   assert.equal(live.status, 200);
   const { pair_id } = await live.json();
@@ -345,12 +365,12 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
 
   const start = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: pub(), ttl_s: 120 },
+    data: { version, desktop_pub_b64: pub(), ttl_s: 120 },
   });
   const pairing = await start.json();
   const claim = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: pairing.token, phone_pub_b64: pub() },
+    data: { version, token: pairing.token, phone_pub_b64: pub() },
   });
   assert.equal(claim.status, 200);
 
@@ -388,14 +408,14 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
   assert.equal(
     (await send('/api/phone/pair/start', {
       cookie: owner.cookie,
-      data: { desktop_pub_b64: pub(), ttl_s: 30 },
+      data: { version, desktop_pub_b64: pub(), ttl_s: 30 },
     })).status,
     403,
   );
   assert.equal(
     (await send('/api/phone/pair/claim', {
       token: device.token,
-      data: { token: pairing.token, phone_pub_b64: pub() },
+      data: { version, token: pairing.token, phone_pub_b64: pub() },
     })).status,
     403,
   );
@@ -413,7 +433,7 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
     (await send('/api/phone/pair/start', {
       token: device.token,
       headers: { origin },
-      data: { desktop_pub_b64: pub(), ttl_s: 30 },
+      data: { version, desktop_pub_b64: pub(), ttl_s: 30 },
     })).status,
     403,
   );
@@ -439,12 +459,12 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
 
   const race = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: pub(), ttl_s: 120 },
+    data: { version, desktop_pub_b64: pub(), ttl_s: 120 },
   });
   const racePair = await race.json();
   const [first, second] = await Promise.all([
-    send('/api/phone/pair/claim', { cookie: owner.cookie, data: { token: racePair.token, phone_pub_b64: pub() } }),
-    send('/api/phone/pair/claim', { cookie: owner.cookie, data: { token: racePair.token, phone_pub_b64: pub() } }),
+    send('/api/phone/pair/claim', { cookie: owner.cookie, data: { version, token: racePair.token, phone_pub_b64: pub() } }),
+    send('/api/phone/pair/claim', { cookie: owner.cookie, data: { version, token: racePair.token, phone_pub_b64: pub() } }),
   ]);
   assert.deepEqual([first.status, second.status].sort(), [200, 410]);
   const loser = first.status === 410 ? first : second;
@@ -464,7 +484,7 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
 
   const beforeClaim = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: pub(), ttl_s: 120 },
+    data: { version, desktop_pub_b64: pub(), ttl_s: 120 },
   });
   const beforePair = await beforeClaim.json();
   assert.equal(
@@ -473,7 +493,7 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
   );
   const late = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: beforePair.token, phone_pub_b64: pub() },
+    data: { version, token: beforePair.token, phone_pub_b64: pub() },
   });
   assert.equal(late.status, 410);
   assert.equal((await late.json()).error, 'phone_pair_expired');
@@ -492,13 +512,13 @@ test('phone outbox is bounded and acked, and the relay never stores plaintext', 
 
   const start = await send('/api/phone/pair/start', {
     token: device.token,
-    data: { desktop_pub_b64: desktopPub, ttl_s: 120 },
+    data: { version, desktop_pub_b64: desktopPub, ttl_s: 120 },
   });
   assert.equal(start.status, 200);
   const pairing = await start.json();
   const claim = await send('/api/phone/pair/claim', {
     cookie: owner.cookie,
-    data: { token: pairing.token, phone_pub_b64: phonePub },
+    data: { version, token: pairing.token, phone_pub_b64: phonePub },
   });
   assert.equal(claim.status, 200);
   const pairId = pairing.pair_id;
@@ -512,21 +532,22 @@ test('phone outbox is bounded and acked, and the relay never stores plaintext', 
   await watch.open;
 
   const secret = 'PHONE-PLAINTEXT-' + randomBytes(8).toString('hex');
-  const first = await seal(desktopKeys.privateKey, phoneKeys.publicKey, pairId, 1, new TextEncoder().encode(secret));
+  const pairingKey = new Uint8Array(32).fill(6);
+  const first = await seal(pairingKey, phoneKeys.publicKey, DESKTOP_TO_PHONE, pairId, 1, new TextEncoder().encode(secret));
   desktop.ws.send(JSON.stringify({ t: 'event', pair_id: pairId, seq: 1, kind: 'snapshot', envelope: first }));
   const event1 = await watch.next('event');
   assert.equal(JSON.stringify(event1).includes(secret), false);
   assert.equal(watch.raws.some((raw) => raw.includes(secret)), false);
   assert.equal(
-    new TextDecoder().decode(await open(phoneKeys.privateKey, phoneKeys.publicKey, pairId, event1.envelope, 1)),
+    new TextDecoder().decode(await open(phoneKeys.privateKey, phoneKeys.publicKey, pairingKey, DESKTOP_TO_PHONE, pairId, event1.envelope, 1)),
     secret,
   );
   const wrong = generateKeyPair();
-  await assert.rejects(() => open(wrong.privateKey, wrong.publicKey, pairId, event1.envelope, 1));
-  await assert.rejects(() => open(phoneKeys.privateKey, phoneKeys.publicKey, pairId, event1.envelope, 2), /seq mismatch/);
+  await assert.rejects(() => open(wrong.privateKey, wrong.publicKey, pairingKey, DESKTOP_TO_PHONE, pairId, event1.envelope, 1));
+  await assert.rejects(() => open(phoneKeys.privateKey, phoneKeys.publicKey, pairingKey, DESKTOP_TO_PHONE, pairId, event1.envelope, 2), /seq mismatch/);
 
   const commandText = 'PHONE-COMMAND-' + randomBytes(8).toString('hex');
-  const command = await seal(phoneKeys.privateKey, desktopKeys.publicKey, pairId, 1, new TextEncoder().encode(commandText));
+  const command = await seal(pairingKey, desktopKeys.publicKey, PHONE_TO_DESKTOP, pairId, 1, new TextEncoder().encode(commandText));
   const sent = await send('/api/phone/send', {
     cookie: owner.cookie,
     data: { pair_id: pairId, client_id: 'cmd-1', seq: 1, kind: 'send', envelope: command },
@@ -536,7 +557,7 @@ test('phone outbox is bounded and acked, and the relay never stores plaintext', 
   assert.equal(JSON.stringify(cmd).includes(commandText), false);
   assert.equal(desktop.raws.some((raw) => raw.includes(commandText)), false);
   assert.equal(
-    new TextDecoder().decode(await open(desktopKeys.privateKey, desktopKeys.publicKey, pairId, cmd.envelope, 1)),
+    new TextDecoder().decode(await open(desktopKeys.privateKey, desktopKeys.publicKey, pairingKey, PHONE_TO_DESKTOP, pairId, cmd.envelope, 1)),
     commandText,
   );
 
