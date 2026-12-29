@@ -19,11 +19,12 @@ impl McpServerConnection {
             } else {
                 "工具列表未更新，暂用上次结果"
             };
-            format!("{label}：{error}")
+            (label, error)
         });
         match (other, refresh) {
-            (Some(other), Some(refresh)) => Some(format!("{other}\n{refresh}")),
-            (other, refresh) => other.or(refresh),
+            (Some(other), Some((label, error))) => Some(format!("{label}\n{other}\n{error}")),
+            (None, Some((label, error))) => Some(format!("{label}：{error}")),
+            (other, None) => other,
         }
     }
 

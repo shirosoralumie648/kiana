@@ -1612,7 +1612,7 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
                     json!({"jsonrpc":"2.0", "id":id, "result":{"prompts":[]}})
                 } else {
                     json!({"jsonrpc":"2.0", "id":id,
-                        "error":{"code":-32603,"message":"prompt failure"}})
+                        "error":{"code":-32603,"message":"prompt failure ".repeat(80)}})
                 };
                 let _ = responder.send(response).await;
             });
@@ -1742,6 +1742,13 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
     )
     .await;
 
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .starts_with("工具列表未更新，暂用上次结果")
+    );
+
     // 较新的通知随后成功：新定义被应用，已有错误不被成功路径清掉。
     server
         .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
@@ -1774,6 +1781,12 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
             .contains("历史记录，工具列表已恢复")
     );
     assert!(connection.error().unwrap().contains("prompt failure"));
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .starts_with("历史记录，工具列表已恢复")
+    );
     let called = connection
         .call_tool("race", json!({}), &McpRequestOptions::new())
         .await

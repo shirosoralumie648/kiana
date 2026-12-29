@@ -177,12 +177,18 @@ fn mcp_detail_distinguishes_failed_and_recovered_catalog_with_same_count() {
     assert!(failed[1].contains("工具列表未更新，暂用上次结果"));
     assert!(manager.rows().iter().any(|item| item.id == "reconnect"));
 
-    manager.data.mcp.servers[0].error = Some(
-        "Failed to refresh prompts: prompt failure\n历史记录，工具列表已恢复：Failed to refresh tools: temporary".into(),
-    );
+    manager.data.mcp.servers[0].error = Some(format!(
+        "历史记录，工具列表已恢复\n{}\nFailed to refresh tools: temporary",
+        "prompt failure ".repeat(80),
+    ));
     let recovered = manager.details();
     assert_eq!(failed[0], recovered[0]);
-    assert!(recovered[1].contains("历史记录，工具列表已恢复"));
+    assert!(
+        wrap(&clean(&recovered[1]), 40)
+            .iter()
+            .take(5)
+            .any(|line| line.contains("历史记录，工具列表已恢复"))
+    );
     assert!(recovered[1].contains("prompt failure"));
     assert!(recovered[1].contains("temporary"));
 }
