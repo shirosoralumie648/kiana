@@ -6,6 +6,7 @@ use kiana_ai::fallback_models::{
 };
 use kiana_ai::provider_failure::diagnose;
 use kiana_ai::types::ModelInputModality;
+use kiana_ai::utils::provider_retry::RateLimitRetry;
 use kiana_config::models::resolver::find_exact_model_reference_match;
 
 use super::helpers::message_contains_image;
@@ -273,7 +274,7 @@ impl Core {
                         < kiana_core::content_retry::MAX_CONTENT_RETRY_ATTEMPTS;
                 }
                 return (retry_attempt as f64) < settings.max_retries
-                    && self.is_retryable_error(assistant);
+                    && self.can_retry_in_session(assistant);
             }
         }
         false
@@ -313,6 +314,25 @@ impl Core {
         true
     }
 
+    pub(super) fn can_retry_in_session(&self, message: &AssistantMessage) -> bool {
+        self.is_retryable_error(message) && self.blocked_rate_limit(message).is_none()
+    }
+
+    pub(super) fn blocked_rate_limit(&self, message: &AssistantMessage) -> Option<RateLimitRetry> {
+        let hint = RateLimitRetry::from_message(message)?;
+        let wait = hint.remaining_ms();
+        let settings = self.settings_manager.get_retry_settings();
+        let exceeds_session_cap = settings.enabled && wait as f64 > settings.max_agent_delay_ms;
+        let exceeds_wall_clock = self.agent.budget().is_some_and(|budget| {
+            kiana_agent_core::budget::with_budget(&budget, |controller| {
+                controller
+                    .remaining_wall_clock()
+                    .is_some_and(|remaining| std::time::Duration::from_millis(wait) >= remaining)
+            })
+        });
+        (hint.blocked() || exceeds_session_cap || exceeds_wall_clock).then_some(hint)
+    }
+
     /// run 后处理：取走 `last_assistant_message`，按 abort → 可重试（`prepare_retry`，
     /// 退避可被取消）→ 报告 `AutoRetryEnd` 失败 → 压缩检查 → 是否还有排队消息的顺序
     /// 决定返回值；`true` 表示 `start_run` 的循环应该 `continue_()` 推进下一轮。
@@ -325,7 +345,26 @@ impl Core {
         let Some(message) = message else {
             return Ok(self.agent.has_queued_messages());
         };
-        if let Some(retry) = self.retry_fast_mode_error(&message).await? {
+        // Explicit quota failures retain the existing switch to a different fallback model.
+        let blocked_retry = self.blocked_rate_limit(&message);
+        if let Some(hint) = blocked_retry.filter(|_| self.is_retryable_error(&message)) {
+            let error = message
+                .error_message
+                .clone()
+                .unwrap_or_else(|| hint.retry_message());
+            let attempt = self.reset_retry_budget();
+            if attempt > 0 {
+                self.emit(AgentSessionEvent::AutoRetryEnd {
+                    success: false,
+                    attempt,
+                    final_error: Some(error.clone()),
+                });
+            }
+            return Err(AgentSessionError::other(error));
+        }
+        if blocked_retry.is_none()
+            && let Some(retry) = self.retry_fast_mode_error(&message).await?
+        {
             return Ok(retry);
         }
         // 余额、额度、模型下线、连不上，以及连续三次过载：立即切换备用模型。

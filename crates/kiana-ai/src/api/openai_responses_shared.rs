@@ -105,7 +105,9 @@ use crate::types::{
 };
 use crate::utils::error_body::{ProviderErrorFields, ProviderErrorValue};
 use crate::utils::hash::short_hash;
-use crate::utils::provider_retry::{ProviderError, ProviderRetryOptions, retry_provider_request};
+use crate::utils::provider_retry::{
+    ProviderError, ProviderRetryOptions, retry_provider_request_before,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
@@ -710,26 +712,23 @@ async fn execute_request(
 /// "Request aborted"，此时 `AiError` 与 `last_failure` 里上一次失败的消息不同——
 /// `thrown_value` 依赖这一点避免把陈旧失败当成最终错误。
 ///
-/// 这里传空的 `no_retry_statuses`：重试策略与 OpenAI SDK 默认一致（`x-should-retry`
-/// 响应头优先；否则无状态码的传输错误、408/409/429/5xx 重试，其余立即失败）。
+/// 重试规则与 OpenAI SDK 一致，`x-should-retry` 优先。
 pub(crate) async fn request_with_retry(
     client: SharedHttpClient,
     request: HttpRequest,
-    signal: Option<tokio_util::sync::CancellationToken>,
-    max_retries: Option<u32>,
-    max_retry_delay_ms: Option<u64>,
+    options: &crate::types::StreamOptions,
     use_sdk_timeout: bool,
-    on_retry: Option<kiana_telemetry::error_class::RetryObserver>,
 ) -> (Result<HttpResponse, AiError>, Option<RequestFailure>) {
     let last_failure: Arc<Mutex<Option<RequestFailure>>> = Arc::new(Mutex::new(None));
+    let signal = options.signal.clone();
     let retry_options = ProviderRetryOptions {
-        max_retries: max_retries.map(u64::from),
-        max_retry_delay_ms,
+        max_retries: super::upstream_gateway::provider_retry_limit(options).map(u64::from),
+        max_retry_delay_ms: options.max_retry_delay_ms,
         signal: signal.clone().map(crate::utils::abort::AbortScope::from),
         no_retry_statuses: Vec::new(),
-        on_retry,
+        on_retry: options.on_retry.clone(),
     };
-    let result = retry_provider_request(
+    let result = retry_provider_request_before(
         || {
             let client = client.clone();
             let request = request.clone();
@@ -747,6 +746,7 @@ pub(crate) async fn request_with_retry(
             }
         },
         retry_options,
+        options.retry_deadline,
     )
     .await;
     let failure = last_failure

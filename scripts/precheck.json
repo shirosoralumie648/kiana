@@ -12,7 +12,7 @@
     {"name": "IDE 原生格式", "tier": "快", "paths": ["ide/native/**/*.rs"],
      "run": ["cargo", "fmt", "--manifest-path", "ide/native/Cargo.toml", "--", "--check"], "fix": "cargo fmt --manifest-path ide/native/Cargo.toml"},
     {"name": "Python 常见错误", "tier": "快", "paths": ["scripts/**/*.py", "pyproject.toml"],
-     "run": ["ruff", "check", "scripts"], "fix": "ruff check --fix scripts"},
+     "run": ["ruff", "check", "--config", "include = [\"scripts/**/*.py\"]", "scripts"], "fix": "ruff check --config 'include = [\"scripts/**/*.py\"]' --fix scripts"},
     {"name": "Python 格式", "tier": "快", "paths": ["scripts/**/*.py", "pyproject.toml"],
      "run": ["ruff", "format", "--check", "scripts"], "fix": "ruff format scripts"},
     {"name": "Python 类型", "tier": "快", "paths": ["scripts/check_*.py", "scripts/release*.py", "scripts/auto_release.py", "scripts/rust_lex.py", "scripts/symbolize_crash.py", "pyproject.toml"],

@@ -222,6 +222,8 @@ impl Core {
             None => return Ok(None),
         };
 
+        let delay_ms = kiana_ai::utils::provider_retry::RateLimitRetry::from_message(message)
+            .map_or(delay_ms, |hint| delay_ms.max(hint.remaining_ms()));
         self.discard_failed_attempt(message)?;
         lock(&self.fallback_turn).overloads = 0;
         if delay_ms > 0 {

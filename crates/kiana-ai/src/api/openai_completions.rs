@@ -2807,16 +2807,11 @@ async fn run_completions_inner(
         body: Some(json_body(&params)),
         timeout_ms: options.base.timeout_ms,
     };
-    // 阶段 4：带重试发送。即使最终失败也返回 `last_failure`，让错误文本能带上
-    // provider 的 status 与响应体。
     let (response, last_failure) = request_with_retry(
         client,
         request,
-        options.base.signal.clone(),
-        super::upstream_gateway::provider_retry_limit(&options.base),
-        options.base.max_retry_delay_ms,
+        &options.base,
         options.base.upstream_gateway.is_none(),
-        options.base.on_retry.clone(),
     )
     .await;
     let response = response.map_err(|error| CompletionsRunError {
@@ -3093,7 +3088,7 @@ async fn run_completions(
         &mut streamed_reasoning_details,
     )
     .await;
-    let Err(failure) = result else {
+    let Err(mut failure) = result else {
         return;
     };
     // 取消优先：即使内层报的是网络/解析错误，只要令牌已取消就记为 aborted。
@@ -3104,11 +3099,10 @@ async fn run_completions(
         StopReason::Error
     };
     apply_streamed_reasoning_details_to_output(output, &streamed_reasoning_details);
-    // 统一格式化：`formatProviderError(normalizeProviderError(error))` 的等价物，
-    // 同时产出结构化值供后续探测 `error.error.metadata.raw`。
+    let retry =
+        crate::utils::provider_retry::RateLimitRetry::import_error(output, &mut failure.error);
     let (mut message, value) =
         format_thrown_error_with_value(failure.error, failure.last_failure, None);
-    // OpenRouter 等 provider 在 error.error.metadata.raw 里给出补充信息。
     if let ProviderErrorValue::Error(fields) = &value
         && let Some(raw) = fields
             .error_body
@@ -3123,8 +3117,7 @@ async fn run_completions(
             message.push_str(&raw);
         }
     }
-    // 错误消息写回 output，随 error 事件一起交给调用方；`stop_reason` 已在上面改写。
-    output.error_message = Some(hosted_failure.message(message, aborted));
+    output.error_message = Some(hosted_failure.message_with_retry(message, aborted, retry));
     let reason = if aborted {
         crate::types::ErrorReason::Aborted
     } else {

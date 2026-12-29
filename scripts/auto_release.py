@@ -197,6 +197,8 @@ def promote(tag: str, sha: str) -> None:
             start("catalog-publish.yml", devloop.STABLE)
     if not existing:
         made = send("git/tags", "POST", tag=tag, message=f"Kiana {tag}", object=sha, type="commit")
+        if made is None:
+            raise ValueError(f"GitHub returned no tag object for {tag}")
         put_ref(f"tags/{tag}", made["sha"])
     start(RELEASE, tag, automatic="true", publish="true")
     print(f"{tag} 已打标签，开始发布。")

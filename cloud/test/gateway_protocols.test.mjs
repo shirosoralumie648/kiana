@@ -165,3 +165,34 @@ test('an enrolled CLI uses the advertised native protocols with no operator cred
     assert.match(report,/Responses +1 次 +成功 1 次 +输入 11 token +输出 5 token/);
     assert.deepEqual(usage.byProtocol.map(item=>item.api),['google-generative-ai','openai-responses']);
   });
+
+
+test('upstream rate limit preserves only a validated retry hint for both response modes',
+  {timeout:120000},async t=>{
+    const f=await setup(t,100);
+    const {cookie}=await f.browser();
+    const {token}=await f.enroll(cookie,'Retry hint');
+    const date='Sat, 06 Nov 2094 08:49:37 GMT';
+    for(const stream of [false,true]){
+      for(const [hint,expected] of [['6','6'],['60','60'],['300','300'],['0006','6'],
+        ['18446744073709551616','18446744073709551616'],
+        [date,date],['Sunday, 06-Nov-94 08:49:37 GMT','Sunday, 06-Nov-94 08:49:37 GMT'],
+        ['Sun Nov  6 08:49:37 1994','Sun Nov  6 08:49:37 1994'],['missing','2'],['not-a-date','2'],['1.5','2'],['-1','2']]){
+        const before=f.calls.length;
+        const data={model:'sky-chat',stream,messages:[{role:'user',content:'RETRY_HINT_FIXTURE:'+hint}]};
+        const response=await f.send('/v1/chat/completions',{token,data});
+        assert.equal(response.status,429);
+        assert.equal(response.headers.get('retry-after'),expected);
+        assert.equal(response.headers.get('x-upstream-secret'),null);
+        assert.doesNotMatch(await response.text(),/private upstream detail/);
+        assert.equal(f.calls.length,before+1);
+      }
+    }
+    const failure=await f.send('/v1/chat/completions',{token,data:{model:'sky-chat',
+      messages:[{role:'user',content:'RETRY_503_FIXTURE:60'}]}});
+    assert.equal(failure.status,502);
+    assert.equal(failure.headers.get('retry-after'),null);
+    const success=await f.send('/v1/chat/completions',{token,data:{model:'sky-chat',messages}});
+    assert.equal(success.status,200);
+    assert.equal(success.headers.get('retry-after'),null);
+  });

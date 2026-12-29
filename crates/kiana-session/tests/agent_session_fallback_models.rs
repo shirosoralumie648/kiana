@@ -630,8 +630,24 @@ async fn balance_quota_and_offline_switch_immediately_without_retry() {
                 .iter()
                 .filter(|event| matches!(event, AgentSessionEvent::AutoRetryStart { .. }))
                 .count();
-            f.faux
-                .set_responses(vec![error("partial from primary", text), done()]);
+            let mut failure = error("partial from primary", text);
+            if reason == "quota_exhausted"
+                && let FauxResponseStep::Message(message) = &mut failure
+            {
+                message.diagnostics = Some(vec![kiana_ai::types::AssistantMessageDiagnostic {
+                    kind: "provider_rate_limit_retry".into(),
+                    details: Some(
+                        [
+                            ("retryAtMs".into(), json!(9_007_199_254_740_991u64)),
+                            ("blocked".into(), json!(true)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ),
+                    ..Default::default()
+                }]);
+            }
+            f.faux.set_responses(vec![failure, done()]);
             f.prompt().await;
             let models = f.models();
             assert_eq!(&models[first_call..], ["primary", "backup"], "{text}");

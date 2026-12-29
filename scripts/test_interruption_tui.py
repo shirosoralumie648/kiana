@@ -265,7 +265,7 @@ class Interrupted(Terminal):
         self.send("SLOW_TURN", "正在等待第二段")
         self.reopen()
         self.send("/recover restart", "已取回原问题，请核对已完成的操作再发送。")
-        self.assertTrue(any("SLOW_TURN" in l for l in self.draft_lines(self.current_frame())))
+        self.assertTrue(any("SLOW_TURN" in line for line in self.draft_lines(self.current_frame())))
         self.assertNotIn("上次在这里中断", self.current_frame())
         self.assertEqual(len(self.requests), 1)
 
@@ -273,7 +273,7 @@ class Interrupted(Terminal):
         before = self.launch_continue()
         self.wait_frame(["SLOW_TURN", "已取回原问题"], timeout=5.0, absent=["上次在这里中断"])
         self.assertLess(time.monotonic() - before, 1.0)
-        self.assertTrue(any("SLOW_TURN" in l for l in self.draft_lines(self.current_frame())))
+        self.assertTrue(any("SLOW_TURN" in line for line in self.draft_lines(self.current_frame())))
         deadline = time.monotonic() + 2.5
         while time.monotonic() < deadline:
             self.pump(0.1)
@@ -314,7 +314,7 @@ class Interrupted(Terminal):
         self.args = [*Interrupted.args, "--continue"]
         self.launch_agent()
         self.wait_frame(["别的指令"], timeout=5.0, absent=["已取回原问题"])
-        self.assertFalse(any("SLOW_TURN" in l for l in self.draft_lines(self.current_frame())))
+        self.assertFalse(any("SLOW_TURN" in line for line in self.draft_lines(self.current_frame())))
 
     # --- A3 / A4: 三阶段各 10 次 kill -9 重开 ---
 

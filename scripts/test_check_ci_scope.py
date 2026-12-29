@@ -211,11 +211,35 @@ class Workflows(unittest.TestCase):
         compile_step = next(step for step in steps if "cargo check" in step)
         only = "if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'"
         self.assertIn(only, compile_step)
-        # The same commands as verify, so what passes here does not fail there for style.
-        for command in re.findall(r"cargo (?:fmt|clippy|check) .+", compile_step):
+        # Only code that does not compile stops the other jobs. verify reports format and clippy findings
+        # next to the test results, so one round shows them all.
+        self.assertEqual(re.findall(r"cargo (\w+)", compile_step.split("run:", 1)[1]), ["check"])
+        for command in re.findall(r"run: (cargo check .+)", compile_step):
             self.assertIn(command, jobs["verify"])
-        self.assertEqual(len(re.findall(r"cargo \w+", compile_step)), 3)
+        for command in ("cargo fmt --all --check", "cargo clippy --locked --workspace"):
+            self.assertIn(command, jobs["verify"])
         self.assertEqual(steps.index(compile_step), len(steps) - 1)
+
+    def test_platform_tests_follow_compile_even_after_clippy_failure(self):
+        jobs = self.jobs("gate-check.yml")
+        for job, prefix, first_test in (("check-windows", "windows", "Build kiana-env daemon"),
+                                        ("verify-seatbelt-macos", "macos", "Run live Seatbelt tests")):
+            steps = jobs[job].split("\n      - ")
+            compile_step = next(step for step in steps if "name: Compile workspace binaries" in step)
+            clippy = next(step for step in steps if "name: Run workspace clippy" in step)
+            first = next(step for step in steps if "name: " + first_test in step)
+            self.assertLess(steps.index(compile_step), steps.index(clippy))
+            self.assertIn("-- -D warnings", clippy)
+            for step in (clippy, first):
+                self.assertIn(f"steps.{prefix}_compile.outcome == 'success'", step)
+                self.assertIn("!cancelled()", step)
+                self.assertNotIn("continue-on-error", step)
+        sdk = jobs["sdk-real-binary"]
+        self.assertIn("-r scripts/ssh_fixture_requirements.txt", sdk)
+        self.assertIn("python3 -c 'import paramiko'", sdk)
+        self.assertIn("command -v ssh-keygen", sdk)
+        self.assertLess(sdk.index("Install the Linux SSH fixture dependencies"),
+                        sdk.index("Build the Kiana CLI for SDK tests"))
 
     def test_every_listed_file_exists_and_can_be_skipped(self):
         names = devloop.git("ls-files", root=devloop.ROOT).splitlines()

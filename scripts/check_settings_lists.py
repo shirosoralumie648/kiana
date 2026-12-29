@@ -52,7 +52,10 @@ def registry_entries(source):
     entries, current = {}, ""
     for line in [*block(source, "static ENV_REGISTRY").splitlines()[1:], "    end"]:
         if re.match(r"    [A-Za-z]", line) and current:
-            entries[QUOTED.search(current)[1]] = "EnvClass::Internal" in current
+            name = QUOTED.search(current)
+            if name is None:
+                raise ValueError(f"ENV_REGISTRY 里有一条没有名字：{current.strip()}")
+            entries[name[1]] = "EnvClass::Internal" in current
             current = ""
         if not line.strip().startswith("//"):
             current += line + "\n"

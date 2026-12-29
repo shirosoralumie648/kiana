@@ -127,3 +127,54 @@ test('delivery digest has a fixed deadline, preserves approvals and drops unsubs
   assert.equal((await get()).enabled,false);
   assert.deepEqual(f.errors,[]);
 });
+
+test('closing quiet hours keeps the old batch while new work wakes once',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const owner=await f.browser(), other=await f.browser();
+  const device=await f.enroll(owner.cookie,'Builder');
+  const path='/api/pm/push';
+  const send=async(auth,data)=>{
+    const res=await f.send(path,{...auth,data});
+    assert.equal(res.status,200,await res.clone().text());
+    return res.json();
+  };
+  await send(owner,{endpoint:f.endpoint});
+  await send(other,{endpoint:f.endpoint+'-desktop'});
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const complete=async id=>{
+    const response=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 核对 README'}}});
+    assert.equal(response.status,200);
+    const taskId=(await socket.read('task_dispatch')).taskId;
+    socket.send({type:'task_terminal',taskId,status:'completed',output:{
+      state:'accepted',ticketId:'work-'+id,receipt:{workId:1,runId:'run-'+id,checks:'passed',
+        checkResults:[{family:'file_exists',status:'passed'}]}}});
+    await socket.read('stream_chunk');
+    return taskId;
+  };
+  // Keep enough time to enqueue A before the next minute boundary.
+  const inMinute=Date.now()%60000;
+  if(inMinute>40000)await new Promise(resolve=>setTimeout(resolve,60000-inMinute+100));
+  const minute=Math.floor(Date.now()/60000)%1440;
+  await send(owner,{filters:{quietEnabled:true,quietStart:(minute+1439)%1440,
+    quietEnd:(minute+1)%1440,quietOffset:0}});
+  const before=await send(owner);
+  const a=await complete('quiet-a');
+  await waitFor(async()=>(await send(owner)).revision>before.revision);
+  assert.equal(f.messages.length,0);
+  await send(owner,{filters:{quietEnabled:false}});
+  const b=await complete('quiet-b');
+  await waitFor(()=>f.messages.length===2);
+  // Defer reading B until after A's scheduled wake, then race the two wake reads.
+  await waitFor(()=>f.messages.length===4,70000);
+  for(const auth of [owner,other]){
+    const responses=await Promise.all([f.send(path+'?wake=1',auth),f.send(path+'?wake=1',auth)]);
+    const bodies=await Promise.all(responses.map(r=>r.json()));
+    assert.equal(bodies.filter(body=>body.wakeClaimed).length,1);
+    const items=bodies.flatMap(body=>body.items);
+    assert.deepEqual(items.map(item=>item.ticketId).sort(),[a,b].sort());
+  }
+  assert.deepEqual(f.errors,[]);
+});
