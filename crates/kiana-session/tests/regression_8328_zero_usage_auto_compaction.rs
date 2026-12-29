@@ -19,6 +19,7 @@ fn zero_usage() -> Usage {
         reasoning: None,
         total_tokens: 0,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }

@@ -51,6 +51,7 @@ fn usage(total_tokens: u64) -> Usage {
         reasoning: None,
         total_tokens,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }
@@ -263,6 +264,7 @@ async fn manually_compacts_using_an_extension_provided_summary() {
                 total: 1.0,
                 total_from_provider: None,
             },
+            cache_read_evidence: None,
             web_search_requests: 0,
         };
         let harness = create_harness(HarnessOptions {

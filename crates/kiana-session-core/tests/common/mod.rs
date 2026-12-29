@@ -36,6 +36,7 @@ pub fn usage_with(input: u64, output: u64, total_tokens: u64, cost: f64) -> Usag
             total: cost,
             ..Default::default()
         },
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }
@@ -90,6 +91,7 @@ pub fn assistant_message_full(text: &str, timestamp: i64) -> AgentMessage {
             reasoning: None,
             total_tokens: 2,
             cost: UsageCost::default(),
+            cache_read_evidence: None,
             web_search_requests: 0,
         },
         stop_reason: StopReason::Stop,

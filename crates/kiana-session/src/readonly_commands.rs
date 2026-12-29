@@ -1,6 +1,7 @@
 //! Session snapshots for slash commands, plus the persisted auto-compaction toggle.
 
 mod adapter;
+mod cache_evidence;
 
 use std::fmt::Write;
 use std::path::Path;
@@ -14,7 +15,7 @@ use kiana_json::js_num::format_js_number;
 use kiana_json::js_object::stringify;
 use kiana_session_core::cache_stats::{
     CACHE_TTL_MS, CacheMissReason, LONG_CACHE_TTL_MS, ModelPriceInfo, ModelPriceSource,
-    RecentCacheMiss, recent_cache_miss,
+    RecentCacheMiss,
 };
 use kiana_session_core::usage_totals::get_usage_cost_breakdown;
 use serde_json::json;
@@ -379,20 +380,18 @@ pub fn format_usage(session: &AgentSession, format: OutputFormat) -> String {
             "cacheWrite": tokens.cache_write,
             "total": tokens.total,
             "cacheHitRate": cache_hit_rate,
+            "cacheReadEvidence": tokens.cache_read_evidence,
             "contextPercent": context_percent,
         }));
     }
 
-    let hit = if cache_hit_rate == "n/a" {
-        "暂无数据"
-    } else {
-        &cache_hit_rate
-    };
+    let hit = tokens.cache_hit_summary();
+    let cache_read = tokens.cache_read_summary();
     let mut text = format!(
         "会话用量   ·   缓存命中 {hit}\n未缓存输入 {}   ·   输出 {}\n缓存读取 {}   ·   缓存写入 {}\n合计 {} token   ·   上下文占用 {}",
         format_js_number(tokens.input),
         format_js_number(tokens.output),
-        format_js_number(tokens.cache_read),
+        cache_read,
         format_js_number(tokens.cache_write),
         format_js_number(tokens.total),
         context_percent.map_or_else(|| "未知".to_string(), |p| format!("{p:.1}%")),
@@ -449,7 +448,8 @@ impl ModelPriceSource for SessionModelPrices<'_> {
 pub fn cache_miss_summary(session: &AgentSession) -> Option<String> {
     let entries = session.session_manager().get_entries();
     let prices = SessionModelPrices(session);
-    let miss = recent_cache_miss(&entries, &prices, cache_retention_ttl_ms(session))?;
+    let miss =
+        cache_evidence::recent_cache_miss(&entries, &prices, cache_retention_ttl_ms(session))?;
     Some(format_recent_cache_miss(&miss))
 }
 

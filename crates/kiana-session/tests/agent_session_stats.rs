@@ -497,3 +497,125 @@ async fn session_manager_view_is_live_and_reference_stable() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn cache_read_evidence_keeps_unreported_and_legacy_out_of_rate() {
+    use kiana_ai::types::CacheReadEvidence;
+    use kiana_session::readonly_commands::{OutputFormat, format_usage};
+
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let session = &harness.session;
+        assert!(
+            session
+                .get_session_stats()
+                .tokens
+                .cache_hit_rate()
+                .is_none()
+        );
+        assert!(format_usage(session, OutputFormat::Text).contains("暂无数据"));
+
+        let reported = |input, read, write| Usage {
+            input,
+            cache_read: read,
+            cache_write: write,
+            cache_read_evidence: Some(CacheReadEvidence {
+                reported_read: read,
+                reported_prompt: input + read + write,
+                reported_requests: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let unknown = Usage {
+            input: 1_000,
+            cache_read_evidence: Some(CacheReadEvidence {
+                unreported_requests: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (index, usage) in [reported(200, 800, 0), reported(100, 0, 0), unknown]
+            .into_iter()
+            .enumerate()
+        {
+            harness.append_session_message(assistant_message(
+                &harness,
+                "reply",
+                usage,
+                index as i64,
+            ));
+        }
+        let tokens = session.get_session_stats().tokens;
+        assert!((tokens.cache_hit_rate().unwrap() - 800.0 / 1100.0 * 100.0).abs() < 0.001);
+        assert!(tokens.cache_hit_summary().contains("2 次请求命中 73%"));
+        assert!(tokens.cache_hit_summary().contains("1 次请求未报告"));
+        assert!(
+            tokens
+                .cache_hit_summary_en()
+                .contains("1 requests unreported")
+        );
+        let text = format_usage(session, OutputFormat::Text);
+        assert!(text.contains("2 次请求命中 73%"));
+        assert!(text.contains("1 次请求未报告"));
+
+        harness.append_session_message(assistant_message(&harness, "old", Usage::default(), 4));
+        let tokens = session.get_session_stats().tokens;
+        assert!(
+            tokens
+                .cache_hit_summary()
+                .contains("历史记录或请求用量不完整")
+        );
+        assert!((tokens.cache_hit_rate().unwrap() - 800.0 / 1100.0 * 100.0).abs() < 0.001);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[test]
+fn cache_rate_zero_and_write_denominator() {
+    use kiana_ai::types::CacheReadEvidence;
+    use kiana_session::agent_session::SessionStatsTokens;
+
+    let mut tokens = SessionStatsTokens::default();
+    tokens.cache_read_evidence = Some(CacheReadEvidence {
+        reported_read: 0,
+        reported_prompt: 1_000,
+        reported_requests: 1,
+        ..Default::default()
+    });
+    assert_eq!(tokens.cache_hit_rate(), Some(0.0));
+    tokens.cache_read_evidence = Some(CacheReadEvidence {
+        reported_read: 100,
+        reported_prompt: 400,
+        reported_requests: 1,
+        ..Default::default()
+    });
+    assert_eq!(tokens.cache_hit_rate(), Some(25.0));
+    tokens.cache_read_evidence.as_mut().unwrap().reported_prompt = 0;
+    assert_eq!(tokens.cache_hit_rate(), None);
+    assert!(tokens.cache_hit_summary().contains("无法计算"));
+    assert!(tokens.cache_hit_summary_en().contains("rate unavailable"));
+}
+
+#[tokio::test]
+async fn unreported_cache_reads_do_not_generate_a_miss_or_cost_claim() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let mut first = paid_usage(0, 1, 5000, 0, 1.0);
+        first.set_cache_read_evidence(true);
+        let mut second = paid_usage(5000, 1, 0, 0, 1.0);
+        second.set_cache_read_evidence(false);
+        harness.append_session_message(assistant_message(&harness, "first", first, 1));
+        harness.append_session_message(assistant_message(&harness, "second", second, 2));
+        let output = kiana_session::readonly_commands::format_usage(
+            &harness.session,
+            kiana_session::readonly_commands::OutputFormat::Text,
+        );
+        assert!(output.contains("未报告"), "{output}");
+        assert!(!output.contains("最近一次缓存未命中"), "{output}");
+        assert!(!output.contains("多花"), "{output}");
+        harness.cleanup();
+    })
+    .await;
+}

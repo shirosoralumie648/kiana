@@ -77,6 +77,8 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 网关模型发现缓存使用 `gateway:v2` 身份。旧缓存不会按相同地址直接复用。可在联网时按当前身份重新发现。安装包无需单独部署浏览器资源，个人工作台网页随 CLI 编译。该界面不增加公网监听、远端控制能力或通用主机协议路由。
 
+Rust 源码中直接构造 `kiana_ai::types::Usage` 或 `SessionStatsTokens` 完整结构体的调用方需补 `cache_read_evidence: None` 或使用默认字段展开；新字段为可选，缺省代表历史未知。旧 JSON 可由新版读取，新字段在缺省时不写出；旧版读取新证据的保留能力取决于客户端，不应交替写入。会话 v3 升级 v4 前备份原件。协议流中的用量仍由 SDK 以通用 JSON 承载；独立 headless 结果差分不提供证据。
+
 ## 版本一致性
 
 以根 `Cargo.toml` 的 `workspace.package.version` 为程序版本。`release.py bump` 同步工作区、独立 IDE、IDE 内置扩展与原生桥、VS Code 扩展、Python 和 TypeScript SDK 的版本，并更新相应锁文件。`cloud/Cargo.lock` 中使用的 Kiana 库版本一起更新，Cloud Worker 自身使用独立的包版本。包版本和协议协商版本分别演进。

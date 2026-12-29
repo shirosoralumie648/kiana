@@ -55,6 +55,29 @@ pub(super) fn usage_from_json(value: Option<&Value>) -> Usage {
             total: cost_number("total"),
             total_from_provider: None,
         },
+        cache_read_evidence: object
+            .and_then(|object| object.get("cacheReadEvidence"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
         web_search_requests: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage_from_json;
+    use serde_json::json;
+
+    #[test]
+    fn cache_evidence_round_trips_and_legacy_remains_unknown() {
+        let legacy = json!({"input": 1000, "cacheRead": 0});
+        assert!(usage_from_json(Some(&legacy)).cache_read_evidence.is_none());
+        let current = json!({"input": 200, "cacheRead": 800,
+            "cacheReadEvidence": {"reportedRead": 800, "reportedPrompt": 1000,
+                "reportedRequests": 1, "unreportedRequests": 0, "legacyUnknown": false}});
+        let evidence = usage_from_json(Some(&current)).cache_read_evidence.unwrap();
+        assert_eq!(
+            (evidence.reported_read, evidence.reported_prompt),
+            (800, 1000)
+        );
     }
 }

@@ -31,6 +31,7 @@ fn usage(input: u64, output: u64) -> Usage {
         reasoning: None,
         total_tokens: input + output,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }

@@ -203,6 +203,7 @@ fn usage(input: u64, cost: f64) -> Usage {
             total: cost,
             ..Default::default()
         },
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }

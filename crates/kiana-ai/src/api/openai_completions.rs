@@ -56,6 +56,10 @@
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
+#[path = "openai_completions_usage_merge.rs"]
+mod usage_merge;
+use usage_merge::merge_chunk_usage;
+
 use std::collections::HashMap;
 
 use futures::StreamExt;
@@ -2057,51 +2061,6 @@ fn non_negative_u64(value: f64) -> u64 {
     }
 }
 
-/// `parseChunkUsage(rawUsage, model)`。
-///
-/// 兼容三种 usage 形状：OpenAI 的 `prompt_tokens_details.cached_tokens`、DeepSeek 的
-/// `prompt_cache_hit_tokens`、顶层 `cached_tokens`（按此顺序取第一个非 `null` 值）。
-/// `input` 是 `prompt_tokens` 扣除缓存命中与缓存写入后的净值（下限 0），`total_tokens`
-/// 再把三者加回来；这与「只扣 cache read」的实现不同，不能随手改。
-/// 最后调用 `calculate_cost` 计算费用；OpenRouter 模型还会用 provider 上报的 cost 覆盖
-/// （见 `apply_open_router_accounting`）。
-fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
-    let prompt_tokens = js_number_or_zero(raw_usage.get("prompt_tokens"));
-    let prompt_details = raw_usage.get("prompt_tokens_details");
-    let cache_read_tokens =
-        nullish_number(prompt_details.and_then(|details| details.get("cached_tokens")))
-            .or_else(|| nullish_number(raw_usage.get("prompt_cache_hit_tokens")))
-            .or_else(|| nullish_number(raw_usage.get("cached_tokens")))
-            .unwrap_or(0.0);
-    let cache_write_tokens =
-        js_number_or_zero(prompt_details.and_then(|details| details.get("cache_write_tokens")));
-    let input = (prompt_tokens - cache_read_tokens - cache_write_tokens).max(0.0);
-    let output_tokens = js_number_or_zero(raw_usage.get("completion_tokens"));
-    let reasoning_tokens = js_number_or_zero(
-        raw_usage
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens")),
-    );
-    let mut usage = Usage {
-        input: non_negative_u64(input),
-        output: non_negative_u64(output_tokens),
-        cache_read: non_negative_u64(cache_read_tokens),
-        cache_write: non_negative_u64(cache_write_tokens),
-        cache_write1h: None,
-        reasoning: Some(non_negative_u64(reasoning_tokens)),
-        total_tokens: non_negative_u64(
-            input + output_tokens + cache_read_tokens + cache_write_tokens,
-        ),
-        cost: UsageCost::default(),
-        web_search_requests: 0,
-    };
-    calculate_cost(model, &mut usage);
-    if is_open_router_model(&model.provider, &model.base_url) {
-        apply_open_router_accounting(&mut usage, raw_usage);
-    }
-    usage
-}
-
 /// `applyOpenRouterReportedCost` 的宽松 JSON 入口。
 ///
 /// 与共享实现的关系：共享函数用 `Option<f64>` 表达 `null`，因此这里先按 TS 的
@@ -2852,6 +2811,7 @@ async fn run_completions_inner(
 
     // 阶段 6：逐事件处理。每个上游事件先交给观察者（`on_provider_stream_event`），
     // 再进入本模块逻辑；观察者回调没有返回值，无法在此中断请求。
+    let mut receipt_state = usage_merge::ReceiptState::default();
     while let Some(event) = events.next().await {
         let chunk = event.map_err(CompletionsRunError::from)?;
         if let Some(on_event) = &options.base.on_provider_stream_event {
@@ -2877,7 +2837,8 @@ async fn run_completions_inner(
         // usage 既可能在顶层，也可能在 choice 里（Moonshot）；顶层优先，见下。
         let chunk_usage = chunk.get("usage").filter(|value| truthy(Some(value)));
         if let Some(usage) = chunk_usage {
-            state.output.usage = parse_chunk_usage(usage, model);
+            state.output.usage =
+                merge_chunk_usage(usage, model, &state.output.usage, &mut receipt_state);
         }
         let choice = chunk
             .get("choices")
@@ -2891,7 +2852,8 @@ async fn run_completions_inner(
         if chunk_usage.is_none()
             && let Some(usage) = choice.get("usage").filter(|value| truthy(Some(value)))
         {
-            state.output.usage = parse_chunk_usage(usage, model);
+            state.output.usage =
+                merge_chunk_usage(usage, model, &state.output.usage, &mut receipt_state);
         }
         // finish_reason 出现即记录原始值与映射结果；error 类映射会写 error_message，
         // 收尾时据此让整个请求失败。`has_finish_reason` 记录是否收到**非空字符串**

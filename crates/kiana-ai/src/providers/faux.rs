@@ -130,24 +130,7 @@ const RANDOM_ID_DIGITS: usize = 13;
 ///
 /// 返回新值而不是共享常量，因为 `Usage` 会随消息被修改。
 fn default_usage() -> Usage {
-    Usage {
-        input: 0,
-        output: 0,
-        cache_read: 0,
-        cache_write: 0,
-        cache_write1h: None,
-        reasoning: None,
-        total_tokens: 0,
-        cost: UsageCost {
-            input: 0.0,
-            output: 0.0,
-            cache_read: 0.0,
-            cache_write: 0.0,
-            total: 0.0,
-            total_from_provider: None,
-        },
-        web_search_requests: 0,
-    }
+    Usage::default()
 }
 
 /// `Date.now()`：Unix 毫秒。系统时钟早于 epoch 时退回 0；TS 的 `Date.now()` 在该情形下
@@ -1791,6 +1774,7 @@ fn with_usage_estimate(
             total: 0.0,
             total_from_provider: None,
         },
+        cache_read_evidence: None,
         web_search_requests: 0,
     };
     message
