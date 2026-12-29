@@ -1052,6 +1052,109 @@ async fn ask_user_default_answer_after_forking_from_the_anchor_is_still_applied(
 }
 
 #[tokio::test]
+async fn default_question_does_not_attach_to_a_branch_selected_during_tool_preflight() {
+    common::run(async {
+        use kiana_ext_api::events::ExtensionEventKind;
+        use tokio::sync::Notify;
+
+        let tree_started = Arc::new(Notify::new());
+        let tree_release = Arc::new(Notify::new());
+        let tool_started = Arc::new(Notify::new());
+        let tool_release = Arc::new(Notify::new());
+        let harness = common::create_harness(common::HarnessOptions {
+            extension_factories: vec![common::factory({
+                let (tree_started, tree_release) = (tree_started.clone(), tree_release.clone());
+                let (tool_started, tool_release) = (tool_started.clone(), tool_release.clone());
+                move |kiana| {
+                    let _ = kiana.on(
+                        ExtensionEventKind::SessionBeforeTree,
+                        common::standard(move |_, _| {
+                            let (started, release) = (tree_started.clone(), tree_release.clone());
+                            Box::pin(async move {
+                                started.notify_one();
+                                release.notified().await;
+                                Ok(None)
+                            })
+                        }),
+                    );
+                    let _ = kiana.on(
+                        ExtensionEventKind::ToolCall,
+                        common::standard(move |_, _| {
+                            let (started, release) = (tool_started.clone(), tool_release.clone());
+                            Box::pin(async move {
+                                started.notify_one();
+                                release.notified().await;
+                                Ok(None)
+                            })
+                        }),
+                    );
+                }
+            })],
+            ..Default::default()
+        })
+        .await;
+        let mut calls = bind_ui(&harness.session).await;
+        let target = harness.append_session_message(common::assistant_msg("old branch"));
+        harness.append_session_message(common::user_msg("later branch"));
+        let ask = faux_tool_call(
+            "AskUserQuestion",
+            serde_json::from_value(default_arguments(vec![default_question(
+                "Which?",
+                "Choice",
+                &["A", "B"],
+                "A",
+            )]))
+            .unwrap(),
+        );
+        harness.set_responses(vec![
+            common::faux_tool_response(ask, StopReason::ToolUse),
+            common::faux_text_response("tool failed"),
+        ]);
+        let navigation = tokio::task::spawn_local({
+            let session = harness.session.clone();
+            async move { session.navigate_tree(target, Default::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), tree_started.notified())
+            .await
+            .unwrap();
+        let prompt = tokio::task::spawn_local({
+            let session = harness.session.clone();
+            async move {
+                session
+                    .prompt("start".into(), PromptOptions::default())
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), tool_started.notified())
+            .await
+            .unwrap();
+        tree_release.notify_one();
+        navigation.await.unwrap().unwrap();
+        tool_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), prompt)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let result = common::get_tool_result(&harness, "AskUserQuestion");
+        assert!(result.is_error);
+        assert!(
+            common::get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
+                kiana_ai::types::Message::ToolResult(result)
+            ))
+            .contains("originating branch is no longer active")
+        );
+        assert!(harness.session.pending_questions().is_empty());
+        assert!(matches!(
+            calls.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn direct_question_reusing_an_old_model_call_id_keeps_its_own_branch_scope() {
     common::run(async {
         let harness = common::create_harness(common::HarnessOptions::default()).await;

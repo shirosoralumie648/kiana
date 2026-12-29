@@ -366,7 +366,10 @@ impl ToolDefinitionExecute for AskUserExecute {
                     parsed.request.questions.clone(),
                     defaults.clone(),
                     tool_call_id,
-                );
+                )
+                .ok_or_else(|| {
+                    tool_error("the question's originating branch is no longer active")
+                })?;
                 let Ok(result) = default_result(&parsed.request, &defaults, &record.id) else {
                     super::pending_questions::discard_pending_question(&core, &record.id);
                     return Err(tool_error(INVALID_ANSWER));
