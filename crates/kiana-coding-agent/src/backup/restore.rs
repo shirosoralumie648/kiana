@@ -1,16 +1,18 @@
 //! Restore to the current session store. A backup is never permission to
 //! overwrite a checkout, update a credential or restore a local approval.
+mod plan;
 pub(super) use super::remote::Reader;
 pub(super) use super::{Check, Report, Status};
 use super::{
     Result, archives, files,
     keys::{self, Keys},
-    remote::{Candidate, Remote, select},
+    remote::{Candidate, Remote, select, select_metadata},
     snapshot::{self, Item},
 };
 use crate::Output;
-use kiana_protocol::mesh_sync::backup::ZERO;
 use kiana_session_core::session_manager::{create_session_id, get_default_session_dir_path};
+pub(super) use plan::Destination;
+use plan::{RestoreContext, add_map, apply_maps, destinations, display_plan};
 use std::{
     io::{self, IsTerminal},
     path::{Path, PathBuf},
@@ -86,14 +88,17 @@ async fn save(
     data: &[u8],
     policy: Conflict,
     output: &Output,
+    cwd: &Path,
+    stream: &str,
 ) -> Result<Option<PathBuf>> {
     let (item, body) = Item::decode(data)?;
     match item {
         Item::Session {
-            mut id, created, ..
+            mut id,
+            created,
+            project,
         } => {
-            let cwd = std::env::current_dir().map_err(|_| IO)?;
-            let folder = destination(dir, &cwd)?;
+            let folder = destination(dir, cwd)?;
             if existing(&folder, &id)? || folder.join(&id).symlink_metadata().is_ok() {
                 if !copy(policy, &id, output).await? {
                     return Ok(None);
@@ -105,7 +110,14 @@ async fn save(
                 .with_timezone(&chrono::Utc)
                 .format("%Y-%m-%dT%H-%M-%S-%3fZ");
             let path = folder.join(format!("{stamp}_{id}.jsonl"));
-            super::archives::restore(&path, &id, &created, &cwd, body)?;
+            super::archives::restore_with_source(
+                &path,
+                &id,
+                &created,
+                cwd,
+                body,
+                Some((&project, stream)),
+            )?;
             Ok(Some(path))
         }
         Item::Artifact { project, name } => {
@@ -135,50 +147,134 @@ pub(super) async fn run(
     keys: &Keys,
     words: &[&str],
     output: &Output,
-) -> Result<Vec<PathBuf>> {
+    as_json: bool,
+) -> Result<(Vec<PathBuf>, Vec<Destination>)> {
+    let cwd = std::env::current_dir().map_err(|_| IO)?;
+    run_in(
+        dir,
+        &cwd,
+        remote,
+        keys,
+        words,
+        output,
+        !as_json && io::stdin().is_terminal(),
+    )
+    .await
+}
+
+pub(super) async fn run_in(
+    dir: &Path,
+    cwd: &Path,
+    reader: &dyn Reader,
+    keys: &Keys,
+    words: &[&str],
+    output: &Output,
+    interactive: bool,
+) -> Result<(Vec<PathBuf>, Vec<Destination>)> {
     let mut selector = None;
     let mut policy = Conflict::Ask;
+    let mut merge = false;
+    let mut maps = std::collections::BTreeMap::new();
     for value in words {
         match *value {
             "--copy" if matches!(policy, Conflict::Ask) => policy = Conflict::Copy,
             "--skip-existing" if matches!(policy, Conflict::Ask) => policy = Conflict::Skip,
+            "--merge" if !merge => merge = true,
+            arg if arg.starts_with("--map=") => add_map(&mut maps, arg)?,
             name if !name.starts_with('-') && selector.is_none() => selector = Some(name),
             _ => return Err(super::USAGE.into()),
         }
     }
-    let mut heads = remote
-        .heads
-        .values()
-        .filter(|h| h.committed > 0)
+    if merge && !maps.is_empty() {
+        return Err(super::USAGE.into());
+    }
+    let mut selected = select_metadata(reader, keys, selector).await?;
+    let candidates = selected
+        .iter()
+        .map(|(_, candidate)| candidate.clone())
         .collect::<Vec<_>>();
-    heads.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
-    let mut seen = std::collections::BTreeSet::new();
+    let mut plan = destinations(&candidates, cwd);
+    if !maps.is_empty() {
+        apply_maps(&mut plan, &maps)?;
+    } else if plan.len() > 1 && !merge {
+        output.write_stderr(&format!("恢复计划：\n{}\n", display_plan(&plan)));
+        if !interactive {
+            return Err("多个会话可能混入当前项目，未写入。请按备份 ID 单独恢复、逐项指定 --map，或明确使用 --merge。".into());
+        }
+        output.write_stderr("输入 m 合并到当前目录，输入 s 只恢复一个备份，输入 d 逐项指定目录，其他输入取消：[m/s/d] ");
+        output.flush().await;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map_err(|_| IO)?;
+        match answer.trim() {
+            "m" => {}
+            "s" => {
+                output.write_stderr("输入要恢复的备份 ID： ");
+                output.flush().await;
+                let mut stream = String::new();
+                io::stdin().read_line(&mut stream).map_err(|_| IO)?;
+                let stream = stream.trim();
+                if !plan.iter().any(|row| row.stream == stream) {
+                    return Err("没有选择有效备份，未写入。".into());
+                }
+                plan.retain(|row| row.stream == stream);
+                selected.retain(|(_, candidate)| candidate.stream == stream);
+            }
+            "d" => {
+                for row in &mut plan {
+                    output.write_stderr(&format!("备份 {} 的绝对项目目录： ", row.stream));
+                    output.flush().await;
+                    let mut path = String::new();
+                    io::stdin().read_line(&mut path).map_err(|_| IO)?;
+                    let path = Path::new(path.trim());
+                    if !path.is_absolute() {
+                        return Err("目录必须是绝对路径，未写入。".into());
+                    }
+                    row.directory =
+                        std::fs::canonicalize(path).map_err(|_| "项目目录不可用，未写入。")?;
+                    if !row.directory.is_dir() {
+                        return Err("项目目录不可用，未写入。".into());
+                    }
+                }
+            }
+            _ => return Err("已取消恢复，未写入。".into()),
+        }
+    }
+    // Explicit maps to the same destination are an intentional merge.
+    output.write_stderr(&format!("恢复计划：\n{}\n", display_plan(&plan)));
     let mut saved = Vec::new();
-    for head in heads {
-        let first = remote.read_part(head, 0, keys, ZERO).await?;
-        let (item, _) = Item::decode(&first.1)?;
-        if keys.name(&format!("project/{}", item.project())) != head.project {
-            return Err("备份项目标识不一致。".into());
-        }
-        if let Some(name) = selector
-            && name != head.stream
-            && name != item.label()
-            && name != item.project()
-        {
-            continue;
-        }
-        if !seen.insert(item.identity()) {
-            continue;
-        }
-        let bytes = remote.restore(head, keys, first).await?;
-        if let Some(path) = save(dir, &bytes, policy, output).await? {
-            saved.push(path);
+    let context = RestoreContext {
+        dir,
+        cwd,
+        reader,
+        keys,
+        policy,
+        output,
+    };
+    for (head, candidate) in &selected {
+        let result = context.restore_one(head, candidate, &plan).await;
+        match result {
+            Ok(Some(path)) => {
+                if let Some(row) = plan.iter_mut().find(|row| row.stream == candidate.stream) {
+                    row.saved = Some(path.clone());
+                }
+                saved.push(path);
+            }
+            Ok(None) => {}
+            Err(error) if saved.is_empty() => return Err(error),
+            Err(error) => {
+                let paths = saved
+                    .iter()
+                    .map(|path: &PathBuf| path.to_string_lossy().replace(char::is_control, " "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(format!(
+                    "恢复中断：{error}\n此前已恢复 {} 项：\n{paths}",
+                    saved.len()
+                ));
+            }
         }
     }
-    if seen.is_empty() {
-        return Err("没有匹配的完整备份。请用 kiana backup status 查看可恢复的记录。".into());
-    }
-    Ok(saved)
+    Ok((saved, plan))
 }
 
 const NO_KEY: &str = "无法试还原：本机没有可用的备份密钥。下一步：在原设备执行 kiana backup key export <新文件>，通过私密渠道传到本机后执行 kiana backup key import <新文件>，再运行 kiana backup restore --dry-run。";
@@ -195,16 +291,29 @@ pub(super) async fn trial(
     words: &[&str],
 ) -> Result<Report> {
     let mut selector = None;
+    let mut merge = false;
+    let mut maps = std::collections::BTreeMap::new();
     for value in words {
         match *value {
             "--dry-run" => {}
+            "--merge" if !merge => merge = true,
+            arg if arg.starts_with("--map=") => add_map(&mut maps, arg)?,
             name if !name.starts_with('-') && selector.is_none() => selector = Some(name),
             _ => return Err(super::USAGE.into()),
         }
     }
+    if merge && !maps.is_empty() {
+        return Err(super::USAGE.into());
+    }
     let scratch = tempfile::tempdir().map_err(|_| "无法创建隔离临时目录。".to_owned())?;
     let cwd = std::env::current_dir().map_err(|_| "无法读取当前工作目录。".to_owned())?;
-    trial_in(dir, &cwd, remote, keys, selector, scratch.path()).await
+    if maps.is_empty() {
+        return trial_in(dir, &cwd, remote, keys, selector, scratch.path()).await;
+    }
+    let candidates = select(remote, keys, selector).await?;
+    let mut plan = destinations(&candidates, &cwd);
+    apply_maps(&mut plan, &maps)?;
+    Ok(check_plan(dir, &cwd, &candidates, scratch.path(), plan))
 }
 
 pub(super) async fn trial_in(
@@ -220,6 +329,16 @@ pub(super) async fn trial_in(
 }
 
 fn check_in(dir: &Path, cwd: &Path, candidates: &[Candidate], scratch: &Path) -> Report {
+    check_plan(dir, cwd, candidates, scratch, destinations(candidates, cwd))
+}
+
+fn check_plan(
+    dir: &Path,
+    cwd: &Path,
+    candidates: &[Candidate],
+    scratch: &Path,
+    plan: Vec<Destination>,
+) -> Report {
     let (items, temp_cleaned) = match tempfile::tempdir_in(scratch) {
         Ok(temp) => {
             let root = temp.path().to_path_buf();
@@ -228,7 +347,12 @@ fn check_in(dir: &Path, cwd: &Path, candidates: &[Candidate], scratch: &Path) ->
                 .enumerate()
                 .map(|(index, candidate)| {
                     let base = root.join(format!("item-{index}"));
-                    inspect(dir, cwd, candidate, &base)
+                    let target = plan
+                        .iter()
+                        .find(|row| row.stream == candidate.stream)
+                        .map(|row| row.directory.as_path())
+                        .unwrap_or(cwd);
+                    inspect(dir, target, candidate, &base)
                 })
                 .collect::<Vec<_>>();
             let cleaned = temp.close().is_ok() && !root.exists();
@@ -244,7 +368,9 @@ fn check_in(dir: &Path, cwd: &Path, candidates: &[Candidate], scratch: &Path) ->
             false,
         ),
     };
-    report(items, temp_cleaned, candidates)
+    let mut report = report(items, temp_cleaned, candidates);
+    report.destinations = plan;
+    report
 }
 
 fn inspect(dir: &Path, cwd: &Path, candidate: &Candidate, base: &Path) -> Check {
@@ -435,6 +561,7 @@ fn report(items: Vec<Check>, temp_cleaned: bool, candidates: &[Candidate]) -> Re
     }
     Report {
         items,
+        destinations: Vec::new(),
         not_included,
         hints,
         temp_cleaned,
