@@ -120,6 +120,7 @@ pub(super) fn enqueue_locked(state: &mut Portfolio, request: Request<'_>) -> Res
         state: State::Queued,
         reserved_run_id: None,
         receipt: None,
+        receipt_history: Vec::new(),
         site_check: None,
         device,
         assignment: team.map(|job| job.assignment),

@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod approvals;
 mod cards;
 mod opinions;
+mod receipt_history;
+use receipt_history::HistoricalReceipt;
 mod origin;
 pub(crate) use origin::{Quote, capture, message_time, task_text};
 pub(crate) mod plan;
@@ -82,7 +84,7 @@ pub use ticket_watch::{
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
-const VERSION: u32 = opinions::VERSION;
+const VERSION: u32 = 10;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +139,8 @@ struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_run_id: Option<String>,
     receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipt_history: Vec<HistoricalReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site_check: Option<SiteCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +345,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
 
 fn validate(state: &Portfolio, owner: &str) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
+    let mut history_ids = std::collections::HashSet::new();
     if state.profile != owner
         || state.version < 5
         || state.version > VERSION
@@ -362,6 +367,7 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
                     .is_some_and(|a| state.version < teams::VERSION || !a.valid())
                 || !dependencies::valid_after(&t.after, |id| ids.contains(id))
                 || !ids.insert(t.id.as_str())
+                || !receipt_history::valid(t, state.version, &mut history_ids)
                 || t.receipt.as_ref().is_some_and(|r| {
                     !r.valid(t.acceptance_criteria.len())
                         || state.version < activity::VERSION
@@ -421,6 +427,9 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
         .map(|t| (t.id.clone(), t.state))
         .collect();
     let result = f(&mut state)?;
+    if state.tickets.iter().any(|t| !t.receipt_history.is_empty()) {
+        state.version = state.version.max(10);
+    }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;
     site::invalidate(&mut state);

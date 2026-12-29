@@ -103,6 +103,7 @@ pub fn rework(root: &Path, id: &str, reason: &str) -> Result<()> {
         }
         let objective = with_note(&ticket.objective, &note);
         validate_brief(&objective, &ticket.acceptance_criteria)?;
+        ticket.archive_receipt(None);
         ticket.objective = objective;
         ticket.state = State::Queued;
         ticket.reserved_run_id = None;
@@ -139,6 +140,9 @@ pub fn apply_boundary(root: &Path, id: &str, boundary: &str) -> Result<()> {
         }
         let objective = with_note(&ticket.objective, &note);
         validate_brief(&objective, &ticket.acceptance_criteria)?;
+        ticket.archive_receipt(None);
+        ticket.receipt = None;
+        ticket.site_check = None;
         ticket.objective = objective;
         ticket.updated_at_ms = timestamp();
         Ok(())

@@ -6,6 +6,7 @@ use super::*;
 /// Start a fresh Run on a claimed handoff. The previous Run's receipt (and
 /// site check) describe that Run and must not carry into the new claim.
 pub(super) fn begin_run(ticket: &mut Ticket) {
+    ticket.archive_receipt(None);
     ticket.state = State::Running;
     ticket.reserved_run_id = Some(new_run_id().0);
     ticket.receipt = None;
@@ -38,6 +39,7 @@ fn apply_record(
     if status != State::Running {
         current.reserved_run_id = None;
     }
+    current.archive_receipt(receipt.as_ref());
     current.receipt = receipt;
     current.state = status;
     current.updated_at_ms = timestamp();
