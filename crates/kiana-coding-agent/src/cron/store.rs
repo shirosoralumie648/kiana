@@ -472,7 +472,7 @@ fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Opt
                 .initial_next(now)
                 .filter(|slot| !schedule.is_one_shot() || *slot >= now);
             saved.local_schedule = saved.local_snapshot(&schedule);
-            catch_up::reanchor(&mut saved);
+            catch_up::reanchor(&mut saved, &schedule);
         } else {
             saved.next_run_at = None;
             saved.local_schedule = None;

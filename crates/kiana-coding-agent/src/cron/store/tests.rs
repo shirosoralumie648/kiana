@@ -882,3 +882,35 @@ fn disabling_unknown_grid_format_preserves_mode_and_extra_fields_on_disk() {
         matches!(reopened.catch_up.unwrap().mode, CatchUpMode::Unknown(ref name) if name == "future-mode")
     );
 }
+
+#[test]
+fn changing_grid_to_relative_or_one_shot_clears_grid_policy() {
+    for schedule in [
+        ScheduleSpec::duration("1h"),
+        ScheduleSpec::at("2099-01-01T09:00:00Z"),
+    ] {
+        let store = MemoryCronStore::new();
+        let mut task = job("grid-to-other");
+        task.schedule = ScheduleSpec::cron("0 9 * * *");
+        task.next_run_at = Some(123);
+        task.catch_up = Some(CatchUpV1 {
+            version: 1,
+            schedule: task.schedule.clone(),
+            timezone: task.timezone.clone(),
+            mode: CatchUpMode::Skip,
+            reason: None,
+            next_original: Some(123),
+            pending_original: None,
+            pending_catch_up: false,
+            extra: Default::default(),
+        });
+        store.insert_legacy_job(&task);
+        let mut changed = task.clone();
+        changed.schedule = schedule.clone();
+        assert!(store.compare_and_swap_job(task.version, &changed).unwrap());
+        let saved = store.get_job(&task.id).unwrap().unwrap();
+        assert_eq!(saved.schedule, schedule);
+        assert!(saved.catch_up.is_none());
+        assert!(saved.next_run_at.is_some());
+    }
+}

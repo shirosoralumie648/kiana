@@ -85,7 +85,14 @@ pub(super) fn is_unknown(job: Option<&super::CronJob>) -> bool {
         })
 }
 
-pub(super) fn reanchor(job: &mut super::CronJob) {
+pub(super) fn reanchor(job: &mut super::CronJob, schedule: &super::CompiledSchedule) {
+    if !matches!(
+        schedule,
+        super::CompiledSchedule::Cron { .. } | super::CompiledSchedule::Every { .. }
+    ) {
+        job.catch_up = None;
+        return;
+    }
     if let Some(policy) = &mut job.catch_up {
         policy.schedule = job.schedule.clone();
         policy.timezone = job.timezone.clone();
