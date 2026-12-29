@@ -5,7 +5,6 @@ import io
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -30,14 +29,13 @@ FILES = {
     "base/folder/one.txt": "",
     "base/src/lib.rs": 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\npub fn code() -> &\'static str { "code-1" }\n',
     "app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n'
-                      '[dependencies]\nbase = { path = "../base" }\n',
+    '[dependencies]\nbase = { path = "../base" }\n',
     "app/src/main.rs": 'fn main() { println!("{} {} {}", base::code(), base::DATA, include_str!("../../note.txt")); }\n',
     "app/tests/paths.rs": '#[test]\nfn paths() { println!("in {}\\nran {}", env!("CARGO_MANIFEST_DIR"), '
-                          'env!("CARGO_BIN_EXE_app")); }\n',
+    'env!("CARGO_BIN_EXE_app")); }\n',
 }
 
 
-@unittest.skipUnless(shutil.which("cargo"), "没有 cargo，不能真的编译")
 class Lane(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="lane test ")  # A space, as in many people's home folders.
@@ -47,7 +45,10 @@ class Lane(unittest.TestCase):
         clean = {name: value for name, value in os.environ.items() if not name.startswith(("CARGO_", "GIT_"))}
         clean |= {name: os.environ[name] for name in ("CARGO_HOME",) if name in os.environ}
         clean |= {f"GIT_{who}_{what}": "t@example.com" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
-        for patch in (mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(lane.devloop, "ROOT", self.seed)):
+        for patch in (
+            mock.patch.dict(os.environ, clean, clear=True),
+            mock.patch.object(lane.devloop, "ROOT", self.seed),
+        ):
             patch.start()
             self.addCleanup(patch.stop)
         for name, text in FILES.items():
@@ -72,7 +73,9 @@ class Lane(unittest.TestCase):
 
     def build(self, checkout):
         """Build everything and return the packages that were compiled."""
-        said = self.do(checkout, "cargo", "build", "--offline") + self.do(checkout, "cargo", "test", "--no-run", "--offline")
+        said = self.do(checkout, "cargo", "build", "--offline") + self.do(
+            checkout, "cargo", "test", "--no-run", "--offline"
+        )
         return set(re.findall(r"Compiling (\w+)", said))
 
     def output(self, checkout):

@@ -87,6 +87,8 @@ git push origin origin/dev:refs/heads/master
 
 推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”，超过 300 行或碰到权限、沙箱、数据格式、计费的还要写 `审过：<提交号>`（由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，改过要重看）；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
 
+快档运行不编译的检查脚本测试；工作树编译复用的真实工程测试属于编译档，由 GitHub gate 显式运行。
+
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
 `gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
