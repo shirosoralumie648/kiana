@@ -237,6 +237,10 @@ pub trait PrintSession: Send + Sync {
             context_usage: None,
         }
     }
+    /// Returns a model configuration error for prompt error reporting.
+    fn model_runtime_error(&self) -> Option<String> {
+        None
+    }
     /// Returns the current budget state when the session tracks it.
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         None
@@ -648,6 +652,10 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.get_session_stats()
     }
 
+    fn model_runtime_error(&self) -> Option<String> {
+        self.0.model_runtime().get_error()
+    }
+
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         let budget = self.agent()?.budget()?;
         let snapshot = lock(&budget).snapshot();
@@ -659,21 +667,7 @@ impl PrintSession for AgentSessionPrintSession {
     }
 
     fn last_stop_reason(&self) -> Option<StopReason> {
-        self.0.last_invocation_stop_reason().or_else(|| {
-            self.messages()
-                .iter()
-                .rev()
-                .find(|message| message.role() == "assistant")
-                .and_then(|message| match message {
-                    AgentMessage::Standard(Message::Assistant(assistant)) => {
-                        Some(assistant.stop_reason)
-                    }
-                    AgentMessage::Custom(object) => {
-                        serde_json::from_value(object.get("stopReason")?.clone()).ok()
-                    }
-                    _ => None,
-                })
-        })
+        result::last_stop_reason(self)
     }
 
     fn permission_denials(&self) -> Vec<PermissionDenial> {
@@ -1483,7 +1477,7 @@ impl PrintRun {
         let mut prompt_error = self.prompt(&session, text, prompt_options).await.err();
         if baseline.is_none() && !structured && interrupt.is_none() {
             return prompt_error.map_or(Ok(0), |error| {
-                let runtime_error = session.agent_session().model_runtime().get_error();
+                let runtime_error = session.model_runtime_error();
                 Err(terminal_prompt_error_for_runtime(
                     &error,
                     runtime_error.as_deref(),
@@ -1534,7 +1528,7 @@ impl PrintRun {
         if self.mode == PrintOutputMode::Text
             && let Some(error) = prompt_error
         {
-            let runtime_error = session.agent_session().model_runtime().get_error();
+            let runtime_error = session.model_runtime_error();
             return Err(terminal_prompt_error_for_runtime(
                 &error,
                 runtime_error.as_deref(),

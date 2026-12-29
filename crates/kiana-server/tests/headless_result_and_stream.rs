@@ -440,7 +440,7 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
     run(async {
         for mode in [PrintOutputMode::Json, PrintOutputMode::JsonResult] {
             for (stop, reason, error, code) in [
-                (Some(StopReason::Stop), json!("stop"), false, 0),
+                (Some(StopReason::Stop), json!("stop"), false, 1),
                 (Some(StopReason::Length), json!("length"), false, 1),
                 (Some(StopReason::Aborted), json!("aborted"), false, 1),
                 (Some(StopReason::Error), json!("error"), false, 1),
@@ -491,7 +491,14 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
                     }
                 );
                 assert_eq!(result["stop_reason"], reason);
-                assert_eq!(result["result"], "");
+                assert_eq!(
+                    result["result"],
+                    if stop == Some(StopReason::Stop) {
+                        kiana_core::content_retry::no_answer_failure_message(0)
+                    } else {
+                        String::new()
+                    }
+                );
                 assert_eq!(result["num_turns"], u64::from(stop.is_some()));
                 assert_eq!(result["total_cost_usd"], 0);
                 assert!(output.errors().is_empty());
@@ -881,8 +888,8 @@ fn last_message_writes_on_success_structured_fallback_and_skips_on_error() {
                     reply: None,
                     ..Default::default()
                 },
-                "",
-                0,
+                "old",
+                1,
             ),
         ] {
             let exhausted = turn.exhausted;
