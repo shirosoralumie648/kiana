@@ -4,8 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kiana_config::models::config_file::{
-    ModelConfig, format_models_error_with_location, format_validation_path, read_models_json,
-    validate_models_config,
+    ModelConfig, format_models_error_with_location, read_models_json,
 };
 use kiana_config::settings::audit::{self, AuditStatus};
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers, ConfigPaths};
@@ -369,11 +368,20 @@ pub(super) async fn probe_models(path: &Path) -> ModelsState {
         Ok(Some(document)) => document,
         Err(error) => return ModelsState::Invalid(sanitize_error_text(&error)),
     };
-    let schema_errors = validate_models_config(&document);
-    if !schema_errors.is_empty() {
-        let messages = schema_errors
+    let diagnostics = ModelConfig::validate_overlay_document(&document);
+    if !diagnostics.is_empty() {
+        let messages = diagnostics
             .iter()
-            .map(|error| format!("  - {}: {}", format_validation_path(error), error.message))
+            .take(3)
+            .map(|diagnostic| {
+                let location = diagnostic
+                    .location
+                    .replace("[\"", ".")
+                    .replace("\"]", "")
+                    .replace('[', ".")
+                    .replace(']', "");
+                format!("  - {location}: {}", diagnostic.message)
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let error = format!(
@@ -383,22 +391,6 @@ pub(super) async fn probe_models(path: &Path) -> ModelsState {
         return ModelsState::Invalid(sanitize_error_text(&format_models_error_with_location(
             &error,
         )));
-    }
-    let diagnostics = ModelConfig::validate_overlay_document(&document);
-    if !diagnostics.is_empty() {
-        let message = diagnostics
-            .iter()
-            .take(3)
-            .map(|diagnostic| {
-                if diagnostic.location == "file" {
-                    diagnostic.message.clone()
-                } else {
-                    format!("{}: {}", diagnostic.location, diagnostic.message)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return ModelsState::Invalid(sanitize_error_text(&message));
     }
     let providers = document
         .get("providers")
