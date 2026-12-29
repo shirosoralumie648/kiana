@@ -152,6 +152,62 @@ test("streaming textDeltas merges both wire formats and captures sessionId & std
   assert.ok(stderrLines.some((line) => line.includes("project not trusted")));
 });
 
+test("overlapping query readers fail before consuming each other's events", async (t) => {
+  for (const collectFirst of [true, false]) {
+    const session = await KianaClient.connect(fakeKianaOptions("delta_stream"));
+    t.after(() => session[Symbol.asyncDispose]());
+    const query = await session.query("hello");
+    const chunks: string[] = [];
+    if (collectFirst) {
+      const collected = query.collectTurn((event) => {
+        if (event.type === "text_delta") chunks.push(String(event.delta));
+        if (event.type === "message_update") {
+          const update = event.assistantMessageEvent as { type?: string; delta?: string };
+          if (update.type === "text_delta") chunks.push(update.delta ?? "");
+        }
+      });
+      await assert.rejects(query.result(), /active event reader/);
+      const summary = await collected;
+      assert.equal(chunks.join(""), "Hello, TypeScript!");
+      assert.equal(summary.text, "Hello, TypeScript!");
+      assert.equal((await query.result()).subtype, "success");
+    } else {
+      const result = query.result();
+      await assert.rejects(query.collectTurn(), /active event reader/);
+      assert.equal((await result).subtype, "success");
+      assert.equal((await query.result()).subtype, "success");
+    }
+    await session.close();
+  }
+});
+
+test("a retained iterator releases its reader when explicitly closed", async (t) => {
+  const session = await KianaClient.connect(fakeKianaOptions("delta_stream"));
+  t.after(() => session[Symbol.asyncDispose]());
+  const query = await session.query("hello");
+  const iterator = query[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).value?.type, "text_delta");
+  await assert.rejects(query.result(), /active event reader/);
+  await iterator.return?.();
+  assert.equal((await query.result()).subtype, "success");
+});
+
+test("cancelling an active iterator releases it and drains before the next turn", async (t) => {
+  const session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+  t.after(() => session[Symbol.asyncDispose]());
+  const controller = new AbortController();
+  const first = await session.query("first", { signal: controller.signal });
+  const iterator = first[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).value?.type, "text_delta");
+  const pending = iterator.next();
+  controller.abort();
+  await assert.rejects(pending, KianaCancelledError);
+  const second = await session.query("second", { queryId: "next" });
+  const result = await second.result();
+  assert.equal(result.result, "Turn 2");
+  assert.equal(result.query_id, "next");
+});
+
 test("one-shot prompt and promptStructured work cleanly with multimodal blocks", async () => {
   const answer = await KianaClient.prompt(fakeKianaOptions("delta_stream"), "hi");
   assert.equal(answer.text, "Hello, TypeScript!");
