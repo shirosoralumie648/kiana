@@ -6,6 +6,7 @@ let view=null, account='', deadline=0, sequence=0, timer, expiry, pending=null, 
 let tab='active', mobileTab='chat', options=fresh(), ready=false, retry=null;
 let socket, reconnect, reading=false, dirty=false, submissionAbort=null;
 let delivery=null, composing=false;
+let settingsRoute=false;
 function unwatch(){
   clearTimeout(reconnect);
   if(socket){const current=socket;socket=null;current.close();}
@@ -120,7 +121,14 @@ function showTab(name){
   if(returning)chatShow();
 }
 function openLink(){
-  if(view&&location.hash)showTab(location.hash.slice(1));
+  if(!view||!location.hash)return;
+  if(location.hash==='#settings'){
+    settingsRoute=true;
+    openSettings({focusNotifications:true});
+    return;
+  }
+  if(settingsRoute){$('#preferences').close();settingsRoute=false;}
+  showTab(location.hash.slice(1));
 }
 function accountHeaders(){
   return account?{'X-Kiana-Account':account}:{};
@@ -426,6 +434,13 @@ mobile.onchange=()=>{
   if(!mobile.matches&&(chatDeferred||chatBookmark))chatShow();
 };
 window.addEventListener('hashchange',openLink);
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.addEventListener('message',event=>{
+    if(event.data?.type!=='work-notification-settings')return;
+    if(location.hash!=='#settings')location.hash='#settings';
+    else if(view){settingsRoute=true;openSettings({focusNotifications:true});}
+  });
+}
 
 function draftReviewNotice(){
   const el=$('#pm-draft-review');
@@ -481,8 +496,17 @@ function plannerFallback(){
     ?pmText("部署默认 · ","Deployment default · ")+view.effectiveModel
     :pmText("关闭模型规划","Disable planning model");
 }
-$('#settings').onclick=async()=>{
+function focusNotificationSettings(){
+  const status=$('#push-state');
+  status.focus({preventScroll:true});
+  status.scrollIntoView({block:'center'});
+}
+async function openSettings(options={}){
   if(!usable())return;
+  if($('#preferences').open){
+    if(options.focusNotifications)focusNotificationSettings();
+    return;
+  }
   const logged=account;
   const projects=view.devices.flatMap(d=>d.ceiling.projects.map(p=>[p,p]));
   preferenceList($('#project'),projects,view.preferences.project,pmText("根据消息选择","Choose from message"));
@@ -495,12 +519,14 @@ $('#settings').onclick=async()=>{
       pmText("这台设备不支持通行密钥，请在支持的设备上重新登录后再批准，或回到执行设备处理。","This device does not support passkeys. Sign in again on a supported device to approve, or handle it on the executor device.");
   });
   $('#preferences').showModal();
+  if(options.focusNotifications)focusNotificationSettings();
   pushSettings();
   try{
     const {models}=await (await fetch('/api/models/providers/kiana?types=chat')).json();
     if(account===logged)preferenceList($('#planner'),models.filter(m=>m.structuredOutput===true).map(m=>[m.id,m.name]),view.preferences.model,plannerFallback());
   }catch{ /* Allow disabling a model even if discovery is unavailable. */ }
-};
+}
+$('#settings').onclick=openSettings;
 for(const [selector,field,type] of [['#project','project','preferences'],['#planner','model','model']]){
   const el=$(selector);
   el.onchange=async()=>{

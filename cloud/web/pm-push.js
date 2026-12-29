@@ -165,7 +165,7 @@ function renderDevices(devices){
     const name=typeof device.name==='string'?device.name:'常用设备';
     const platform=typeof device.platform==='string'?device.platform:'other';
     let line=name+'（'+platform+'）'+(device.current?' · 本机':'');
-    if(device.lastDeliveredAt)line+=' · 最近送达 '+formatTime(device.lastDeliveredAt);
+    if(device.lastDeliveredAt)line+=' · 最近推送服务接受 '+formatTime(device.lastDeliveredAt);
     row.append(make('span',{text:line}));
     const revoke=make('button',{type:'button',className:'action',text:device.current?'撤销本机':'撤销'});
     revoke.onclick=()=>revokeDevice(device.id);
@@ -210,16 +210,27 @@ function renderPush(){
   if(!panel||!push)return;
   panel.guide.hidden=push.enabled;
   panel.test.disabled=!push.enabled||Number(push.pauseUntil)>Date.now();
-  if(push.lastDeliveredAt){
-    panel.last.textContent='最近送达：'+formatTime(push.lastDeliveredAt);
-  }else if(push.lastFailureAt){
-    panel.last.textContent='最近送达：尚未送达 · 最近失败：'+formatTime(push.lastFailureAt);
+  const countKnown=Number.isInteger(push.failureCount)&&push.failureCount>=0;
+  const failures=countKnown?push.failureCount:0;
+  if(countKnown&&failures>0){
+    panel.last.textContent='最近尝试失败：'+(push.lastFailureAt?formatTime(push.lastFailureAt):'时间未知')+
+      '（连续失败 '+failures+' 次）';
+    if(push.lastDeliveredAt)panel.last.textContent+=' · 上次推送服务接受：'+formatTime(push.lastDeliveredAt);
+  }else if(countKnown&&push.lastDeliveredAt){
+    panel.last.textContent='最近尝试：推送服务接受 '+formatTime(push.lastDeliveredAt);
+    if(push.lastFailureAt)panel.last.textContent+=' · 此前失败 '+formatTime(push.lastFailureAt)+'，已恢复';
+  }else if(countKnown&&push.lastFailureAt){
+    panel.last.textContent='最近失败：'+formatTime(push.lastFailureAt)+' · 当前无连续失败';
+  }else if(countKnown){
+    panel.last.textContent='最近尝试：尚无记录';
+  }else if(push.lastDeliveredAt||push.lastFailureAt){
+    panel.last.textContent='连续失败次数未知';
+    if(push.lastDeliveredAt)panel.last.textContent+=' · 最近一次推送服务接受 '+formatTime(push.lastDeliveredAt);
+    if(push.lastFailureAt)panel.last.textContent+=' · 最近失败 '+formatTime(push.lastFailureAt);
   }else{
-    panel.last.textContent='最近送达：尚未送达';
+    panel.last.textContent='最近尝试状态未知';
   }
-  if(push.failureCount>=3){
-    panel.last.textContent+=' · 连续失败，已通过账号安全等其他渠道提醒';
-  }
+  if(countKnown&&failures>=3)panel.last.textContent+=' · 连续失败已达到安全提醒阈值';
   renderFilters(push.filters);
   renderDevices(push.devices);
   const active=Number(push.pauseUntil)>Date.now();

@@ -90,3 +90,47 @@ test('活动旧订阅关闭时也必须先确认',async()=>{
   await accepted.run("$('#notify').onclick()");
   assert.deepEqual(accepted.requests,[{endpoint:null}]);
 });
+
+test('通知状态显示最近失败、旧成功和暂停；常用设备与旧会话订阅一致',()=>{
+  const h=setup([]);
+  const accepted=1767000000000,failed=accepted+60000;
+  const acceptedLabel=h.get(`formatTime(${accepted})`);
+  const failedLabel=h.get(`formatTime(${failed})`);
+  const status=trusted=>{
+    h.run(`push={enabled:true,serverEnabled:true,trusted:${trusted},devices:[],otherApprovalDevices:1,
+      lastDeliveredAt:${accepted},lastFailureAt:${failed},failureCount:2,pauseUntil:${Date.now()+3600000}}; renderPush()`);
+    return h.get('ui.last.textContent');
+  };
+  const legacy=status(false),device=status(true);
+  assert.equal(legacy,device);
+  assert.match(legacy,/最近尝试失败/);
+  assert.match(legacy,/连续失败 2 次/);
+  assert.ok(legacy.includes(acceptedLabel));
+  assert.ok(legacy.includes(failedLabel));
+  assert.match(h.get('ui.pauseInfo.textContent'),/通知暂停至/);
+  assert.match(h.get('ui.pauseInfo.textContent'),/不会处理审批或标记已读/);
+
+  h.run(`push={enabled:true,serverEnabled:true,trusted:false,devices:[],otherApprovalDevices:1,
+    lastDeliveredAt:${accepted+300000},lastFailureAt:${failed},failureCount:0,pauseUntil:0}; renderPush()`);
+  const recovered=h.get('ui.last.textContent');
+  assert.match(recovered,/最近尝试：推送服务接受/);
+  assert.match(recovered,/此前失败 .*，已恢复/);
+  assert.doesNotMatch(recovered,/连续失败，已通过/);
+
+  h.run(`push={enabled:true,serverEnabled:true,trusted:true,devices:[],otherApprovalDevices:1,
+    lastDeliveredAt:${accepted},lastFailureAt:${failed+120000},failureCount:3,pauseUntil:0}; renderPush()`);
+  const alerted=h.get('ui.last.textContent');
+  assert.match(alerted,/连续失败 3 次/);
+  assert.match(alerted,/连续失败已达到安全提醒阈值/);
+
+  h.run(`push={enabled:true,serverEnabled:true,devices:[],otherApprovalDevices:1,
+    lastDeliveredAt:${accepted},lastFailureAt:${failed},pauseUntil:0}; renderPush()`);
+  const unknown=h.get('ui.last.textContent');
+  assert.match(unknown,/连续失败次数未知/);
+  assert.ok(unknown.includes(acceptedLabel));
+  assert.ok(unknown.includes(failedLabel));
+  assert.doesNotMatch(unknown,/已恢复|连续失败 0 次|安全提醒阈值/);
+
+  h.run('push={enabled:true,serverEnabled:true,devices:[],otherApprovalDevices:1,failureCount:0,pauseUntil:0}; renderPush()');
+  assert.equal(h.get('ui.last.textContent'),'最近尝试：尚无记录');
+});

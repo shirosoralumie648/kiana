@@ -71,7 +71,7 @@ async function announce(){
   if(status.test===true){
     if(await paused())return;
     await self.registration.showNotification('Kiana',{
-      body:'测试通知：锁屏只显示类别，点开后查看具体事项。',
+      body:'测试通知：点开可检查通知设置。',
       icon:'/kiana-192.png',tag:'kiana-work-test',data:{tab:'chat',test:true}
     });
   }
@@ -111,7 +111,18 @@ self.addEventListener('notificationclick',event=>{
   event.waitUntil((async()=>{
     if(event.notification.data?.notices===true)return self.clients.openWindow('/notices');
     if(event.notification.data?.quota===true)return self.clients.openWindow('/usage');
-    if(event.notification.data?.test===true)return self.clients.openWindow('/pm#settings');
+    if(event.notification.data?.test===true){
+      // Test notices omit account IDs. Reuse only this origin's PM page; it
+      // keeps its own authenticated session and presents sign-in if expired.
+      const pages=await self.clients.matchAll({type:'window',includeUncontrolled:true});
+      for(const page of pages){
+        const url=new URL(page.url);
+        if(url.origin!==self.location.origin||url.pathname!=='/pm')continue;
+        page.postMessage({type:'work-notification-settings'});
+        return page.focus();
+      }
+      return self.clients.openWindow('/pm#settings');
+    }
     const ticket=event.notification.data?.ticket;
     if(typeof ticket==='string'&&TOKEN.test(ticket))return self.clients.openWindow('/ticket?'+new URLSearchParams({id:ticket}));
     const tab=event.notification.data?.tab||'chat';
