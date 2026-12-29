@@ -82,6 +82,7 @@ impl Core {
     /// PM-only tool loadout lazily before either the UI or the next request
     /// reads it, just as for a registration change.
     pub(in crate::agent_session) fn context_focus_changed(&self) {
+        self.invalidate_prompt_snapshot();
         let state = &self.compiler.edits;
         let had_snapshot = lock(&state.last).take().is_some();
         *lock(&state.inspected) = None;
