@@ -111,6 +111,7 @@
     <form id="pm-history-form">
       <label>搜索<input id="pm-history-search" maxlength="200" type="search"></label>
       <label>项目<input id="pm-history-project" maxlength="128"></label>
+      <p>日期按浏览器本地时区计算；消息按发送时间，工单按最后更新时间筛选。</p>
       <label>起始日期<input id="pm-history-from" type="date"></label>
       <label>结束日期<input id="pm-history-to" type="date"></label>
       <label>设备编号<input id="pm-history-device" maxlength="36"></label>
@@ -118,7 +119,9 @@
       <button type="submit">搜索</button>
     </form>
     <div id="pm-history-output" aria-live="polite"></div>
-    <button id="pm-history-more" type="button" hidden>加载更早历史</button>
+    <button id="pm-history-more" type="button" hidden>加载更早消息</button>
+    <button id="pm-history-tickets-more" type="button" hidden>加载更早工单</button>
+    <p>工单可能在翻页时更新；重新搜索可刷新结果。</p>
     <button id="pm-history-export" type="button">导出对话</button>
     <p id="pm-history-export-status" role="status"></p>
     <button id="pm-history-cancel-queued" type="button">取消选中的未派工单</button>

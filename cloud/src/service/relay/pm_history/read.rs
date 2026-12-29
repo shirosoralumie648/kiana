@@ -19,6 +19,16 @@ pub(super) async fn history(db: &D1Database, desk: &str, req: &Request, revision
     let start = number(&params, "from", 0)?;
     let end = number(&params, "to", now().saturating_add(1000))?;
     let cursor = number(&params, "before", 9_007_199_254_740_991)?;
+    let ticket_updated = params.get("ticketBeforeUpdated");
+    let ticket_id = params.get("ticketBeforeId");
+    if ticket_updated.is_some() != ticket_id.is_some()
+        || ticket_id.is_some_and(|id| !operation_id(id))
+        || params.get("messages").is_some_and(|v| v != "0" && v != "1")
+        || params.get("tickets").is_some_and(|v| v != "0" && v != "1")
+    {
+        return Err(INVALID);
+    }
+    let ticket_cursor = number(&params, "ticketBeforeUpdated", 9_007_199_254_740_991)?;
     let text = params.get("q").map_or("", String::as_str);
     let project = params.get("project").map_or("", String::as_str);
     let state = params.get("state").map_or("", String::as_str);
@@ -30,47 +40,65 @@ pub(super) async fn history(db: &D1Database, desk: &str, req: &Request, revision
         !device.is_empty() && !valid_id(device),
         start > end,
         cursor > 9_007_199_254_740_991,
+        ticket_cursor > 9_007_199_254_740_991,
     ]
     .contains(&true)
     {
         return Err(INVALID);
     }
-    let mut messages: Vec<Value> = stmt(db,"SELECT seq,at,role,text,task_id AS taskId
+    let mut messages: Vec<Value> = if params.get("messages").is_some_and(|v| v == "0") {
+        Vec::new()
+    } else {
+        stmt(db,"SELECT seq,at,role,text,task_id AS taskId
         FROM pm_console_messages AS message WHERE desk=?1 AND seq<?2 AND at>=?3 AND at<=?4
           AND (?5='' OR instr(lower(text),lower(?5))>0)
           AND ((?6='' AND ?7='' AND ?8='') OR EXISTS (SELECT 1 FROM pm_console_tickets
              WHERE desk=message.desk AND task_id=message.task_id AND (?6='' OR project=?6) AND (?7='' OR state=?7) AND (?8='' OR device=?8)))
         ORDER BY seq DESC LIMIT 31",
         &[desk.into(),ms(cursor),ms(start),ms(end),text.into(),project.into(),state.into(),device.into()])?
-        .all().await?.results()?;
+        .all().await?.results()?
+    };
     let more = messages.len() > PAGE;
     messages.truncate(PAGE);
     let previous = messages
         .last()
         .filter(|_| more)
         .and_then(|row| row["seq"].as_u64());
-    let tickets: Vec<Value> = stmt(
-        db,
-        "SELECT task_id AS taskId,updated AS updatedAt,project,device,state,objective
+    let mut tickets: Vec<Value> = if params.get("tickets").is_some_and(|v| v == "0") {
+        Vec::new()
+    } else {
+        stmt(
+            db,
+            "SELECT task_id AS taskId,updated AS updatedAt,project,device,state,objective
         FROM pm_console_tickets WHERE desk=? AND updated>=? AND updated<=?
             AND (?4='' OR instr(lower(objective),lower(?4))>0)
             AND (?5='' OR project=?5) AND (?6='' OR state=?6) AND (?7='' OR device=?7)
-        ORDER BY updated DESC,task_id DESC LIMIT 30",
-        &[
-            desk.into(),
-            ms(start),
-            ms(end),
-            text.into(),
-            project.into(),
-            state.into(),
-            device.into(),
-        ],
-    )?
-    .all()
-    .await?
-    .results()?;
+            AND (?8='' OR updated<?9 OR (updated=?9 AND task_id<?8))
+        ORDER BY updated DESC,task_id DESC LIMIT 31",
+            &[
+                desk.into(),
+                ms(start),
+                ms(end),
+                text.into(),
+                project.into(),
+                state.into(),
+                device.into(),
+                ticket_id.map_or("", String::as_str).into(),
+                ms(ticket_cursor),
+            ],
+        )?
+        .all()
+        .await?
+        .results()?
+    };
+    let ticket_more = tickets.len() > PAGE;
+    tickets.truncate(PAGE);
+    let ticket_previous = tickets
+        .last()
+        .filter(|_| ticket_more)
+        .map(|row| json!({"updatedAt":row["updatedAt"],"taskId":row["taskId"]}));
     json(
-        json!({"version":1,"revision":revision,"messages":messages,"tickets":tickets,"before":previous}),
+        json!({"version":1,"revision":revision,"messages":messages,"tickets":tickets,"before":previous,"ticketBefore":ticket_previous}),
     )
 }
 
