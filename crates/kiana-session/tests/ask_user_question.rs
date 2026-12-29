@@ -1019,6 +1019,9 @@ async fn ask_user_default_mode_keeps_at_most_sixteen_pending_questions() {
 async fn ask_user_default_answer_does_not_grant_permissions() {
     common::run(async {
         let harness = common::create_harness(common::HarnessOptions::default()).await;
+        harness
+            .session
+            .set_permission_mode(PermissionMode::ReadOnly);
         let tool = harness.session.ask_user_tool_definition();
         let result = execute(
             &tool,

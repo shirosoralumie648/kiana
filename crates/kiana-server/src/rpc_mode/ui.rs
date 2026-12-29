@@ -625,6 +625,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_ask_user_sends_pending_only_for_pending_requests() {
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ui = RpcUiContext::new(
+            Arc::new(|_| panic!("unexpected legacy request")),
+            Default::default(),
+            Some(Arc::new(move |packet| sender.send(packet.clone()).is_ok())),
+        );
+        for pending in [false, true] {
+            let request: AskUserRequest = serde_json::from_value(json!({
+                "questions": [{"question": "Which target?", "header": "Tests",
+                    "options": [{"label": "Unit"}]}], "pending": pending
+            }))
+            .unwrap();
+            let mut dialog = ui.ask_user(request, None);
+            assert!(futures::poll!(&mut dialog).is_pending());
+            let packet = received.try_recv().unwrap();
+            assert_eq!(packet["method"], "ask_user");
+            if pending {
+                assert_eq!(packet["pending"], true);
+            } else {
+                assert!(packet.get("pending").is_none());
+            }
+            let id = packet["id"].as_str().unwrap();
+            let reply = lock(&ui.pending).remove(id).unwrap();
+            reply
+                .send(json!({"value": [{"selectedIndices": [0], "other": null}]}))
+                .unwrap();
+            assert_eq!(
+                dialog.await.unwrap(),
+                vec![AskUserPromptAnswer {
+                    selected_indices: vec![0],
+                    other: None,
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn closed_transport_rejects_commands_and_declines_questions() {
         let ui = RpcUiContext::new(
             Arc::new(|_| false),

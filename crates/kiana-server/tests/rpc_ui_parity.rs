@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use kiana_ext_api::types::{ForkOptions, NewSessionOptions, SwitchSessionOptions};
 use kiana_ext_api::ui::{
-    AskUserPromptAnswer, AskUserRequest, ExtensionUIDialogOptions, ExtensionUiContext, NotifyKind,
+    ASK_USER_REQUIRES_UI, AskUserRequest, ExtensionUIDialogOptions, ExtensionUiContext, NotifyKind,
     WidgetContent, WidgetPlacement,
 };
 #[cfg(feature = "tui")]
@@ -470,63 +470,24 @@ async fn editor_resolves_value_and_cancellation() {
 }
 
 #[tokio::test]
-async fn ask_user_sends_pending_only_for_pending_requests() {
+async fn external_rpc_declines_structured_questions_without_emitting_them() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let harness = ui_harness().await;
-            let question = json!({
-                "question": "Which target?", "header": "Tests",
-                "options": [{"label": "Unit"}]
-            });
-            let answer = json!({"value": [{"selectedIndices": [0], "other": null}]});
-
-            let blocking: AskUserRequest =
-                serde_json::from_value(json!({"questions": [question.clone()]})).unwrap();
-            assert!(!blocking.pending);
-            let dialog = harness.ui.ask_user(blocking, None);
-            let respond = async {
-                wait_until(|| !harness.stdout.lines().is_empty()).await;
-                let line = harness.stdout.lines().pop().expect("request line");
-                harness.stdout.clear();
-                let value: Value = serde_json::from_str(line.trim_end()).unwrap();
-                assert_eq!(value["method"], "ask_user");
-                assert!(
-                    value.get("pending").is_none(),
-                    "blocking ask_user must omit pending for old clients: {value}"
+            for pending in [false, true] {
+                let request: AskUserRequest = serde_json::from_value(json!({
+                    "questions": [{"question": "Which target?", "header": "Tests",
+                        "options": [{"label": "Unit"}]}],
+                    "pending": pending
+                }))
+                .unwrap();
+                assert_eq!(
+                    harness.ui.ask_user(request, None).await.unwrap_err(),
+                    ASK_USER_REQUIRES_UI
                 );
-                let id = value["id"].as_str().unwrap().to_string();
-                harness
-                    .server
-                    .handle_input_line(&ui_response(&id, answer.clone()))
-                    .await;
-            };
-            let (result, ()) = tokio::join!(dialog, respond);
-            assert_eq!(
-                result.unwrap(),
-                vec![AskUserPromptAnswer {
-                    selected_indices: vec![0],
-                    other: None
-                }]
-            );
-
-            let pending: AskUserRequest =
-                serde_json::from_value(json!({"questions": [question], "pending": true})).unwrap();
-            let dialog = harness.ui.ask_user(pending, None);
-            let respond = async {
-                wait_until(|| !harness.stdout.lines().is_empty()).await;
-                let line = harness.stdout.lines().pop().expect("request line");
-                harness.stdout.clear();
-                let value: Value = serde_json::from_str(line.trim_end()).unwrap();
-                assert_eq!(value["pending"], true);
-                let id = value["id"].as_str().unwrap().to_string();
-                harness
-                    .server
-                    .handle_input_line(&ui_response(&id, answer))
-                    .await;
-            };
-            let (result, ()) = tokio::join!(dialog, respond);
-            assert_eq!(result.unwrap().len(), 1);
+                assert!(harness.stdout.lines().is_empty());
+            }
         })
         .await;
 }
