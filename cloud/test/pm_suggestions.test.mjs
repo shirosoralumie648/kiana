@@ -32,7 +32,8 @@ test('actual PM page keeps drafts and undo across suggestions on desktop and pho
   const browser=await chromium.launch(process.env.KIANA_CHROME?{executablePath:process.env.KIANA_CHROME}:{});
   t.after(()=>browser.close());
   for(const mobile of [false,true]){
-    const context=await browser.newContext(mobile?{viewport:{width:390,height:844},isMobile:true,hasTouch:true}:{viewport:{width:1200,height:800}});
+    const locale=mobile?'zh-CN':'en-US';
+    const context=await browser.newContext(mobile?{viewport:{width:390,height:844},isMobile:true,hasTouch:true,locale}:{viewport:{width:1200,height:800},locale});
     const page=await context.newPage();let owner='alice',posts=0,hold=false,releasePost;
     const postHeld=new Promise(resolve=>{releasePost=resolve;});
     const snapshot={revision:1,conversation:[],tickets:[],preferences:{project:null,model:null,autoRead:false},devices:[]};
@@ -56,7 +57,7 @@ test('actual PM page keeps drafts and undo across suggestions on desktop and pho
       for(const value of ['中文第一行\n第二行  ','  \n','']){
         await input.fill(value);await buttons.nth(i).click();
         assert.equal(await input.inputValue(),value||await buttons.nth(i).textContent());
-        if(value)assert.match(await page.locator('#notice').textContent(),/已有草稿/);
+        if(value)assert.match(await page.locator('#notice').textContent(),mobile?/已有草稿/:/has a draft or an active composition/);
         assert.equal(posts,0);
       }
     }
