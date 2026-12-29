@@ -160,6 +160,53 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Record the history for a feedback operation at most once in this session.
+    /// An entry on another branch is not copied into the active branch.
+    pub(crate) fn record_usage_rework_history(
+        &self,
+        session_id: &str,
+        work_id: crate::subagent::WorkId,
+        work_uid: &str,
+        reason: &str,
+        command_id: &str,
+    ) -> Result<(), String> {
+        let data = serde_json::json!({
+            "command": WorkCommand::ReviewRequestChange.as_str(),
+            "commandId": command_id,
+            "workId": work_id.0.to_string(),
+            "workUid": work_uid,
+            "reason": reason,
+            "requestedBy": "user",
+        });
+        let entry = self.core.with_session_mut(|manager| {
+            if manager.get_session_id() != session_id {
+                return Err("The session changed while recording feedback rework.".to_owned());
+            }
+            let mut seen = false;
+            for entry in manager.get_entries() {
+                if let SessionEntry::Custom(custom) = entry
+                    && custom.custom_type == "kiana.work.rework_requested"
+                    && custom.data.as_ref().and_then(|value| value["commandId"].as_str()) == Some(command_id)
+                {
+                    if custom.data.as_ref() != Some(&data) {
+                        return Err("Feedback rework history has conflicting operation identity.".to_owned());
+                    }
+                    seen = true;
+                }
+            }
+            if seen {
+                return Ok(None);
+            }
+            let id = manager.append_custom_entry("kiana.work.rework_requested", Some(data))
+                .map_err(|error| format!("Work change request was committed but writing session history failed: {error}"))?;
+            Ok(manager.get_entry(&id).cloned())
+        })?;
+        if let Some(entry) = entry {
+            self.core.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(())
+    }
+
     /// 统一 Verification Gate（VER-01 / VER-02）。
     ///
     /// 与 `finish_work_verification` 的裸状态转换不同，本方法必须：
