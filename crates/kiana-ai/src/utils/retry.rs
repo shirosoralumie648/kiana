@@ -99,6 +99,7 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "connection.?error",
     "connection.?refused",
     "connection.?lost",
+    "connection reset by peer",
     "other side closed",
     "fetch failed",
     // node-fetch 系统错误，例如 google-vertex 的 Google ADC OAuth token 刷新（#10996）。

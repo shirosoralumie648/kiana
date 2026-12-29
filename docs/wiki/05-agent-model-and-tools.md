@@ -60,6 +60,8 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 
 失败的命令工具结果若以 `Command aborted`、`Command timed out after … seconds`、`Command terminated without an exit code` 或 `Operation aborted` 结束，请求变换会追加固定说明，区分用户停止、超时与程序未提供退出码退出；成功输出、普通失败输出和带退出码的退出不加说明。
 
+连接被对端重置时沿用断线重试，重试耗尽后才按策略切换备用模型；不可达端点和限流等待规则不变。
+
 ### 空回答、纯思考与文字工具调用的重试
 
 非交互模式在空回答失败时保留已有的 `--output-last-message` 文件；有效的结构化输出仍可作为成功结果导出。
