@@ -30,6 +30,12 @@ pub(super) struct Draft {
     can_apply: bool,
 }
 
+impl Draft {
+    pub(super) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 impl Drop for Draft {
     fn drop(&mut self) {
         self.cancel.cancel();

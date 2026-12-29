@@ -31,6 +31,54 @@ pub(super) struct Prompt {
 }
 
 impl Ui {
+    pub(super) fn sync_session_status(
+        &self,
+        screen: &Screen,
+        waiting: bool,
+        minutes: u64,
+        title: Option<&str>,
+    ) {
+        let init_running = self.init.as_ref().is_some_and(init::Draft::running);
+        let waiting = waiting
+            || self.init.is_some() && !init_running
+            || self.goal_awaiting_confirmation()
+            || self.setup_github.is_some()
+            || self.context_review.is_some()
+            || self.image_prompt.is_some()
+            || self.model_quote_pending()
+            || self.stale_cache.is_some();
+        let working = self.busy()
+            || self.compaction.is_some()
+            || !self.steering.is_empty()
+            || self.goal.pending()
+            || init_running;
+        let has_draft = !self.draft.text.is_empty()
+            || !self.images.is_empty()
+            || !self.references.is_empty()
+            || !self.queue.is_empty()
+            || self.side.has_local_content()
+            || self.stale_cache_resend.is_some()
+            || self.plan_editor.is_some()
+            || self.upstream.is_some()
+            || self
+                .recalled
+                .as_ref()
+                .is_some_and(|(_, draft)| !draft.text.is_empty())
+            || self
+                .stash
+                .as_ref()
+                .is_some_and(|draft| !draft.text.is_empty())
+            || self.sessions.has_drafts();
+        screen.sync_session_status(
+            waiting,
+            working,
+            has_draft,
+            !self.feed.empty(),
+            minutes,
+            title,
+        );
+    }
+
     pub(super) fn persistent_session(&self) -> Option<String> {
         let name = std::env::var("KIANA_TERMINAL_SESSION").ok()?;
         (!name.is_empty() && crate::app::terminal_auto::keep_alive_enabled()).then_some(name)
@@ -132,42 +180,6 @@ impl Ui {
         }
         t.frame(&lines, cols, rows, None)
     }
-
-    pub(super) fn sync_terminal_status(&mut self, waiting: bool, minutes: u64) {
-        let Some(path) = std::env::var_os("KIANA_TERMINAL_STATUS") else {
-            return;
-        };
-        let status = if waiting {
-            "waiting"
-        } else if self.busy() {
-            "working"
-        } else if self.feed.empty() {
-            "idle"
-        } else {
-            "done"
-        };
-        let enabled = self
-            .session
-            .settings_manager()
-            .get_terminal_title_settings()
-            .enabled;
-        let title = self
-            .locale
-            .agent_title(enabled, waiting, self.busy(), minutes)
-            .unwrap_or_default();
-        let signature = format!("{status}\n{minutes}\n{title}");
-        if self.status_sync.as_deref() == Some(signature.as_str()) {
-            return;
-        }
-        match write_terminal_status(std::path::Path::new(&path), status, minutes, &title) {
-            Ok(()) => self.status_sync = Some(signature),
-            Err(error) => kiana_config::logging::log(
-                kiana_config::logging::LogLevel::Debug,
-                "kiana::terminal",
-                &format!("状态写入失败：{error}"),
-            ),
-        }
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -177,25 +189,5 @@ fn detach_session(name: &str) -> std::io::Result<()> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn detach_session(_name: &str) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn write_terminal_status(
-    path: &std::path::Path,
-    status: &str,
-    minutes: u64,
-    title: &str,
-) -> std::io::Result<()> {
-    kiana_server::daemon::terminal_session::update_status(path, status, minutes, title)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn write_terminal_status(
-    _path: &std::path::Path,
-    _status: &str,
-    _minutes: u64,
-    _title: &str,
-) -> std::io::Result<()> {
     Ok(())
 }

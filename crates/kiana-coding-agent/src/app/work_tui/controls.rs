@@ -39,7 +39,7 @@ impl Ui {
             self.close_preferences();
         }
     }
-    pub(super) async fn shared_updates(&mut self) -> bool {
+    pub(super) async fn shared_updates(&mut self, screen: &Screen) -> bool {
         let mut draw = false;
         if let Some(controls) = &mut self.controls {
             draw |= controls.poll().await;
@@ -61,6 +61,7 @@ impl Ui {
             )
             .await;
         if let Some(cmd) = link.command(&mut self.message) {
+            screen.begin_submission();
             if self.form.is_some()
                 || self.cmd.is_some()
                 || self.search.is_some()

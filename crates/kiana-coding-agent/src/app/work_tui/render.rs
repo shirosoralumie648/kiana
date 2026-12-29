@@ -40,11 +40,9 @@ impl Ui {
             .settings_manager()
             .get_terminal_title_settings()
             .enabled;
-        screen.set_title(
-            self.locale
-                .work_title(enabled, pending, working, minutes)
-                .as_deref(),
-        );
+        let title = self.locale.work_title(enabled, pending, working, minutes);
+        self.sync_session_status(screen, pending, working, minutes, title.as_deref());
+        screen.set_title(title.as_deref());
         let changed = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         if changed {
             self.after_brief_paint(cols, rows);

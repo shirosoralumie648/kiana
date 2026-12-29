@@ -16,6 +16,7 @@ pub(crate) mod model_catalog;
 pub(crate) mod mouse;
 pub(crate) mod prose;
 pub(crate) mod rpc;
+mod session_status;
 pub(crate) mod shell;
 pub(crate) mod shortcuts;
 pub(crate) mod signals;

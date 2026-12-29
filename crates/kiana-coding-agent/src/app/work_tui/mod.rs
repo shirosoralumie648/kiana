@@ -545,7 +545,7 @@ pub(super) async fn open(
     while !ui.quit {
         let mut wakes = Wakes::new(screen.subscribe_wake(), None, screen.link_wake());
         stall_monitor.beat("work_updates");
-        draw |= ui.shared_updates().await;
+        draw |= ui.shared_updates(&screen).await;
         stall_monitor.beat("work_input");
         let (resized, batch) = screen.poll();
         draw |= resized;
@@ -553,7 +553,9 @@ pub(super) async fn open(
             wake::record_idle_window(&mut idle, &ui.session);
         }
         let stale = draw;
+        let submission = screen.protect_submission(&batch);
         draw = handle_work_inputs(&mut ui, &mut screen, batch, stale, draw).await;
+        draw |= submission;
         if screen.eof() {
             break;
         }

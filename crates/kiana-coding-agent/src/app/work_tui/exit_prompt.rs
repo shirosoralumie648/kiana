@@ -32,6 +32,31 @@ pub(super) struct Prompt {
 }
 
 impl Ui {
+    pub(super) fn sync_session_status(
+        &self,
+        screen: &Screen,
+        pending: usize,
+        working: bool,
+        minutes: u64,
+        title: Option<&str>,
+    ) {
+        let has_draft = self
+            .drafts
+            .values()
+            .chain(self.stashes.values())
+            .any(|draft| !draft.text.is_empty())
+            || !self.queue.is_empty()
+            || self.form.is_some();
+        screen.sync_session_status(
+            pending > 0 || self.approvals.active(),
+            working,
+            has_draft,
+            !self.history.is_empty(),
+            minutes,
+            title,
+        );
+    }
+
     pub(super) fn persistent_session(&self) -> Option<String> {
         let name = std::env::var("KIANA_TERMINAL_SESSION").ok()?;
         (!name.is_empty() && crate::app::terminal_auto::keep_alive_enabled()).then_some(name)

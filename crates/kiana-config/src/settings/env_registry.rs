@@ -287,6 +287,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_TELEMETRY", EnvClass::B)
         .with_settings_key(Some("enableInstallTelemetry")),
     EnvVarSpec::new("KIANA_TERMINAL_CLIENT", EnvClass::B),
+    EnvVarSpec::new("KIANA_TERMINAL_IDLE_TIMEOUT_SECS", EnvClass::B),
     EnvVarSpec::new("KIANA_TERMINAL_SESSION", EnvClass::Internal),
     EnvVarSpec::new("KIANA_TERMINAL_STATUS", EnvClass::Internal),
     EnvVarSpec::new("KIANA_TIMING", EnvClass::Internal),

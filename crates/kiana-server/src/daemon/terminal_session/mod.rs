@@ -2,6 +2,7 @@
 mod broker;
 mod client;
 mod frames;
+mod lifecycle;
 mod meta;
 mod paths;
 
