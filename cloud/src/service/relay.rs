@@ -57,6 +57,22 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
     Ok(stub.fetch_with_request(req).await?)
 }
 
+/// Schedule pending push work from a trusted server-side account event.
+/// The service identity is never exposed to clients and can only request the alarm.
+pub(super) async fn schedule_push(env: &Env, account: &str) -> Api<()> {
+    let service = Principal {
+        account_id: account.into(),
+        device_id: None,
+        expires_at: now().saturating_add(60_000),
+        persistent: 0,
+    };
+    let response = internal(env, &service, "/pm/push-alarm", Some("{}".into())).await?;
+    if response.status_code() != 204 {
+        return Err(Fault(503, "push_schedule_unavailable"));
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Identity {
     device: String,
@@ -219,7 +235,7 @@ impl Account {
         Ok(Response::empty()?.with_status(204))
     }
 
-    async fn route(&self, req: Request) -> Api {
+    async fn route(&self, mut req: Request) -> Api {
         let account = req
             .headers()
             .get("X-Kiana-Account")?
@@ -257,6 +273,58 @@ impl Account {
             "/pm/logout" => self.forget_browser(req).await,
             "/pm/devices" => {
                 self.changed();
+                Ok(Response::empty()?.with_status(204))
+            }
+            "/pm/push-filters" if req.method() == Method::Post => {
+                let filters: serde_json::Value = body(&mut req, 8192).await?;
+                let _guard = self.pm_lock.lock().await;
+                let desk = self.state.id().to_string();
+                crate::service::push::save_filters_locked(&db, &desk, &account, filters).await?;
+                crate::service::push::digest::arm(&self.state, &db, &desk).await?;
+                Ok(Response::empty()?.with_status(204))
+            }
+            "/pm/push-claim" if req.method() == Method::Post => {
+                #[derive(Deserialize)]
+                struct Claim {
+                    trusted: bool,
+                    sid: String,
+                    claim_id: String,
+                }
+                let input: Claim = body(&mut req, 1024).await?;
+                if input.sid.len() != 43 || input.claim_id.len() != 43 {
+                    return Err(INVALID);
+                }
+                // This endpoint is reachable only through the internal account
+                // binding; its caller supplies an already authenticated selection.
+                let _guard = self.pm_lock.lock().await;
+                let desk = self.state.id().to_string();
+                let snapshot = self.read_pm_snapshot().await?;
+                let claim = crate::service::push::digest::filter_claim(
+                    &db,
+                    &self.env,
+                    &desk,
+                    &snapshot,
+                    now(),
+                    input.trusted,
+                    &input.sid,
+                    &input.claim_id,
+                )
+                .await?;
+                crate::service::push::digest::arm(&self.state, &db, &desk).await?;
+                json(json!({"claim":claim}))
+            }
+            "/pm/push-alarm" if req.method() == Method::Post => {
+                // Schedule a sweep even after cancellation: the pause backlog can
+                // now be due while other quiet-hour deadlines remain unchanged.
+                let storage = self.state.storage();
+                let at = now().saturating_add(1);
+                if storage
+                    .get_alarm()
+                    .await?
+                    .is_none_or(|alarm| alarm > at as i64)
+                {
+                    storage.set_alarm(1_i64).await?;
+                }
                 Ok(Response::empty()?.with_status(204))
             }
             "/pm/plan/stop" => self.plan_stop(req).await,
@@ -509,9 +577,17 @@ impl Account {
                 }
             }
         }
-        let next_digest = crate::service::push::digest::flush(&self.state, &self.env)
-            .await
-            .unwrap_or_else(|_| Some(now() + 60_000));
+        let next_digest = {
+            // Keep the snapshot current while claims are filtered against it.
+            // A later mutation still records resolved items for the wake reader.
+            let _guard = self.pm_lock.lock().await;
+            match self.read_pm_snapshot().await {
+                Ok(desk) => crate::service::push::digest::flush(&self.state, &self.env, &desk)
+                    .await
+                    .unwrap_or_else(|_| Some(now() + 60_000)),
+                Err(_) => Some(now() + 60_000),
+            }
+        };
         let next = if alive || !self.state.get_websockets().is_empty() {
             Some(next_digest.unwrap_or(u64::MAX).min(now() + 60_000))
         } else {

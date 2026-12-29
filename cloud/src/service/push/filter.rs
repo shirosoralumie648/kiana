@@ -35,7 +35,7 @@ impl Prefs {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Filters {
     approval: Option<bool>,

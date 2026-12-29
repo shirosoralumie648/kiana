@@ -170,11 +170,202 @@ test('closing quiet hours keeps the old batch while new work wakes once',
   // Defer reading B until after A's scheduled wake, then race the two wake reads.
   await waitFor(()=>f.messages.length===4,70000);
   for(const auth of [owner,other]){
-    const responses=await Promise.all([f.send(path+'?wake=1',auth),f.send(path+'?wake=1',auth)]);
+    const responses=await Promise.all([f.send(path+'?wake=2',auth),f.send(path+'?wake=2',auth)]);
     const bodies=await Promise.all(responses.map(r=>r.json()));
     assert.equal(bodies.filter(body=>body.wakeClaimed).length,1);
     const items=bodies.flatMap(body=>body.items);
     assert.deepEqual(items.map(item=>item.ticketId).sort(),[a,b].sort());
+    const claimed=bodies.find(body=>body.wakeClaimed);
+    assert.equal((await f.send(path+'?ack=1',{...auth,data:{ackClaim:claimed.claimId,ackVersion:claimed.claimVersion}})).status,200);
   }
   assert.deepEqual(f.errors,[]);
+});
+
+test('pausing one browser preserves the other and resumes one filtered backlog',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const phone=await f.browser(), computer=await f.browser();
+  const device=await f.enroll(phone.cookie,'Builder');
+  const path='/api/pm/push';
+  const send=async(auth,data)=>{
+    const response=await f.send(path,{...auth,data});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  await send(phone,{endpoint:f.endpoint});
+  await send(computer,{endpoint:f.endpoint+'-desktop'});
+  const pause=Date.now()+6000;
+  await send(computer,{pauseUntil:pause});
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const start=async id=>{
+    const response=await f.send('/api/pm',{...phone,data:{id,action:{type:'message',text:'@docs 检查 README'}}});
+    assert.equal(response.status,200);
+    return (await socket.read('task_dispatch')).taskId;
+  };
+  const complete=async id=>{
+    const taskId=await start(id);
+    socket.send({type:'task_terminal',taskId,status:'completed',output:{state:'accepted',ticketId:'work-'+id,
+      receipt:{workId:1,runId:'run-'+id,checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
+    await socket.read('stream_chunk');
+  };
+  await complete('pause-first');
+  await complete('pause-second');
+  const taskId=await start('pause-approval');
+  socket.send({type:'stream_chunk',taskId,content:JSON.stringify({
+    type:'approval_request',workId:1,ticketId:'approval-ticket',requestId:'expired-request',runId:'run-expired',
+    tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+1000
+  })});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length>=3);
+  assert.equal(f.messages.filter(x=>x==='/device-phone-desktop').length,0);
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone-desktop').length===1);
+  const status=await (await f.send(path+'?wake=2',computer)).json();
+  assert.ok(!status.items?.some(item=>item.requestId==='expired-request'));
+  assert.equal(status.pauseSummaryCount,2);
+  assert.equal((await f.send(path+'?ack=1',{...computer,data:{ackClaim:status.claimId,ackVersion:status.claimVersion}})).status,200);
+  assert.equal(f.messages.filter(x=>x==='/device-phone-desktop').length,1);
+
+  // An early cancel wakes the still-live approval once, including after a status reconnect.
+  await send(computer,{pauseUntil:Date.now()+30000});
+  const live=await start('pause-live');
+  socket.send({type:'stream_chunk',taskId:live,content:JSON.stringify({
+    type:'approval_request',workId:2,ticketId:'live-ticket',requestId:'live-request',runId:'run-live',
+    tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+60000
+  })});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length>=4);
+  assert.equal(f.messages.filter(x=>x==='/device-phone-desktop').length,1);
+  assert.ok((await (await f.send(path,computer)).json()).pauseUntil>Date.now());
+  await send(computer,{pauseUntil:0});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone-desktop').length===2);
+  const resumed=await (await f.send(path+'?wake=2',computer)).json();
+  assert.ok(resumed.items?.some(item=>item.requestId==='live-request'));
+  assert.equal((await f.send(path+'?ack=1',{...computer,data:{ackClaim:resumed.claimId,ackVersion:resumed.claimVersion}})).status,200);
+
+  // A decision on the phone must remove the paused computer's approval.
+  await send(computer,{pauseUntil:Date.now()+30000});
+  const handled=await start('pause-handled');
+  socket.send({type:'stream_chunk',taskId:handled,content:JSON.stringify({
+    type:'approval_request',workId:3,ticketId:'handled-ticket',requestId:'handled-request',runId:'run-handled',
+    tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+60000
+  })});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length>=5);
+  const detail=await (await f.send('/api/pm/tickets/'+handled,phone)).json();
+  const decided=await f.send('/api/pm',{...phone,headers:{'X-Kiana-Pm-Revision':String(detail.revision)},
+    data:{id:'decide-handled',action:{type:'decide',taskId:handled,requestId:'handled-request',decision:'deny',confirmed:true}}});
+  assert.equal(decided.status,200);
+  await socket.read('stream_chunk');
+  await send(computer,{pauseUntil:0});
+  await new Promise(resolve=>setTimeout(resolve,1500));
+  assert.equal(f.messages.filter(x=>x==='/device-phone-desktop').length,2);
+
+  // Ending the per-browser pause must not shorten Later or the desk quiet period.
+  const minute=Math.floor(Date.now()/60000)%1440;
+  await send(phone,{filters:{quietEnabled:true,quietStart:(minute+1439)%1440,
+    quietEnd:(minute+1)%1440,quietOffset:0,urgentExempt:false}});
+  const later=(await send(computer,{preference:'later'})).holdUntil;
+  await send(computer,{pauseUntil:Date.now()+30000});
+  const before=f.messages.length;
+  await complete('pause-quiet');
+  await send(computer,{pauseUntil:0});
+  await new Promise(resolve=>setTimeout(resolve,1500));
+  const after=await (await f.send(path,computer)).json();
+  assert.equal(after.holdUntil,later);
+  assert.equal(after.filters.urgentExempt,false);
+  assert.equal(f.messages.length,before);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('resume keeps an older Later deadline separate from new paused delivery',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const phone=await f.browser(), computer=await f.browser();
+  const device=await f.enroll(phone.cookie,'Builder');
+  const path='/api/pm/push';
+  const send=async(auth,data)=>{
+    const response=await f.send(path,{...auth,data});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  await send(phone,{endpoint:f.endpoint});
+  await send(computer,{endpoint:f.endpoint+'-desktop'});
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const complete=async id=>{
+    const res=await f.send('/api/pm',{...phone,data:{id,action:{type:'message',text:'@docs 检查 README'}}});
+    assert.equal(res.status,200);
+    const taskId=(await socket.read('task_dispatch')).taskId;
+    socket.send({type:'task_terminal',taskId,status:'completed',output:{state:'accepted',ticketId:'work-'+id,
+      receipt:{workId:1,runId:'run-'+id,checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
+    await socket.read('stream_chunk');
+  };
+  const hold=(await send(computer,{preference:'later'})).holdUntil;
+  await complete('old-later');
+  await send(computer,{preference:'immediate'});
+  await send(computer,{pauseUntil:Date.now()+30000});
+  await complete('new-paused');
+  await send(computer,{pauseUntil:0});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone-desktop').length===1);
+  assert.ok(Date.now()<hold,'new delivery must not wait for the old Later batch');
+  const first=await (await f.send(path+'?wake=2',computer)).json();
+  assert.equal(first.pauseSummaryCount,1);
+  assert.equal((await f.send(path+'?ack=1',{...computer,data:{ackClaim:first.claimId,ackVersion:first.claimVersion}})).status,200);
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone-desktop').length===2,25000);
+  assert.ok(Date.now()>=hold,'old delivery must keep its original deadline');
+  const second=await (await f.send(path+'?wake=2',computer)).json();
+  assert.equal(second.pauseSummaryCount,1);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('legacy worker receives approval then one combined multi-item and anonymous summary',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const phone=await f.browser(), computer=await f.browser();
+  const device=await f.enroll(phone.cookie,'Builder');
+  const path='/api/pm/push';
+  const post=async(auth,data)=>{
+    const response=await f.send(path,{...auth,data});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  await post(phone,{endpoint:f.endpoint});
+  await post(computer,{endpoint:f.endpoint+'-desktop'});
+  await post(computer,{pauseUntil:Date.now()+30000});
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const start=async id=>{
+    const response=await f.send('/api/pm',{...phone,data:{id,action:{type:'message',text:'@docs 检查 README'}}});
+    assert.equal(response.status,200);
+    return (await socket.read('task_dispatch')).taskId;
+  };
+  const done=await start('old-sw-delivery');
+  socket.send({type:'task_terminal',taskId:done,status:'completed',output:{state:'accepted',ticketId:'old-sw-result',
+    receipt:{workId:1,runId:'old-sw-done',checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
+  await socket.read('stream_chunk');
+  const done2=await start('old-sw-delivery-two');
+  socket.send({type:'task_terminal',taskId:done2,status:'completed',output:{state:'accepted',ticketId:'old-sw-result-two',
+    receipt:{workId:3,runId:'old-sw-done-two',checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
+  await socket.read('stream_chunk');
+  const asking=await start('old-sw-approval');
+  socket.send({type:'stream_chunk',taskId:asking,content:JSON.stringify({
+    type:'approval_request',workId:2,ticketId:'old-sw-approval',requestId:'old-sw-ask',runId:'old-sw-run',
+    tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+60000
+  })});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length>=2);
+  assert.equal(f.messages.filter(x=>x==='/device-phone-desktop').length,0);
+  await post(computer,{pauseUntil:0});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone-desktop').length===1);
+  // Emulate an upgraded row containing an anonymous pre-migration accepted digest.
+  f.d1("UPDATE pm_push SET pause_legacy_summary=1 WHERE endpoint LIKE '%/device-phone-desktop'");
+  const wake=await (await f.send(path+'?wake=1',computer)).json();
+  assert.ok(wake.items.some(item=>item.requestId==='old-sw-ask'));
+  assert.equal(wake.items.filter(item=>item.kind==='accepted').length,0);
+  assert.equal(wake.claimId,undefined);
+  const summary=await (await f.send(path+'?wake=1',computer)).json();
+  assert.equal(summary.event,'accepted');
+  assert.equal(summary.deliveryCount,3);
+  assert.deepEqual(summary.items,[]);
+  assert.equal((await (await f.send(path+'?wake=1',computer)).json()).wakeClaimed,false);
 });

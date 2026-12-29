@@ -218,6 +218,26 @@ async fn balances(db: &D1Database, account: &str, policy: &Admission) -> Api<[u6
     Ok(["a", "b", "c"].map(|name| row[name].as_u64().unwrap_or_default()))
 }
 
+/// Recheck a deferred quota warning against current limits and balances.
+/// No new window or notice record is created by this read-only check.
+pub(super) async fn alert_still_active(
+    db: &D1Database,
+    env: &Env,
+    account: &str,
+    at: u64,
+) -> Api<bool> {
+    let Some(policy) = windows(db, env, account, at, false).await? else {
+        return Ok(false);
+    };
+    let used = balances(db, account, &policy).await?;
+    Ok(policy.windows.iter().zip(used).any(|(window, used)| {
+        window.end > at
+            && window
+                .limit
+                .is_some_and(|limit| used.saturating_mul(100) >= limit.saturating_mul(75))
+    }))
+}
+
 pub(super) async fn notice(
     db: &D1Database,
     account: &str,

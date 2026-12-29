@@ -201,5 +201,7 @@ export async function startCloud(t, extraVars={},fixedPort, testScheduled=false,
     assert.equal(hello.deviceId,device.id);
     return {read,messages,ws,closed,send:msg=>ws.send(JSON.stringify(msg))};
   };
-  return {origin,send,browser,approve,enroll,connect,log:()=>log,state,config};
+  const d1=sql=>execFileSync(process.execPath,[wrangler,'d1','execute','DB',...common,'--command',sql],
+    {cwd,env,stdio:['ignore','pipe','pipe'],timeout:30000});
+  return {origin,send,browser,approve,enroll,connect,d1,log:()=>log,state,config};
 }

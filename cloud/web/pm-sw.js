@@ -49,47 +49,61 @@ const showNotice=()=>self.registration.showNotification('Kiana',{
 const showQuota=()=>self.registration.showNotification('Kiana',{
   body:'托管模型额度接近上限。打开用量页查看。',icon:'/kiana-192.png',tag:'kiana-quota',data:{quota:true}
 });
+async function paused(){
+  try{
+    const response=await fetch('/api/pm/push?pause=1',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
+    if(!response.ok)return true;
+    const status=await response.json();
+    return !Number.isFinite(status.pauseUntil)||status.pauseUntil>Date.now();
+  }catch{return true;}
+}
 async function announce(){
-  try{
-    const response=await fetch('/api/notices/wake',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
-    if(response.ok&&(await response.json()).notification===true)return showNotice();
-  }catch{}
-  try{
-    const response=await fetch('/api/usage/quota/alert',{method:'POST',credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(4000)});
-    if(response.ok&&(await response.json()).notification===true)return showQuota();
-  }catch{}
+  // Do not consume a wake if this subscription is paused or state is unknown.
+  if(await paused())return;
   let status;
   try{
-    const r=await fetch('/api/pm/push?wake=1',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
-    if(r.ok)status=await r.json();
+    const response=await fetch('/api/pm/push?wake=2',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
+    if(response.ok)status=await response.json();
   }catch{}
-  if(!status||status.enabled===false)return;
+  if(!status||status.enabled===false||await paused())return;
   await closeResolved(status.resolved);
+  if(status.wakeClaimed!==true||typeof status.claimId!=='string'||typeof status.claimVersion!=='string')return;
   if(status.test===true){
+    if(await paused())return;
     await self.registration.showNotification('Kiana',{
       body:'测试通知：锁屏只显示类别，点开后查看具体事项。',
       icon:'/kiana-192.png',tag:'kiana-work-test',data:{tab:'chat',test:true}
     });
   }
-  // A trusted device keeps getting these after its login has expired.
-  if(status.notice===true)await showNotice();
-  if(status.quota===true)await showQuota();
-  if(Array.isArray(status.items)&&status.items.length){
-    for(const item of status.items)await showItem(item);
-    return;
+  if(status.notice===true){if(await paused())return;await showNotice();}
+  if(status.quota===true){if(await paused())return;await showQuota();}
+  if(Array.isArray(status.items))for(const item of status.items){if(await paused())return;await showItem(item);}
+  if(Number.isSafeInteger(status.pauseSummaryCount)&&status.pauseSummaryCount>0){
+    if(await paused())return;
+    await self.registration.showNotification('Kiana Work',{
+      body:status.pauseSummaryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。',
+      icon:'/kiana-192.png',tag:'kiana-work-pause-summary-'+status.claimId,data:{tab:'history'}
+    });
   }
-  if(status.test===true||status.notice===true||status.quota===true)return;
-  if(status.wakeClaimed===false)return;
-  // Older servers or upgraded pending batches only returned one category.
-  const category=status.urgent||status.event;
-  const delivered=status.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';
-  let body=({approval:LABEL.approval,accepted:delivered,review:LABEL.review})[category]||'打开管家查看最新进度。';
-  if(status.event==='accepted'&&status.urgent)body+=' '+delivered;
-  const tab=category==='accepted'?'history':category?'needs':'chat';
-  const ticket=typeof status.ticketId==='string'&&TOKEN.test(status.ticketId)?status.ticketId:null;
-  await self.registration.showNotification('Kiana Work',{
-    body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab,ticket}
-  });
+  if(!(status.items?.length||status.pauseSummaryCount||status.test||status.notice||status.quota)){
+    if(await paused())return;
+    const category=status.urgent||status.event;
+    const delivered=status.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';
+    let body=({approval:LABEL.approval,accepted:delivered,review:LABEL.review})[category]||'打开管家查看最新进度。';
+    if(status.event==='accepted'&&status.urgent)body+=' '+delivered;
+    const tab=category==='accepted'?'history':category?'needs':'chat';
+    const ticket=typeof status.ticketId==='string'&&TOKEN.test(status.ticketId)?status.ticketId:null;
+    await self.registration.showNotification('Kiana Work',{
+      body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab,ticket}
+    });
+  }
+  // If the worker stops before this ACK the same lease can be retried. Tags
+  // reduce duplicate displays, but displaying and ACKing are not atomic.
+  try{
+    await fetch('/api/pm/push?ack=1',{method:'POST',credentials:'same-origin',cache:'no-store',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({ackClaim:status.claimId,ackVersion:status.claimVersion}),
+      signal:AbortSignal.timeout(4000)});
+  }catch{}
 }
 self.addEventListener('push',event=>event.waitUntil(announce()));
 self.addEventListener('notificationclick',event=>{
