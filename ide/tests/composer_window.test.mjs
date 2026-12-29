@@ -444,11 +444,12 @@ test(
         ),
       );
       await page.locator('#tags .tag').waitFor();
-      await input.fill('queued one');
+      await input.fill('draft one');
       await page.evaluate(() =>
         window.postMessage({ action: 'queueEdit', scope: 'one', text: 'queued one', tags: [] }, '*'),
       );
-      assert.equal(await input.inputValue(), 'queued one');
+      await page.waitForFunction(() => document.querySelector('#prompt').value === 'queued one\n\ndraft one');
+      assert.equal(await input.inputValue(), 'queued one\n\ndraft one');
       assert.equal(await page.locator('#tags .tag').count(), 1);
 
       await fresh({ history: ['older message'] });
@@ -458,6 +459,7 @@ test(
       await page.evaluate(() =>
         window.postMessage({ action: 'queueEdit', scope: 'one', text: 'queued one', tags: [] }, '*'),
       );
+      await page.waitForFunction(() => document.querySelector('#prompt').value === 'queued one\n\nolder message');
       assert.match(await input.inputValue(), /^queued one/);
       await page.keyboard.press('ArrowDown');
       assert.match(await input.inputValue(), /^queued one/);
