@@ -37,6 +37,7 @@ mod modes;
 mod permissions;
 mod personal_desk;
 mod remote_workspace;
+mod resume_selection;
 mod runtime_models;
 mod runtime_project;
 mod runtime_services;

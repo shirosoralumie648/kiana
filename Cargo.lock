@@ -3503,6 +3503,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "web-time",
+ "winapi-util",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use super::session_selection::report_session_error;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use crate::cli::startup_ui::{StartupSelectorOption, show_startup_selector};
 use kiana_config::settings::SettingsManager;
-use kiana_session_core::session_manager::{SessionInfo, SessionListError, SessionManager};
+use kiana_session_core::session_manager::{SessionListError, SessionManager, SessionSelection};
 use kiana_session_core::session_writer_lease::{
     DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, is_busy_with_owner,
 };
@@ -164,12 +164,14 @@ pub(super) async fn continue_with_handoff(
     settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
-    let sessions = SessionManager::list(cwd, session_dir, None, None)
+    let sessions = SessionManager::list_selected(cwd, session_dir, None, None)
         .await
         .map_err(|error| report_list_error(output, &error))?;
-    if let Some(recent) = sessions.first()
-        && is_busy_with_owner(Path::new(&recent.path)).is_some()
-    {
+    let Some(recent) = sessions.first() else {
+        return SessionManager::create(cwd, session_dir, None)
+            .map_err(|error| report_session_error(output, &error));
+    };
+    if is_busy_with_owner(Path::new(&recent.path)).is_some() {
         return choose_continue_session(
             recent,
             sessions.get(1),
@@ -180,38 +182,26 @@ pub(super) async fn continue_with_handoff(
         )
         .await;
     }
-    match SessionManager::continue_recent(cwd, session_dir) {
-        Ok(manager) => {
-            if let Some(path) = manager.get_session_file()
-                && is_busy_with_owner(Path::new(path)).is_some()
-            {
-                let path = path.to_string();
-                return open_busy_with_handoff(&path, cwd, session_dir, settings_manager, output)
-                    .await;
-            }
-            Ok(manager)
-        }
+    match SessionManager::open_selected(recent, session_dir, false) {
+        Ok(manager) => Ok(manager),
         Err(error) if error.is_session_busy() => {
-            if let Some(recent) = sessions.first() {
-                return choose_continue_session(
-                    recent,
-                    sessions.get(1),
-                    cwd,
-                    session_dir,
-                    settings_manager,
-                    output,
-                )
-                .await;
-            }
-            Err(report_session_error(output, &error))
+            choose_continue_session(
+                recent,
+                sessions.get(1),
+                cwd,
+                session_dir,
+                settings_manager,
+                output,
+            )
+            .await
         }
         Err(error) => Err(report_session_error(output, &error)),
     }
 }
 
 async fn choose_continue_session(
-    recent: &SessionInfo,
-    previous: Option<&SessionInfo>,
+    recent: &SessionSelection,
+    previous: Option<&SessionSelection>,
     cwd: &str,
     session_dir: Option<&str>,
     settings_manager: &SettingsManager,
@@ -253,11 +243,11 @@ async fn choose_continue_session(
         .await
         .unwrap_or("cancel");
     match selected {
-        "recent" => SessionManager::open_read_only(&recent.path, session_dir, None)
+        "recent" => SessionManager::open_selected(recent, session_dir, true)
             .map_err(|error| report_session_error(output, &error)),
         "previous" => match previous {
             Some(previous) => {
-                open_path_with_handoff(&previous.path, cwd, session_dir, settings_manager, output)
+                open_selected_with_handoff(previous, cwd, session_dir, settings_manager, output)
                     .await
             }
             None => Err(print_error(output, "没有上一个对话可以打开。")),
@@ -266,6 +256,43 @@ async fn choose_continue_session(
             output.write_line_stdout(&Style::detect().dim("已取消。"));
             Err(CliExit::new(0))
         }
+    }
+}
+
+/// 打开列表中选定的会话，所有占用分支都保留同一份身份快照。
+pub(super) async fn open_selected_with_handoff(
+    selected: &SessionSelection,
+    cwd: &str,
+    session_dir: Option<&str>,
+    settings_manager: &SettingsManager,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    match SessionManager::open_selected(selected, session_dir, false) {
+        Ok(manager) => Ok(manager),
+        Err(error) if error.is_session_busy() => {
+            let owner = is_busy_with_owner(Path::new(&selected.path));
+            match choose_handoff(settings_manager, owner.as_ref(), output).await? {
+                HandoffChoice::Takeover => SessionManager::open_selected_with_takeover(
+                    selected,
+                    session_dir,
+                    DEFAULT_TAKEOVER_TIMEOUT,
+                )
+                .map_err(|error| report_session_error(output, &error)),
+                HandoffChoice::ReadOnly => {
+                    SessionManager::open_selected(selected, session_dir, true)
+                        .map_err(|error| report_session_error(output, &error))
+                }
+                HandoffChoice::ForkCopy => {
+                    SessionManager::fork_selected(selected, cwd, session_dir)
+                        .map_err(|error| report_session_error(output, &error))
+                }
+                HandoffChoice::Cancel => {
+                    output.write_line_stdout(&Style::detect().dim("已取消。"));
+                    Err(CliExit::new(0))
+                }
+            }
+        }
+        Err(error) => Err(report_session_error(output, &error)),
     }
 }
 
@@ -285,6 +312,75 @@ mod tests {
             session_id: None,
             acquired_at: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn selected_previous_replaced_before_open_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let path = temp.path().join("selected.jsonl");
+        let header = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"selected\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
+        );
+        std::fs::write(&path, &header).unwrap();
+        let sessions = SessionManager::list_selected(dir, Some(dir), None, None)
+            .await
+            .unwrap();
+        let selected = sessions.first().expect("session listed");
+        std::fs::rename(&path, temp.path().join("original.bak")).unwrap();
+        std::fs::write(&path, &header).unwrap();
+        let output = Output::capture();
+        let settings = SettingsManager::in_memory(Default::default());
+        assert!(
+            open_selected_with_handoff(selected, dir, Some(dir), &settings, &output)
+                .await
+                .is_err()
+        );
+        assert!(!output.captured_stderr().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), header);
+    }
+
+    #[tokio::test]
+    async fn continue_busy_notice_and_open_target_share_sorted_candidate() {
+        use kiana_session_core::session_writer_lease::SessionWriterLease;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let a = temp.path().join("a.jsonl");
+        let b = temp.path().join("b.jsonl");
+        for (path, id, timestamp) in [(&a, "recent", 2000), (&b, "older", 1000)] {
+            let header = format!(
+                "{{\"type\":\"session\",\"version\":4,\"id\":\"{id}\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
+            );
+            let message = format!(
+                "{{\"type\":\"message\",\"id\":\"m\",\"message\":{{\"role\":\"user\",\"content\":\"{id}\",\"timestamp\":{timestamp}}}}}\n"
+            );
+            std::fs::write(path, format!("{header}{message}")).unwrap();
+        }
+        let settings = SettingsManager::in_memory(Default::default());
+        let output = Output::capture();
+        let lease = SessionWriterLease::acquire_for_session(&a, Some("recent")).unwrap();
+        assert!(
+            continue_with_handoff(dir, Some(dir), &settings, &output)
+                .await
+                .is_err()
+        );
+        assert!(output.captured_stderr().contains("recent"));
+        drop(lease);
+        let lease = SessionWriterLease::acquire_for_session(&b, Some("older")).unwrap();
+        let sessions = SessionManager::list_selected(dir, Some(dir), None, None)
+            .await
+            .unwrap();
+        let error = SessionManager::open_selected(&sessions[1], Some(dir), false)
+            .err()
+            .unwrap();
+        assert!(error.is_session_busy());
+        let output = Output::capture();
+        let manager = continue_with_handoff(dir, Some(dir), &settings, &output)
+            .await
+            .unwrap();
+        assert_eq!(manager.get_session_file(), a.to_str());
+        assert!(output.captured_stderr().is_empty());
+        drop(lease);
     }
 
     #[test]

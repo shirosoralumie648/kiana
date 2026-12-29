@@ -123,7 +123,9 @@ pub use jsonl::{load_entries_from_file, parse_session_entries};
 #[cfg(not(target_arch = "wasm32"))]
 pub use listing::SessionListProgress;
 #[cfg(not(target_arch = "wasm32"))]
-pub use listing_info::SessionInfo;
+pub(super) use listing_info::SessionFileSnapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use listing_info::{SessionInfo, SessionSelection};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use manager::{AppendTransactionMarker, LeafPointer};
 #[cfg(not(target_arch = "wasm32"))]

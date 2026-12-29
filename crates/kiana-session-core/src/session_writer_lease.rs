@@ -185,7 +185,7 @@ impl SessionWriterLease {
     }
 
     /// 获取独占的新 lease：若同进程已有 lease（或正在释放），返回 Busy 而不共享。
-    fn acquire_fresh_for_session(
+    pub(crate) fn acquire_fresh_for_session(
         session_file: &Path,
         session_id: Option<&str>,
     ) -> Result<Self, SessionWriterLeaseError> {

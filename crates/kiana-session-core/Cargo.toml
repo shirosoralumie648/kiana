@@ -29,6 +29,9 @@ tempfile = { workspace = true }
 tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time", "io-util"] }
 uuid = { workspace = true, features = ["js"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = { workspace = true }
+
 [dev-dependencies]
 kiana-test-support = { workspace = true }
 insta = { workspace = true }

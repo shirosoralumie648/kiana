@@ -19,6 +19,7 @@ mod index;
 mod listing;
 mod persistence;
 mod query;
+mod selection;
 mod tree;
 
 // ---------------------------------------------------------------------------
@@ -106,6 +107,8 @@ pub struct SessionManager {
     writer_lease: Option<SessionWriterLease>,
     /// 加载/上次写入时观察到的文件身份；`None` 表示尚未观察。
     file_identity: Option<SessionFileIdentity>,
+    selected_snapshot: Option<super::SessionFileSnapshot>,
+    selected_digest: Option<[u8; 32]>,
     /// 只读跟随：不取 writer lease，不迁移或重写文件，写操作返回 [`super::SessionManagerError::ReadOnly`]。
     read_only: bool,
     /// 只读打开时发现文件是旧版本，接手后需要备份并迁移重写。
@@ -138,6 +141,8 @@ impl Clone for SessionManager {
             leaf_selected: self.leaf_selected,
             writer_lease: None,
             file_identity: self.file_identity.clone(),
+            selected_snapshot: self.selected_snapshot.clone(),
+            selected_digest: self.selected_digest,
             read_only: self.read_only,
             needs_migration: self.needs_migration,
             projection_cache: Mutex::new(self.cached_projection()),

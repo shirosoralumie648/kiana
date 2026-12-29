@@ -63,21 +63,6 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 在同一进程内串行化磁盘采纳、写入校验和实际写入。
-    pub(crate) fn with_refreshed_writer<T, E>(
-        &mut self,
-        write: impl FnOnce(&mut Self) -> Result<T, E>,
-    ) -> Result<T, E>
-    where
-        E: From<SessionManagerError>,
-    {
-        self.ensure_writer_lease()?;
-        let lease = self.writer_lease.clone();
-        let _guard = lease.as_ref().map(SessionWriterLease::lock);
-        self.refresh_file_identity()?;
-        write(self)
-    }
-
     /// 在持锁且尚未修改内存前观察磁盘身份；外部 append/rewrite 时 adopt 其条目。
     ///
     /// 行为矩阵：
@@ -251,13 +236,23 @@ impl SessionManager {
                 .get_ref()
                 .sync_all()
                 .map_err(|error| node_fs_error(error, "fsync", &temp_display))?;
-            drop(writer);
-            // 保留原文件权限（会话文件通常是 0600）；失败不阻断替换。
+            // Keep the staged handle alive until its published identity has been
+            // checked; a selected-session migration must not adopt a replacement.
+            let staged_file = writer.into_inner().map_err(|error| error.into_error())?;
             if let Ok(metadata) = std::fs::metadata(path) {
                 let _ = std::fs::set_permissions(&temp_path, metadata.permissions());
             }
+            let published = self
+                .selected_snapshot
+                .as_ref()
+                .map(|_| super::super::SessionFileSnapshot::from_file(&staged_file))
+                .transpose()?;
             std::fs::rename(&temp_path, path)
                 .map_err(|error| node_fs_error(error, "rename", &session_file))?;
+            if let Some(snapshot) = published {
+                Self::verify_selection_snapshot(&session_file, &snapshot)?;
+                self.selected_snapshot = Some(snapshot);
+            }
             sync_parent_dir(path);
             Ok(())
         })();
