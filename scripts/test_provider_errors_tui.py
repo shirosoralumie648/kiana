@@ -282,7 +282,21 @@ class Errors(agent.Terminal):
         folder.mkdir()
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
-        self.approve("1", "不允许写入目录")
+        try:
+            self.approve("1", "不允许写入目录")
+        except AssertionError as failure:
+            # The last screen rows omit tool output. The fake provider receives
+            # the command result for this isolated fixture after the tool ends.
+            latest_result = next(
+                (
+                    message.get("content")
+                    for request in reversed(self.server.requests)
+                    for message in reversed(request["messages"])
+                    if message["role"] == "tool"
+                ),
+                None,
+            )
+            raise AssertionError(f"{failure}\nFixture tool result: {latest_result!r}") from None
         self.assertFalse(self.server.target.exists())
         self.finished("1", 1)
         self.assertTrue(self.server.target.exists())
