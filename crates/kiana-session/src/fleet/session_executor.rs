@@ -43,6 +43,7 @@ pub struct SessionFleetExecutor {
     session: AgentSession,
     stream: StreamFn,
     paused: RefCell<BTreeMap<AgentId, History>>,
+    host_stream: bool,
 }
 
 #[derive(Default)]
@@ -85,7 +86,9 @@ impl SessionFleetExecutor {
             );
             Box::pin(async move { Ok(stream) })
         });
-        Self::with_stream(session, stream)
+        let mut executor = Self::with_stream(session, stream);
+        executor.host_stream = true;
+        executor
     }
 
     /// Host-provided Kiana model transport, such as a locally configured test provider.
@@ -94,6 +97,7 @@ impl SessionFleetExecutor {
             session,
             stream,
             paused: RefCell::new(BTreeMap::new()),
+            host_stream: false,
         }
     }
 
@@ -117,8 +121,18 @@ impl SessionFleetExecutor {
                 seed_delivery_tracker(fleet, context.agent_id(), &tracker);
             }
             let (live, mut observation) = observe(&runtime, tracker.clone());
+            let inner = match context.batch_read_evidence()? {
+                Some(evidence) => crate::fleet::batch_read::batch_evidence_stream(
+                    self.stream.clone(),
+                    evidence,
+                    context.task(),
+                    self.host_stream
+                        .then(|| self.session.model_runtime().clone()),
+                ),
+                None => self.stream.clone(),
+            };
             let transport = self.session.attested_fleet_stream(
-                tracked_stream(self.stream.clone(), tracker.clone()),
+                tracked_stream(inner, tracker.clone()),
                 runtime.parent().archive.clone(),
             );
             let stream = budgeted_stream(transport, &runtime, &context, &configuration);
@@ -237,6 +251,7 @@ impl SessionFleetExecutor {
             &root,
             &self.session.execution_policy(),
             configuration,
+            context.batch_read_evidence()?,
         )
         .await;
         // Fleet tools already carry a narrower execution boundary and write scope.

@@ -95,6 +95,23 @@ impl FleetContext {
         self.entry.state.borrow().request.task.clone()
     }
 
+    pub(crate) fn batch_read_evidence(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::fleet::batch_read::ReadEvidence>>, FleetError> {
+        let state = self.entry.state.borrow();
+        if !state.request.batch_read_required {
+            return Ok(None);
+        }
+        state
+            .request
+            .batch_evidence
+            .clone()
+            .map(Some)
+            .ok_or_else(|| {
+                FleetError::Executor("batch read evidence unavailable after restore".into())
+            })
+    }
+
     /// Returns the working directory for tool execution.
     pub fn cwd(&self) -> PathBuf {
         self.entry.state.borrow().cwd.clone()

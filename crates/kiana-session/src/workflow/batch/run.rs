@@ -10,6 +10,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use super::BatchError;
+use super::accounting::accounting_unsettled;
 use super::manifest::BatchSpec;
 use super::store::{BatchItemRecord, BatchItemStatus, BatchStore, confirm_received, now_ms};
 use super::worker::{BatchItem, BatchWorkOutput, BatchWorker, BatchWorkerError};
@@ -80,6 +81,8 @@ pub enum RunMode {
 pub enum BatchStopReason {
     Paused,
     BudgetExhausted,
+    /// At least one attempted item has no settled accounting receipt.
+    AccountingUncertain,
     Cancelled,
 }
 
@@ -256,6 +259,9 @@ impl BatchRun {
         if self.control.is_paused() || self.store.is_paused(&self.spec.batch_id)? {
             return Ok(Some(BatchStopReason::Paused));
         }
+        if records.iter().any(|record| accounting_unsettled(record)) {
+            return Ok(Some(BatchStopReason::AccountingUncertain));
+        }
         let (cost, tokens) = spent(records);
         if budget_exhausted(&self.spec.limits, cost, tokens) {
             return Ok(Some(BatchStopReason::BudgetExhausted));
@@ -282,21 +288,46 @@ impl BatchRun {
         batch_id: &str,
         record: &mut BatchItemRecord,
     ) -> Result<(), BatchError> {
-        if record.error.as_deref() == Some("用户确认没有交付；可单项重试") {
+        if accounting_unsettled(record) {
+            return Err(BatchError::State("费用未结算，不能补跑".into()));
+        }
+        if record.no_dispatch.is_some()
+            || matches!(
+                record.error.as_deref(),
+                Some("用户确认没有交付；可单项重试" | "用户确认补跑，旧结果待归档")
+            )
+        {
             record
                 .prior_attempts
                 .push(super::store::BatchAttemptEvidence {
+                    result: record.result.clone(),
+                    result_is_null: matches!(record.result, Some(serde_json::Value::Null)),
+                    result_input_version: record.result_input_version.clone(),
+                    claimed_result_input_version: record.claimed_result_input_version.clone(),
+                    result_source_path: record.result_source_path.clone(),
+                    result_source_version: record.result_source_version.clone(),
                     receipt: record.receipt.clone(),
+                    manual_settlement: record.manual_settlement.clone(),
+                    no_dispatch: record.no_dispatch.clone(),
                     citations: record.citations.clone(),
                     cost_usd: record.attempt_cost_usd,
                     tokens: record.attempt_tokens,
                 });
+            record.citations.clear();
+            record.result = None;
+            record.result_input_version = None;
+            record.claimed_result_input_version = None;
+            record.result_source_path = None;
+            record.result_source_version = None;
         }
         record.status = BatchItemStatus::Running;
         record.attempts += 1;
         record.attempt_cost_usd = 0.0;
         record.attempt_tokens = 0;
         record.receipt = None;
+        record.partial_accounting = None;
+        record.manual_settlement = None;
+        record.no_dispatch = None;
         record.error = None;
         record.updated_at_ms = now_ms();
         self.store.save_item(batch_id, record)
@@ -411,8 +442,21 @@ fn apply_result(
 
 fn apply_success(record: &mut BatchItemRecord, output: BatchWorkOutput) {
     let receipt = output.receipt;
+    let observed = output.observed_source_version;
+    record.result = Some(output.result);
+    record.citations = output.citations;
+    record.claimed_result_input_version = None;
+    record.source_review_pending = false;
+    record.source_prior_needs_review = false;
+    record.source_prior_review_reason = None;
+    record.result_source_path = observed.as_ref().map(|_| record.source_path.clone());
+    record.result_source_version = observed.clone();
+    record.result_input_version = observed
+        .as_ref()
+        .map(|version| sha256_hex(format!("{version}:{}", record.task_version).as_bytes()));
     if let Err(error) = receipt.validate() {
         record.status = BatchItemStatus::NeedsReconciliation;
+        record.needs_review = true;
         record.receipt = Some(receipt);
         record.error = Some(format!("invalid receipt: {error}"));
         return;
@@ -422,14 +466,21 @@ fn apply_success(record: &mut BatchItemRecord, output: BatchWorkOutput) {
     record.attempt_cost_usd = receipt.cost_usd;
     record.attempt_tokens = receipt.tokens;
     record.receipt = Some(receipt);
-    record.result = Some(output.result);
-    record.citations = output.citations;
-    record.result_input_version = Some(record.input_version.clone());
     record.status = BatchItemStatus::Received;
     record.error = None;
     if let Err(error) = confirm_received(record) {
         record.status = BatchItemStatus::NeedsReconciliation;
+        record.needs_review = true;
         record.error = Some(format!("receipt check failed: {error}"));
+    } else if observed.is_none() {
+        record.status = BatchItemStatus::NeedsReconciliation;
+        record.needs_review = true;
+        record.review_reason = Some("无法确认模型收到的资料版本，请人工核对".into());
+        record.source_review_pending = true;
+    } else if record.result_input_version.as_deref() != Some(record.input_version.as_str()) {
+        record.needs_review = true;
+        record.review_reason = Some("模型读取的资料与导入版本不同，请人工核对".into());
+        record.source_review_pending = true;
     } else {
         record.needs_review = false;
         record.review_reason = None;
@@ -437,6 +488,28 @@ fn apply_success(record: &mut BatchItemRecord, output: BatchWorkOutput) {
 }
 
 fn apply_error(record: &mut BatchItemRecord, error: BatchWorkerError) {
+    record.no_dispatch = if !error.external_write
+        && !error.delivery_uncertain
+        && error.receipt.is_none()
+        && error.partial_accounting.is_none()
+    {
+        error
+            .no_dispatch
+            .clone()
+            .map(|source| super::store::BatchNoDispatchProof {
+                attempt: record.attempts,
+                source,
+                reason: error.message.clone(),
+                cost_usd: 0.0,
+                tokens: 0,
+            })
+    } else {
+        None
+    };
+    record.partial_accounting = error.partial_accounting.map(|mut partial| {
+        partial.attempt = record.attempts;
+        partial
+    });
     let receipt = error.receipt;
     let external = error.external_write
         || receipt

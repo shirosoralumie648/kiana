@@ -34,12 +34,22 @@ pub struct AgentPatch {
     pub additional_constraints: Vec<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Inputs and requested authority for a Fleet agent launch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnRequest {
     /// Set only by the Work governor. Kept across checkpoints, patch and handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) work_uid: Option<crate::work_d0::WorkUid>,
+    /// Durable marker: restored batch agents must fail closed without host evidence.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) batch_read_required: bool,
+    /// In-process only; never accepts evidence supplied by a model or serialized input.
+    #[serde(skip)]
+    pub(crate) batch_evidence: Option<std::sync::Arc<crate::fleet::batch_read::ReadEvidence>>,
     #[serde(default, with = "uuid_wire::optional")]
     pub parent_id: Option<AgentId>,
     pub role: String,
@@ -55,6 +65,8 @@ impl SpawnRequest {
         Self {
             parent_id: None,
             work_uid: None,
+            batch_read_required: false,
+            batch_evidence: None,
             role: role.into(),
             task: task.into(),
             overrides: AgentPatch::default(),

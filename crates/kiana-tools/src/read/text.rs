@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use crate::truncate::{DEFAULT_MAX_LINES, TruncationResult};
+use crate::truncate::{
+    DEFAULT_MAX_LINES, TruncationOptions, TruncationResult, format_size, truncate_head,
+};
 
 use super::*;
 

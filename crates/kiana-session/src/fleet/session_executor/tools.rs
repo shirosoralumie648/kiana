@@ -26,6 +26,8 @@ use kiana_tools::write::{WriteToolOptions, create_write_tool};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::fleet::batch_read::BatchReadOperations;
+use crate::fleet::batch_read::{ReadEvidence, with_call_id};
 use crate::fleet::{AgentConfiguration, scope};
 use crate::subagent::runtime::remap_unreadable_path;
 use crate::subagent::{SubagentParentContext, ToolPool};
@@ -36,6 +38,7 @@ pub(super) async fn scoped_pool(
     root: &Path,
     parent_policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
+    batch: Option<Arc<ReadEvidence>>,
 ) -> ToolPool {
     let policy = scoped_policy(parent_policy, source, root, vec![root.into()]);
     let writable = configuration.permission_mode != PermissionMode::ReadOnly
@@ -52,7 +55,10 @@ pub(super) async fn scoped_pool(
 
     let mut tools = Vec::new();
     for tool in parent.tools.iter() {
-        if parent.custom_tools.contains(&tool.name) || !configuration.tools.contains(&tool.name) {
+        if parent.custom_tools.contains(&tool.name)
+            || !configuration.tools.contains(&tool.name)
+            || (batch.is_some() && tool.name != "read")
+        {
             continue;
         }
         let scoped = match tool.name.as_str() {
@@ -62,10 +68,15 @@ pub(super) async fn scoped_pool(
                 &boundary,
                 &read_state,
                 Some(&path_filter),
+                batch.clone(),
             )),
-            "write" | "edit" | "apply_patch" if writable => {
-                Some(scoped_file_tool(&tool.name, &boundary, &read_state, None))
-            }
+            "write" | "edit" | "apply_patch" if writable => Some(scoped_file_tool(
+                &tool.name,
+                &boundary,
+                &read_state,
+                None,
+                None,
+            )),
             "bash" if writable => {
                 scoped_shell(parent, source, root, parent_policy, configuration).await
             }
@@ -169,6 +180,7 @@ fn scoped_file_tool(
     boundary: &Arc<FileBoundary>,
     state: &Arc<ReadStateRegistry>,
     path_filter: Option<&PathFilter>,
+    batch: Option<Arc<ReadEvidence>>,
 ) -> AgentTool {
     let cwd = boundary.policy.cwd().to_string_lossy();
     let read_state = Some(state.clone());
@@ -179,6 +191,11 @@ fn scoped_file_tool(
             Some(ReadToolOptions {
                 read_state,
                 path_filter: path_filter.cloned(),
+                operations: batch.as_ref().map(|evidence| {
+                    Arc::new(BatchReadOperations {
+                        evidence: evidence.clone(),
+                    }) as Arc<dyn kiana_tools::read::ReadOperations>
+                }),
                 ..Default::default()
             }),
         ),
@@ -213,6 +230,7 @@ fn scoped_file_tool(
         name: tool.name.clone(),
         boundary: boundary.clone(),
         execute: tool.execute.clone(),
+        batch,
     });
     tool
 }
@@ -425,6 +443,7 @@ struct ScopedFile {
     name: String,
     boundary: Arc<FileBoundary>,
     execute: Arc<dyn AgentToolExecute>,
+    batch: Option<Arc<ReadEvidence>>,
 }
 
 impl AgentToolExecute for ScopedFile {
@@ -441,9 +460,36 @@ impl AgentToolExecute for ScopedFile {
     ) -> BoxFuture<'a, Result<AgentToolResult, AgentToolError>> {
         Box::pin(async move {
             self.boundary.check_tool(&self.name, &params)?;
-            self.execute
-                .execute(tool_call_id, params, signal, on_update)
-                .await
+            if let Some(evidence) = &self.batch {
+                let path = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| denial("missing file path"))?;
+                let resolved =
+                    resolve_read_path(path, &self.boundary.policy.cwd().to_string_lossy());
+                if !evidence.allows(&resolved) {
+                    return Err(denial("batch read is limited to its source"));
+                }
+                let result = with_call_id(
+                    tool_call_id.to_owned(),
+                    self.execute
+                        .execute(tool_call_id, params, signal, on_update),
+                )
+                .await;
+                match &result {
+                    Ok(value) => evidence.tool_output(
+                        tool_call_id,
+                        value.content.clone(),
+                        value.is_error == Some(true),
+                    ),
+                    Err(_) => evidence.tool_output(tool_call_id, Vec::new(), true),
+                }
+                result
+            } else {
+                self.execute
+                    .execute(tool_call_id, params, signal, on_update)
+                    .await
+            }
         })
     }
 }
