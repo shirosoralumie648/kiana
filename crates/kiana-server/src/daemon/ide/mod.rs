@@ -311,7 +311,10 @@ impl Ide {
                     }
                     SpaceEndpoint::Write => files::write(&space, parse(body)?, feed),
                     SpaceEndpoint::FileOp => files::operate(&space, parse(body)?, feed),
-                    SpaceEndpoint::GitStatus => git::status(&space.root),
+                    SpaceEndpoint::GitStatus => git::status(
+                        &space.root,
+                        query_param(query, "submodules").as_deref() == Some("1"),
+                    ),
                     SpaceEndpoint::GitDiff => git::diff(&space.root, query),
                     SpaceEndpoint::GitBlame => {
                         git::blame(&space.root, &required_query(query, "path")?)

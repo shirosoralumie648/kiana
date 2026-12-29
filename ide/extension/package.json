@@ -185,6 +185,11 @@
         "command": "kiana.addSelection",
         "title": "添加选中代码到对话",
         "category": "Kiana"
+      },
+      {
+        "command": "kiana.gitStatus",
+        "title": "查看 Git 状态",
+        "category": "Kiana"
       }
     ],
     "keybindings": [

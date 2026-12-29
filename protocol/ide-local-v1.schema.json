@@ -876,6 +876,22 @@
           "description": "Commits behind the tracked upstream.",
           "minimum": 0
         },
+        "submodules": {
+          "type": "array",
+          "description": "Present only when requested with submodules=1. Indexed submodules and observed status flags; unknown scope does not imply clean contents.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "pointer_changed": { "type": "boolean" },
+              "tracked_modified": { "type": "boolean" },
+              "untracked": { "type": "boolean" },
+              "scope": { "type": "string", "enum": ["checked", "unknown"] }
+            },
+            "required": ["path", "pointer_changed", "tracked_modified", "untracked", "scope"],
+            "additionalProperties": false
+          }
+        },
         "changelists": {
           "type": "array",
           "description": "Git changes grouped into named changelists.",
