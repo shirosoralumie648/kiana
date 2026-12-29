@@ -238,19 +238,44 @@ impl Core {
         kind: PendingMessageKind,
         text: String,
         images: Option<Vec<ImageContent>>,
+        requirement: Option<(String, RequirementSource)>,
     ) -> PendingMessageId {
         let mut content = vec![text_content(text)];
         if let Some(images) = images {
             content.extend(images.into_iter().map(UserContentBlock::Image));
         }
-        let id = self.agent.enqueue_tracked_message(
-            kind,
-            AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Blocks(content),
-                timestamp: now_ms(),
-            })),
-        );
+        let message = AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Blocks(content),
+            timestamp: now_ms(),
+        }));
+        let id = if let Some((original_text, source)) = requirement {
+            let weak = lock(&self.self_ref).clone();
+            let session_id = self.session_id();
+            self.agent.enqueue_tracked_message_with_delivery(
+                kind,
+                message,
+                move |message, edited| {
+                    let Some(core) = weak.upgrade() else {
+                        return;
+                    };
+                    // The persistence listener confirms this exact message after its append.
+                    // Dispose removes this subscription before returning.
+                    let subscription = lock(&core.subscription);
+                    if subscription.is_none() || core.session_id() != session_id {
+                        return;
+                    }
+                    let text = if edited {
+                        agent_message_text(message)
+                    } else {
+                        original_text
+                    };
+                    core.record_requirement_best_effort(&text, source);
+                },
+            )
+        } else {
+            self.agent.enqueue_tracked_message(kind, message)
+        };
         if matches!(
             kind,
             PendingMessageKind::Steering | PendingMessageKind::FollowUp
@@ -310,15 +335,16 @@ impl Core {
             &expanded,
             &self.prompt_templates_snapshot(),
         );
-        match behavior {
-            DeliverMode::Steer => {
-                self.queue_message(PendingMessageKind::Steering, expanded, images)
-            }
-            DeliverMode::FollowUp => {
-                self.queue_message(PendingMessageKind::FollowUp, expanded, images)
-            }
+        let kind = match behavior {
+            DeliverMode::Steer => PendingMessageKind::Steering,
+            DeliverMode::FollowUp => PendingMessageKind::FollowUp,
         };
-        self.record_requirement_best_effort(&original_text, requirement_source);
+        self.queue_message(
+            kind,
+            expanded,
+            images,
+            Some((original_text, requirement_source)),
+        );
         Ok(QueuedInputDisposition::Queued)
     }
 }

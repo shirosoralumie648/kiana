@@ -317,8 +317,12 @@ impl Core {
             Some(StreamingBehavior::FollowUp) => PendingMessageKind::FollowUp,
             None => return Err(AgentSessionError::StreamingBehaviorRequired),
         };
-        self.queue_message(kind, text, images);
-        self.record_requirement_best_effort(requirement.0, requirement.1);
+        self.queue_message(
+            kind,
+            text,
+            images,
+            Some((requirement.0.to_owned(), requirement.1)),
+        );
         if let Some(preflight) = &options.preflight_result {
             preflight(PromptDisposition::Queued);
         }

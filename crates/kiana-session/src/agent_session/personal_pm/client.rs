@@ -161,7 +161,7 @@ impl AgentSession {
         }
         Ok(self
             .core
-            .queue_message(PendingMessageKind::Steering, text.to_owned(), None))
+            .queue_message(PendingMessageKind::Steering, text.to_owned(), None, None))
     }
 
     /// A literal, local turn in the existing Personal PM Home. Bypass the

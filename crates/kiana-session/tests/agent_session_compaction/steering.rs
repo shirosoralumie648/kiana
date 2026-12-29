@@ -136,15 +136,40 @@ async fn includes_steering_queued_during_compaction_in_the_resumed_assistant_req
             .steer("change direction".to_string(), None, None)
             .await
             .unwrap();
+        assert!(
+            harness
+                .session
+                .active_user_requirements()
+                .iter()
+                .all(|entry| entry.text != "change direction"),
+            "pending steering must stay out of the requirements during compaction"
+        );
         release.notify_one();
         prompt.await.unwrap().unwrap();
 
+        let compactions = compaction_starts(&harness);
         assert_eq!(
             run_compactions.load(Ordering::SeqCst),
             1,
-            "expected exactly one compaction during the tool run"
+            "expected exactly one threshold compaction; reasons={compactions:?}"
         );
-        assert!(resumed_request.lock().unwrap().contains("change direction"));
+        assert_eq!(compactions, vec![CompactionReason::Threshold]);
+        let request = resumed_request.lock().unwrap();
+        assert_eq!(
+            request.matches("change direction").count(),
+            1,
+            "resumed request must contain the steering once"
+        );
+        assert_eq!(
+            harness
+                .session
+                .active_user_requirements()
+                .iter()
+                .filter(|entry| entry.text == "change direction")
+                .count(),
+            1,
+            "steering must enter the requirement list once"
+        );
         assert_eq!(harness.faux.state().call_count(), 4);
         harness.cleanup();
     })

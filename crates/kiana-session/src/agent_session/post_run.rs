@@ -472,11 +472,12 @@ impl Core {
                     message.push_str(&context);
                     message.push_str("</hook-context>");
                 }
-                self.queue_message(PendingMessageKind::Steering, message, None);
+                self.queue_message(PendingMessageKind::Steering, message, None, None);
             } else if let Some(context) = outcome.additional_context_xml() {
                 self.queue_message(
                     PendingMessageKind::Steering,
                     format!("<hook-context>{context}</hook-context>"),
+                    None,
                     None,
                 );
             }
