@@ -31,6 +31,7 @@ mod sandbox;
 mod telemetry;
 mod tool_scope;
 
+use receipts::ExecutionOutcome;
 use resume_workspace::resume_workspace;
 pub(crate) use sandbox::{SandboxSnapshot, bind_permission_root, remap_unreadable_path};
 
@@ -1425,11 +1426,7 @@ impl SubagentRuntime {
                     builtin,
                     call,
                     args,
-                    receipts::ExecutionOutcome {
-                        output: tool_result_text(&result.content),
-                        status,
-                        failure_stage: None,
-                    },
+                    ExecutionOutcome::new(tool_result_text(&result.content), status),
                     signing,
                 );
                 let output = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
@@ -1444,11 +1441,7 @@ impl SubagentRuntime {
                     builtin,
                     call,
                     args,
-                    receipts::ExecutionOutcome {
-                        output: error.message.clone(),
-                        status: ReceiptStatus::Failed,
-                        failure_stage: None,
-                    },
+                    ExecutionOutcome::new(error.message.clone(), ReceiptStatus::Failed),
                     signing,
                 );
                 let output = JsonValue::String(error.message.clone());

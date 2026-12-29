@@ -41,6 +41,14 @@ pub(super) struct EditGate {
     pub(super) encoding: Option<DetectedEncoding>,
 }
 
+impl EditGate {
+    pub(super) fn covers_all_lines(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(ReadRecord::covers_all_lines)
+    }
+}
+
 /// 读后写门禁。只有「已存在的普通文件」需要读记录；目录/不存在路径交给后续操作报错。
 pub(super) fn check_edit_gate(
     read_state: &ReadScope,

@@ -10,9 +10,19 @@ use super::{
 
 /// 一次工具执行写入证据记录的结果摘要。
 pub(super) struct ExecutionOutcome {
-    pub(super) output: String,
-    pub(super) status: ReceiptStatus,
-    pub(super) failure_stage: Option<crate::subagent::result::FailureStage>,
+    output: String,
+    status: ReceiptStatus,
+    failure_stage: Option<crate::subagent::result::FailureStage>,
+}
+
+impl ExecutionOutcome {
+    pub(super) fn new(output: String, status: ReceiptStatus) -> Self {
+        Self {
+            output,
+            status,
+            failure_stage: None,
+        }
+    }
 }
 
 impl SubagentRuntime {
