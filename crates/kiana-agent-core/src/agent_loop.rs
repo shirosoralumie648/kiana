@@ -1066,7 +1066,7 @@ pub async fn run_tool_call(
         prepared @ PreparedToolCall::Prepared { .. } => {
             let on_update = options.on_update.clone().unwrap_or_else(noop_update_sink);
             let parent_scope = ToolExecutionScope::current();
-            let scope = ToolExecutionScope::new(
+            let scope = ToolExecutionScope::new_nested(
                 prepared.tool_call().id.clone(),
                 Arc::new(assistant_message.clone()),
                 Arc::new(options.context.clone()),

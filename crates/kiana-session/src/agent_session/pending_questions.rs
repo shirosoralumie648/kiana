@@ -67,6 +67,34 @@ pub(super) fn question_scope(core: &Core) -> (String, Option<String>) {
     })
 }
 
+/// 将默认提问绑定到发起它的助手调用，而不是执行期间可能前移的叶子。
+/// 直接调用工具时没有助手条目，保持以当前叶子为锚点。
+fn question_scope_for_call(core: &Core, tool_call_id: &str) -> (String, Option<String>) {
+    let message = kiana_agent_core::agent_loop::ToolExecutionScope::current()
+        .filter(|scope| scope.tool_call_id() == tool_call_id)
+        .and_then(|scope| scope.model_assistant().cloned())
+        .map(|assistant| {
+            kiana_agent_core::types::AgentMessage::Standard(kiana_ai::types::Message::Assistant(
+                assistant,
+            ))
+        });
+    let anchor = message
+        .as_ref()
+        .and_then(|message| core.find_persisted_message_entry_id(message));
+    core.with_session(|session| {
+        let anchor = anchor.filter(|id| {
+            session
+                .get_branch(None)
+                .iter()
+                .any(|entry| entry.id() == id)
+        });
+        (
+            session.get_session_id().to_owned(),
+            anchor.or_else(|| session.get_leaf_id().map(str::to_owned)),
+        )
+    })
+}
+
 /// 迟到的回答是否还在挂起时的分支上。
 ///
 /// 挂起后模型继续干活会在同一分支上追加条目、把叶子往前推，这不算换分支；
@@ -93,13 +121,14 @@ pub(super) fn record_pending_question(
     core: &Core,
     questions: Vec<AskUserPromptQuestion>,
     defaults: Vec<AskUserPromptAnswer>,
+    tool_call_id: &str,
 ) -> PendingQuestion {
     let record = PendingQuestion {
         id: format!("ask-{}", NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed)),
         questions,
         defaults,
         created_at_ms: now_ms(),
-        scope: question_scope(core),
+        scope: question_scope_for_call(core, tool_call_id),
         cancel: CancellationToken::new(),
     };
     let evicted = {

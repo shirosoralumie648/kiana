@@ -905,7 +905,50 @@ async fn ask_user_default_answer_after_the_model_continued_is_still_applied() {
 #[tokio::test]
 async fn ask_user_default_answer_after_forking_from_the_anchor_is_still_applied() {
     common::run(async {
-        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let harness = common::create_harness(common::HarnessOptions {
+            extension_factories: vec![common::factory(|kiana| {
+                let _ = kiana.on(
+                    kiana_ext_api::events::ExtensionEventKind::MessageEnd,
+                    common::standard(|event, _ctx| {
+                        Box::pin(async move {
+                            if let kiana_ext_api::events::ExtensionEvent::MessageEnd(end) = event
+                                && let kiana_agent_core::types::AgentMessage::Standard(
+                                    kiana_ai::types::Message::Assistant(assistant),
+                                ) = &end.message
+                                && assistant.content.iter().any(|block| {
+                                    matches!(block, AssistantContentBlock::ToolCall(_))
+                                })
+                            {
+                                let mut replacement = assistant.clone();
+                                replacement.content.push(AssistantContentBlock::Text(
+                                    kiana_ai::types::TextContent {
+                                        kind_text: kiana_ai::types::TextKind::Text,
+                                        text: "extension edit".into(),
+                                        text_signature: None,
+                                    },
+                                ));
+                                return Ok(Some(
+                                    kiana_ext_api::events::ExtensionEventResult::MessageEnd(
+                                        kiana_ext_api::events::MessageEndEventResult {
+                                            message: Some(
+                                                kiana_agent_core::types::AgentMessage::Standard(
+                                                    kiana_ai::types::Message::Assistant(
+                                                        replacement,
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                    ),
+                                ));
+                            }
+                            Ok(None)
+                        })
+                    }),
+                );
+            })],
+            ..Default::default()
+        })
+        .await;
         let mut calls = bind_ui(&harness.session).await;
         let ask = faux_tool_call(
             "AskUserQuestion",
@@ -917,8 +960,21 @@ async fn ask_user_default_answer_after_forking_from_the_anchor_is_still_applied(
             )]))
             .unwrap(),
         );
+        let first = faux_tool_call(
+            "read",
+            serde_json::from_value(json!({"path": "missing.txt"})).unwrap(),
+        );
         harness.set_responses(vec![
-            common::faux_tool_response(ask, StopReason::ToolUse),
+            FauxResponseStep::Message(faux_assistant_message(
+                vec![
+                    AssistantContentBlock::ToolCall(first),
+                    AssistantContentBlock::ToolCall(ask),
+                ],
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            )),
             common::faux_text_response("先按 A 做"),
         ]);
         harness
@@ -928,6 +984,18 @@ async fn ask_user_default_answer_after_forking_from_the_anchor_is_still_applied(
             .unwrap();
         let pending = received(&mut calls).await;
         assert!(pending.request.pending);
+        assert!(common::get_tool_result(&harness, "read").is_error);
+        assert!(harness.session_entries().iter().any(|entry| {
+            entry
+                .message()
+                .and_then(|message| message.as_assistant())
+                .is_some_and(|assistant| {
+                    assistant.content.iter().any(|block| {
+                        matches!(block,
+                    AssistantContentBlock::Text(text) if text.text == "extension edit")
+                    })
+                })
+        }));
         let id = harness.session.pending_questions()[0].id.clone();
 
         // 挂起时的锚点是带 AskUserQuestion 调用的 assistant 条目。从锚点 fork 出新分支
@@ -978,6 +1046,83 @@ async fn ask_user_default_answer_after_forking_from_the_anchor_is_still_applied(
             .unwrap();
         assert_eq!(outcome, PendingQuestionOutcome::Changed);
         assert!(harness.session.pending_questions().is_empty());
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_question_reusing_an_old_model_call_id_keeps_its_own_branch_scope() {
+    common::run(async {
+        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let mut old_call = faux_tool_call(
+            "AskUserQuestion",
+            serde_json::from_value(default_arguments(vec![default_question(
+                "Old",
+                "Old",
+                &["A", "B"],
+                "A",
+            )]))
+            .unwrap(),
+        );
+        old_call.id = "ask-question".to_string();
+        harness.set_responses(vec![
+            common::faux_tool_response(old_call, StopReason::ToolUse),
+            common::faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("start".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let old_id = harness.session.pending_questions()[0].id.clone();
+        assert_eq!(
+            harness
+                .session
+                .answer_pending_question(&old_id, vec![selected(&[0], None)])
+                .await
+                .unwrap(),
+            PendingQuestionOutcome::MatchesDefault
+        );
+        let old_anchor = harness
+            .session_entries()
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .message()
+                    .and_then(|message| message.as_assistant())
+                    .is_some_and(|message| {
+                        message.content.iter().any(|block| {
+                            matches!(block,
+                    AssistantContentBlock::ToolCall(call) if call.id == "ask-question")
+                        })
+                    })
+            })
+            .expect("old model call")
+            .id()
+            .to_string();
+        let tool = harness.session.ask_user_tool_definition();
+        let result = execute(
+            &tool,
+            default_arguments(vec![default_question("New", "New", &["A", "B"], "A")]),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = pending_id(&serde_json::from_str(text(&result)).unwrap());
+        harness
+            .session
+            .with_session_manager_mut(|manager| manager.branch(&old_anchor))
+            .unwrap();
+        harness.session.refresh_context();
+        assert_eq!(
+            harness
+                .session
+                .answer_pending_question(&id, vec![selected(&[1], None)])
+                .await
+                .unwrap(),
+            PendingQuestionOutcome::Stale
+        );
         harness.cleanup();
     })
     .await;

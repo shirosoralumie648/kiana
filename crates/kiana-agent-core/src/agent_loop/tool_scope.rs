@@ -18,6 +18,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct ToolExecutionScope {
     parent_id: String,
+    model_dispatched: bool,
     assistant: Arc<AssistantMessage>,
     context: Arc<AgentContext>,
     hooks: ToolCallHooks,
@@ -28,6 +29,7 @@ pub struct ToolExecutionScope {
 impl ToolExecutionScope {
     pub(super) fn new(
         parent_id: String,
+        model_dispatched: bool,
         assistant: Arc<AssistantMessage>,
         context: Arc<AgentContext>,
         hooks: ToolCallHooks,
@@ -35,6 +37,7 @@ impl ToolExecutionScope {
     ) -> Self {
         Self {
             parent_id,
+            model_dispatched,
             assistant,
             context,
             hooks,
@@ -43,9 +46,25 @@ impl ToolExecutionScope {
         }
     }
 
+    pub(super) fn new_nested(
+        parent_id: String,
+        assistant: Arc<AssistantMessage>,
+        context: Arc<AgentContext>,
+        hooks: ToolCallHooks,
+        budget: Option<BudgetHandle>,
+    ) -> Self {
+        Self::new(parent_id, false, assistant, context, hooks, budget)
+    }
+
     /// Tool call id of this execution (the `tool_call_id` of the tool span).
     pub fn tool_call_id(&self) -> &str {
         &self.parent_id
+    }
+
+    /// Assistant message for a tool dispatched directly by the model's turn.
+    /// Nested and synthetic tool calls do not inherit this provenance.
+    pub fn model_assistant(&self) -> Option<&AssistantMessage> {
+        self.model_dispatched.then_some(&self.assistant)
     }
 
     /// Returns the scope of the current tool executor.

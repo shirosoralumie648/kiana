@@ -229,6 +229,7 @@ impl ToolScheduler<'_> {
                         let on_update = emit_tool_execution_update(prepared.tool_call(), self.emit);
                         let scope = ToolExecutionScope::new(
                             prepared.tool_call().id.clone(),
+                            true,
                             assistant.clone(),
                             self.tool_context.clone(),
                             self.hooks.clone(),
