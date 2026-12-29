@@ -337,6 +337,43 @@ class Gate(unittest.TestCase):
         with mock.patch.object(gate_status, "api", lambda *a, **k: None):
             self.assertEqual(gate_status.read("dev")["state"], "未知")
 
+    def test_claim_only_posts_to_unique_issue_for_current_red_run(self):
+        state = {"state": "红", "sha": "c" * 40, "since": "c" * 40, "streak": 1, "url": "https://example.invalid/run"}
+        matching = dict(
+            number=7,
+            body=gate_status.issue_body("dev", state, [dict(job="verify", steps=["Tests"], tests=["test_example"])], 1),
+        )
+
+        def claim(found_state, issues):
+            self.calls.clear()
+            self.issues = issues
+
+            def api(path, method="GET", data=None, raw=False):
+                result = self.api(path, method, data, raw)
+                return {"id": 10} if method == "POST" and path.endswith("/comments") else result
+
+            with mock.patch.object(gate_status, "read", return_value=found_state), \
+                    mock.patch.object(gate_status, "api", side_effect=api), \
+                    mock.patch("sys.argv", ["gate_status.py", "--claim", "tester"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = gate_status.main()
+            return result, [call for call in self.calls if call[0] == "POST"]
+
+        result, posts = claim(state, [matching])
+        self.assertEqual(result, 0)
+        self.assertEqual(posts, [("POST", "issues/7/comments", {"body": "接手：tester"})])
+        for found_state, issues, expected in (
+            ({"state": "绿", "sha": "c" * 40}, [matching], 0),
+            ({"state": "未知", "sha": "c" * 40}, [matching], 0),
+            (state, [dict(number=8, body=matching["body"].replace("dev", "next"))], 2),
+            (state, [dict(number=9, body=matching["body"].replace("c" * 8, "b" * 8))], 2),
+            (state, [matching, dict(number=8, body=matching["body"])], 2),
+            (state, None, 2),
+        ):
+            result, posts = claim(found_state, issues)
+            self.assertFalse(posts)
+            self.assertEqual(result, expected)
+
     def test_red_cloud_counts_even_when_the_main_gate_is_green(self):
         self.runs, self.others, self.job = self.RUNS[2:], {"cloud.yml": self.RUNS}, "account-mesh"
         self.assertIn("account-mesh", self.push("再加一个功能"))
