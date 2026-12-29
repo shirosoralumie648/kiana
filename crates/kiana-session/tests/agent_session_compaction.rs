@@ -1144,8 +1144,8 @@ async fn compacts_after_oversized_tool_result(model_override: bool) {
             agent_starts_before + 1
         );
         assert_eq!(
-            compaction_starts(&harness).last().copied(),
-            Some(CompactionReason::Threshold),
+            compaction_starts(&harness),
+            vec![CompactionReason::Threshold, CompactionReason::Overflow],
             "timeline={:?}",
             harness.compaction_diagnostics()
         );

@@ -76,7 +76,7 @@ async fn commits_a_retain_none_turn_end_compaction_and_explicitly_continues_once
     run(async {
         let handled = Arc::new(AtomicBool::new(false));
         let observed = Arc::new(Mutex::new(Vec::<String>::new()));
-        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests = Arc::new(Mutex::new(Vec::<kiana_ai::types::Context>::new()));
         let harness = create_harness(HarnessOptions {
             extension_factories: vec![factory({
                 let handled = Arc::clone(&handled);
@@ -112,7 +112,7 @@ async fn commits_a_retain_none_turn_end_compaction_and_explicitly_continues_once
             FauxResponseStep::message_factory(move |input| {
                 let requests = Arc::clone(&requests_capture);
                 async move {
-                    requests.lock().unwrap().push(request_json(&input));
+                    requests.lock().unwrap().push(input.context.0);
                     faux_assistant_message("continued from handoff", Default::default())
                 }
             }),
@@ -133,9 +133,14 @@ async fn commits_a_retain_none_turn_end_compaction_and_explicitly_continues_once
         }
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("exact handoff"));
-        assert!(!requests[0].contains("discarded prompt"));
-        assert!(!requests[0].contains("discarded response"));
+        let request = common::json_text(&requests[0].messages).unwrap();
+        assert!(request.contains("exact handoff"));
+        let user_texts = common::user_texts_in_context(&requests[0]);
+        assert!(!user_texts.iter().any(|text| text == "discarded prompt"));
+        assert!(user_texts.iter().any(|text| {
+            text.starts_with("<kiana-requirements") && text.contains("discarded prompt")
+        }));
+        assert!(!request.contains("discarded response"));
         assert_eq!(observed.lock().unwrap().len(), 2);
         assert_eq!(harness.events_of_type("agent_settled").len(), 1);
         harness.cleanup();

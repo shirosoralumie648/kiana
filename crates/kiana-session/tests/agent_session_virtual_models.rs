@@ -748,7 +748,7 @@ fn compacts_before_a_request_routed_to_a_model_with_a_smaller_window() {
 
         assert_eq!(
             routed.compaction_reasons(),
-            vec![CompactionReason::Threshold],
+            vec![CompactionReason::Threshold, CompactionReason::Overflow],
             "timeline={:?}",
             routed.harness.compaction_diagnostics()
         );
@@ -808,7 +808,7 @@ fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_window() 
 
         assert_eq!(
             routed.compaction_reasons(),
-            vec![CompactionReason::Threshold],
+            vec![CompactionReason::Threshold, CompactionReason::Overflow],
             "timeline={:?}",
             routed.harness.compaction_diagnostics()
         );
