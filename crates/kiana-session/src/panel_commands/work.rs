@@ -2,8 +2,10 @@
 //! Mutating handlers require an explicit command in a write-capable session.
 
 use super::*;
+mod batch_review;
 mod run_log;
 use crate::work_engine::WorkEngine;
+use batch_review::batch_review_command;
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
 pub const WORK_COMMAND_USAGE: &str = concat!(
@@ -18,7 +20,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | run-log <work> [revision] | run-original <work> <run> <sequence> | run-compare <work> <JSON> | run-annotate <work> <revision> <JSON> | rework-brief <work> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
-    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed [--index N]] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest> | batch review <batch-id> <index> <receipt-id> <null|missing> confirm",
+    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed [--index N]] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest> | batch review <batch-id> <index> <receipt-id> <null|missing> confirm | batch manual-review <batch-id> <index> <attempt> <receipt-id> <null|missing> confirm | batch settle <batch-id> <index> <attempt> <agent-id> <cost-usd> <tokens> <source> stopped confirm | batch source-review <batch-id> <index> <receipt-id> retry confirm",
     " | approvals [--all] | approve <approvalId>",
     " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
 );
@@ -155,15 +157,6 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
                 .map_err(|error| error.to_string())?;
             Ok(format!("Batch {batch_id} 已恢复。"))
         }
-        ["review", batch_id, index, receipt, decision, "confirm"] => {
-            let index = index
-                .parse()
-                .map_err(|_| "项目编号必须是整数".to_string())?;
-            store
-                .review_delivery(batch_id, index, receipt, decision)
-                .map_err(|error| error.to_string())?;
-            Ok("已记录决定；不会自动重跑。".into())
-        }
         ["recheck", batch_id, manifest] => {
             let _claim = store
                 .claim(batch_id)
@@ -176,7 +169,7 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
                 .map_err(|error| error.to_string())?;
             Ok(format_recheck(&result))
         }
-        _ => Err(WORK_COMMAND_USAGE.to_string()),
+        _ => batch_review_command(&store, parts),
     }
 }
 

@@ -141,6 +141,8 @@ thiserror = "=2.0.21"
 tracing = "=0.1.44"
 
 # filesystem / platform -----------------------------------------------------
+cap-std = "=3.4.6"
+cap-fs-ext = "=3.4.6"
 notify = "=8.2.1"
 tempfile = "=3.27.0"
 # proper-lockfile 的目录 mtime 心跳（`fs.utimes`；Windows 上 std 无法直接改目录时间戳）。

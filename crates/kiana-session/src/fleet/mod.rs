@@ -2,6 +2,7 @@
 
 mod activity;
 mod authority;
+pub(crate) mod batch_read;
 mod context;
 mod control;
 mod delivery;
@@ -356,6 +357,7 @@ impl Fleet {
         if request.task.trim().is_empty() {
             return Err(FleetError::Invalid("agent task must not be empty".into()));
         }
+        batch_read::reject_child(self, request)?;
         if let Some(parent) = request.parent_id
             && self.entry(parent)?.state.borrow().request.work_uid != request.work_uid
         {

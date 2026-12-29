@@ -63,6 +63,7 @@
 #![allow(clippy::result_large_err)]
 
 mod discovery;
+mod provider_epoch;
 mod registration;
 mod transport;
 
@@ -1444,14 +1445,6 @@ impl ModelRuntime {
     /// 返回底层 `Models` 当前登记的全部 provider；纯虚拟 provider 也在其中（包装后）。
     pub fn get_providers(&self) -> Vec<Arc<dyn Provider>> {
         self.inner.models.get_providers()
-    }
-
-    /// `getProvider(providerId)`。
-    ///
-    /// 取合成后的 provider（虚拟条目已由 `with_virtual_models` 包装在内）；未注册时为
-    /// `None`。
-    pub fn get_provider(&self, provider_id: &str) -> Option<Arc<dyn Provider>> {
-        self.inner.models.get_provider(provider_id)
     }
 
     /// `getModels(providerId?)`。

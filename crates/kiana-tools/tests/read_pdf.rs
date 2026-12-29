@@ -864,3 +864,41 @@ async fn real_encrypted_pdfinfo_password_returns_chinese_message() {
         "pdftoppm must not run for real encrypted PDF"
     );
 }
+
+#[tokio::test]
+async fn restricted_pdf_renderer_uses_backend_bytes() {
+    use kiana_tools::read::{ReadOperations, ReadToolOptions, ToolOperationError};
+    use std::sync::Arc;
+
+    struct Restricted;
+    #[async_trait::async_trait]
+    impl ReadOperations for Restricted {
+        fn allow_direct_pdf_read(&self) -> bool {
+            false
+        }
+        async fn access(&self, _: &Path) -> Result<(), ToolOperationError> {
+            Ok(())
+        }
+        async fn read_file(&self, _: &Path) -> Result<Vec<u8>, ToolOperationError> {
+            Ok(b"not a PDF".to_vec())
+        }
+    }
+    let dir = tempdir().unwrap();
+    write_pdf(&dir.path().join("source.pdf"), 1);
+    let tool = create_read_tool_definition(
+        dir.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            operations: Some(Arc::new(Restricted)),
+            ..ReadToolOptions::default()
+        }),
+    );
+    let result = execute(
+        &tool,
+        json!({"path":"source.pdf"}),
+        &TestContext::new(dir.path()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(text_output(&result).contains("not a valid PDF"));
+}

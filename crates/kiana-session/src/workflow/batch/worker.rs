@@ -26,6 +26,8 @@ pub struct BatchWorkOutput {
     pub result: Value,
     pub citations: Vec<BatchCitation>,
     pub receipt: BatchReceipt,
+    /// SHA of a single verified source version sent to the model, if known.
+    pub observed_source_version: Option<String>,
 }
 
 /// Failure of one worker attempt, optionally with a receipt for accounting.
@@ -38,6 +40,10 @@ pub struct BatchWorkerError {
     pub delivery_uncertain: bool,
     /// Citations returned alongside an incomplete delivery.
     pub citations: Vec<BatchCitation>,
+    /// Trusted in-process accounting snapshot for an unfinished attempt.
+    pub partial_accounting: Option<super::store::BatchPartialAccounting>,
+    /// Proven host failure before dispatch; never use for uncertain outcomes.
+    pub no_dispatch: Option<super::store::BatchNoDispatchSource>,
 }
 
 impl BatchWorkerError {
@@ -49,7 +55,18 @@ impl BatchWorkerError {
             external_write: false,
             delivery_uncertain: false,
             citations: Vec::new(),
+            partial_accounting: None,
+            no_dispatch: None,
         }
+    }
+
+    pub(super) fn before_dispatch(
+        message: impl Into<String>,
+        source: super::store::BatchNoDispatchSource,
+    ) -> Self {
+        let mut error = Self::new(message);
+        error.no_dispatch = Some(source);
+        error
     }
 }
 
