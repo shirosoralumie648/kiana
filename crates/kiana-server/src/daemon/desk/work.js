@@ -422,7 +422,7 @@ function setupWork({$, node, request, refresh, disconnect, tab, current, ticket,
   }
   function update(next) {
     const hash = JSON.stringify(next.portfolio.tickets.map(t=>[t.id,t.state,t.updatedAtMs,t.outdated]));
-    if (portfolioKey!==hash && s.data && ['tasks','run','teams'].includes(s.screen)) render();
+    if (portfolioKey!==hash && s.data && ['tasks','run','teams','staff'].includes(s.screen)) render();
     portfolioKey=hash;
     load();
   }

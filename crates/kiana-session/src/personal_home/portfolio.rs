@@ -563,4 +563,4 @@ pub fn cancel(root: &Path, id: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod replay;
+pub(crate) mod replay;
