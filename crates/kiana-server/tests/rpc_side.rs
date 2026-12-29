@@ -504,6 +504,15 @@ impl Drop for CountingHttp {
 #[tokio::test]
 async fn rpc_side_default_keeps_transcript_with_main_provider_until_explicit_choice() {
     LocalSet::new().run_until(async {
+        // A real prompt dispatches extension events even when no extensions are loaded.
+        // The dispatch registry holds a weak reference, so keep the engine alive.
+        let engine = std::rc::Rc::new(kiana_extensions::engine::JsEngine::new().unwrap());
+        {
+            let _deadline = engine.deadline_guard(Duration::from_secs(2));
+            kiana_extensions::engine::install(&engine).unwrap();
+            kiana_extensions::runner::context::install(&engine).unwrap();
+            kiana_extensions::runner::dispatch::install(std::rc::Rc::clone(&engine)).unwrap();
+        }
         let a = CountingHttp::start().await;
         let b = CountingHttp::start().await;
         let workspace = Workspace(std::env::temp_dir().join(format!("kiana-side-providers-{}", uuid::Uuid::new_v4())));
