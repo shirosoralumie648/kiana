@@ -90,8 +90,16 @@ fn write_pdfinfo(dir: &Path, pages: usize) {
 }
 
 fn write_pdftotext(dir: &Path, pages: &[&str]) {
-    let body: String = pages.iter().map(|page| format!("{page}\\f")).collect();
-    write_command(dir, "pdftotext", &format!("printf '{body}'"));
+    let cases: String = pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| format!("    {}) printf '%s\\f' '{page}' ;;\n", index + 1))
+        .collect();
+    let script = format!(
+        "first=1\nlast={}\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -f) first=$2; shift 2 ;;\n    -l) last=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\npage=$first\nwhile [ \"$page\" -le \"$last\" ]; do\n  case \"$page\" in\n{cases}  esac\n  page=$((page + 1))\ndone",
+        pages.len()
+    );
+    write_command(dir, "pdftotext", &script);
 }
 
 fn run_child(child_env: &str, test: &str, root: &Path) {
