@@ -15,7 +15,7 @@ use common::{TempProject, user_message};
 use kiana_session_core::compaction_support::{
     CommitTransaction, CompactionCommitError, HistorySnapshot, append_compaction_transactional,
 };
-use kiana_session_core::session_manager::{SessionEntry, SessionManager};
+use kiana_session_core::session_manager::{CURRENT_SESSION_VERSION, SessionEntry, SessionManager};
 use kiana_session_core::session_writer_lease::{
     DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, SessionWriterLease, is_busy_with_owner,
     read_owner, takeover_requested,
@@ -596,7 +596,7 @@ fn read_only_open_does_not_take_lease_or_rewrite_old_version() {
         .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-    assert_eq!(header["version"], serde_json::json!(3.0));
+    assert_eq!(header["version"].as_f64(), Some(CURRENT_SESSION_VERSION));
     assert_eq!(
         SessionManager::open(&path_string, None, None)
             .unwrap()
