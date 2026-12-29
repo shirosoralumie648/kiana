@@ -89,6 +89,19 @@ fn work_switch_keeps_provider_system_prefix_and_private_history_isolated() {
             requests[0].0, requests[2].0,
             "system prefix changed after returning to A"
         );
+        for (index, (prefix, _)) in requests.iter().enumerate() {
+            let system = String::from_utf8_lossy(prefix);
+            for section in ["mode_contract", "rules", "environment", "output_language"] {
+                assert!(
+                    system.contains(section),
+                    "request {index} missing {section}"
+                );
+            }
+        }
+        assert!(
+            !requests[1].1.contains("A_PRIVATE_CANARY"),
+            "A content leaked into B"
+        );
         assert!(
             requests[1].1.contains("B_PRIVATE_SECRET"),
             "test must actually send B marker"
