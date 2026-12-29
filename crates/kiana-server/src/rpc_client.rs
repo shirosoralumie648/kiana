@@ -98,6 +98,9 @@ use crate::json_event::JsonAgentSessionEvent;
 use crate::jsonl::{pump_jsonl, serialize_json_line};
 use crate::rpc_types::{RpcResponse, RpcResponseType, RpcSessionState};
 
+mod session_switch;
+pub use session_switch::SessionSwitchResult;
+
 /// 请求响应的固定超时（TS: `send()` 里的 `setTimeout(..., 30000)`）。
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -906,20 +909,6 @@ impl RpcClient {
         }
         let response = self.send(body).await?;
         deserialize_data(&response, "export_html")
-    }
-
-    /// 切换到另一个会话文件（TS: `switchSession(sessionPath)`）。
-    pub async fn switch_session(
-        &self,
-        session_path: impl Into<String>,
-    ) -> Result<SessionChangeResult, RpcClientError> {
-        let mut body = command_body("switch_session");
-        body.insert(
-            "sessionPath".to_string(),
-            Value::String(session_path.into()),
-        );
-        let response = self.send(body).await?;
-        deserialize_data(&response, "switch_session")
     }
 
     /// 从指定消息 fork（TS: `fork(entryId)`）。

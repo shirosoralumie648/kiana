@@ -95,6 +95,15 @@ while IFS= read -r line; do
         *'"type":"clear_queue"'*)
             printf '{"id":"%s","type":"response","command":"clear_queue","success":true,"data":{"steering":["Change direction"],"followUp":["Summarize when finished"]}}\n' "$id"
             ;;
+        *'"type":"switch_session"'*'"sessionPath":"/tmp/follower.jsonl"'*)
+            printf '{"id":"%s","type":"response","command":"switch_session","success":true,"data":{"cancelled":false,"readOnly":true}}\n' "$id"
+            ;;
+        *'"type":"switch_session"'*'"sessionPath":"/tmp/cancelled.jsonl"'*)
+            printf '{"id":"%s","type":"response","command":"switch_session","success":true,"data":{"cancelled":true}}\n' "$id"
+            ;;
+        *'"type":"switch_session"'*)
+            printf '{"id":"%s","type":"response","command":"switch_session","success":true,"data":{"cancelled":false}}\n' "$id"
+            ;;
         *'"type":"clone"'*)
             printf '{"id":"%s","type":"response","command":"clone","success":true,"data":{"cancelled":false}}\n' "$id"
             ;;
@@ -150,6 +159,41 @@ fn clone_sends_ts_body_and_returns_cancelled() {
             bodies.lines().collect::<Vec<_>>(),
             vec![r#"{"type":"clone","id":"req_1"}"#]
         );
+    });
+}
+
+#[test]
+fn switch_session_decodes_optional_read_only_without_breaking_legacy_client() {
+    run_local(async {
+        let (_dir, _, client) = start_script("switch-access", FAKE_SERVER, None).await;
+
+        let follower = client
+            .switch_session_with_access("/tmp/follower.jsonl")
+            .await
+            .expect("switch to follower");
+        assert!(!follower.cancelled);
+        assert_eq!(follower.read_only, Some(true));
+
+        let legacy = client
+            .switch_session_with_access("/tmp/legacy.jsonl")
+            .await
+            .expect("switch without access field");
+        assert!(!legacy.cancelled);
+        assert_eq!(legacy.read_only, None);
+
+        let cancelled = client
+            .switch_session_with_access("/tmp/cancelled.jsonl")
+            .await
+            .expect("cancelled switch");
+        assert!(cancelled.cancelled);
+        assert_eq!(cancelled.read_only, None);
+
+        let old_client = client
+            .switch_session("/tmp/follower.jsonl")
+            .await
+            .expect("legacy client ignores the added field");
+        assert_eq!(old_client, SessionChangeResult { cancelled: false });
+        client.stop().await.expect("stop");
     });
 }
 
