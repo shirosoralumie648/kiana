@@ -6,6 +6,7 @@ use super::*;
 use crate::terminal_ui::style::*;
 use kiana_session_core::work_protocol::sanitize::sanitize_text;
 use kiana_tui::text::visible_width;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -15,6 +16,10 @@ pub(super) struct Side {
     pub(super) running: bool,
     has_local_turn: bool,
     closing: Option<String>,
+    generation: u64,
+    pending_replies: HashMap<String, u64>,
+    session_id: Option<String>,
+    event_generation: Option<String>,
     model: Option<String>,
     cost: f64,
     tokens: f64,
@@ -64,11 +69,22 @@ impl Side {
     }
 
     pub(super) fn open(&mut self) {
+        if !self.open {
+            self.generation = self.generation.wrapping_add(1);
+            self.pending_replies.clear();
+            self.closing = None;
+            self.session_id = None;
+            self.event_generation = Some(Uuid::new_v4().to_string());
+        }
         self.open = true;
         self.error.clear();
     }
 
     pub(super) fn close(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending_replies.clear();
+        self.closing = None;
+        self.session_id = None;
         self.open = false;
         self.error.clear();
         self.notice.clear();
@@ -88,8 +104,10 @@ impl Side {
     fn apply_state(&mut self, data: &Value) {
         self.open = data["open"].as_bool().unwrap_or(false);
         if !self.open {
+            self.session_id = None;
             return;
         }
+        self.session_id = data["sessionId"].as_str().map(str::to_owned);
         self.model = data["model"].as_str().map(str::to_owned);
         self.running = data["running"].as_bool().unwrap_or(false);
         self.readonly_tools = data["readonlyTools"].as_bool().unwrap_or(false);
@@ -116,19 +134,108 @@ impl Side {
             .unwrap_or_default();
     }
 
+    fn track_reply(&mut self, id: String) {
+        self.pending_replies.insert(id, self.generation);
+    }
+
+    fn accepts_reply(&mut self, packet: &Value) -> bool {
+        let Some(id) = packet["id"].as_str() else {
+            return false;
+        };
+        let Some(generation) = self.pending_replies.remove(id) else {
+            return false;
+        };
+        generation == self.generation
+            && self
+                .closing
+                .as_deref()
+                .is_none_or(|closing_id| closing_id == id)
+    }
+
+    fn apply_reply(&mut self, data: &Value) {
+        if self.open {
+            self.apply_state(data);
+        }
+    }
+
+    fn apply_reply_error(&mut self, error: &str) {
+        if self.open {
+            self.running = false;
+            self.error = side_error_message(error);
+        }
+    }
+
     fn apply_retry_end(&mut self, event: &Value) {
         if event["success"] == true {
             self.error.clear();
         }
     }
 
-    async fn request_state(&self, rpc: &mut Rpc) {
-        let _ = send(rpc, "side_state", json!({})).await;
+    /// Returns true when the caller should request a fresh state snapshot.
+    fn apply_side_event(&mut self, packet: &Value) -> bool {
+        if !self.open
+            || self.closing.is_some()
+            || packet["sessionId"].as_str().is_none_or(str::is_empty)
+            || self
+                .session_id
+                .as_deref()
+                .is_some_and(|id| Some(id) != packet["sessionId"].as_str())
+            || self.event_generation.is_none()
+            || self.event_generation.as_deref() != packet["generation"].as_str()
+        {
+            return false;
+        }
+        let event = &packet["event"];
+        match event["type"].as_str().unwrap_or_default() {
+            "agent_start" => self.running = true,
+            "agent_settled" => {
+                self.running = false;
+                return true;
+            }
+            "message_end" | "turn_end" => {
+                if event["message"]["stopReason"] == "error" {
+                    self.error = side_error_message(
+                        event["message"]["errorMessage"]
+                            .as_str()
+                            .unwrap_or("模型没有返回回答"),
+                    );
+                }
+                return true;
+            }
+            "auto_retry_end" => self.apply_retry_end(event),
+            "side_error" => {
+                self.running = false;
+                self.error = side_error_message(event["error"].as_str().unwrap_or("旁路提问失败"));
+            }
+            _ => {}
+        }
+        false
+    }
+
+    async fn send_request(
+        &mut self,
+        rpc: &mut Rpc,
+        command: &str,
+        payload: Value,
+    ) -> Result<String, String> {
+        let mut payload = payload;
+        if command == "side_open" {
+            payload["generation"] = json!(self.event_generation);
+        }
+        let id = send(rpc, command, payload).await?;
+        self.track_reply(id.clone());
+        Ok(id)
+    }
+
+    async fn request_state(&mut self, rpc: &mut Rpc) {
+        if let Err(error) = self.send_request(rpc, "side_state", json!({})).await {
+            self.error = side_error_message(&error);
+        }
     }
 
     async fn request_close(&mut self, rpc: &mut Rpc, command: &str) -> Result<(), String> {
         if self.closing.is_none() {
-            self.closing = Some(send(rpc, command, json!({})).await?);
+            self.closing = Some(self.send_request(rpc, command, json!({})).await?);
         }
         Ok(())
     }
@@ -150,51 +257,35 @@ impl Side {
     /// 分流旁路事件和 `side_*` 的 response。返回 true 表示这个包是旁路的。
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: &Value) -> bool {
         if packet["type"] == "side_event" {
-            let event = &packet["event"];
-            match event["type"].as_str().unwrap_or_default() {
-                "agent_start" => self.running = true,
-                "agent_settled" => {
-                    self.running = false;
-                    self.request_state(rpc).await;
-                }
-                "message_end" | "turn_end" => {
-                    if event["message"]["stopReason"] == "error" {
-                        self.error = side_error_message(
-                            event["message"]["errorMessage"]
-                                .as_str()
-                                .unwrap_or("模型没有返回回答"),
-                        );
-                    }
-                    self.request_state(rpc).await;
-                }
-                "auto_retry_end" => self.apply_retry_end(event),
-                "side_error" => {
-                    self.running = false;
-                    self.error =
-                        side_error_message(event["error"].as_str().unwrap_or("旁路提问失败"));
-                }
-                _ => {}
+            if self.apply_side_event(packet) {
+                self.request_state(rpc).await;
             }
             return true;
         }
+        self.receive_response(packet)
+    }
+
+    fn receive_response(&mut self, packet: &Value) -> bool {
         if packet["type"] != "response" {
             return false;
-        }
-        if self.finish_requested_close(packet) {
-            return true;
         }
         let command = packet["command"].as_str().unwrap_or_default();
         if !command.starts_with("side_") {
             return false;
         }
+        if !self.accepts_reply(packet) {
+            return true;
+        }
+        if self.finish_requested_close(packet) {
+            return true;
+        }
         if packet["success"] == false {
-            self.running = false;
-            self.error = side_error_message(packet["error"].as_str().unwrap_or("旁路请求失败"));
+            self.apply_reply_error(packet["error"].as_str().unwrap_or("旁路请求失败"));
             return true;
         }
         match command {
             "side_open" | "side_state" | "side_abort" | "side_set_tools" | "side_set_model" => {
-                self.apply_state(&packet["data"]);
+                self.apply_reply(&packet["data"]);
             }
             "side_close" => self.close(),
             "side_bring_back" => self.notice = "已把这段结论带回主对话".into(),
@@ -217,10 +308,11 @@ impl Side {
             };
             if !was_open {
                 self.open();
-                send(rpc, "side_open", json!({})).await?;
+                self.send_request(rpc, "side_open", json!({})).await?;
             }
             self.readonly_tools = enabled;
-            send(rpc, "side_set_tools", json!({ "enabled": enabled })).await?;
+            self.send_request(rpc, "side_set_tools", json!({ "enabled": enabled }))
+                .await?;
             return Ok(());
         }
         if let Some(rest) = args.strip_prefix("model ") {
@@ -230,9 +322,10 @@ impl Side {
             }
             if !was_open {
                 self.open();
-                send(rpc, "side_open", json!({})).await?;
+                self.send_request(rpc, "side_open", json!({})).await?;
             }
-            send(rpc, "side_set_model", json!({ "model": model })).await?;
+            self.send_request(rpc, "side_set_model", json!({ "model": model }))
+                .await?;
             return Ok(());
         }
         if args.is_empty() {
@@ -240,16 +333,18 @@ impl Side {
             if was_open {
                 self.request_state(rpc).await;
             } else {
-                send(rpc, "side_open", json!({})).await?;
+                self.send_request(rpc, "side_open", json!({})).await?;
             }
             return Ok(());
         }
         self.ask_local(args);
         if was_open {
-            send(rpc, "side_prompt", json!({ "message": args })).await?;
+            self.send_request(rpc, "side_prompt", json!({ "message": args }))
+                .await?;
         } else {
             self.open();
-            send(rpc, "side_open", json!({ "message": args })).await?;
+            self.send_request(rpc, "side_open", json!({ "message": args }))
+                .await?;
         }
         Ok(())
     }
@@ -263,7 +358,7 @@ impl Side {
             if self.answer.trim().is_empty() {
                 self.notice = "还没有可带回的答案".into();
             } else {
-                send(
+                self.send_request(
                     rpc,
                     "side_bring_back",
                     json!({ "text": self.answer.clone() }),
@@ -275,7 +370,8 @@ impl Side {
         if is("ctrl+t") {
             let enabled = !self.readonly_tools;
             self.readonly_tools = enabled;
-            send(rpc, "side_set_tools", json!({ "enabled": enabled })).await?;
+            self.send_request(rpc, "side_set_tools", json!({ "enabled": enabled }))
+                .await?;
             return Ok(());
         }
         if is("enter") {
@@ -283,7 +379,8 @@ impl Side {
             self.input = Editor::default();
             if !text.is_empty() {
                 self.ask_local(&text);
-                send(rpc, "side_prompt", json!({ "message": text })).await?;
+                self.send_request(rpc, "side_prompt", json!({ "message": text }))
+                    .await?;
             }
             return Ok(());
         }
