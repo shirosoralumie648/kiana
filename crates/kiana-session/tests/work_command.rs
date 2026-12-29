@@ -249,12 +249,8 @@ async fn work_command_creates_runs_verifies_closes_and_forks() {
             .expect("panel command")
             .expect("gate verdict");
         assert!(verification.contains("Work 1: rejected"), "{verification}");
-        let overridden = harness
-            .session
-            .force_accept_work(WorkId(1), "manual review")
-            .await
-            .expect("audited user override via the legacy API");
-        assert_eq!(overridden.state.as_str(), "user_accepted_unverified");
+        assert!(harness.session.force_accept_work(WorkId(1), "manual review").await.is_err());
+        assert_eq!(store.load_work(&session_id, WorkId(1)).await.unwrap().unwrap().state.as_str(), "rejected");
 
         let forked = execute_headless(&harness.session, "/work fork 1")
             .await

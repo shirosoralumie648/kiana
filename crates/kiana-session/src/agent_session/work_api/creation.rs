@@ -67,7 +67,7 @@ impl AgentSession {
     ) -> Result<crate::subagent::work_store::WorkHeader, String> {
         use crate::subagent::work::WorkStore as _;
         use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
-        use crate::work_d0::control::WorkControl;
+        use crate::work_d0::control::{ManualReviewContract, WorkControl};
         use crate::work_d0::intent::GoalContract;
         let Some(store) = self.durable_work_store() else {
             return Err("Work ledger is not enabled for this session.".to_string());
@@ -96,6 +96,13 @@ impl AgentSession {
                 &goal_contract,
                 std::path::Path::new(&self.core.cwd),
             )?,
+            manual_review_contract: ManualReviewContract::for_new_work(
+                created_by,
+                &acceptance_criteria,
+                &constraints,
+                &must_not,
+                goal_contract.revision().0,
+            ),
             goal_contract: Some(goal_contract),
             management: Some(crate::work_d0::control::management::Management::initial(
                 objective,

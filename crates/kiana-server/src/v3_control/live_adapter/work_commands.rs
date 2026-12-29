@@ -53,6 +53,11 @@ impl LiveAdapter {
         );
         if command.command == AcceptanceSubmit {
             change.submission = Some(work.submission_key(&command.payload)?);
+        } else if command.command == AcceptanceAcceptUnverified {
+            if command.expected_revision.is_none() || command.expected_owner_epoch.is_none() {
+                return Err(wire_error(ErrorCode::InvalidParams));
+            }
+            change.submission.clone_from(&command.acceptance_key);
         }
         let updated = self.apply_control(&session, work, change, context).await?;
         work_mutation(command.command, updated, &entries, context)
@@ -221,6 +226,59 @@ impl LiveWork {
                 .as_ref()
                 .is_some_and(|work| work.is_writable_by(owner))
         }
+    }
+
+    pub(super) fn acceptance_key(&self) -> Option<AcceptanceKey> {
+        let control = self.control();
+        if let Some(key) = control
+            .manual_review_key()
+            .or(control.acceptance.key.as_ref())
+        {
+            return Some(key.clone());
+        }
+        if control.acceptance.superseded {
+            return None;
+        }
+        if let Some(state) = &self.current {
+            return (control.acceptance.proof.is_some()
+                || matches!(
+                    state.lifecycle,
+                    WorkLifecycleV3::Submitted
+                        | WorkLifecycleV3::Rejected
+                        | WorkLifecycleV3::NeedsManualReconciliation
+                ))
+            .then(|| ledger_acceptance_key(self, state));
+        }
+        let legacy = self.legacy.as_ref()?;
+        let tip = legacy.tip_run()?;
+        let criteria_hash = digest(&json!(legacy.acceptance_criteria));
+        let artifact_digest = digest(&json!({
+            "work_uid": legacy.work_uid,
+            "run_id": tip.run_id.0,
+            "run_seq": tip.run_seq,
+        }));
+        Some(AcceptanceKey {
+            work_uid: legacy.work_uid.clone(),
+            run_id: tip.run_id.0.clone(),
+            submission_seq: tip.run_seq,
+            epoch: legacy.owner_epoch,
+            criteria_version: 1,
+            criteria_hash,
+            base: String::new(),
+            head: String::new(),
+            artifact_digest,
+            test_source_hash: String::new(),
+            env: "local".into(),
+            runner_id: if legacy.state == StoredLifecycle::NeedsManualReconciliation {
+                "manual_reconciliation"
+            } else {
+                "local"
+            }
+            .into(),
+            verifier_id: None,
+            policy_version: 1,
+            hash_scheme: "sha256-kiana-json".into(),
+        })
     }
 
     fn check_command(&self, owner: &str, command: &WorkCommandRequest) -> ProtocolResult<()> {

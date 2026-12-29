@@ -1618,12 +1618,7 @@ impl SessionChange for WorkChange {
                         work_id.0
                     ))));
                 }
-                if *next == WorkLifecycle::Running && header.active_run().is_none() {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "work {} has no running run to mark running",
-                        work_id.0
-                    ))));
-                }
+                control::check_direct_state(&header, *next)?;
                 header.state = *next;
                 if matches!(next, WorkLifecycle::Closed | WorkLifecycle::Archived)
                     && let Some(m) = &mut header.control.management

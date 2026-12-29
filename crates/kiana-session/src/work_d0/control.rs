@@ -2,12 +2,14 @@
 
 mod acceptance_proof;
 pub mod management;
+pub(crate) mod manual_acceptance;
 mod payload;
 mod plan;
 pub mod protection;
 pub use plan::{GraphStep, PlanVersion};
 
 pub use acceptance_proof::WorkAcceptanceProof;
+pub use manual_acceptance::{ManualAcceptanceAudit, ManualReviewContract};
 
 use std::collections::BTreeMap;
 
@@ -54,6 +56,10 @@ pub struct WorkControl {
     pub review: WorkReview,
     pub acceptance: WorkAcceptance,
     pub last_change: Option<WorkControlChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_acceptance_audit: Option<ManualAcceptanceAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_review_contract: Option<ManualReviewContract>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,15 +393,7 @@ impl WorkControl {
                     *lifecycle = Closed;
                 }
             }
-            AcceptanceAcceptUnverified => {
-                confirm(payload)?;
-                require(
-                    matches!(lifecycle, Submitted | Rejected),
-                    "Work is not submitted or rejected",
-                )?;
-                self.acceptance.override_reason = Some(text(payload, "reason_code")?);
-                *lifecycle = UserAcceptedUnverified;
-            }
+            AcceptanceAcceptUnverified => self.apply_manual_acceptance(lifecycle, change)?,
             _ => unreachable!("command routed by apply"),
         }
         Ok(())
