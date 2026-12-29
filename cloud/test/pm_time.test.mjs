@@ -19,7 +19,7 @@ test('time inputs distinguish earliest start from delivery deadline',()=>{
   let time=x.run('selectedTime()');assert.equal(time.earliestStart,new Date('2099-01-02T08:00').getTime());assert.equal(time.deadline,null);assert.ok(time.timezone);
   x.el('#pm-earliest').value='';x.el('#pm-deadline').value='2099-01-02T08:00';
   time=x.run('selectedTime()');assert.equal(time.earliestStart,null);assert.equal(time.deadline,new Date('2099-01-02T08:00').getTime());
-  const facts=x.run('timeFacts(selectedTime())').join(' ');assert.match(facts,/最迟要交给我/);assert.match(facts,/2099/);assert.match(facts,new RegExp(time.timezone));assert.match(facts,/估不准/);
+  const facts=x.run('timeFacts(selectedTime())').join(' ');assert.match(facts,/最迟要交给我/);assert.match(facts,/2099/);assert.match(facts,new RegExp(time.timezone));assert.match(facts,/估不准/);assert.match(facts,/预算尚未核实/);
   x.run('clearTime()');assert.equal(x.run('selectedTime()'),null);
 });
 test('invalid and impossible times are rejected before submission',()=>{

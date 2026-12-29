@@ -168,12 +168,12 @@ impl Desk {
             .into(),
         );
         ticket.updated_at = now;
-        self.record(
-            now,
-            "pm",
-            "时间已更新；定点自动派发尚不可用，请到时间后确认设备并手动派工。".into(),
-            Some(task_id),
-        );
+        let notice = if ticket.time.is_some() {
+            "时间已更新；预算尚未核实，定点自动派发尚不可用，请到时间后确认设备并手动派工。"
+        } else {
+            "已确认没有时间要求，请核对设备和权限后手动派工。"
+        };
+        self.record(now, "pm", notice.into(), Some(task_id));
         Ok(())
     }
 
@@ -206,7 +206,7 @@ impl Desk {
             if ticket.time_unresolved {
                 "请确认是否有时间要求；如有，请选择最早开始或交付截止时间并注明时区。"
             } else {
-                "已保存时间要求；定点自动派发尚不可用，请到时间后确认设备并手动派工。"
+                "已保存时间要求；预算尚未核实，定点自动派发尚不可用，请到时间后确认设备并手动派工。"
             }
             .into(),
             Some(id),

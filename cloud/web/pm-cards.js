@@ -327,7 +327,7 @@ function timeFacts(time) {
     lines.push(fact(pmText(zh,en)+'：'+formatted+' · '+(time.timezone||pmText('时区未知','Unknown time zone'))));
   }
   if(lines.length)lines.push(fact(pmText('夏令时回拨时本地时间可能出现两次；这里采用浏览器默认选择的时刻，请核对上方 UTC 偏移。如需另一次，目前请改用不重复的时间。','A local time can occur twice when daylight saving time ends. The browser selects one occurrence by default; check the UTC offset above. The other occurrence cannot currently be selected; choose a time outside the repeated hour.')));
-  if(lines.length)lines.push(fact(pmText('暂时估不准耗时，不能保证按时交付。定时自动派发暂不可用；到最早开始时间后，请回来选择设备并确认。','Duration is unknown; delivery by the deadline is not guaranteed. Automatic scheduled dispatch is unavailable; return after the earliest start to choose a device and confirm.')));
+  if(lines.length)lines.push(fact(pmText('预算尚未核实，暂时估不准耗时，不能保证按时交付。定时自动派发暂不可用；到最早开始时间后，请回来选择设备并确认。','Budget is unverified and duration is unknown; delivery by the deadline is not guaranteed. Automatic scheduled dispatch is unavailable; return after the earliest start to choose a device and confirm.')));
   return lines;
 }
 function contract(task) {
