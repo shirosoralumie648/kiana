@@ -245,3 +245,87 @@ fn declined_execution_update_is_discarded_by_both_stores() {
     let dir = tempfile::tempdir().expect("tempdir");
     assert_declined_update_is_discarded(&FileCronStore::new(dir.path()).expect("file store"));
 }
+
+#[test]
+fn first_save_and_reenable_persist_a_fresh_schedule_and_reject_stale_versions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = FileCronStore::new(dir.path()).expect("first");
+    let second = FileCronStore::new(dir.path()).expect("second");
+    let mut created = job("first-slot");
+    created.enabled = false;
+    first.save_job(&created).expect("save disabled");
+    let stale = second.get_job(&created.id).expect("get").expect("exists");
+    let mut enabled = stale.clone();
+    enabled.enabled = true;
+    let before = now_secs();
+    first.save_job(&enabled).expect("enable");
+    let after = now_secs();
+    let saved = second.get_job(&created.id).expect("get").expect("exists");
+    assert_eq!(saved.version, stale.version + 1);
+    assert!(
+        saved
+            .next_run_at
+            .is_some_and(|next| next >= before + 3600 && next <= after + 3600)
+    );
+    assert!(second.save_job(&stale).is_err());
+    assert_eq!(first.get_job(&created.id).expect("get"), Some(saved));
+}
+
+#[test]
+fn first_save_initializes_new_enabled_job_without_replacing_explicit_slot() {
+    let store = MemoryCronStore::new();
+    let created = job("new");
+    let before = now_secs();
+    store.save_job(&created).expect("save");
+    let after = now_secs();
+    let saved = store.get_job("new").expect("get").expect("exists");
+    assert!(
+        saved
+            .next_run_at
+            .is_some_and(|next| next >= before + 3600 && next <= after + 3600)
+    );
+    let mut explicit = job("explicit");
+    explicit.next_run_at = Some(42);
+    store.save_job(&explicit).expect("save explicit");
+    assert_eq!(
+        store
+            .get_job("explicit")
+            .expect("get")
+            .expect("exists")
+            .next_run_at,
+        Some(42)
+    );
+}
+
+#[test]
+fn cas_reenable_recomputes_from_enable_time_and_rejects_stale_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = FileCronStore::new(dir.path()).expect("first");
+    let second = FileCronStore::new(dir.path()).expect("second");
+    let mut paused = CronJob::new("paused", "prompt", ScheduleSpec::cron("0 9 * * 1-5"));
+    paused.enabled = false;
+    paused.next_run_at =
+        Some(super::super::time::parse_iso8601("2026-11-06T09:00:00Z").expect("old"));
+    first.save_job_at(&paused, 0).expect("save");
+    let stale = second.get_job("paused").expect("get").expect("exists");
+    let mut resumed = stale.clone();
+    resumed.enabled = true;
+    let enabled_at =
+        super::super::time::parse_iso8601("2026-11-09T09:00:10Z").expect("enable time");
+    assert!(
+        first
+            .compare_and_swap_job_at(stale.version, &resumed, enabled_at)
+            .expect("enable")
+    );
+    let saved = second.get_job("paused").expect("get").expect("exists");
+    assert_eq!(
+        saved.next_run_at,
+        Some(super::super::time::parse_iso8601("2026-11-10T09:00:00Z").expect("next"))
+    );
+    assert!(
+        !second
+            .compare_and_swap_job_at(stale.version, &stale, enabled_at)
+            .expect("stale")
+    );
+    assert_eq!(first.get_job("paused").expect("get"), Some(saved));
+}

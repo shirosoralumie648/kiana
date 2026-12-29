@@ -183,15 +183,15 @@ impl<S: CronStore> CronScheduler<S> {
             return Ok(());
         }
 
-        if Self::exceeded_grace(&job, slot, now) {
-            self.record_missed(&job, slot, now, MissedReason::AtScan, report)
-                .await?;
-            return Ok(());
-        }
         if let Some(owner) = &job.pending_owner
             && owner.is_alive()
         {
             report.skipped.push(job.id);
+            return Ok(());
+        }
+        if Self::exceeded_grace(&job, slot, now) {
+            self.record_missed(&job, slot, now, MissedReason::AtScan, report)
+                .await?;
             return Ok(());
         }
         // 崩在“持久化 pending”与“写 execution”之间：claim owner 后恰好 dispatch 一次。

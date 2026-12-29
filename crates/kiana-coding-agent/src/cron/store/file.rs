@@ -38,6 +38,35 @@ impl FileCronStore {
         Ok(())
     }
 
+    pub(crate) fn save_job_at(&self, job: &CronJob, now: i64) -> Result<(), CronStoreError> {
+        if self
+            .records
+            .upsert("jobs", &job.id, |previous: Option<CronJob>| {
+                prepare_saved_job(job, previous.as_ref(), now)
+            })?
+        {
+            Ok(())
+        } else {
+            Err(stale_job_error(&job.id))
+        }
+    }
+
+    pub(crate) fn compare_and_swap_job_at(
+        &self,
+        expected: u64,
+        job: &CronJob,
+        now: i64,
+    ) -> Result<bool, CronStoreError> {
+        let mut candidate = job.clone();
+        candidate.version = expected;
+        Ok(self
+            .records
+            .upsert("jobs", &job.id, |previous: Option<CronJob>| {
+                let previous = previous?;
+                prepare_saved_job(&candidate, Some(&previous), now)
+            })?)
+    }
+
     /// 根目录。
     pub fn root(&self) -> &Path {
         &self.root
@@ -72,19 +101,34 @@ impl CronStore for FileCronStore {
     }
 
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
-        Ok(self.records.put("jobs", &job.id, job)?)
+        self.save_job_at(job, now_secs())
     }
 
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
-        let mut candidate = job.clone();
-        candidate.version = expected;
-        let value = serde_json::to_value(&candidate).map_err(|error| CronStoreError::Json {
-            path: self.root.join("jobs").join(format!("{}.json", job.id)),
-            source: error,
-        })?;
-        Ok(self
-            .records
-            .compare_and_swap("jobs", &job.id, expected, &value)?)
+        self.compare_and_swap_job_at(expected, job, now_secs())
+    }
+
+    fn supports_fenced_execution_start(&self) -> bool {
+        true
+    }
+
+    fn start_execution_if_current(
+        &self,
+        job: &CronJob,
+        execution: &CronExecution,
+    ) -> Result<bool, CronStoreError> {
+        Ok(self.records.insert_if(
+            ("jobs", &job.id),
+            ("executions", &execution.id),
+            |current: &CronJob| {
+                execution.job_id == job.id
+                    && current.enabled
+                    && current.version == job.version
+                    && current.pending_slot == Some(execution.slot)
+                    && current.pending_owner.as_ref() == Some(&execution.owner)
+            },
+            execution,
+        )?)
     }
 
     fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError> {

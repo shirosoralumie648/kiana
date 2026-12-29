@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use super::super::schedule::ScheduleSpec;
 use super::super::store::{FileCronStore, MemoryCronStore, resolve_script_path};
@@ -279,7 +279,7 @@ async fn missing_next_run_is_initialized_on_first_tick() {
     let now = at("2026-11-07T10:00:00Z");
     let mut job = CronJob::new("cron", "prompt", ScheduleSpec::cron("0 9 * * *"));
     job.next_run_at = None;
-    store.save_job(&job).expect("save");
+    store.insert_legacy_job(&job);
     let scheduler = fixed_scheduler(store.clone(), dispatcher, now);
     let report = scheduler.tick(now).await.expect("tick");
     assert_eq!(report.initialized, vec!["cron"]);
@@ -1131,6 +1131,13 @@ struct CancelBeforeStartStore {
     other: FileCronStore,
     now: i64,
     supports_updates: bool,
+    reject_job_cas: bool,
+    fail_missed_once: AtomicBool,
+    race_release_once: AtomicBool,
+    reject_owner_release: bool,
+    edit_before_start_once: AtomicBool,
+    cancel_before_start: bool,
+    fail_start_after_insert_once: AtomicBool,
 }
 
 impl CronStore for CancelBeforeStartStore {
@@ -1144,11 +1151,61 @@ impl CronStore for CancelBeforeStartStore {
         self.inner.save_job(job)
     }
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
-        self.inner.compare_and_swap_job(expected, job)
+        if self.reject_owner_release && job.pending_slot.is_some() && job.pending_owner.is_none() {
+            return Ok(false);
+        }
+        if job.pending_slot.is_some()
+            && job.pending_owner.is_none()
+            && self.race_release_once.swap(false, Ordering::SeqCst)
+        {
+            let mut current = self.other.get_job(&job.id)?.expect("job");
+            current.prompt = "concurrent edit".to_string();
+            assert!(self.other.compare_and_swap_job(current.version, &current)?);
+            return Ok(false);
+        }
+        if self.reject_job_cas {
+            Ok(false)
+        } else {
+            self.inner.compare_and_swap_job(expected, job)
+        }
     }
-    fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError> {
-        self.inner.save_execution(execution)?;
-        if execution.status == ExecutionStatus::Claimed {
+    fn supports_fenced_execution_start(&self) -> bool {
+        self.supports_updates
+    }
+    fn start_execution_if_current(
+        &self,
+        job: &CronJob,
+        execution: &CronExecution,
+    ) -> Result<bool, CronStoreError> {
+        if execution.status == ExecutionStatus::Missed
+            && self.fail_missed_once.swap(false, Ordering::SeqCst)
+        {
+            self.race_release_once.store(true, Ordering::SeqCst);
+            return Err(CronStoreError::Io {
+                path: std::path::PathBuf::from("injected failure"),
+                source: std::io::Error::other("injected failure"),
+            });
+        }
+        if execution.status == ExecutionStatus::Claimed
+            && self.edit_before_start_once.swap(false, Ordering::SeqCst)
+        {
+            let mut current = self.other.get_job(&job.id)?.expect("job");
+            current.prompt = "concurrent edit".to_string();
+            assert!(self.other.compare_and_swap_job(current.version, &current)?);
+        }
+        let created = self.inner.start_execution_if_current(job, execution)?;
+        if created
+            && execution.status == ExecutionStatus::Claimed
+            && self
+                .fail_start_after_insert_once
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(CronStoreError::Io {
+                path: std::path::PathBuf::from("injected start error"),
+                source: std::io::Error::other("injected failure after insert"),
+            });
+        }
+        if created && execution.status == ExecutionStatus::Claimed && self.cancel_before_start {
             let scheduler = CronScheduler::new(
                 Arc::new(FileCronStore::new(self.other.root())?),
                 ProcessFingerprint::current(),
@@ -1159,7 +1216,10 @@ impl CronStore for CancelBeforeStartStore {
                 .cancel_execution(&execution.id, self.now)
                 .expect("cancel before start");
         }
-        Ok(())
+        Ok(created)
+    }
+    fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError> {
+        self.inner.save_execution(execution)
     }
     fn supports_atomic_execution_updates(&self) -> bool {
         self.supports_updates
@@ -1196,6 +1256,13 @@ async fn cancellation_between_claim_and_start_prevents_dispatch_and_recovers_pen
         other: FileCronStore::new(dir.path()).expect("other"),
         now,
         supports_updates: true,
+        reject_job_cas: false,
+        fail_missed_once: AtomicBool::new(false),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: false,
+        edit_before_start_once: AtomicBool::new(false),
+        cancel_before_start: true,
+        fail_start_after_insert_once: AtomicBool::new(false),
     });
     store
         .save_job(&job("race", ScheduleSpec::duration("1h"), now))
@@ -1235,6 +1302,13 @@ async fn unsupported_store_fails_before_persisting_a_claim() {
         other: FileCronStore::new(dir.path()).expect("other"),
         now,
         supports_updates: false,
+        reject_job_cas: false,
+        fail_missed_once: AtomicBool::new(false),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: false,
+        edit_before_start_once: AtomicBool::new(false),
+        cancel_before_start: true,
+        fail_start_after_insert_once: AtomicBool::new(false),
     });
     store
         .save_job(&job("race", ScheduleSpec::duration("1h"), now))
@@ -1313,4 +1387,470 @@ async fn delivery_can_be_confirmed_after_dispatch_completion() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn missed_slot_does_not_write_execution_if_job_cas_loses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: true,
+        reject_job_cas: true,
+        fail_missed_once: AtomicBool::new(false),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: false,
+        edit_before_start_once: AtomicBool::new(false),
+        cancel_before_start: true,
+        fail_start_after_insert_once: AtomicBool::new(false),
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now - 1000))
+        .expect("save");
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher,
+    );
+    let report = scheduler.tick(now).await.expect("tick");
+    assert!(report.missed.is_empty());
+    assert!(store.list_executions().expect("executions").is_empty());
+    assert!(
+        store
+            .get_job("race")
+            .expect("job")
+            .expect("exists")
+            .pending_slot
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn new_schedule_saved_before_due_runs_on_first_due_tick_after_reopen() {
+    for offset in [0, 20] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saved_at = at("2026-11-09T08:59:50Z");
+        let due = at("2026-11-09T09:00:00Z");
+        let store = FileCronStore::new(dir.path()).expect("store");
+        let mut created = CronJob::new("daily", "prompt", ScheduleSpec::cron("0 9 * * 1-5"));
+        created.grace_minutes = 1;
+        store.save_job_at(&created, saved_at).expect("save");
+        drop(store);
+        let store = Arc::new(FileCronStore::new(dir.path()).expect("reopen"));
+        assert_eq!(
+            store
+                .get_job("daily")
+                .expect("get")
+                .expect("job")
+                .next_run_at,
+            Some(due)
+        );
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let now = due + offset;
+        let scheduler = CronScheduler::new(
+            store.clone(),
+            ProcessFingerprint::current(),
+            CronConfig::default(),
+            dispatcher.clone(),
+        )
+        .with_clock(move || now);
+        assert_eq!(
+            scheduler.tick(now).await.expect("tick").dispatched,
+            vec!["daily"]
+        );
+        scheduler.tick(now).await.expect("repeat");
+        assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
+        assert_eq!(
+            FileCronStore::new(dir.path())
+                .expect("reopen")
+                .list_executions()
+                .expect("executions")
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn missed_reservation_recovers_after_owner_death_without_replaying() {
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let mut pending = job("reserved", ScheduleSpec::duration("1h"), now - 1000);
+    pending.pending_slot = pending.next_run_at;
+    pending.pending_owner = Some(ProcessFingerprint::for_pid(999_999_999));
+    store.save_job(&pending).expect("save");
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = fixed_scheduler(store.clone(), dispatcher.clone(), now);
+    assert_eq!(
+        scheduler.tick(now).await.expect("recover").missed,
+        vec!["reserved"]
+    );
+    assert!(
+        store
+            .get_job("reserved")
+            .expect("get")
+            .expect("job")
+            .pending_slot
+            .is_none()
+    );
+    assert_eq!(
+        store.list_executions().expect("executions")[0].status,
+        ExecutionStatus::Missed
+    );
+    scheduler.tick(now).await.expect("repeat");
+    assert_eq!(store.list_executions().expect("executions").len(), 1);
+    assert!(dispatcher.seen.lock().expect("seen").is_empty());
+}
+
+#[tokio::test]
+async fn active_owner_reservation_is_not_marked_missed_by_another_scan() {
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let mut pending = job("reserved", ScheduleSpec::duration("1h"), now - 1000);
+    pending.pending_slot = pending.next_run_at;
+    pending.pending_owner = Some(ProcessFingerprint::current());
+    store.save_job(&pending).expect("save");
+    let scheduler = fixed_scheduler(store.clone(), Arc::new(RecordingDispatcher::default()), now);
+    let report = scheduler.tick(now).await.expect("scan");
+    assert!(report.missed.is_empty());
+    assert!(store.list_executions().expect("executions").is_empty());
+    assert!(
+        store
+            .get_job("reserved")
+            .expect("get")
+            .expect("job")
+            .pending_slot
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn new_one_shot_is_handled_on_first_tick_and_old_unproven_slot_is_not_replayed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let saved_at = at("2026-11-07T08:59:50Z");
+    let due = at("2026-11-07T09:00:00Z");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let mut created = CronJob::new(
+        "new-once",
+        "prompt",
+        ScheduleSpec::at("2026-11-07T09:00:00Z"),
+    );
+    created.grace_minutes = 1;
+    store.save_job_at(&created, saved_at).expect("save");
+    drop(store);
+    let store = Arc::new(FileCronStore::new(dir.path()).expect("reopen"));
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    )
+    .with_clock(move || due);
+    assert_eq!(
+        scheduler.tick(due).await.expect("tick").dispatched,
+        vec!["new-once"]
+    );
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
+
+    let mut old = CronJob::new(
+        "old-once",
+        "prompt",
+        ScheduleSpec::at("2026-11-07T09:00:00Z"),
+    );
+    old.grace_minutes = 1;
+    kiana_core::storage::record_store::JsonRecordStore::new(dir.path())
+        .expect("records")
+        .put("jobs", &old.id, &old)
+        .expect("insert legacy");
+    scheduler.tick(due + 20).await.expect("legacy scan");
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
+    assert!(
+        store
+            .list_executions()
+            .expect("executions")
+            .iter()
+            .all(|e| e.job_id != "old-once")
+    );
+}
+
+#[tokio::test]
+async fn failed_missed_write_releases_owner_after_a_concurrent_job_update() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: true,
+        reject_job_cas: false,
+        fail_missed_once: AtomicBool::new(true),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: false,
+        edit_before_start_once: AtomicBool::new(false),
+        cancel_before_start: true,
+        fail_start_after_insert_once: AtomicBool::new(false),
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now - 1000))
+        .expect("save");
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        Arc::new(RecordingDispatcher::default()),
+    )
+    .with_clock(move || now);
+    assert!(scheduler.tick(now).await.is_err());
+    let pending = store.get_job("race").expect("get").expect("job");
+    assert_eq!(pending.prompt, "concurrent edit");
+    assert!(pending.pending_slot.is_some());
+    assert!(pending.pending_owner.is_none());
+    assert_eq!(
+        scheduler.tick(now).await.expect("recover").missed,
+        vec!["race"]
+    );
+    assert_eq!(store.list_executions().expect("executions").len(), 1);
+}
+
+#[tokio::test]
+async fn missed_write_failure_reports_bounded_release_conflicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: true,
+        reject_job_cas: false,
+        fail_missed_once: AtomicBool::new(true),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: true,
+        edit_before_start_once: AtomicBool::new(false),
+        cancel_before_start: true,
+        fail_start_after_insert_once: AtomicBool::new(false),
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now - 1000))
+        .expect("save");
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        Arc::new(RecordingDispatcher::default()),
+    )
+    .with_clock(move || now);
+    let error = scheduler.tick(now).await.expect_err("bounded failure");
+    assert!(
+        error
+            .to_string()
+            .contains("could not be released after 16 conflicts")
+    );
+    assert!(
+        store
+            .get_job("race")
+            .expect("get")
+            .expect("job")
+            .pending_owner
+            .is_some()
+    );
+    assert!(store.list_executions().expect("executions").is_empty());
+}
+
+#[tokio::test]
+async fn reenable_clears_old_pending_and_fences_old_owner_without_losing_running_execution() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-09T09:00:10Z");
+    let slot = now - 20;
+    let store = Arc::new(FileCronStore::new(dir.path()).expect("store"));
+    let owner = ProcessFingerprint::current();
+    let mut pending = job("paused", ScheduleSpec::duration("1h"), slot);
+    pending.pending_slot = Some(slot);
+    pending.pending_owner = Some(owner.clone());
+    store.save_job_at(&pending, now - 30).expect("save");
+    let old_snapshot = store.get_job("paused").expect("get").expect("job");
+    let execution = CronExecution::claimed(
+        "already-running",
+        &old_snapshot,
+        slot,
+        owner.clone(),
+        now - 20,
+    );
+    assert!(
+        store
+            .start_execution_if_current(&old_snapshot, &execution)
+            .expect("start")
+    );
+    let mut disabled = old_snapshot.clone();
+    disabled.enabled = false;
+    assert!(
+        store
+            .compare_and_swap_job_at(disabled.version, &disabled, now - 10)
+            .expect("disable")
+    );
+    let mut enabled = store.get_job("paused").expect("get").expect("job");
+    enabled.enabled = true;
+    assert!(
+        store
+            .compare_and_swap_job_at(enabled.version, &enabled, now)
+            .expect("enable")
+    );
+    let enabled = store.get_job("paused").expect("get").expect("job");
+    assert!(enabled.pending_slot.is_none());
+    assert!(enabled.pending_owner.is_none());
+    assert_eq!(enabled.next_run_at, Some(now + 3600));
+    let stale = CronExecution::claimed("stale", &old_snapshot, slot, owner, now);
+    assert!(
+        !store
+            .start_execution_if_current(&old_snapshot, &stale)
+            .expect("fence")
+    );
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    )
+    .with_clock(move || now);
+    scheduler.tick(now + 3600).await.expect("tick");
+    assert!(dispatcher.seen.lock().expect("seen").is_empty());
+    assert_eq!(
+        store.list_executions().expect("executions"),
+        vec![execution]
+    );
+}
+
+#[tokio::test]
+async fn new_one_shot_first_tick_respects_zero_grace_and_expired_grace() {
+    for (grace, offset, should_dispatch) in [(0, 0, true), (1, 70, false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let due = at("2026-11-07T09:00:00Z");
+        let store = FileCronStore::new(dir.path()).expect("store");
+        let mut created = CronJob::new("once", "prompt", ScheduleSpec::at("2026-11-07T09:00:00Z"));
+        created.grace_minutes = grace;
+        store.save_job_at(&created, due - 10).expect("save");
+        let store = Arc::new(FileCronStore::new(dir.path()).expect("reopen"));
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let now = due + offset;
+        let scheduler = CronScheduler::new(
+            store.clone(),
+            ProcessFingerprint::current(),
+            CronConfig::default(),
+            dispatcher.clone(),
+        )
+        .with_clock(move || now);
+        let report = scheduler.tick(now).await.expect("tick");
+        assert_eq!(report.dispatched.len(), usize::from(should_dispatch));
+        assert_eq!(report.missed.len(), usize::from(!should_dispatch));
+        assert_eq!(store.list_executions().expect("executions").len(), 1);
+        scheduler.tick(now).await.expect("repeat");
+        assert_eq!(store.list_executions().expect("executions").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn fenced_start_conflict_releases_pending_and_recovers_after_concurrent_edit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: true,
+        reject_job_cas: false,
+        fail_missed_once: AtomicBool::new(false),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: false,
+        edit_before_start_once: AtomicBool::new(true),
+        cancel_before_start: false,
+        fail_start_after_insert_once: AtomicBool::new(false),
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now))
+        .expect("save");
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    )
+    .with_clock(move || now);
+    assert!(
+        scheduler
+            .tick(now)
+            .await
+            .expect("first tick")
+            .dispatched
+            .is_empty()
+    );
+    let pending = store.get_job("race").expect("get").expect("job");
+    assert_eq!(pending.prompt, "concurrent edit");
+    assert!(pending.pending_slot.is_some());
+    assert!(pending.pending_owner.is_none());
+    assert!(store.list_executions().expect("executions").is_empty());
+    assert_eq!(
+        scheduler.tick(now).await.expect("recover").dispatched,
+        vec!["race"]
+    );
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
+    assert_eq!(store.list_executions().expect("executions").len(), 1);
+}
+
+#[tokio::test]
+async fn failed_start_after_claim_write_is_marked_unknown_and_never_replayed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(CancelBeforeStartStore {
+        inner: FileCronStore::new(dir.path()).expect("store"),
+        other: FileCronStore::new(dir.path()).expect("other"),
+        now,
+        supports_updates: true,
+        reject_job_cas: false,
+        fail_missed_once: AtomicBool::new(false),
+        race_release_once: AtomicBool::new(false),
+        reject_owner_release: false,
+        edit_before_start_once: AtomicBool::new(false),
+        cancel_before_start: false,
+        fail_start_after_insert_once: AtomicBool::new(true),
+    });
+    store
+        .save_job(&job("race", ScheduleSpec::duration("1h"), now))
+        .expect("save");
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        ProcessFingerprint::current(),
+        CronConfig::default(),
+        dispatcher.clone(),
+    )
+    .with_clock(move || now);
+    assert!(scheduler.tick(now).await.is_err());
+    let executions = store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Unknown);
+    assert!(
+        store
+            .get_job("race")
+            .expect("get")
+            .expect("job")
+            .pending_owner
+            .is_none()
+    );
+    scheduler.tick(now).await.expect("recover");
+    assert!(dispatcher.seen.lock().expect("seen").is_empty());
+    assert!(
+        store
+            .get_job("race")
+            .expect("get")
+            .expect("job")
+            .pending_slot
+            .is_none()
+    );
+    assert_eq!(store.list_executions().expect("executions").len(), 1);
 }
