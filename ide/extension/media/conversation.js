@@ -29,13 +29,68 @@ function conversationMath(value) {
   return math;
 }
 
+const bareFileExtensions = new Set([
+  'c',
+  'cfg',
+  'conf',
+  'cpp',
+  'cs',
+  'css',
+  'csv',
+  'go',
+  'h',
+  'hpp',
+  'html',
+  'java',
+  'js',
+  'json',
+  'jsx',
+  'kt',
+  'lock',
+  'md',
+  'mdx',
+  'mjs',
+  'py',
+  'rb',
+  'rs',
+  'scss',
+  'sh',
+  'sql',
+  'swift',
+  'toml',
+  'ts',
+  'tsx',
+  'txt',
+  'vue',
+  'xml',
+  'yaml',
+  'yml',
+]);
+
 function conversationMarkdown(root, text, navigate, codeAction) {
   const element = (tag, value) => {
     const node = document.createElement(tag);
     if (value !== undefined) node.textContent = value;
     return node;
   };
-  const safeFile = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]+(?::[1-9]\d{0,6})?$/u;
+  const safeFile = (value) => {
+    if (
+      /^[A-Za-z]:/u.test(value) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(value) ||
+      /[\u0000-\u001f\\]/u.test(value)
+    )
+      return false;
+    const hasLine = /:[1-9]\d{0,6}$/u.test(value);
+    const path = value.replace(/:[1-9]\d{0,6}$/u, '');
+    const extension = /\.([A-Za-z0-9]+)$/u.exec(path)?.[1]?.toLowerCase();
+    return (
+      (hasLine || path.includes('/') || bareFileExtensions.has(extension ?? '')) &&
+      path.length > 0 &&
+      !path.startsWith('/') &&
+      !path.split('/').some((part) => part === '..' || part === '') &&
+      /(?:^|\/)[^/:]+\.[A-Za-z0-9]+$/u.test(path)
+    );
+  };
   const inline = (parent, line) => {
     let cursor = 0;
     for (const token of line.matchAll(
@@ -43,7 +98,7 @@ function conversationMarkdown(root, text, navigate, codeAction) {
     )) {
       parent.append(line.slice(cursor, token.index));
       const candidate = token[1] ?? token[5];
-      if (candidate && safeFile.test(candidate) && !candidate.split('/').some((part) => part === '..')) {
+      if (candidate && safeFile(candidate)) {
         const link = element('button', token[4] ?? candidate);
         link.type = 'button';
         link.className = 'message-file';
