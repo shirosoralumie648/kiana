@@ -75,6 +75,10 @@ impl SideSession {
         let seed = main.messages();
         let seed_len = seed.len();
         let main_model = main.model();
+        // Keep the provider/auth path assembled by the main SDK session. The bare
+        // `stream_simple_stream_fn` only reaches globally registered compat providers,
+        // so it can silently leave a real terminal side prompt without a request.
+        let stream_fn = lock(&main.core.subagent_original_stream_function).clone();
 
         let mut settings = Settings::default();
         settings.disable_all_hooks = Some(true);
@@ -97,7 +101,7 @@ impl SideSession {
             convert_to_llm: Some(Arc::new(|messages: Vec<AgentMessage>| {
                 convert_to_llm(&messages)
             })),
-            stream_fn: Some(stream_simple_stream_fn()),
+            stream_fn: Some(stream_fn),
             ..Default::default()
         })
         .map_err(|error| SideSessionError::Create(error.to_string()))?;
