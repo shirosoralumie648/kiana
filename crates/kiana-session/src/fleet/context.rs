@@ -34,6 +34,26 @@ pub trait FleetExecutor {
     /// Previously admitted requests retain their commitments.
     fn tighten_request_budget(&self, _agent: AgentId, _limit_usd: f64) {}
 
+    /// Evaluation-only terminal reason; never receives provider text.
+    #[cfg(feature = "eval-review")]
+    #[doc(hidden)]
+    fn review_trial_note_stop(
+        &self,
+        _agent: AgentId,
+        _reason: Option<crate::subagent::SubagentStopReason>,
+    ) {
+    }
+
+    /// Evaluation-only anonymous counters; no request or response contents.
+    #[cfg(feature = "eval-review")]
+    #[doc(hidden)]
+    fn review_trial_diagnostics(
+        &self,
+        _agent: AgentId,
+    ) -> Option<(u64, u64, u64, u64, u64, u64, &'static str, &'static str)> {
+        None
+    }
+
     /// Return a read-only metering snapshot, if the executor supports it.
     fn provider_activity(&self, _agent: AgentId) -> Option<super::ProviderActivity> {
         None
@@ -41,6 +61,14 @@ pub trait FleetExecutor {
 }
 
 impl Fleet {
+    #[cfg(feature = "eval-review")]
+    pub(crate) fn review_trial_diagnostics(
+        &self,
+        agent: AgentId,
+    ) -> Option<(u64, u64, u64, u64, u64, u64, &'static str, &'static str)> {
+        self.0.executor.review_trial_diagnostics(agent)
+    }
+
     pub(crate) fn sealed_request_exposure(&self, agent: AgentId) -> Option<f64> {
         let entry = self.entry(agent).ok()?;
         let state = entry.state.borrow();

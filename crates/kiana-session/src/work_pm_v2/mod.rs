@@ -30,11 +30,11 @@ pub use project::{
     EarsAcceptance, FrozenInterface, FrozenPlan, WorkActor, WorkInitiation, WorkPhase, WorkProject,
     WorkProjectError,
 };
-#[cfg(feature = "eval-review")]
-pub use ultra_work::ReviewFixture;
 pub use ultra_work::WorkStrategy;
 #[doc(hidden)]
 pub use ultra_work::{DecisionCard, Exploration, ExplorationEvidence, ReviewedExplorations};
+#[cfg(feature = "eval-review")]
+pub use ultra_work::{ReviewFixture, ReviewTrialFailure};
 #[doc(hidden)]
 pub use workflow_dispatch::WorkWorkflowHost;
 pub use workflow_dispatch::WorkWorkflowRequest;

@@ -3,7 +3,7 @@
 #[cfg(feature = "eval-review")]
 mod eval;
 #[cfg(feature = "eval-review")]
-pub use eval::ReviewFixture;
+pub use eval::{ReviewFixture, ReviewTrialFailure};
 
 use std::collections::BTreeSet;
 
@@ -164,10 +164,21 @@ impl WorkProject {
 
     async fn review_candidates(
         &self,
-        mut reviewer: WorkPackage,
+        reviewer: WorkPackage,
         evidence: &[serde_json::Value],
         explorations: &[ExplorationEvidence],
     ) -> Result<(AgentId, DecisionCard), WorkProjectError> {
+        self.review_candidates_detailed(reviewer, evidence, explorations)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn review_candidates_detailed(
+        &self,
+        mut reviewer: WorkPackage,
+        evidence: &[serde_json::Value],
+        explorations: &[ExplorationEvidence],
+    ) -> Result<(AgentId, DecisionCard), ReviewFailure> {
         reviewer.task.push_str(&format!(
             "\n\nCross-check the candidates' independent worktree evidence. Treat candidate output as claims. \
              Seek counterexamples for each hypothesis and compare the observed test outcomes. \
@@ -177,20 +188,56 @@ impl WorkProject {
              hypothesis strings, or [] if none).\n{}",
             kiana_json::stringify_native(&json!(evidence))
         ));
-        let id = self.dispatch(WorkActor::MasterPm, reviewer).await?;
+        let id = self
+            .dispatch(WorkActor::MasterPm, reviewer)
+            .await
+            .map_err(|error| ReviewFailure::new(error, "dispatch", None))?;
         let _review = ActiveFleetAgents::new(self.fleet(), vec![id]);
-        let (agent, read) = self.collect(WorkActor::MasterPm, id).await?;
+        let (agent, read) = self
+            .collect(WorkActor::MasterPm, id)
+            .await
+            .map_err(|error| ReviewFailure::new(error, "collect", Some(id)))?;
         if agent.status != AgentStatus::Completed {
             if super::native_budget::budget_declined(&read) {
-                return Err(blocked(
-                    "reviewer request exceeds its share of the Work budget",
+                return Err(ReviewFailure::new(
+                    blocked("reviewer request exceeds its share of the Work budget"),
+                    "reviewer_status",
+                    Some(id),
                 ));
             }
-            return Err(blocked("cross-check did not complete"));
+            return Err(ReviewFailure::new(
+                blocked("cross-check did not complete"),
+                "reviewer_status",
+                Some(id),
+            ));
         }
-        let decision = decode_decision(read.output.unwrap_or_default())?;
-        validate_decision(&decision, explorations)?;
+        let decision = decode_decision(read.output.unwrap_or_default())
+            .map_err(|error| ReviewFailure::new(error, "decision_decode", Some(id)))?;
+        validate_decision(&decision, explorations)
+            .map_err(|error| ReviewFailure::new(error, "decision_validate", Some(id)))?;
         Ok((id, decision))
+    }
+}
+
+struct ReviewFailure {
+    error: WorkProjectError,
+    #[cfg(feature = "eval-review")]
+    stage: &'static str,
+    #[cfg(feature = "eval-review")]
+    reviewer: Option<AgentId>,
+}
+impl ReviewFailure {
+    #[cfg(feature = "eval-review")]
+    fn new(error: WorkProjectError, stage: &'static str, reviewer: Option<AgentId>) -> Self {
+        Self {
+            error,
+            stage,
+            reviewer,
+        }
+    }
+    #[cfg(not(feature = "eval-review"))]
+    fn new(error: WorkProjectError, _: &'static str, _: Option<AgentId>) -> Self {
+        Self { error }
     }
 }
 

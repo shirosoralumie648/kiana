@@ -73,10 +73,20 @@ async fn run() -> Result<(), String> {
             isolation: None,
         };
         let start = Instant::now();
-        let (reviewer, decision) = work
-            .review_fixture(trial.candidates, reviewer)
-            .await
-            .map_err(|_| format!("{} did not complete; trial stopped", trial.id))?;
+        let (reviewer, decision) = match work.review_fixture(trial.candidates, reviewer).await {
+            Ok(result) => result,
+            Err(failure) => {
+                let report =
+                    serde_json::to_value(&failure).map_err(|_| "cannot encode diagnostic")?;
+                writeln!(
+                    std::io::stderr().lock(),
+                    "{}",
+                    kiana_json::stringify_native(&report)
+                )
+                .map_err(|_| "cannot write diagnostic")?;
+                return Err("review trial stopped".into());
+            }
+        };
         let elapsed = start.elapsed().as_millis();
         let snapshot = work
             .fleet()
@@ -467,9 +477,37 @@ fn safe_config(
     input > 0.0 && output > 0.0
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    if let Err(error) = tokio::task::LocalSet::new().run_until(run()).await {
+fn main() {
+    // A panic payload or Rust's default hook may contain a local path or
+    // provider text. Never print either in this isolated diagnostic process.
+    std::panic::set_hook(Box::new(|_| {
+        if writeln!(
+            std::io::stderr().lock(),
+            r#"{{"stage":"internal","category":"panic"}}"#
+        )
+        .is_err()
+        {
+            std::process::exit(2);
+        }
+    }));
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            if writeln!(
+                std::io::stderr().lock(),
+                r#"{{"stage":"startup","category":"runtime_unavailable"}}"#
+            )
+            .is_err()
+            {
+                std::process::exit(2);
+            }
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(tokio::task::LocalSet::new().run_until(run())) {
         if writeln!(std::io::stderr().lock(), "{error}").is_err() {
             std::process::exit(2);
         }

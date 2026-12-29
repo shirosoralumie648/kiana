@@ -38,6 +38,10 @@ impl Admission {
             };
             if self.1 {
                 if budget.attempts_started > 0 {
+                    #[cfg(feature = "eval-review")]
+                    {
+                        budget.attempts_rejected += 1;
+                    }
                     return Err(INVALID);
                 }
                 budget.attempts_started += 1;

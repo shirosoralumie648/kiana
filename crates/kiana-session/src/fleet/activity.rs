@@ -107,10 +107,19 @@ impl FleetContext {
 
     pub(super) fn note_stop(&self, reason: Option<SubagentStopReason>) {
         let mut state = self.entry.state.borrow_mut();
-        if state.generation == self.generation
-            && let Some(binding) = &mut state.binding
-        {
+        let current = state.generation == self.generation;
+        if current && let Some(binding) = &mut state.binding {
             binding.stop_reason = reason;
+        }
+        #[cfg(feature = "eval-review")]
+        let id = current.then_some(state.id);
+        #[cfg(feature = "eval-review")]
+        drop(state);
+        #[cfg(feature = "eval-review")]
+        if let Some(id) = id
+            && let Some(fleet) = self.fleet.upgrade()
+        {
+            fleet.executor.review_trial_note_stop(id, reason);
         }
     }
 }

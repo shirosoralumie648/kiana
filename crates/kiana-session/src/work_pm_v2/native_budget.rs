@@ -45,6 +45,11 @@ struct RequestBudget {
     limit_usd: f64,
     unpriced: bool,
     attempts_started: u64,
+    #[cfg(feature = "eval-review")]
+    attempts_rejected: u64,
+    trial_trace: Arc<review_transport::Trace>,
+    #[cfg(feature = "eval-review")]
+    trial_stop: Option<Option<crate::subagent::SubagentStopReason>>,
     sealed: bool,
     pending: Option<Pending>,
     activity: ProviderActivity,
@@ -115,7 +120,20 @@ impl AgentSession {
                         ))
                     });
                 }
-                options.base.fetch = Some(review_transport::once(client.clone()));
+                let trace = options
+                    .base
+                    .session_id
+                    .as_deref()
+                    .and_then(|id| guard.trial_trace(id));
+                let Some(trace) = trace else {
+                    return Box::pin(async {
+                        Err(AiError::new(
+                            AiErrorKind::Request,
+                            "review trial has no budget observation",
+                        ))
+                    });
+                };
+                options.base.fetch = Some(review_transport::once(client.clone(), trace));
                 let Some(max) = model.max_tokens.filter(|max| (1..=512).contains(max)) else {
                     return Box::pin(async {
                         Err(AiError::new(
@@ -209,6 +227,40 @@ impl FleetExecutor for WorkFleetExecutor {
         self.admission.tighten(&agent.to_string(), limit_usd);
     }
 
+    #[cfg(feature = "eval-review")]
+    fn review_trial_note_stop(
+        &self,
+        agent: AgentId,
+        reason: Option<crate::subagent::SubagentStopReason>,
+    ) {
+        if self.admission.1
+            && let Ok(mut budgets) = self.admission.0.lock()
+            && let Some(budget) = budgets.get_mut(&agent.to_string())
+        {
+            budget.trial_stop = Some(reason);
+        }
+    }
+
+    #[cfg(feature = "eval-review")]
+    fn review_trial_diagnostics(
+        &self,
+        agent: AgentId,
+    ) -> Option<(u64, u64, u64, u64, u64, u64, &'static str, &'static str)> {
+        let budgets = self.admission.0.lock().ok()?;
+        let budget = budgets.get(&agent.to_string())?;
+        let (calls, rejected, outcome) = budget.trial_trace.snapshot();
+        Some((
+            budget.attempts_started,
+            budget.attempts_rejected,
+            budget.activity.admitted,
+            budget.activity.declined,
+            calls,
+            rejected,
+            outcome,
+            review_trial_stop_label(budget.trial_stop),
+        ))
+    }
+
     fn provider_activity(&self, agent: AgentId) -> Option<ProviderActivity> {
         let budgets = self.admission.0.lock().ok()?;
         let budget = budgets.get(&agent.to_string())?;
@@ -219,7 +271,26 @@ impl FleetExecutor for WorkFleetExecutor {
     }
 }
 
+#[cfg(feature = "eval-review")]
+fn review_trial_stop_label(
+    stop: Option<Option<crate::subagent::SubagentStopReason>>,
+) -> &'static str {
+    match stop {
+        None => "not_observed",
+        Some(None) => "none",
+        Some(Some(reason)) => reason.as_str(),
+    }
+}
+
 impl Admission {
+    fn trial_trace(&self, id: &str) -> Option<Arc<review_transport::Trace>> {
+        self.0
+            .lock()
+            .ok()?
+            .get(id)
+            .map(|budget| budget.trial_trace.clone())
+    }
+
     fn tighten(&self, id: &str, limit_usd: f64) {
         let mut budgets = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(budget) = budgets.get_mut(id) {
@@ -352,6 +423,22 @@ mod tests {
     use kiana_ai::types::{ModelCost, ModelCostTier};
 
     use super::*;
+
+    #[cfg(feature = "eval-review")]
+    #[test]
+    fn review_trial_stop_reason_distinguishes_unobserved_and_length() {
+        use crate::subagent::SubagentStopReason;
+        assert_eq!(review_trial_stop_label(None), "not_observed");
+        assert_eq!(review_trial_stop_label(Some(None)), "none");
+        assert_eq!(
+            review_trial_stop_label(Some(Some(SubagentStopReason::ModelLengthCapped))),
+            "model_length_capped"
+        );
+        assert_eq!(
+            review_trial_stop_label(Some(Some(SubagentStopReason::TokenCapped))),
+            "token_capped"
+        );
+    }
 
     #[test]
     fn maw_04_native_admission_prices_full_input_and_output_at_the_highest_rates() {
