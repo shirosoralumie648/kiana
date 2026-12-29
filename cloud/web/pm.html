@@ -83,7 +83,7 @@
           </div>
         </form>
         <p id="pm-draft-review" role="status" hidden></p>
-        <div id="pm-draft-pending" role="status" hidden>上次提交未确认，可能已经建立工单。请先查看工单；继续会作为新请求，不能取消或重试上次提交。 <button id="pm-draft-pending-continue" type="button">已核对，继续新请求</button></div>
+        <div id="pm-draft-pending" role="status" hidden>上次提交未确认，可能已经建立工单。请先查看工单。去重记录有上限，查不到不代表未执行；超出保留范围重试可能重复派工。 <details id="pm-draft-pending-original" hidden><summary>查看上次提交的内容与范围</summary><pre id="pm-draft-pending-content"></pre></details> <button id="pm-draft-pending-retry" type="button" hidden>核对后重试原请求</button> <button id="pm-draft-pending-continue" type="button">已核对，另发新请求</button></div>
         <div id="pm-completions" aria-label="项目补全"></div>
         <div><button type="button" id="pm-stop" hidden>停止规划</button> <span id="pm-phase" role="status"></span></div>
         <label id="pm-draft-label"><input id="pm-draft" type="checkbox"> 本次浏览器会话保留未发送草稿</label>

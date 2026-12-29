@@ -74,7 +74,7 @@ function controls(){
   $('#send').disabled=busy||!ready||!input.value.trim();
   $('#scope').disabled=busy;
   for(const button of document.querySelectorAll('#suggestions button'))button.disabled=busy;
-  $('#pm-draft-pending-continue').disabled=busy;
+  $('#pm-draft-pending-continue').disabled=busy;$('#pm-draft-pending-retry').disabled=busy;
   $('#auto-read').disabled=$('#planner').disabled=$('#project').disabled=busy;
   input.readOnly=busy;
   $('#mode').textContent=busy?pmText("正在提交…","Submitting…"):
@@ -96,7 +96,7 @@ function leave(reason,login=true){
   chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
-  input.value=$('#criteria').value='';clearTime(); options=fresh();draftReview=null;draftPending=false;draftReviewNotice();draftPendingNotice();scopeLabel();
+  input.value=$('#criteria').value='';clearTime(); options=fresh();draftReview=null;draftPending=false;pendingRetry=null;retrySelected=false;draftReviewNotice();draftPendingNotice();scopeLabel();
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=true;
   document.dispatchEvent(new CustomEvent('console-approvals',{detail:null}));
   $('#access').hidden=false;$('#login').hidden=!login;$('#retry').hidden=login;
@@ -229,13 +229,18 @@ async function refresh(request=null){
     }
   }
 }
+function actionKey(value){
+  if(Array.isArray(value))return '['+value.map(actionKey).join(',')+']';
+  if(value&&typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+actionKey(value[k])).join(',')+'}';
+  return JSON.stringify(value);
+}
 async function send(action){
   if(!usable()||busy||!ready)return false;
-  const key=JSON.stringify(action);
+  const key=actionKey(action);
   const isRetry=retry?.key===key;
   const id=isRetry?retry.id:crypto.randomUUID();
   retry={key,id};
-  if(action.type==='message'){markDraftPending(true);chatLatest();startPlanning(id,action.text,isRetry);}
+  if(action.type==='message'){markDraftPending(true,{version:1,id,key});chatLatest();startPlanning(id,action.text,isRetry);}
   const currentPlanning=action.type==='message'?planning:null;
   const result=await refresh({id,action});
   if(action.type==='message'&&result.ok)markDraftPending(false);
@@ -391,12 +396,16 @@ $('#composer').onsubmit=e=>{
   e.preventDefault();
   const text=input.value.trim();
   if(!text||busy)return;
-  if(draftPending)return warn(pmText('上次提交未确认，请先核对工单。','The previous submission is unconfirmed. Check tickets first.'));
+  if(draftPending&&!retrySelected)return warn(pmText('上次提交未确认，请先核对工单并选择处理方式。','The previous submission is unconfirmed. Check tickets and choose how to proceed.'));
   if(draftReview){draftReviewNotice();return warn(pmText('请先打开派工选项并核对恢复的草稿范围。','Review the restored draft scope before sending.'));}
   if(options.device&&!view?.devices.some(d=>d.id===options.device&&d.online&&d.ceiling.projects.includes(options.project)))return warn(pmText('所选设备或项目不可用，请重新核对范围。','The selected device or project is unavailable. Review the scope.'));
   if(new TextEncoder().encode(text).length>4096)return warn('消息超过 4096 字节，请缩短后发送。');
   const action={type:'message',text,...options};
   try {const time=selectedTime();if(time)action.time=time;}catch(error){return warn(error.message);}
+  if(draftPending){
+    if(!pendingRetry||actionKey(action)!==pendingRetry.key)return warn(pmText('正文、目标或权限与原请求不同，不能重试；请改回原内容或选择新请求。','The text, target or permissions differ from the original. Restore them or choose a new request.'));
+    retry={key:pendingRetry.key,id:pendingRetry.id};
+  }
   if(action.access==='read'&&!action.time)send(action);
   else review(null,action,action.time?pmText("提交时间要求","Submit time requirements"):pmText("派工","Dispatch"),contract({...action,objective:text,project:action.project||pmText("自动选择","Automatic")}));
 };
@@ -552,7 +561,7 @@ $('#logout').onclick=async()=>{
   $('#logout').disabled=true;
   try{
     const reply=await fetch('/api/auth/logout',{method:'POST',headers:accountHeaders(),redirect:'error',signal:AbortSignal.timeout(8000)});
-    if(reply.ok||reply.status===401)leave(pmText("已退出登录。","Signed out."));
+    if(reply.ok||reply.status===401){markDraftPending(false);leave(pmText("已退出登录。","Signed out."));}
     else throw new Error();
   }catch{
     if(account===was){
