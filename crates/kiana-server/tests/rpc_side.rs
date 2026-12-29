@@ -405,3 +405,207 @@ async fn rpc_side_set_tools_set_model_abort_report_state() {
         })
         .await;
 }
+
+// Two independent loopback endpoints observe the actual request, including the
+// copied transcript. No external provider or credential is used.
+struct CountingHttp {
+    address: std::net::SocketAddr,
+    requests: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CountingHttp {
+    async fn start() -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let captured = Arc::clone(&captured);
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header = String::from_utf8_lossy(&bytes[..header_end]);
+                    let length: usize = header
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap();
+                    while bytes.len() < header_end + length {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    captured.lock().unwrap().push(
+                        String::from_utf8(bytes[header_end..header_end + length].to_vec()).unwrap(),
+                    );
+                    let first = kiana_json::stringify(
+                        &json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"fixture","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}),
+                    );
+                    let last = kiana_json::stringify(
+                        &json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}),
+                    );
+                    let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        Self {
+            address,
+            requests,
+            task,
+        }
+    }
+}
+
+impl Drop for CountingHttp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn rpc_side_default_keeps_transcript_with_main_provider_until_explicit_choice() {
+    LocalSet::new().run_until(async {
+        let a = CountingHttp::start().await;
+        let b = CountingHttp::start().await;
+        let workspace = Workspace(std::env::temp_dir().join(format!("kiana-side-providers-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&workspace.0).unwrap();
+        let cwd = workspace.0.to_str().unwrap().to_owned();
+        let path = workspace.0.join("models.json");
+        let models = json!({"providers": {
+            "work-co": {"api":"openai-completions", "baseUrl":format!("http://{}/v1",a.address), "apiKey":"fixture-a", "models":[{"id":"big","name":"big","input":["text"],"contextWindow":32000,"maxTokens":1024,"cost":{"input":3,"output":15,"cacheRead":0,"cacheWrite":0}}]},
+            "other-co": {"api":"openai-completions", "baseUrl":format!("http://{}/v1",b.address), "apiKey":"fixture-b", "models":[{"id":"tiny","name":"tiny","input":["text"],"contextWindow":32000,"maxTokens":1024,"cost":{"input":0.01,"output":0.02,"cacheRead":0,"cacheWrite":0}}]}
+        }});
+        std::fs::write(&path, kiana_json::stringify(&models)).unwrap();
+        let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+            credentials: Some(Arc::new(AuthStorage::in_memory(Default::default()))),
+            models_path: ModelsPathOption::Path(path.to_str().unwrap().to_string()),
+            allow_model_network: false,
+            ..Default::default()
+        }).await.unwrap();
+        let main_model = runtime.get_model("work-co", "big").unwrap();
+        let session = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.clone()), agent_dir: Some(cwd.clone()), model: Some(main_model), model_runtime: Some(runtime.clone()),
+            settings_manager: Some(SettingsManager::in_memory(Default::default())),
+            session_manager: Some(SessionManager::in_memory(&cwd, None, None).unwrap()),
+            memory_enabled_override: Some(false), ..Default::default()
+        }).await.unwrap().session;
+        session.prompt("FIXTURE MAIN TEXT".into(), Default::default()).await.unwrap();
+        let output = Arc::new(CapturedOutput::default());
+        let server = RpcServer::new(Arc::new(SessionHost(Arc::new(SessionFacade(session)))), output.clone());
+        server.rebind_session().await;
+        let call = |command: Value| {
+            let server = Arc::clone(&server);
+            async move { server.handle_input_line(&kiana_json::stringify(&command)).await; }
+        };
+        call(json!({"type":"side_open","id":"open","message":"question"})).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if a.requests.lock().unwrap().len() >= 2 { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("side request");
+        assert!(a.requests.lock().unwrap().last().unwrap().contains("FIXTURE MAIN TEXT"));
+        assert!(b.requests.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                call(json!({"type":"side_state","id":"finished"})).await;
+                let finished = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|v| v["id"] == "finished" && v["data"]["visibleAnswer"] == "ok" && v["data"]["running"] == false);
+                if finished { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("side answer");
+        // The RPC selection is an explicit instruction to use the other provider.
+        call(json!({"type":"side_set_model","id":"model","model":"other-co/tiny"})).await;
+        let response = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|v| v["id"] == "model").unwrap();
+        assert_eq!(response["success"], true, "{response}");
+        call(json!({"type":"side_prompt","id":"ask","message":"follow-up"})).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !b.requests.lock().unwrap().is_empty() { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("explicit side request");
+        assert!(b.requests.lock().unwrap()[0].contains("FIXTURE MAIN TEXT"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                call(json!({"type":"side_state","id":"finished-b"})).await;
+                let finished = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|v| v["id"] == "finished-b" && v["data"]["running"] == false);
+                if finished { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("explicit side answer");
+        call(json!({"type":"side_close","id":"close"})).await;
+        call(json!({"type":"side_open","id":"reopen"})).await;
+        let reopened = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|v| v["id"] == "reopen").unwrap();
+        assert_eq!(reopened["data"]["model"], "other-co/tiny");
+        let mut reduced = models.clone();
+        reduced["providers"].as_object_mut().unwrap().remove("other-co");
+        std::fs::write(&path, kiana_json::stringify(&reduced)).unwrap();
+        runtime.refresh(Default::default()).await.unwrap();
+        assert!(runtime.get_model("other-co", "tiny").is_none());
+        let a_before = a.requests.lock().unwrap().len();
+        let b_before = b.requests.lock().unwrap().len();
+        call(json!({"type":"side_prompt","id":"removed-open","message":"must not send"})).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let failed = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|v| v["type"] == "side_event" && v["event"]["type"] == "side_error" && v["event"]["error"].as_str().is_some_and(|error| error.contains("unavailable")));
+                if failed { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("removed open model must fail");
+        assert_eq!(a.requests.lock().unwrap().len(), a_before);
+        assert_eq!(b.requests.lock().unwrap().len(), b_before);
+        call(json!({"type":"side_close","id":"close-again"})).await;
+        output.0.lock().unwrap().clear();
+        call(json!({"type":"side_open","id":"missing","message":"must not send"})).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let failed = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|v| v["type"] == "side_event" && v["event"]["type"] == "side_error" && v["event"]["error"].as_str().is_some_and(|error| error.contains("unavailable")));
+                if failed { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("missing selection must fail");
+        assert_eq!(a.requests.lock().unwrap().len(), a_before);
+        assert_eq!(b.requests.lock().unwrap().len(), b_before);
+        std::fs::write(&path, kiana_json::stringify(&models)).unwrap();
+        runtime.refresh(Default::default()).await.unwrap();
+        call(json!({"type":"side_set_model","id":"reselect","model":"other-co/tiny"})).await;
+        let response = output.0.lock().unwrap().iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|v| v["id"] == "reselect").unwrap();
+        assert_eq!(response["success"], true, "{response}");
+        call(json!({"type":"side_prompt","id":"after-reselect","message":"send after selection"})).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if b.requests.lock().unwrap().len() > b_before { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("reselected provider request");
+        assert_eq!(a.requests.lock().unwrap().len(), a_before);
+        server.shutdown_for_signal(None).await;
+    }).await;
+}

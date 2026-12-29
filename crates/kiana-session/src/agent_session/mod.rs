@@ -411,7 +411,7 @@ pub(crate) struct Core {
     output_language_override: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
     continuity: Option<Arc<ContinuityRuntime>>,
-    side_session: Mutex<Option<side::ActiveSideSession>>,
+    side_session: Mutex<side::SideState>,
     /// 本会话准备子代理时见过的自定义隔离状态目录。
     ///
     /// `IsolationOptions.state_dir` 是逐次调用参数，启动 sweep 必须知道它才能回收对应目录；
