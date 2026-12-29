@@ -62,12 +62,12 @@ where
     let (err, stderr_error) = match stderr_result {
         Ok((bytes, truncated)) => {
             if truncated {
-                tracing::warn!("managed script stderr exceeded the output limit");
+                kiana_core::tracing::warn!("managed script stderr exceeded the output limit");
             }
             (bytes, None)
         }
         Err(failure) => {
-            tracing::warn!(error = %failure.error, "cannot fully read managed script stderr");
+            kiana_core::tracing::warn!(error = %failure.error, "cannot fully read managed script stderr");
             (failure.kept, Some(failure.error))
         }
     };
