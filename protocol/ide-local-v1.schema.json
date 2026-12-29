@@ -5247,6 +5247,9 @@
       "type": "object",
       "description": "Request body for POST /api/v1/workflows/:id/run.",
       "properties": {
+        "expected_pause_id": { "type": ["string", "null"] },
+        "expected_run_id": { "type": ["string", "null"] },
+        "expected_graph_revision": { "type": ["integer", "null"], "minimum": 1 },
         "action": {
           "type": "string",
           "enum": [
@@ -5423,6 +5426,7 @@
         "pause_requested": {
           "type": "boolean"
         },
+        "pause_id": { "type": ["string", "null"], "description": "Identity of the user pause to confirm on resume." },
         "strategy": {
           "description": "Execution strategy pinned to this Work run. Direct Agent runs have no Work strategy.",
           "enum": ["standard", "ultra_work", null]
@@ -5673,6 +5677,10 @@
       "type": "object",
       "description": "Request body for POST /api/v1/workflows/:id/replay_node.",
       "properties": {
+        "expected_pause_id": { "type": ["string", "null"] },
+        "expected_run_id": { "type": ["string", "null"] },
+        "expected_graph_revision": { "type": ["integer", "null"], "minimum": 1 },
+        "continue_downstream": { "const": true, "description": "Confirm that replay continues downstream. Required when confirming a paused run; omitted legacy requests only work when no user pause is active." },
         "node_id": {
           "type": "string",
           "minLength": 1

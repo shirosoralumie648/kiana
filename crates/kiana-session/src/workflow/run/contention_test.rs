@@ -52,6 +52,119 @@ use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointError;
 
 const RUN_ID: &str = "counted-run";
 
+#[test]
+fn legacy_handles_cannot_release_a_durable_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Rc::new(CountingHost::default());
+    let run = counted_run(dir.path(), host.clone());
+    run.pause_downstream();
+    let pause = run.pause_id().unwrap().unwrap();
+    run.resume_downstream();
+    assert_eq!(run.status(), WorkflowStatus::Paused);
+    assert_eq!(run.pause_id().unwrap().as_deref(), Some(pause.as_str()));
+    assert_eq!(host.calls.get(), 0);
+}
+
+#[test]
+fn legacy_pause_cancels_if_its_storage_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = counted_run(dir.path(), Rc::new(CountingHost::default()));
+    std::fs::write(dir.path().join("runs"), b"not a directory").unwrap();
+    run.pause_downstream();
+    assert!(run.cancellation_token().is_cancelled());
+    std::fs::remove_file(dir.path().join("runs")).unwrap();
+    assert!(matches!(run.status(), WorkflowStatus::Failed { .. }));
+}
+
+#[test]
+fn pause_and_resume_from_another_handle_update_live_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Rc::new(CountingHost::default());
+    let first = counted_run(dir.path(), host.clone());
+    let second = counted_run(dir.path(), host);
+    assert_eq!(first.status(), WorkflowStatus::Ready);
+    let pause = second.try_pause_downstream().unwrap();
+    let snapshot = first.snapshot().unwrap();
+    assert_eq!(snapshot.status, WorkflowStatus::Paused);
+    assert_eq!(snapshot.pause_id.as_deref(), Some(pause.as_str()));
+    assert_eq!(first.status(), WorkflowStatus::Paused);
+    second.resume_downstream_at(Some(&pause)).unwrap();
+    let snapshot = first.snapshot().unwrap();
+    assert_eq!(snapshot.status, WorkflowStatus::Ready);
+    assert_eq!(snapshot.pause_id, None);
+    assert_eq!(first.status(), WorkflowStatus::Ready);
+}
+
+#[test]
+fn failed_pause_write_does_not_report_a_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = counted_run(dir.path(), Rc::new(CountingHost::default()));
+    std::fs::write(dir.path().join("runs"), b"not a directory").unwrap();
+    assert!(run.try_pause_downstream().is_err());
+    assert!(matches!(run.status(), WorkflowStatus::Failed { .. }));
+    std::fs::remove_file(dir.path().join("runs")).unwrap();
+    assert_eq!(run.status(), WorkflowStatus::Ready);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pause_during_first_step_survives_restart_and_confirmation_is_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Rc::new(CountingHost {
+        hold_execution: true,
+        ..Default::default()
+    });
+    let definition = WorkflowDefinition::from_yaml(
+        "schema_version: 1\nid: pause-test\nentry: first\nnodes:\n  - {id: first, type: agent, role: scout, next: second}\n  - {id: second, type: agent, role: scout}\n",
+    ).unwrap();
+    let open = || {
+        WorkflowRun::new(
+            definition.clone(),
+            RUN_ID,
+            Value::Null,
+            vec![],
+            WorkflowCheckpointStore::new(dir.path()),
+            host.clone(),
+        )
+        .unwrap()
+    };
+    let run = open();
+    let mut driver = Box::pin(run.run_until_blocked());
+    tokio::select! {
+        () = host.entered.notified() => {}
+        result = driver.as_mut() => panic!("first step finished early: {result:?}"),
+    }
+    let old_pause = run.try_pause_downstream().unwrap();
+    host.release.notify_one();
+    assert_eq!(driver.await.unwrap(), WorkflowStatus::Paused);
+    assert_eq!(host.calls.get(), 1);
+    drop(run);
+    let restored = open();
+    assert_eq!(restored.status(), WorkflowStatus::Paused);
+    assert_eq!(
+        restored.pause_id().unwrap().as_deref(),
+        Some(old_pause.as_str())
+    );
+    assert!(restored.checkpoint("first").unwrap().is_some());
+    assert!(restored.checkpoint("second").unwrap().is_none());
+    let new_pause = restored.try_pause_downstream().unwrap();
+    assert!(restored.resume_downstream_at(Some(&old_pause)).is_err());
+    assert_eq!(restored.status(), WorkflowStatus::Paused);
+    restored.resume_downstream_at(Some(&new_pause)).unwrap();
+    restored.resume_downstream_at(Some(&new_pause)).unwrap();
+    let mut driver = Box::pin(restored.run_until_blocked());
+    tokio::select! {
+        () = host.entered.notified() => {}
+        result = driver.as_mut() => panic!("second step finished early: {result:?}"),
+    }
+    assert_eq!(host.calls.get(), 2);
+    host.release.notify_one();
+    assert!(matches!(
+        driver.await.unwrap(),
+        WorkflowStatus::Finished { .. }
+    ));
+    assert_eq!(host.calls.get(), 2);
+}
+
 fn manifest_lock_path(root: &Path) -> PathBuf {
     let hash = hex::encode(Sha256::digest(RUN_ID.as_bytes()));
     root.join("runs").join(format!("{hash}.lock"))

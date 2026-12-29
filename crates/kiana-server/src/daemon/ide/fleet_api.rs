@@ -273,7 +273,9 @@ impl State {
                 .map(|ids| json!({"ids": ids}))
                 .map_err(engine_error),
             Route::WorkflowRun(id, operation) => {
-                self.workflows.checkpoint_action(self, &id, operation).await
+                self.workflows
+                    .checkpoint_action(self, &id, operation, &body)
+                    .await
             }
         };
         let _ = pending.reply.send(result);

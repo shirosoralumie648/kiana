@@ -167,7 +167,15 @@ nodes:
     detail = client.request("GET", WORKFLOW, 200)["run"]
     assert detail["message"] == "Inspect the fixture."
     assert detail["activity"] == {"total": 0, "workers": []}
-    client.request("POST", f"{WORKFLOW}/run", 200, {"action": "pause"})
+    paused = client.request("POST", f"{WORKFLOW}/run", 200, {"action": "pause"})["run"]
+    client.request("POST", f"{WORKFLOW}/replay_node", 409, {"node_id": "inspect"})
+    client.request("POST", f"{WORKFLOW}/replay_node", 400, {"node_id": "inspect", "expected_pause_id": paused["pause_id"]})
+    client.request("POST", f"{WORKFLOW}/replay_node", 400, {"node_id": "inspect", "expected_pause_id": paused["pause_id"], "continue_downstream": False})
+    assert client.request("GET", WORKFLOW, 200)["run"]["pause_id"] == paused["pause_id"]
+    newer_pause = client.request("POST", f"{WORKFLOW}/run", 200, {"action": "pause"})["run"]
+    assert newer_pause["pause_id"] != paused["pause_id"]
+    client.request("POST", f"{WORKFLOW}/run", 409, {"action": "resume", "expected_pause_id": paused["pause_id"]})
+    paused = newer_pause
     edited = client.request("POST", f"{WORKFLOW}/patch_live", 200, {"edits": [
         {"kind": "insert_after", "after": "inspect", "node": {
             "id": "verify", "type": "human_gate", "prompt": "Verify the receipt.",
@@ -178,10 +186,11 @@ nodes:
     assert client.request("GET", WORKFLOW, 200)["definition"]["nodes"][0]["end"] == "passed"
     client.request("POST", f"{WORKFLOW}/run", 200, {"action": "approve_gate"})
     wait_event(reader, "workflow.node_updated", lambda event: event["run"]["status"] == "paused")
-    client.request("POST", f"{WORKFLOW}/run", 200, {"action": "resume"})
+    client.request("POST", f"{WORKFLOW}/run", 200, {"action": "resume", "expected_pause_id": paused["pause_id"]})
     wait_event(reader, "workflow.node_updated", lambda event: event["run"]["node_id"] == "verify")
     client.request("POST", f"{WORKFLOW}/run", 200, {"action": "approve_gate"})
     wait_event(reader, "workflow.node_updated", lambda event: event["run"]["status"] == "finished")
+    # Existing v1 replay requests continue downstream when no user pause exists.
     client.request("POST", f"{WORKFLOW}/replay_node", 200, {"node_id": "verify"})
     result = wait_event(reader, "workflow.node_updated", lambda event: event["run"]["node_id"] == "verify")
     assert result["run"]["run_id"] == run_id
