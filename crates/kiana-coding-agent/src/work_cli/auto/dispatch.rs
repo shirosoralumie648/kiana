@@ -17,7 +17,7 @@ pub(super) async fn run(
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     loop {
         let views = read_views(root)?;
-        sync(state, &views);
+        sync_for_reconciliation(state, &views);
         state.cost_usd = state::scan_cost(&profile.sessions);
         state::save(state_dir, state)?;
 
@@ -180,6 +180,23 @@ fn sync(state: &mut state::AutoState, views: &[(String, View)]) {
         }
         if !view.run_id.is_empty() {
             ticket.run_id = view.run_id.clone();
+        }
+    }
+}
+
+// A worker can publish any terminal state before dropping its session lease.
+// Preserve a previously running ticket until reconciliation has acquired it.
+fn sync_for_reconciliation(state: &mut state::AutoState, views: &[(String, View)]) {
+    let running: Vec<String> = state
+        .tickets
+        .iter()
+        .filter(|ticket| ticket.state == "running" && !ticket.exhausted)
+        .map(|ticket| ticket.id.clone())
+        .collect();
+    sync(state, views);
+    for ticket in &mut state.tickets {
+        if running.contains(&ticket.id) {
+            ticket.state = "running".into();
         }
     }
 }
@@ -395,22 +412,55 @@ async fn reconcile(
     let log = state_dir
         .join("logs")
         .join(format!("reconcile-{}.log", short_id(&id)));
-    let mut command = profile.command(exe, &options.project, options.offline, options.no_config);
-    command.args(["work", "reconcile"]).arg(&id);
-    let result = batch::run_logged(command, &log, Some(output), Some(remaining(state)), None)
-        .await
-        .map_err(|error| error.to_string())?;
-    let ticket = &mut state.tickets[index];
-    ticket.log = log.to_string_lossy().into_owned();
-    ticket.elapsed_ms += result.elapsed_ms;
-    if !result.success {
-        ticket.exhausted = true;
-        ticket.failure_reason = format!("对账失败：{}", last_line(&result.stderr));
-        ticket.not_done.push("对账失败，未能确认结果".into());
+    loop {
+        let mut command =
+            profile.command(exe, &options.project, options.offline, options.no_config);
+        command.args(["work", "reconcile"]).arg(&id);
+        let result = batch::run_logged(command, &log, None, Some(remaining(state)), None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let ticket = &mut state.tickets[index];
+        ticket.log = log.to_string_lossy().into_owned();
+        ticket.elapsed_ms += result.elapsed_ms;
+        state.elapsed_ms += result.elapsed_ms;
+        state.cost_usd = state::scan_cost(&profile.sessions);
+        if result.timed_out || state::over_limit(state) {
+            state.limit_reached = true;
+            state::save(state_dir, state)?;
+            return Ok(());
+        }
+        if result.code == Some(super::RECONCILE_BUSY) {
+            // Only reattempt reconciliation. The existing writer remains
+            // authoritative until the OS releases its lease.
+            let started = std::time::Instant::now();
+            tokio::time::sleep(remaining(state).min(Duration::from_millis(500))).await;
+            let waited = started.elapsed().as_millis() as u64;
+            state.elapsed_ms = state.elapsed_ms.saturating_add(waited);
+            state.tickets[index].elapsed_ms =
+                state.tickets[index].elapsed_ms.saturating_add(waited);
+            state::save(state_dir, state)?;
+            if state::over_limit(state) {
+                state.limit_reached = true;
+                return Ok(());
+            }
+            continue;
+        }
+        let views = read_views(&profile.root)?;
+        if result.success {
+            sync(state, &views);
+            state::save(state_dir, state)?;
+            return Ok(());
+        }
+        if !result.success {
+            output.write_line_stderr(&result.stderr);
+            let ticket = &mut state.tickets[index];
+            ticket.exhausted = true;
+            ticket.failure_reason = format!("对账失败：{}", last_line(&result.stderr));
+            ticket.not_done.push("对账失败，未能确认结果".into());
+        }
+        state::save(state_dir, state)?;
+        return Ok(());
     }
-    state.elapsed_ms += result.elapsed_ms;
-    state::save(state_dir, state)?;
-    Ok(())
 }
 
 fn last_line(text: &str) -> String {
@@ -426,4 +476,34 @@ fn last_line(text: &str) -> String {
 
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_states_wait_for_reconciliation_when_writer_was_running() {
+        for published in ["accepted", "failed", "needs_review", "queued"] {
+            let mut state = state::AutoState {
+                tickets: vec![state::TicketState {
+                    id: "ticket".into(),
+                    state: "running".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let views = vec![(
+                "ticket".into(),
+                View {
+                    state: published.into(),
+                    ..Default::default()
+                },
+            )];
+            sync_for_reconciliation(&mut state, &views);
+            assert_eq!(state.tickets[0].state, "running", "published {published}");
+            sync(&mut state, &views);
+            assert_eq!(state.tickets[0].state, published);
+        }
+    }
 }

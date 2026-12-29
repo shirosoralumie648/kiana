@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 pub(super) const ALIAS: &str = "work-auto";
 pub(super) const STATE_VERSION: u32 = 1;
 
+// Internal retryable result from work reconcile when the project writer is busy.
+pub(crate) const RECONCILE_BUSY: i32 = 75;
+
 const HELP: &str = "Usage: kiana work auto --goal <goal> --project <dir> --max-cost <usd> --max-time <duration> [options]
 
   Plan a goal into handoffs, dispatch them in dependency order, review each

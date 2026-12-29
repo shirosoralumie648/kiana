@@ -308,7 +308,20 @@ pub(super) fn default_session(
                 } else {
                     output.write_line_stderr(&format!("Cannot open this project's PM Home. {error}"));
                 }
-                CliExit::new(1)
+                let busy = error.get_ref().is_some_and(|source| {
+                    matches!(
+                        source.downcast_ref::<kiana_session_core::session_writer_lease::SessionWriterLeaseError>(),
+                        Some(kiana_session_core::session_writer_lease::SessionWriterLeaseError::Busy { .. })
+                    )
+                });
+                let code = if busy
+                    && matches!(parsed.pm_handoff.as_ref(), Some(crate::cli::args::Handoff::Reconcile { .. }))
+                {
+                    crate::work_cli::auto::RECONCILE_BUSY
+                } else {
+                    1
+                };
+                CliExit::new(code)
             });
     }
     SessionManager::create(

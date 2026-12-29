@@ -538,6 +538,8 @@ async fn auto_resumes_after_the_process_is_killed() {
     let project = w.cwd.canonicalize().unwrap();
     let hang = Arc::new(AtomicBool::new(false));
     let hang_for_mock = Arc::clone(&hang);
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_for_mock = Arc::clone(&seen);
     Mock::given(method("POST"))
         .respond_with(move |request: &Request| {
             let input = body(request);
@@ -574,6 +576,7 @@ async fn auto_resumes_after_the_process_is_killed() {
             }
             let text = messages_text(&input);
             let label = worker_target(&input, "one", "two");
+            seen_for_mock.lock().unwrap().push(label.to_owned());
             if label == "two" && !text.contains("退回原因") && tool_turns(&input) == 0 {
                 hang_for_mock.store(true, Ordering::SeqCst);
                 return text_reply("slow").set_delay(Duration::from_secs(60));
@@ -616,6 +619,21 @@ async fn auto_resumes_after_the_process_is_killed() {
     drop(stdout);
     drop(stderr);
 
+    // The detached take still owns the project session. This is a temporary
+    // lease conflict, distinguishable from an invalid handoff below.
+    let profile = state_dir.join("profile");
+    let reconcile = |id: &str| {
+        let mut command = w.command();
+        command
+            .env("HOME", profile.join("home"))
+            .env("KIANA_CODING_AGENT_DIR", profile.join("agent"))
+            .env("KIANA_CODING_AGENT_SESSION_DIR", profile.join("sessions"))
+            .args(["work", "reconcile", id]);
+        ops_support::run(&mut command)
+    };
+    let busy = reconcile("00000000-0000-4000-8000-000000000000");
+    ops_support::code(&busy, 75);
+
     let mut command = auto_command(&w, &state_dir, "做出 one.txt 和 two.txt", true);
     command.arg("--json");
     let out = run_long(&mut command);
@@ -634,6 +652,23 @@ async fn auto_resumes_after_the_process_is_killed() {
     assert!(!two["returnReasons"].as_array().unwrap().is_empty());
     assert!(w.cwd.join("one.txt").exists());
     assert!(w.cwd.join("two.txt").exists());
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|label| *label == "one")
+            .count(),
+        2
+    );
+    let requests_before = server.received_requests().await.unwrap().len();
+    let accepted = reconcile(one["id"].as_str().unwrap());
+    ops_support::code(&accepted, 0);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before
+    );
+    let permanent = reconcile("00000000-0000-4000-8000-000000000000");
+    ops_support::code(&permanent, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
