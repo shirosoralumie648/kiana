@@ -204,3 +204,32 @@ fn attachment_notice_keeps_missing_and_skipped_together() {
     assert!(notice.contains("没附上 @bin.dat（不是文本文件）。"));
     assert_eq!(attachment_notice(&[], &[]), None);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn action_picker_preserves_resource_command_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let session = turn_session(dir.path(), Some(vec![ModelInputModality::Text])).await;
+            let runtime = turn_runtime(&session, dir.path());
+            let (mut rpc, mut reader) = Rpc::duplex_for_test(runtime);
+            let mut ui = Ui::new(
+                session.clone(),
+                launch_for(session.session_cwd().as_str()),
+                false,
+            );
+            ui.resources
+                .push(Choice::new("skill:check", "/skill:check", ""));
+            ui.picker = Some(Picker::Actions);
+            ui.query = Editor::new("skill:check 参数");
+            ui.picker_key(&mut rpc, "\r").await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = reader.read(&mut buf).await.unwrap();
+            let request: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(request["type"], "prompt");
+            assert_eq!(request["message"], "/skill:check 参数");
+            assert!(ui.picker.is_none());
+            session.dispose();
+        })
+        .await;
+}
