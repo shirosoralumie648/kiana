@@ -39,8 +39,8 @@ fn assets_match_native_sizes_and_hashes() {
         (
             "template.js",
             TEMPLATE_JS,
-            91977,
-            "03b9f452d8bf953914527c4214a0984d752e984ffe5e1c58543bbf6732aed95b",
+            92155,
+            "7833503662ee45960eed0845e05a820be6aac01ed2fe17ba697f320e3aa0d123",
         ),
         (
             "vendor/marked.min.js",
