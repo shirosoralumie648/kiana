@@ -94,6 +94,13 @@ class ResultBudget:
 
 
 @dataclass(frozen=True)
+class ResultContentBlock:
+    """Visible text channel and display text in a response containing a refusal."""
+    kind: str
+    text: str
+
+
+@dataclass(frozen=True)
 class ResultObject:
     """Terminal result for a turn, including usage, structured output, and failure details."""
     subtype: str
@@ -112,6 +119,7 @@ class ResultObject:
     exit_code: Optional[CiExitCode] = None
     duration_ms: Optional[int] = None
     query_id: Optional[str] = None
+    content_blocks: Optional[list[ResultContentBlock]] = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ResultObject:
@@ -140,6 +148,11 @@ class ResultObject:
             ),
             duration_ms=data.get("duration_ms"),
             query_id=data.get("query_id"),
+            content_blocks=(
+                [ResultContentBlock(kind=block["kind"], text=block["text"])
+                 for block in data["content_blocks"]]
+                if data.get("content_blocks") is not None else None
+            ),
         )
 
 

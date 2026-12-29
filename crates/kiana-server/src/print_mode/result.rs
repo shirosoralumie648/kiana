@@ -1,5 +1,9 @@
 //! Builds print-mode result records and classifies terminal outcomes.
 
+mod invocation;
+
+pub(super) use invocation::InvocationBoundary;
+use invocation::{current_assistant_text, refusal_content_blocks};
 use std::sync::Arc;
 
 use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
@@ -49,6 +53,7 @@ pub(super) fn panel_result(
 ) -> ResultObject {
     ResultObject {
         subtype: ResultSubtype::Success,
+        content_blocks: None,
         result: output,
         session_id,
         num_turns: 0,
@@ -121,13 +126,25 @@ impl InvocationBaseline {
         let result = if terminal.no_answer.is_some() {
             kiana_core::content_retry::no_answer_failure_message(0)
         } else {
-            loop_guard_stop_message(session)
-                .or_else(|| session.last_assistant_text())
+            terminal
+                .current_assistant
+                .as_ref()
+                .and_then(current_assistant_text)
                 .unwrap_or_default()
         };
+        let content_blocks = terminal
+            .refused
+            .then(|| {
+                terminal
+                    .current_assistant
+                    .as_ref()
+                    .and_then(refusal_content_blocks)
+            })
+            .flatten();
         ResultObject {
             subtype,
             result,
+            content_blocks,
             session_id: session.session_id(),
             num_turns: after
                 .assistant_messages
@@ -205,6 +222,8 @@ pub(super) struct InvocationTerminal {
     max_retries: bool,
     interrupted: bool,
     refused: bool,
+    current_assistant: Option<kiana_ai::types::AssistantMessage>,
+    unverified_message: bool,
     no_answer: Option<kiana_core::content_retry::EmptyReplyKind>,
 }
 
@@ -215,6 +234,7 @@ impl InvocationTerminal {
         reminders: u32,
         prompt_error: bool,
         per_turn_schema: Option<&serde_json::Value>,
+        invocation: &InvocationBoundary,
     ) -> Self {
         let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled)
             || session.permission_interrupted();
@@ -233,30 +253,35 @@ impl InvocationTerminal {
                 budget = Some(result_budget(session, reason, snapshot.as_ref()));
             }
         }
-        let latest = latest_assistant_message(session);
-        let refused = latest
+        let current_assistant = session
+            .invocation_assistant()
+            .or_else(|| invocation.assistant(session));
+        if prompt_error && current_assistant.is_none() && !interrupted && budget.is_none() {
+            stop_reason = None;
+        }
+        let refused = current_assistant
             .as_ref()
-            .and_then(|message| message.as_assistant())
             .is_some_and(|assistant| assistant.is_model_refusal());
         let mut no_answer = None;
         if !interrupted && budget.is_none() && stop_reason != Some(StopReason::Aborted) {
-            if latest.as_ref().is_some_and(is_loop_guard_stop_message) {
+            if current_assistant.as_ref().is_some_and(|assistant| {
+                assistant.raw_stop_reason.as_deref() == Some("loopDetected")
+            }) {
                 stop_reason = Some(StopReason::Error);
             } else if !prompt_error && stop_reason == Some(StopReason::Stop) {
-                no_answer = latest.as_ref().and_then(|message| match message {
-                    kiana_agent_core::AgentMessage::Standard(
-                        kiana_ai::types::Message::Assistant(assistant),
-                    ) => kiana_core::content_retry::classify_empty_reply(assistant),
-                    _ => None,
-                });
+                no_answer = current_assistant
+                    .as_ref()
+                    .and_then(kiana_core::content_retry::classify_empty_reply);
             }
         }
-        let structured_output = if refused {
+        let structured_output = if refused || (prompt_error && current_assistant.is_none()) {
             None
         } else {
             session.structured_output().or_else(|| {
                 per_turn_schema.and_then(|schema| {
-                    let text = session.last_assistant_text()?;
+                    let text = current_assistant
+                        .as_ref()
+                        .and_then(current_assistant_text)?;
                     extract_structured_output(&text, schema)
                 })
             })
@@ -264,6 +289,7 @@ impl InvocationTerminal {
         if structured_output.is_some() {
             no_answer = None;
         }
+        let unverified_message = current_assistant.is_none() && structured_output.is_none();
         let max_retries = !refused
             && (session.structured_output_max_retries_exceeded()
                 || (reminders == STRUCTURED_OUTPUT_MAX_ATTEMPTS
@@ -278,6 +304,8 @@ impl InvocationTerminal {
             max_retries,
             interrupted,
             refused,
+            current_assistant,
+            unverified_message,
             no_answer,
         }
     }
@@ -286,6 +314,7 @@ impl InvocationTerminal {
         self.budget.is_some()
             || self.max_retries
             || self.refused
+            || self.unverified_message
             || self.structured_output.is_some()
             || self.no_answer.is_some()
             || matches!(
@@ -303,6 +332,7 @@ impl InvocationTerminal {
             ResultSubtype::ErrorMaxStructuredOutputRetries
         } else if prompt_error
             || self.refused
+            || self.unverified_message
             || self.no_answer.is_some()
             || matches!(
                 self.stop_reason,
@@ -407,38 +437,6 @@ fn is_loop_guard_stop_message(message: &kiana_agent_core::AgentMessage) -> bool 
         kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(assistant))
             if assistant.raw_stop_reason.as_deref() == Some("loopDetected")
     )
-}
-
-/// 取最新一条 assistant 消息；无回答判定与 loop guard 判定共用同一次读取。
-fn latest_assistant_message(session: &dyn PrintSession) -> Option<kiana_agent_core::AgentMessage> {
-    session
-        .messages()
-        .into_iter()
-        .rev()
-        .find(|message| message.role() == "assistant")
-}
-
-/// 最新一条 assistant 消息若是 loop guard 硬停，返回给用户看的原因。
-///
-/// 只看最新 assistant，允许其后跟着本次硬停补写的 toolResult：用户回复“继续”并成功
-/// 之后，历史里的 `loopDetected` 消息不应再让当前调用失败。
-fn loop_guard_stop_message(session: &dyn PrintSession) -> Option<String> {
-    let latest = latest_assistant_message(session)?;
-    let latest = &latest;
-    if !is_loop_guard_stop_message(latest) {
-        return None;
-    }
-    match latest {
-        kiana_agent_core::AgentMessage::Standard(kiana_ai::types::Message::Assistant(
-            assistant,
-        )) => Some(
-            assistant
-                .error_message
-                .clone()
-                .unwrap_or_else(|| "Stopped by the loop guard (loopDetected).".to_string()),
-        ),
-        _ => None,
-    }
 }
 
 /// 标准 assistant 消息的文本分支（TS `assistantMsg.stopReason` 等）。

@@ -132,8 +132,8 @@ mod commands;
 mod guidance;
 mod result;
 use self::result::{
-    InvocationBaseline, InvocationTerminal, ResultContext, is_retained_failure, panel_result,
-    standard_assistant_exit_code,
+    InvocationBaseline, InvocationBoundary, InvocationTerminal, ResultContext, is_retained_failure,
+    panel_result, standard_assistant_exit_code,
 };
 pub use guidance::{
     MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,
@@ -266,6 +266,14 @@ pub trait PrintSession: Send + Sync {
             .collect();
         let trimmed = kiana_json::js_trim(&text);
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+    /// Whether this host tracks completed assistants within each invocation.
+    fn has_invocation_assistant_tracking(&self) -> bool {
+        false
+    }
+    /// Returns the assistant completed during this invocation, if any.
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        None
     }
     /// Returns the reason the most recent assistant turn stopped.
     fn last_stop_reason(&self) -> Option<StopReason> {
@@ -665,6 +673,14 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn last_assistant_text(&self) -> Option<String> {
         self.0.get_last_assistant_text()
+    }
+
+    fn has_invocation_assistant_tracking(&self) -> bool {
+        true
+    }
+
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        self.0.last_invocation_assistant()
     }
 
     fn last_stop_reason(&self) -> Option<StopReason> {
@@ -1469,6 +1485,7 @@ impl PrintRun {
             text.push_str("\n\nRespond with valid JSON matching this JSON Schema:\n");
             text.push_str(&kiana_json::js_object::stringify(schema));
         }
+        let invocation = InvocationBoundary::capture(&*session);
         let baseline = (self.mode != PrintOutputMode::Text || last_message.is_some())
             .then(|| InvocationBaseline(session.session_stats()));
         let prompt_options = PromptOptions {
@@ -1487,11 +1504,7 @@ impl PrintRun {
         }
 
         let mut reminders = 0;
-        let reminder_text = if session_structured {
-            STRUCTURED_OUTPUT_REMINDER
-        } else {
-            "Respond with valid JSON matching the requested JSON Schema."
-        };
+        let reminder_text = structured_reminder(session_structured);
         let (session, terminal) = loop {
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
                 return Ok(0);
@@ -1503,6 +1516,7 @@ impl PrintRun {
                 reminders,
                 prompt_error.is_some(),
                 per_turn_schema.as_ref(),
+                &invocation,
             );
             if !structured || prompt_error.is_some() || terminal.stops_reminders() {
                 break (session, terminal);
@@ -2176,6 +2190,14 @@ async fn dispose_runtime(host: &Arc<dyn PrintRuntimeHost>, shared: &Arc<SharedSt
     }
     host.dispose().await;
     true
+}
+
+fn structured_reminder(session_structured: bool) -> &'static str {
+    if session_structured {
+        STRUCTURED_OUTPUT_REMINDER
+    } else {
+        "Respond with valid JSON matching the requested JSON Schema."
+    }
 }
 
 #[cfg(test)]

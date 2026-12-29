@@ -10,10 +10,6 @@
 //!
 //! TS 测试用 mock（`sessionManager.getHeader()` 返回 `undefined`），因此这里同样用
 //! `MockHost`/`MockSession`，不触碰进程级 stdout/stderr。
-
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
-
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{
@@ -40,21 +36,19 @@ use kiana_session::agent_session::{
 };
 use kiana_session::agent_session_runtime::{ForkSessionResult, SessionReplacementResult};
 use kiana_session_core::session_manager::SessionHeader;
-
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
 const RUNTIME_ORDER_FIXTURE: &str = include_str!("fixtures/json_event/runtime_order_cases.json");
 const HEADER_FIXTURE: &str = include_str!("fixtures/print_mode/header.json");
 const HEADER_RAW_FIXTURE: &str = include_str!("fixtures/print_mode/header_raw.json");
-
 // ============================================================================
 // 测试夹具
 // ============================================================================
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-
 /// 在 `LocalSet` 上驱动 `!Send` future（与生产调用方一致）。
 fn run<F: std::future::Future>(future: F) -> F::Output {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -63,7 +57,6 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .expect("tokio runtime");
     runtime.block_on(tokio::task::LocalSet::new().run_until(future))
 }
-
 /// 记录写入的 [`RawStdout`] 替身（spec §2.8 的测试纪律：不触进程级 stdout）。
 #[derive(Default)]
 struct CaptureStdout {
@@ -246,6 +239,15 @@ impl PrintSession for MockSession {
         state.messages.clone()
     }
 
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        lock(&self.state)
+            .messages
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .cloned()
+    }
+
     fn header(&self) -> Option<SessionHeader> {
         let mut state = lock(&self.state);
         state.header_calls += 1;
@@ -306,8 +308,6 @@ impl PrintSession for MockSession {
             let agent = state.agent.clone();
             (result, listener, events, wait_for_dispose_started, agent)
         };
-        // 子进程信号场景：等信号处理器真正进入 dispose（最多 5s，避免无信号时永久挂起），
-        // 这样「main 在处理器完成前返回」是确定性的，不依赖机器负载。
         if let Some(counter) = wait_for_dispose_started {
             for _ in 0..500 {
                 if counter.load(std::sync::atomic::Ordering::SeqCst) > 0 {

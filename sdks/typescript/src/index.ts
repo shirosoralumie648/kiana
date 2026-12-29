@@ -50,6 +50,7 @@ export type {
   ProtocolStopReason,
   QueryInput,
   ResultBudget,
+  ResultContentBlock,
   ResultErrorCategory,
   ResultObject,
   ResultSubtype,

@@ -558,7 +558,11 @@ impl Core {
     /// 记录 assistant 终态，并在重试成功后结束自动重试计数。
     fn record_assistant_end(&self, final_message: &AgentMessage) {
         if let Some(assistant) = as_assistant(final_message) {
-            lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+            {
+                let mut invocation = lock(&self.invocation);
+                invocation.last_stop_reason = Some(assistant.stop_reason);
+                invocation.last_assistant = Some(assistant.clone());
+            }
             *lock(&self.last_assistant_message) = Some(assistant.clone());
             if assistant.stop_reason != StopReason::Error
                 && assistant.stop_reason != StopReason::Length
@@ -621,7 +625,11 @@ impl Core {
             });
             lock(&self.entry_ids_by_message).insert(message_key(message), entry_id);
         }
-        lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+        {
+            let mut invocation = lock(&self.invocation);
+            invocation.last_stop_reason = Some(assistant.stop_reason);
+            invocation.last_assistant = Some(assistant.clone());
+        }
         *lock(&self.last_assistant_message) = Some(assistant.clone());
     }
 
