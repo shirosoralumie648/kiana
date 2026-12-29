@@ -212,7 +212,10 @@ def names_real_failure(claimed, jobs, recorded=""):
 def push_problems(branch, commits, root=devloop.ROOT):
     """While the shared branch is red, only repairs may be pushed on top of it."""
     texts = {c: devloop.git("log", "-1", "--format=%B", c, root=root) for c in commits}
-    free = lambda text: OVERRIDE.search(text) or text.startswith("Revert ")
+
+    def free(text):
+        return OVERRIDE.search(text) or text.startswith("Revert ")
+
     if all(free(text) for text in texts.values()):
         return []
     state = read(branch)

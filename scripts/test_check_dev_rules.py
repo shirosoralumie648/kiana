@@ -1,9 +1,11 @@
 """Break each kind of rule on purpose and check that the self-check notices."""
 
 from pathlib import Path
+import json
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 import check_dev_rules
@@ -185,6 +187,42 @@ class Brief(unittest.TestCase):
         self.assertTrue(devloop.matches("a/c.rs", ["a/**/*.rs"]))
         self.assertFalse(devloop.matches("a/b/c.rs", ["a/*.rs"]))
         self.assertFalse(devloop.matches("a/x/c.rs", ["a/**", "!a/x/**"]))
+
+
+class PythonTools(unittest.TestCase):
+    # The gate-contract job installs ruff and runs this. Other jobs and computers may not have it.
+    @unittest.skipUnless(shutil.which("ruff"), "needs ruff from scripts/requirements-dev.txt")
+    def test_python_lint_checks_existing_and_new_scripts(self):
+        ruff = shutil.which("ruff")
+        checks = json.loads((ROOT / "scripts/precheck.json").read_text(encoding="utf-8"))["checks"]
+        command = next(check["run"] for check in checks if check["name"] == "Python 常见错误")
+        self.assertIn("ruff check --config 'include = [\"scripts/**/*.py\"]' scripts",
+                      (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8"))
+        listed = subprocess.run([ruff, *command[1:-1], "--show-files", command[-1]], cwd=ROOT,
+                                capture_output=True, text=True, check=True)
+        covered = {Path(line).resolve() for line in listed.stdout.splitlines()}
+        tracked = subprocess.run(["git", "ls-files", "scripts/*.py"], cwd=ROOT,
+                                 capture_output=True, text=True, check=True)
+        expected = {(ROOT / line).resolve() for line in tracked.stdout.splitlines()}
+        self.assertTrue(expected)
+        self.assertFalse(expected - covered, f"ruff missed: {expected - covered}")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
+            (root / "scripts/nested").mkdir(parents=True)
+            for name in ("existing.py", "nested/new.py"):
+                script = root / "scripts" / name
+                script.write_text("print(undefined_name)\n", encoding="utf-8")
+                run = subprocess.run([ruff, *command[1:]], cwd=root, capture_output=True, text=True)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("F821", run.stdout)
+                self.assertIn(name, run.stdout)
+                script.unlink()
+
+    def test_pyright_paths_match_real_files(self):
+        config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pyright"]
+        for pattern in config["include"]:
+            self.assertTrue(any(path.is_file() for path in ROOT.glob(pattern)), f"pyright 的 {pattern} 没有匹配到文件")
 
 
 if __name__ == "__main__":

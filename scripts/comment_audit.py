@@ -32,7 +32,7 @@ from pathlib import Path
 # Keep the read-only check from creating an import cache beside the script.
 sys.dont_write_bytecode = True
 
-from rust_lex import lex_rust as rust_tokens
+from rust_lex import lex_rust as rust_tokens  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_CSV = ROOT / "target" / "kiana-comment-audit" / "scan.csv"
@@ -319,7 +319,6 @@ def write_csv(findings: list[Finding], target: Path) -> None:
 def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     by_category = Counter(item.category for item in findings)
     by_area = Counter(item.area for item in findings)
-    by_crate = Counter(item.crate for item in findings if item.crate)
     a_items = [item for item in findings if item.category == "A"]
     d_items = [item for item in findings if item.category == "D"]
     top_files = Counter(item.path for item in a_items)
@@ -335,8 +334,8 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     lines.append("")
     lines.append(f"- 扫描文件：{files_scanned}")
     lines.append(f"- 命中行：{len(findings)}")
-    lines.append(f"- 完整逐行清单：[`scan.csv`](scan.csv)")
-    lines.append(f"- 可直接处理：A 类 [`scan-A.csv`](scan-A.csv)、D 类 [`scan-D.csv`](scan-D.csv)")
+    lines.append("- 完整逐行清单：[`scan.csv`](scan.csv)")
+    lines.append("- 可直接处理：A 类 [`scan-A.csv`](scan-A.csv)、D 类 [`scan-D.csv`](scan-D.csv)")
     lines.append("")
     lines.append("## 分类口径")
     lines.append("")

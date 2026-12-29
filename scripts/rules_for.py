@@ -45,7 +45,10 @@ def plain(text):
 def fit(sections, limit=LIMIT, pinned=()):
     """Drop unpinned lines, most lines first, and say how many were left out."""
     sections = [(title, list(lines)) for title, lines in sections if lines]
-    is_pinned = lambda line: any(line.startswith(f"- {p} ") for p in pinned)
+
+    def is_pinned(line):
+        return any(line.startswith(f"- {p} ") for p in pinned)
+
     dropped = 0
 
     def render():
@@ -76,7 +79,7 @@ def rule_line(r):
 
 
 def brief(files, root=devloop.ROOT):
-    lessons = [l for l in devloop.read_lessons(root) if l.active]
+    lessons = [lesson for lesson in devloop.read_lessons(root) if lesson.active]
     rules = relevant(files, devloop.read_rules(root))
     styled = [r for r in rules if is_style(r)]
     rule_title = "规则（Rust 写法靠人看，细则见 docs/wiki/maintainer/rust-style.md）：" if styled else "规则："
@@ -85,7 +88,7 @@ def brief(files, root=devloop.ROOT):
     return fit([
         ("决定（冲突时先问用户）：", [f"- {d.id} {d.text}（{plain(d.source)}）" for d in relevant(files, devloop.read_decisions(root))]),
         (rule_title, [rule_line(r) for r in rules]),
-        ("教训：", [f"- {l.id} {l.rule}。{l.fields['原因']}" for l in relevant(files, lessons)]),
+        ("教训：", [f"- {hit.id} {hit.rule}。{hit.fields['原因']}" for hit in relevant(files, lessons)]),
         ("收工前：", [f"- python3 scripts/precheck.py（{len(checks)} 项" + (f"，要编译：{'、'.join(slow)}" if slow else "") + "）"]
          if checks else []),
     ], pinned=[r.id for r in styled])
