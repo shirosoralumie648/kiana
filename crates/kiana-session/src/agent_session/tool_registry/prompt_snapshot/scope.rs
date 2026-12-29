@@ -84,7 +84,10 @@ pub(super) fn guard_commit_ok(entries: &[SessionEntry], guard: &BranchGuard) -> 
     };
     entries[start..].iter().all(|entry| {
         matches!(entry, SessionEntry::Custom(custom)
-        if scope_at_marker(entry).is_none() && !custom.custom_type.starts_with("kiana."))
+        if scope_at_marker(entry).is_none()
+            && (!custom.custom_type.starts_with("kiana.")
+                // This usage receipt is metadata and never enters the model projection.
+                || custom.custom_type == crate::agent_session::request_compile::WORK_COMPILE_ENTRY))
     })
 }
 
@@ -172,6 +175,29 @@ mod tests {
             .unwrap();
         assert!(guard_commit_ok(&manager.get_branch(None), &guard));
         focus(&mut manager, Some(WorkId(1)));
+        assert!(!guard_commit_ok(&manager.get_branch(None), &guard));
+    }
+
+    #[test]
+    fn guard_accepts_work_compile_receipt_but_not_other_reserved_records() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None).unwrap();
+        focus(&mut manager, Some(WorkId(1)));
+        let guard = branch_guard(&manager.get_branch(None));
+        manager
+            .append_custom_entry(
+                crate::agent_session::request_compile::WORK_COMPILE_ENTRY,
+                Some(json!({"purpose": "MainTurn"})),
+            )
+            .unwrap();
+        let branch = manager.get_branch(None);
+        assert!(
+            kiana_session_core::session_manager::session_entry_to_context_messages(
+                branch.last().unwrap()
+            )
+            .is_empty()
+        );
+        assert!(guard_commit_ok(&branch, &guard));
+        snapshot(&mut manager, 2, "changed");
         assert!(!guard_commit_ok(&manager.get_branch(None), &guard));
     }
 

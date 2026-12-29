@@ -143,7 +143,7 @@ impl Report {
                 "prefixDigest":self.prefix,"workPrefixDigest":self.work_prefix,"masked":self.masked,"report":self.view
             });
             if let Err(reason) =
-                core.append_work_control(&self.session, "kiana.work.compile", event)
+                core.append_work_control(&self.session, super::WORK_COMPILE_ENTRY, event)
                 && let Some(runtime) = &core.continuity
             {
                 runtime.push_diagnostic(format!("Work compile report: {reason}"));

@@ -487,8 +487,32 @@ async fn prompt_notes_stay_in_their_work_scope() {
         let b = engine.create("B", Vec::new()).await.unwrap();
         engine.focus(a.work_id).await.unwrap();
         prompt_once(&harness, "A first").await;
+        let entries_before_update = harness.session_entries().len();
         write(&cwd, "AGENTS.md", "A_NOTE_PRIVATE_CANARY");
         let a_update = prompt_once(&harness, "A update").await;
+        let update_entries = harness.session_entries();
+        let update_entries = &update_entries[entries_before_update..];
+        let receipt = update_entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    kiana_session_core::session_manager::SessionEntry::Custom(custom)
+                        if custom.custom_type == "kiana.work.compile"
+                )
+            })
+            .expect("A update must record its compile receipt");
+        let note = update_entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    kiana_session_core::session_manager::SessionEntry::CustomMessage(message)
+                        if message.custom_type == "kiana.prompt.note.v1"
+                )
+            })
+            .expect("A update must persist its confirmed note");
+        assert!(receipt < note);
         assert!(
             user_texts(&a_update.messages)
                 .iter()
