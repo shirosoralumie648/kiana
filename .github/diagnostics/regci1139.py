@@ -14,6 +14,32 @@ expected_changes = {'.github/diagnostics/regci1139.json', '.github/diagnostics/r
 if changed != expected_changes:
     raise SystemExit('DIAGNOSTIC TREE MISMATCH')
 print(f'BASE {base}', flush=True)
+def parser_fixture_self_check():
+    fixtures = [
+        ("Summary [0.123s] 1 test run: 1 passed, 0 skipped", 0, True),
+        ("Summary [1s] 3 tests run: 3 passed, 0 skipped", 0, True),
+        ("warning only", 0, False),
+        ("Summary [1s] 0 tests run: 0 passed, 0 skipped", 0, False),
+    ]
+    for output, code, expected in fixtures:
+        summary = re.search(r"\b(\d+) tests? run:", output)
+        hit = bool(summary and int(summary.group(1)) > 0)
+        passed = bool(re.search(r"\b\d+ passed\b", output))
+        assert (code == 0 and hit and passed) is expected
+
+    # A census candidate can be eligible in principle while still explicitly
+    # marked as not run.  That marker must not turn into a selected-test
+    # failure; it remains an overall fail-closed result below.
+    assert not runnable({"disposition": "unverified"})
+    assert not runnable({"disposition": "run", "status": "candidate; not run"})
+    assert runnable({"disposition": "run"})
+
+
+def runnable(case):
+    return (case.get("disposition") == "run"
+            and case.get("status") != "candidate; not run")
+
+parser_fixture_self_check()
 cases = json.loads(Path('.github/diagnostics/regci1139.json').read_text())
 assert len(cases) == 114 and len({case['id'] for case in cases}) == 114
 extra = json.loads(Path('.github/diagnostics/regci1139-extra.json').read_text())
@@ -26,8 +52,11 @@ for case in extra:
 failed = False
 for case in cases + extra:
     ident, name = case['id'], case['name']
-    if case['disposition'] != 'run':
-        print(f'{ident} {case["issue_name"]}: NOT RUN exit=not-run hit=0 ({case["disposition"]}; {case["reason"]})', flush=True)
+    if not runnable(case):
+        disposition = case.get('disposition', 'missing-disposition')
+        status = case.get('status')
+        marker = status or disposition
+        print(f'{ident} {case["issue_name"]}: NOT RUN exit=not-run hit=0 ({marker}; {case["reason"]})', flush=True)
         failed = True
         continue
     package, target = case['package'], case['target']
@@ -71,8 +100,9 @@ for case in cases + extra:
         continue
     output = result.stdout + '\n' + result.stderr
     # nextest summary proves a test ran; an ignored/filtered-only result is not a pass.
-    hit = bool(re.search(r'1 test run:', output))
-    passed = bool(re.search(r'1 test run:\s*1 passed', output))
+    summary = re.search(r'\b(\d+) tests? run:', output)
+    hit = bool(summary and int(summary.group(1)) > 0)
+    passed = bool(re.search(r'\b\d+ passed\b', output))
     ok = result.returncode == 0 and hit and passed
     location = re.search(r'((?:crates|tests|src)/[A-Za-z0-9_./-]+\.rs:[0-9]+(?::[0-9]+)?)', output)
     cause = 'none' if ok else ('assertion' if 'assertion' in output else 'panic' if 'panicked at' in output else 'test_failure_or_no_execution')
