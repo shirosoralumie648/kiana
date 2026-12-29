@@ -138,6 +138,23 @@ fn normalized_raw_message(raw: &JsonObject) -> AgentMessage {
 ///
 /// TS: `session-manager.ts#sessionEntryToContextMessages`
 pub fn session_entry_to_context_messages(entry: &SessionEntry) -> Vec<AgentMessage> {
+    if let SessionEntry::CustomMessage(note) = entry
+        && note.custom_type == "kiana.prompt.note.v1"
+        && note
+            .details
+            .as_ref()
+            .and_then(|data| data.get("schemaVersion"))
+            .and_then(JsonValue::as_u64)
+            == Some(1)
+        && let Some(message) = note
+            .details
+            .as_ref()
+            .and_then(|data| data.get("message"))
+            .and_then(|message| serde_json::from_value::<AgentMessage>(message.clone()).ok())
+            .filter(|message| matches!(message, AgentMessage::Standard(Message::User(_))))
+    {
+        return vec![message];
+    }
     match entry {
         SessionEntry::Message(entry) => {
             // TS 原样返回 `entry.message`：从文件加载且原始对象带有 typed 视图之外的键时，
