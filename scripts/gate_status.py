@@ -131,6 +131,32 @@ def record_issue():
     return None
 
 
+def claim_issue(branch, state):
+    """Find the sole open gate issue for this branch's current red run."""
+    if state.get("state") != "红":
+        return None, f"{branch} 当前不是红灯（{state.get('state', '未知')}），不写认领评论。"
+    issues = api(f"issues?labels={LABEL}&state=open&per_page=100")
+    if issues is None:
+        return None, "读不到未关闭的红灯记录，不写认领评论。"
+    if len(issues) >= 100:
+        return None, "未关闭的红灯记录过多，无法确认唯一匹配项，不写认领评论。"
+
+    matches = []
+    for issue in issues:
+        body = issue.get("body") or ""
+        branch_line = re.match(r"`([^`]+)` 的检查是红的。", body)
+        recent = re.search(r"^- 最近一次：`([0-9a-f]{8,40})`(?:，|$)", body, re.M)
+        if branch_line and branch_line[1] == branch and recent and state.get("sha", "").startswith(recent[1]):
+            matches.append(issue)
+    if len(matches) != 1:
+        return None, (
+            "没有与当前红灯分支和提交匹配的未关闭记录，不写认领评论。"
+            if not matches
+            else "有多条记录匹配当前红灯，无法确认唯一记录，不写认领评论。"
+        )
+    return matches[0], None
+
+
 def claim(issue):
     comments = api(f"issues/{issue['number']}/comments?per_page=100") or []
     names = [re.match(r"接手[:：]\s*(.+)", c["body"] or "") for c in comments]
@@ -324,10 +350,14 @@ def main():
             print(f"::warning::没能更新红灯记录：{type(error).__name__}: {error}")
         return 0
     if args.claim:
-        issue = record_issue()
+        state = read(args.branch)
+        issue, problem = claim_issue(args.branch, state)
+        if problem:
+            print(problem)
+            return 0 if state.get("state") in ("绿", "未知") else 2
         if not issue:
-            print("现在没有红灯记录。如果检查确实是红的，直接告诉用户你在修。")
-            return 0
+            print("现在没有可认领的红灯记录。")
+            return 2
         ok = api(f"issues/{issue['number']}/comments", "POST", {"body": f"接手：{args.claim}"})
         print(f"已写上：{args.claim} 在修 #{issue['number']}" if ok
               else f"没能写上（需要 GitHub 登录）。请直接告诉用户你在修 #{issue['number']}。")
