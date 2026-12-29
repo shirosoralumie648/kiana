@@ -493,9 +493,17 @@ fn print_row(name: &str, info: Option<&meta::Meta>, note: &str) -> io::Result<()
 
 fn list_entries(dirs: Vec<PathBuf>) -> io::Result<Vec<(String, PathBuf)>> {
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    for dir in dirs {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
+    for (index, dir) in dirs.into_iter().enumerate() {
+        let directory_entries =
+            match fs::read_dir(&dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>()) {
+                Ok(entries) => entries,
+                Err(error) if index > 0 => {
+                    writeln!(io::stderr().lock(), "无法读取旧终端目录：{error}")?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        for entry in directory_entries {
             let file = entry.file_name();
             let Some(file) = file.to_str() else { continue };
             let name = file
@@ -593,6 +601,27 @@ mod tests {
         assert!(entries.contains(&("long-name".into(), fallback)));
     }
     use super::*;
+
+    #[test]
+    fn unreadable_legacy_directory_does_not_hide_selected_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("selected");
+        let legacy = temp.path().join("legacy");
+        fs::create_dir(&selected).unwrap();
+        fs::create_dir(&legacy).unwrap();
+        fs::write(selected.join("main.json"), "").unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o300)).unwrap();
+        let result = list_entries(vec![selected.clone(), legacy.clone()]);
+        let selected_error = list_entries(vec![legacy.clone()]);
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), vec![("main".to_owned(), selected)]);
+        assert_eq!(
+            selected_error.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn fnv1a64_matches_the_reference_vector() {
