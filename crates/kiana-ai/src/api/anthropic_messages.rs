@@ -70,6 +70,7 @@ use futures::StreamExt;
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
+use crate::api::anthropic_tool_ids::normalize_anthropic_history;
 use crate::api::constrained_sampling::{
     UnsupportedStrictSchemaKeywordCheck, get_json_schema_tool_parameters,
     resolve_json_schema_strict_sampling,
@@ -2964,26 +2965,6 @@ struct BuiltParams {
     provider_thinking_level: Option<AnthropicEffort>,
 }
 
-fn normalize_tool_call_id(id: &str) -> String {
-    // TS: `id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64)`。正则按 **UTF-16 code unit**
-    // 匹配，因此星平面字符（代理对）会变成两个下划线；`.slice(0, 64)` 同样按 code unit。
-    let replaced: Vec<u16> = id
-        .encode_utf16()
-        .map(|unit| {
-            let is_ascii_alphanumeric = u16::from(b'a') <= unit && unit <= u16::from(b'z')
-                || u16::from(b'A') <= unit && unit <= u16::from(b'Z')
-                || u16::from(b'0') <= unit && unit <= u16::from(b'9');
-            if is_ascii_alphanumeric || unit == u16::from(b'_') || unit == u16::from(b'-') {
-                unit
-            } else {
-                u16::from(b'_')
-            }
-        })
-        .take(64)
-        .collect();
-    String::from_utf16_lossy(&replaced)
-}
-
 /// `isAnthropicStrictUnsupportedKeyword(key, value)`。
 ///
 /// 判定 strict 模式下必须从 schema 剔除的关键字：固定的 11 个不支持关键字；`minItems` 只
@@ -3677,11 +3658,8 @@ fn build_params(
         .map(get_system_message_text)
         .unwrap_or_default();
     // 工具调用 ID 先按 Anthropic 的字符集与长度限制归一化（复刻 TS 正则的 UTF-16 语义）。
-    let transformed_messages = transform_messages_with(
-        &context.0.messages,
-        model,
-        Some(&|id, _model, _source| normalize_tool_call_id(id)),
-    );
+    let mut transformed_messages = transform_messages_with(&context.0.messages, model, None);
+    normalize_anthropic_history(&mut transformed_messages, model)?;
     let conversation_messages = if initial_system_message.is_some() {
         transformed_messages
             .get(1..)
@@ -4013,12 +3991,6 @@ mod tests {
             get_cache_control(&options, &model),
             (CacheRetention::None, None)
         );
-    }
-
-    #[test]
-    fn tool_call_ids_normalize_like_the_ts_regex() {
-        assert_eq!(normalize_tool_call_id("a.b/c"), "a_b_c");
-        assert_eq!(normalize_tool_call_id(&"x".repeat(80)), "x".repeat(64));
     }
 
     #[test]

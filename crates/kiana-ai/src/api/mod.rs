@@ -58,6 +58,7 @@
 
 // --- 子模块（顺序与 TS 目录一致）---
 pub mod anthropic_messages;
+mod anthropic_tool_ids;
 mod anthropic_web_search;
 pub mod azure_openai_config;
 pub mod azure_openai_responses;
