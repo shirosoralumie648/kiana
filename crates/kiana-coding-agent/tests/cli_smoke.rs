@@ -1118,14 +1118,14 @@ fn help_pattern_table() -> Vec<HelpPattern> {
             "auth device-code",
             vec![
                 exec_case(&["auth", "device-code"], 1)
-                    .expect_stderr(&["Device authorization is unavailable in offline mode"]),
+                    .expect_stderr(&["离线模式下已禁用云端连接", "关闭离线模式后重试。"]),
             ],
         ),
         run_cases(
             "login --device-code",
             vec![
                 exec_case(&["login", "--device-code"], 1)
-                    .expect_stderr(&["Device authorization is unavailable in offline mode"]),
+                    .expect_stderr(&["离线模式下已禁用云端连接", "关闭离线模式后重试。"]),
             ],
         ),
         run_cases(
@@ -1376,7 +1376,7 @@ fn help_golden_commands_are_all_covered() {
         .map(|pattern| pattern.pattern.to_string())
         .collect();
     tested.sort();
-    assert_eq!(documented.len(), 31, "documented: {documented:?}");
+    assert_eq!(documented.len(), 33, "documented: {documented:?}");
     assert_eq!(tested, documented);
 }
 
