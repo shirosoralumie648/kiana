@@ -1317,11 +1317,16 @@ mod live_rpc_mode {
         run_local(async {
             let live = LiveSession::new("compact");
             start_ready(&live.client).await;
-            // A meaningful older turn gives manual compaction history to summarize.
-            live.client
-                .prompt_and_wait(format!("Earlier context: {}", "detail ".repeat(500)), None)
-                .await
-                .expect("older prompt");
+            // Several complete turns leave an older turn before the retained budget.
+            for turn in 0..3 {
+                live.client
+                    .prompt_and_wait(
+                        format!("Earlier context {turn}: {}", "detail ".repeat(500)),
+                        None,
+                    )
+                    .await
+                    .expect("older prompt");
+            }
             live.client
                 .prompt_and_wait("Say hello", None)
                 .await
@@ -1698,11 +1703,16 @@ mod live_rpc_mode {
         run_local(async {
             let live = LiveSession::new("retain");
             start_ready(&live.client).await;
-            // A meaningful older turn gives manual compaction history to summarize.
-            live.client
-                .prompt_and_wait(format!("Earlier context: {}", "detail ".repeat(500)), None)
-                .await
-                .expect("older prompt");
+            // Several complete turns leave an older turn before the retained budget.
+            for turn in 0..3 {
+                live.client
+                    .prompt_and_wait(
+                        format!("Earlier context {turn}: {}", "detail ".repeat(500)),
+                        None,
+                    )
+                    .await
+                    .expect("older prompt");
+            }
             live.client
                 .prompt_and_wait("Reply with just 'ok'", None)
                 .await

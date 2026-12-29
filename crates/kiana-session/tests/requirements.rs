@@ -548,11 +548,17 @@ async fn harness_three_compactions_keep_first_round_requirement() {
         assert_eq!(overlays.len(), 1, "{overlays:?}");
         assert!(overlays[0].contains("kind=\"compaction\""));
         assert!(overlays[0].contains("first requirement: always use tabs"));
+        // Provider requests contain the converted summary as a user message.
         let summary_index = request
             .messages
             .iter()
-            .position(|message| message.role() == "compactionSummary")
-            .expect("compaction summary");
+            .position(|message| {
+                matches!(message, Message::User(UserMessage {
+                content: UserContent::Blocks(blocks), ..
+            }) if blocks.iter().any(|block| matches!(block, UserContentBlock::Text(text)
+                if text.text.contains("<summary>\nsummary 2\n</summary>"))))
+            })
+            .expect("latest compaction summary in provider request");
         let overlay_index = request
             .messages
             .iter()
