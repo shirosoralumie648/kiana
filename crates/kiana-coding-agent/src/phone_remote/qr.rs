@@ -347,8 +347,8 @@ mod tests {
         // 左上角定位图案：外框实、第二圈空、中心 3x3 实
         assert!(modules[0][0]);
         assert!(!modules[1][1]);
-        assert!(modules[3][3]);
-        assert!(modules[5][5]);
+        assert!(modules[4][4]);
+        assert!(!modules[5][5]);
     }
 
     #[test]
