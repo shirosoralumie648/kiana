@@ -42,6 +42,12 @@ class Element {
       },
     };
   }
+  get textContent(){return this._textContent;}
+  set textContent(value){
+    this._textContent=String(value);
+    for(const child of this.children)child.parentNode=null;
+    this.children=[];
+  }
   setAttribute(name,value){this.attrs[name]=String(value);}
   getAttribute(name){return Object.hasOwn(this.attrs,name)?this.attrs[name]:null;}
   append(...items){
@@ -407,6 +413,32 @@ test('needs tab shows one approval at a time and moves on after it is handled',(
   view.revision=3;
   vm.runInContext('renderCards()',context);
   assert.equal(briefs.children.some(el=>el.id==='approval-queue'),false);
+});
+
+test('countdown tick preserves approval actions and disables only expired cards',()=>{
+  const now=Date.now();
+  const first=approvalCard({requestId:'req-1',expiresAt:now+60000});
+  const second=approvalCard({requestId:'req-2',expiresAt:now+120000});
+  const view=approvalView(approvalTask({approvals:[first]}));
+  const {context,briefs}=sandbox(view);
+  let tick;
+  context.setInterval=(callback,delay)=>{assert.equal(delay,1000);tick=callback;return 1;};
+  vm.runInContext('renderCards()',context);
+  const firstCard=briefs.querySelector('[data-approval]');
+  context.secondTask=approvalTask({approvals:[second]});
+  const secondCard=vm.runInContext('approval(secondTask,secondTask.approvals[0])',context);
+  briefs.append(secondCard);
+  assert.ok(tick,'render starts the countdown timer');
+  tick();
+  for(const card of [firstCard,secondCard]){
+    assert.ok(card.querySelectorAll('button').some(button=>button.textContent==='允许一次'));
+    assert.ok(card.querySelectorAll('button').every(button=>!button.disabled));
+  }
+  firstCard.querySelector('[data-countdown]').dataset.expires=String(now-1);
+  tick();
+  assert.ok(firstCard.querySelectorAll('button').every(button=>button.disabled));
+  assert.ok(secondCard.querySelectorAll('button').every(button=>!button.disabled));
+  assert.equal(firstCard.querySelector('[data-countdown]').textContent,'已过期');
 });
 
 test('high-risk approvals open the review as high risk',()=>{

@@ -258,7 +258,7 @@ function remainingText(expiresAt, now = Date.now()) {
 }
 let approvalTicker = 0;
 function tickCountdowns() {
-  for (const el of document.querySelectorAll('[data-expires]')) {
+  for (const el of document.querySelectorAll('[data-countdown]')) {
     const expires = Number(el.dataset.expires);
     el.textContent = remainingText(expires);
     if (expires <= Date.now()) {
@@ -352,6 +352,7 @@ function approvalBrief(task, card) {
   lines.push(node('p', label + ' · ' + risk.text, 'risk risk-' + risk.level));
   const time = node('p', undefined, 'muted');
   const countdown = node('span', remainingText(card.expiresAt), 'countdown');
+  countdown.dataset.countdown = '';
   countdown.dataset.expires = String(card.expiresAt);
   time.append(pmText("剩余时间 ","Time left "), countdown);
   lines.push(time);
