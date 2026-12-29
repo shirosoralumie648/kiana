@@ -47,6 +47,7 @@ fn add_run(header: &mut WorkHeader, id: &str, fields: Vec<Option<Value>>) {
     run.state = WorkState::Terminal {
         result: Box::new(WorkResult {
             protocol: 1,
+            execution: None,
             work_id: run.work_id,
             run_id: Some(run.run_id.clone()),
             terminal: WorkTerminal::Success { output: None },

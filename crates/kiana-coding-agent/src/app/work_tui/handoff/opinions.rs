@@ -122,6 +122,7 @@ mod tests {
     fn empty_result() -> WorkResult {
         WorkResult {
             protocol: 1,
+            execution: None,
             work_id: WorkId::new(1),
             run_id: None,
             terminal: WorkTerminal::Success { output: None },

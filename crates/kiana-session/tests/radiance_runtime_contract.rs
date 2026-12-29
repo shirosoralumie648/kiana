@@ -137,6 +137,7 @@ fn make_request(
 fn success_result(request: &WorkRequest, evidence: Vec<WorkEvidence>) -> WorkResult {
     WorkResult {
         protocol: request.protocol,
+        execution: None,
         work_id: request.work_id,
         run_id: Some(request.run_id.clone()),
         terminal: WorkTerminal::Success { output: None },

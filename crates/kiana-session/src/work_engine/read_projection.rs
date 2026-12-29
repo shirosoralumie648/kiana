@@ -198,6 +198,7 @@ mod tests {
         run.state = WorkState::Terminal {
             result: Box::new(WorkResult {
                 protocol: run.protocol,
+                execution: None,
                 work_id: run.work_id,
                 run_id: Some(run.run_id.clone()),
                 terminal: WorkTerminal::Success { output: None },
