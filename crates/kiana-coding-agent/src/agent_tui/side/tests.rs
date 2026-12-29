@@ -4,6 +4,7 @@ use kiana_tui::text::strip_terminal_sequences;
 fn state() -> Value {
     json!({
         "open": true,
+        "sessionId": "fixture-side-session",
         "model": "fixture/terminal-fixture",
         "running": false,
         "readonlyTools": true,
@@ -71,6 +72,168 @@ fn side_state_updates_fields_and_renders_its_own_stats() {
     ] {
         assert!(text.contains(needle), "missing {needle:?} in {text}");
     }
+}
+
+#[test]
+fn late_side_replies_after_close_do_not_reopen_overlay() {
+    let mut side = Side::default();
+
+    side.open();
+    side.track_reply("open-old".into());
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "open-old",
+        "command": "side_open",
+        "success": true,
+        "data": state(),
+    })));
+    assert!(side.is_open());
+
+    // A state reply can update the panel while its answer is still streaming.
+    side.track_reply("state-streaming".into());
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "state-streaming",
+        "command": "side_state",
+        "success": true,
+        "data": {
+            "open": true,
+            "sessionId": "fixture-side-session",
+            "running": true,
+            "visibleAnswer": "还在生成",
+            "messages": [["assistant", "还在生成"]],
+        },
+    })));
+    assert!(side.is_open());
+    assert!(side.running);
+    assert_eq!(side.answer, "还在生成");
+
+    side.track_reply("state-late".into());
+    side.track_reply("error-late".into());
+    side.track_reply("abort-old".into());
+    side.closing = Some("abort-old".into());
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "state-late",
+        "command": "side_state",
+        "success": true,
+        "data": state(),
+    })));
+    assert!(side.is_open());
+    assert!(side.running);
+    assert!(side.error.is_empty());
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "error-late",
+        "command": "side_prompt",
+        "success": false,
+        "error": "late failure",
+    })));
+    assert!(side.error.is_empty());
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "abort-old",
+        "command": "side_abort",
+        "success": true,
+        "data": {"open": false},
+    })));
+    assert!(!side.is_open());
+    assert!(!side.running);
+    assert!(side.error.is_empty());
+
+    // A response from the old close path cannot close a newly opened panel.
+    side.open();
+    side.track_reply("open-new".into());
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "open-new",
+        "command": "side_open",
+        "success": true,
+        "data": state(),
+    })));
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "close-old",
+        "command": "side_close",
+        "success": true,
+        "data": {"open": false},
+    })));
+    assert!(side.is_open());
+    assert_eq!(side.answer, "最后的答案");
+
+    // Events from a closed side session cannot affect the new side session.
+    let generation = side.event_generation.clone().unwrap();
+    assert!(!side.apply_side_event(&json!({
+        "type": "side_event",
+        "sessionId": "old-side-session",
+        "event": {"type": "side_error", "error": "late failure"},
+    })));
+    assert!(side.error.is_empty());
+    assert!(!side.apply_side_event(&json!({
+        "type": "side_event",
+        "sessionId": "fixture-side-session",
+        "generation": "old-generation",
+        "event": {"type": "side_error", "error": "stale same-session failure"},
+    })));
+    assert!(side.error.is_empty());
+    assert!(!side.apply_side_event(&json!({
+        "type": "side_event",
+        "sessionId": "fixture-side-session",
+        "generation": generation,
+        "event": {"type": "side_error", "error": "current failure"},
+    })));
+    assert!(side.error.contains("current failure"));
+}
+
+#[test]
+fn side_events_require_current_identity_and_ignore_closing() {
+    let mut side = Side::default();
+    side.open();
+    assert!(
+        !side.apply_side_event(&json!({"type": "side_event", "event": {"type": "agent_settled"}}))
+    );
+    assert!(!side.running);
+    let generation = side.event_generation.clone().unwrap();
+    assert!(!side.apply_side_event(&json!({"type": "side_event", "sessionId": "fixture-side-session", "generation": generation, "event": {"type": "side_error", "error": "no model"}})));
+    assert!(side.error.contains("no model"));
+    side.error.clear();
+    side.apply_state(&state());
+    side.running = true;
+    side.closing = Some("abort".into());
+    assert!(!side.apply_side_event(&json!({"type": "side_event", "sessionId": "fixture-side-session", "generation": generation, "event": {"type": "agent_settled"}})));
+    assert!(side.running);
+    side.closing = None;
+    assert!(!side.apply_side_event(&json!({"type": "side_event", "sessionId": "fixture-side-session", "generation": "old-generation", "event": {"type": "agent_settled"}})));
+    assert!(side.running);
+    assert!(side.apply_side_event(&json!({"type": "side_event", "sessionId": "fixture-side-session", "generation": generation, "event": {"type": "agent_settled"}})));
+    assert!(!side.running);
+}
+
+#[test]
+fn side_open_response_arriving_after_escape_is_ignored() {
+    let mut side = Side::default();
+    side.open();
+    side.track_reply("open-pending".into());
+    side.track_reply("abort-pending".into());
+    side.closing = Some("abort-pending".into());
+
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "abort-pending",
+        "command": "side_abort",
+        "success": true,
+        "data": {"open": false},
+    })));
+    assert!(!side.is_open());
+
+    assert!(side.receive_response(&json!({
+        "type": "response",
+        "id": "open-pending",
+        "command": "side_open",
+        "success": true,
+        "data": state(),
+    })));
+    assert!(!side.is_open());
 }
 
 #[test]

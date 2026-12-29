@@ -310,10 +310,9 @@ async fn rpc_side_open_prompt_and_close_leave_the_main_session_untouched() {
             // 旁路事件用 side_event 信封，主会话事件一条都没有。
             let records = fixture.records();
             assert!(
-                records
-                    .iter()
-                    .any(|record| record["type"] == "side_event"
-                        && record["event"]["type"].is_string()),
+                records.iter().any(|record| record["type"] == "side_event"
+                    && record["sessionId"] == state["sessionId"]
+                    && record["event"]["type"].is_string()),
                 "{records:?}"
             );
             assert!(
