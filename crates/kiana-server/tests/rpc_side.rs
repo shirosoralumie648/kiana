@@ -105,7 +105,19 @@ impl Drop for Workspace {
     }
 }
 
+fn install_extension_engine() -> std::rc::Rc<kiana_extensions::engine::JsEngine> {
+    let engine = std::rc::Rc::new(kiana_extensions::engine::JsEngine::new().unwrap());
+    {
+        let _deadline = engine.deadline_guard(Duration::from_secs(2));
+        kiana_extensions::engine::install(&engine).unwrap();
+        kiana_extensions::runner::context::install(&engine).unwrap();
+        kiana_extensions::runner::dispatch::install(std::rc::Rc::clone(&engine)).unwrap();
+    }
+    engine
+}
+
 struct Fixture {
+    _engine: std::rc::Rc<kiana_extensions::engine::JsEngine>,
     server: Arc<RpcServer>,
     session: AgentSession,
     output: Arc<CapturedOutput>,
@@ -116,6 +128,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        let engine = install_extension_engine();
         let workspace =
             Workspace(std::env::temp_dir().join(format!("kiana-side-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&workspace.0).unwrap();
@@ -188,6 +201,7 @@ impl Fixture {
         // rebind 期间的会话事件不算旁路的。
         output.0.lock().unwrap().clear();
         Self {
+            _engine: engine,
             server,
             session,
             output,
@@ -504,15 +518,8 @@ impl Drop for CountingHttp {
 #[tokio::test]
 async fn rpc_side_default_keeps_transcript_with_main_provider_until_explicit_choice() {
     LocalSet::new().run_until(async {
-        // A real prompt dispatches extension events even when no extensions are loaded.
-        // The dispatch registry holds a weak reference, so keep the engine alive.
-        let engine = std::rc::Rc::new(kiana_extensions::engine::JsEngine::new().unwrap());
-        {
-            let _deadline = engine.deadline_guard(Duration::from_secs(2));
-            kiana_extensions::engine::install(&engine).unwrap();
-            kiana_extensions::runner::context::install(&engine).unwrap();
-            kiana_extensions::runner::dispatch::install(std::rc::Rc::clone(&engine)).unwrap();
-        }
+        // The dispatch registry is thread-local and holds only a weak reference.
+        let _engine = install_extension_engine();
         let a = CountingHttp::start().await;
         let b = CountingHttp::start().await;
         let workspace = Workspace(std::env::temp_dir().join(format!("kiana-side-providers-{}", uuid::Uuid::new_v4())));
