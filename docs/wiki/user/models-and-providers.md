@@ -630,7 +630,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 - 支持 JSONC：`//` 行注释和尾逗号会被去掉；**不支持** `/* ... */` 块注释。语法错误和字段校验错误都会指出 `models.json`（或对应文件）的路径与行列，`kiana doctor` 显示同一错误。
 - `$NAME`、`${NAME}`、`$$`→`$`、`$!`→`!`；裸 `$`、未闭合 `${` 按字面保留。任一变量取不到非空值，整个模板解析失败。
 - `!command` 指定凭据辅助程序。仅在受信任的配置来源和允许执行的情况下，按绝对路径和字面参数调用，超时为 10 秒。自动发现会跳过使用这类密钥或请求头的渠道。
-- **运行期条目级容错与诊断**：运行期（`ModelConfig::load_overlays`）按顺序合并 `models.json` 与 `models.d/*.json`，同时支持数组与映射覆写；单个损坏条目会被记录为带文件、provider、model 与位置信息的诊断并跳过，**不再拖垮其余有效模型**。`kiana doctor` 与 `--list-models` 均会汇报这些诊断条目。
+- **运行期条目级容错与诊断**：运行期（`ModelConfig::load_overlays`）按顺序合并 `models.json` 与 `models.d/*.json`，同时支持数组与映射覆写；单个损坏条目会被记录为带文件、provider、model 与位置信息的诊断并跳过，**不再拖垮其余有效模型**。`kiana doctor` 使用相同的模型条目校验规则，接受数组与按 ID 映射，并在字段错误或 JSONC 语法错误时指出文件和行列；`--list-models` 也会汇报条目诊断。
 - 同 id 的 provider 会覆盖/合并内置 provider；`models` 与 `modelOverrides` 可叠加作用于内置目录和 `/v1/models` 发现的模型。
 - `oauth: "radius"` 缺 `baseUrl` 时，加载阶段能通过，合成 provider 时报错。
 

@@ -111,7 +111,8 @@ fn help_and_unknown_ide_are_handled() {
     let help = workspace.run(&["ide", "--help"]);
     assert_eq!(help.status.code(), Some(0), "{help:?}");
     assert!(stdout(&help).contains("Usage: kiana ide install jetbrains"));
-    assert!(stdout(&help).contains("Usage: kiana ide uninstall jetbrains"));
+    assert!(stdout(&help).contains("\n       kiana ide uninstall jetbrains"));
+    assert!(!stdout(&help).contains("Usage: kiana ide uninstall jetbrains"));
 
     let unknown = workspace.run(&["ide", "install", "vscode", "--yes"]);
     assert_eq!(unknown.status.code(), Some(1), "{unknown:?}");

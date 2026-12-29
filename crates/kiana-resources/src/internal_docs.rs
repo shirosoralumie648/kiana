@@ -176,6 +176,11 @@ pub static USER_DOCS: &[EmbeddedDoc] = &[
         content: include_str!("../../../docs/wiki/user/personal-desk-web.md"),
     },
     EmbeddedDoc {
+        name: "phone-continue.md",
+        slug: "phone-continue",
+        content: include_str!("../../../docs/wiki/user/phone-continue.md"),
+    },
+    EmbeddedDoc {
         name: "project-instructions.md",
         slug: "project-instructions",
         content: include_str!("../../../docs/wiki/user/project-instructions.md"),

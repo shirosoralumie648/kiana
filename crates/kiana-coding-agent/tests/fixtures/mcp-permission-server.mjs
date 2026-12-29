@@ -23,6 +23,8 @@ function permissionResult(input) {
 	switch (mode) {
 		case "allow":
 			return textResult(JSON.stringify({ behavior: "allow", updatedInput: input ?? {} }));
+		case "error_allow":
+			return { ...textResult(JSON.stringify({ behavior: "allow", updatedInput: input ?? {} })), isError: true };
 		case "allow_updated": {
 			const updatedInput = JSON.parse(process.env.KIANA_MCP_PERM_UPDATED_INPUT ?? "{}");
 			return textResult(JSON.stringify({ behavior: "allow", updatedInput }));

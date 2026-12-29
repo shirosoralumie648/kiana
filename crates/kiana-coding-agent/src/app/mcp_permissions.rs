@@ -49,11 +49,24 @@ impl McpPermissionHost for SessionMcpPermissionHost {
     ) -> kiana_ext_api::BoxFuture<'_, Result<Vec<McpResultBlock>, String>> {
         Box::pin(async move {
             let session = self.0.upgrade().ok_or("MCP session ended")?;
-            session
+            let result = session
                 .execute_tool_for_host(&name, args, Some(cancel))
                 .await
-                .map(|result| result.content)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if result.is_error == Some(true) {
+                return Err("MCP permission tool returned an error".into());
+            }
+            // The model-facing content contains a source banner. Permission parsing
+            // needs the script-facing MCP blocks and must fail closed if absent.
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.get("content"))
+                .ok_or_else(|| "MCP permission tool returned no content".to_string())
+                .and_then(|value| {
+                    serde_json::from_value::<Vec<McpResultBlock>>(value.clone())
+                        .map_err(|error| error.to_string())
+                })
         })
     }
 }

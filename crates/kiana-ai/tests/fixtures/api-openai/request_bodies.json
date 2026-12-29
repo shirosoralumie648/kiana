@@ -265,20 +265,6 @@
       "temperature": 0.3,
       "tools": [
         {
-          "type": "custom",
-          "custom": {
-            "name": "query",
-            "description": "Grammar tool",
-            "format": {
-              "type": "grammar",
-              "grammar": {
-                "syntax": "lark",
-                "definition": "start: /.+/"
-              }
-            }
-          }
-        },
-        {
           "type": "function",
           "function": {
             "name": "read",
@@ -295,6 +281,20 @@
               ]
             },
             "strict": false
+          }
+        },
+        {
+          "type": "custom",
+          "custom": {
+            "name": "query",
+            "description": "Grammar tool",
+            "format": {
+              "type": "grammar",
+              "grammar": {
+                "syntax": "lark",
+                "definition": "start: /.+/"
+              }
+            }
           }
         },
         {
@@ -542,16 +542,6 @@
           "role": "developer",
           "tools": [
             {
-              "type": "custom",
-              "name": "query",
-              "description": "Grammar tool",
-              "format": {
-                "type": "grammar",
-                "syntax": "lark",
-                "definition": "start: /.+/"
-              }
-            },
-            {
               "type": "function",
               "name": "read",
               "description": "Read a file",
@@ -567,6 +557,16 @@
                 ]
               },
               "strict": false
+            },
+            {
+              "type": "custom",
+              "name": "query",
+              "description": "Grammar tool",
+              "format": {
+                "type": "grammar",
+                "syntax": "lark",
+                "definition": "start: /.+/"
+              }
             },
             {
               "type": "function",

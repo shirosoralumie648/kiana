@@ -244,7 +244,11 @@ fn parse_reason(decision: ReviewDecision, reason: Option<String>) -> Result<Opti
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or(Error::Invalid)?;
-            if !text_ok(value, 512) {
+            if value.chars().count() > 512
+                || value
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
                 return Err(Error::Invalid);
             }
             Ok(Some(value.to_owned()))
@@ -379,4 +383,25 @@ fn escape_xml(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+    #[test]
+    fn rework_reason_counts_unicode_characters_and_rejects_controls() {
+        let reason = "改".repeat(512);
+        assert_eq!(
+            parse_reason(ReviewDecision::Rework, Some(reason.clone())),
+            Ok(Some(reason))
+        );
+        assert_eq!(
+            parse_reason(ReviewDecision::Rework, Some("改".repeat(513))),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_reason(ReviewDecision::Rework, Some("改\0动".into())),
+            Err(Error::Invalid)
+        );
+    }
 }
