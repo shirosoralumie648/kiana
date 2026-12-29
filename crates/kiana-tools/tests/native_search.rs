@@ -44,14 +44,14 @@ async fn native_find_filters_then_sorts_and_limits_results() {
         fs::write(&path, "").unwrap();
         set_file_mtime(&path, FileTime::from_unix_time(seconds, 0)).unwrap();
     }
-    let ctx = TestContext::new(root);
+    let ctx = TestContext::new(&root.join("notes"));
 
     for (sort, expected) in [
         (FindSortOrder::Mtime, "b-new.txt\nnotes/z-new.txt"),
         (FindSortOrder::Path, "a-old.txt\nb-new.txt"),
     ] {
         let definition = create_find_tool_definition(
-            root.join("unused").to_string_lossy(),
+            root.to_string_lossy(),
             Some(FindToolOptions {
                 path_filter: Some(Arc::new(|path| {
                     !path.file_name().is_some_and(|name| name == "blocked.txt")
@@ -83,9 +83,9 @@ async fn native_grep_keeps_visible_matches_and_context_in_directory_and_file_sea
     fs::create_dir(root.join("notes")).unwrap();
     fs::write(root.join("notes/public.txt"), "before\nMATCH one\nafter\n").unwrap();
     fs::write(root.join("blocked.txt"), "match private\n").unwrap();
-    let ctx = TestContext::new(root);
+    let ctx = TestContext::new(&root.join("notes"));
     let definition = create_grep_tool_definition(
-        root.join("unused").to_string_lossy(),
+        root.to_string_lossy(),
         Some(GrepToolOptions {
             path_filter: Some(Arc::new(|path| {
                 !path.file_name().is_some_and(|name| name == "blocked.txt")
