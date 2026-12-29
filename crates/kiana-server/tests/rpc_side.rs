@@ -11,7 +11,9 @@ use kiana_ai::providers::faux::{
     faux_assistant_message,
 };
 use kiana_config::auth::storage::AuthStorage;
-use kiana_config::models::composer::ProviderConfigInput;
+use kiana_config::models::composer::{
+    ProviderChatModelConfig, ProviderConfigInput, ProviderModelConfig, ProviderModelConfigBase,
+};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
 use kiana_ext_api::types::{ForkOptions, NewSessionOptions, SwitchSessionOptions};
@@ -103,7 +105,19 @@ impl Drop for Workspace {
     }
 }
 
+fn install_extension_engine() -> std::rc::Rc<kiana_extensions::engine::JsEngine> {
+    let engine = std::rc::Rc::new(kiana_extensions::engine::JsEngine::new().unwrap());
+    {
+        let _deadline = engine.deadline_guard(Duration::from_secs(2));
+        kiana_extensions::engine::install(&engine).unwrap();
+        kiana_extensions::runner::context::install(&engine).unwrap();
+        kiana_extensions::runner::dispatch::install(std::rc::Rc::clone(&engine)).unwrap();
+    }
+    engine
+}
+
 struct Fixture {
+    _engine: std::rc::Rc<kiana_extensions::engine::JsEngine>,
     server: Arc<RpcServer>,
     session: AgentSession,
     output: Arc<CapturedOutput>,
@@ -114,6 +128,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        let engine = install_extension_engine();
         let workspace =
             Workspace(std::env::temp_dir().join(format!("kiana-side-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&workspace.0).unwrap();
@@ -143,6 +158,17 @@ impl Fixture {
                     base_url: Some(model.base_url.clone()),
                     api: Some(faux.api().into()),
                     api_key: Some("fixture-key".into()),
+                    models: Some(vec![ProviderModelConfig::Chat(ProviderChatModelConfig {
+                        base: ProviderModelConfigBase {
+                            id: model.id.clone(),
+                            name: model.name.clone(),
+                            input: model.input.clone(),
+                            ..Default::default()
+                        },
+                        context_window: model.context_window.unwrap_or(128000) as f64,
+                        max_tokens: model.max_tokens.unwrap_or(4096) as f64,
+                        ..Default::default()
+                    })]),
                     stream_simple: Some(Arc::new(move |model, context, options| {
                         streams.stream_simple(model, context, options)
                     })),
@@ -175,6 +201,7 @@ impl Fixture {
         // rebind 期间的会话事件不算旁路的。
         output.0.lock().unwrap().clear();
         Self {
+            _engine: engine,
             server,
             session,
             output,
@@ -491,6 +518,8 @@ impl Drop for CountingHttp {
 #[tokio::test]
 async fn rpc_side_default_keeps_transcript_with_main_provider_until_explicit_choice() {
     LocalSet::new().run_until(async {
+        // The dispatch registry is thread-local and holds only a weak reference.
+        let _engine = install_extension_engine();
         let a = CountingHttp::start().await;
         let b = CountingHttp::start().await;
         let workspace = Workspace(std::env::temp_dir().join(format!("kiana-side-providers-{}", uuid::Uuid::new_v4())));

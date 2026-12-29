@@ -15,7 +15,11 @@ async fn selected_previous_replaced_before_open_is_rejected() {
     let dir = temp.path().to_str().unwrap();
     let path = temp.path().join("selected.jsonl");
     let header = format!(
-        "{{\"type\":\"session\",\"version\":3,\"id\":\"selected\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
+        "{}\n",
+        kiana_json::stringify_native(&serde_json::json!({
+            "type": "session", "version": 3, "id": "selected",
+            "timestamp": "2025-01-01T00:00:00Z", "cwd": dir
+        }))
     );
     std::fs::write(&path, &header).unwrap();
     let sessions = SessionManager::list_selected(dir, Some(dir), None, None)
@@ -44,7 +48,11 @@ async fn continue_busy_notice_and_open_target_share_sorted_candidate() {
     let b = temp.path().join("b.jsonl");
     for (path, id, timestamp) in [(&a, "recent", 2000), (&b, "older", 1000)] {
         let header = format!(
-            "{{\"type\":\"session\",\"version\":4,\"id\":\"{id}\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
+            "{}\n",
+            kiana_json::stringify_native(&serde_json::json!({
+                "type": "session", "version": 4, "id": id,
+                "timestamp": "2025-01-01T00:00:00Z", "cwd": dir
+            }))
         );
         let message = format!(
             "{{\"type\":\"message\",\"id\":\"m\",\"message\":{{\"role\":\"user\",\"content\":\"{id}\",\"timestamp\":{timestamp}}}}}\n"
