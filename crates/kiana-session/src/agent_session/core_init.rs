@@ -101,6 +101,7 @@ impl Core {
             resource_loader,
             custom_tools,
             model_runtime,
+            account_bound,
             cache_warmer,
             initial_active_tool_names,
             uses_default_tools,
@@ -175,7 +176,6 @@ impl Core {
         // `prepareRequest` reject 后 `handleRunFailure` 生成的错误 assistant 消息。
         let original_stream = agent.stream_function();
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
-        // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
         let subagent_stream_is_builtin = Arc::new(AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
@@ -227,12 +227,12 @@ impl Core {
             let guard_original_stream = Arc::clone(&original_stream);
             let guard_self_ref = Arc::clone(&self_ref);
             agent.set_stream_function_guard(Some(Arc::new(move |replacement: StreamFn| {
-                if Arc::ptr_eq(&replacement, &guard_standard) {
+                if account_bound || Arc::ptr_eq(&replacement, &guard_standard) {
                     *lock(&guard_class) = None;
                     // 恢复本会话的包装：子代理也回到构造时的原始流函数。
                     *lock(&guard_subagent_stream) = Arc::clone(&guard_original_stream);
                     guard_subagent_builtin.store(builtin_stream_function, Ordering::SeqCst);
-                    return replacement;
+                    return Arc::clone(&guard_standard);
                 }
                 let builtin = Arc::ptr_eq(&replacement, &stream_simple_stream_fn());
                 *lock(&guard_class) = Some(builtin);
@@ -413,6 +413,7 @@ impl Core {
             )),
             settings_manager,
             model_runtime,
+            account_bound,
             cache_warmer,
             shell_cwd: Arc::new(ShellCwdState::new(cwd.as_str())),
             cwd,

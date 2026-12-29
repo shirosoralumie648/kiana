@@ -710,6 +710,8 @@ pub struct AgentSessionConfig {
     pub custom_tools: Vec<ToolDefinition>,
     /// 模型/认证运行时。
     pub model_runtime: ModelRuntime,
+    /// Whether every model request must use a fixed account.
+    pub account_bound: bool,
     /// 缓存预热器。
     pub cache_warmer: Option<CacheWarmer>,
     /// 初始激活的内建工具名（默认 read/bash/edit/write）。

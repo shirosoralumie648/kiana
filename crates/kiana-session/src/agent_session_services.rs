@@ -577,6 +577,8 @@ pub async fn create_agent_session_from_services(
 /// 从已创建服务构造会话时的扩展透传参数（WP13 / WP-D1 / WP20 共用）。
 #[derive(Default, Clone)]
 pub struct SessionRuntimeExtensions {
+    /// Explicit fixed account for the Agent command-line session.
+    pub account_binding: Option<kiana_config::auth::account_bindings::SessionAccountBinding>,
     /// Transport-backed workspace for the built-in tools.
     pub remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     /// 本次会话的记忆开关。

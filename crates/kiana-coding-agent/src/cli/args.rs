@@ -57,6 +57,8 @@ use kiana_policy::{
 use kiana_tui::text::trim_js;
 use serde_json::{Map, Value, json};
 
+mod auth_flags;
+use auth_flags::{parse_api_key_flag, validate_api_key_flags};
 mod remote;
 pub(crate) use remote::{RemoteLocation, availability_error as remote_availability_error};
 mod help;
@@ -242,6 +244,8 @@ pub struct Args {
     pub provider: Option<String>,
     /// `--model`。
     pub model: Option<String>,
+    /// Select a saved OpenRouter account explicitly.
+    pub account: Option<String>,
     /// Ordered per-run override for fallbackModels.
     pub fallback_models: Vec<String>,
     /// A fallback flag was given without its required value.
@@ -524,44 +528,6 @@ fn option_value<'a>(
         *index += 1;
         Some(next.as_str())
     })
-}
-
-fn parse_api_key_flag(args: &[String], index: &mut usize, result: &mut Args) -> bool {
-    let arg = &args[*index];
-    let (option, inline) = arg
-        .split_once('=')
-        .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
-    match option {
-        "--api-key" => match option_value(inline, args, index) {
-            Some(value) => result.api_key = Some(value.to_owned().into()),
-            None => push_error(result, "--api-key requires a value"),
-        },
-        "--api-key-stdin" if inline.is_none() => result.api_key_stdin = true,
-        "--api-key-stdin" => push_error(result, "--api-key-stdin does not take a value"),
-        _ => return false,
-    }
-    true
-}
-
-fn validate_api_key_flags(result: &mut Args) {
-    if !result.api_key_stdin {
-        return;
-    }
-    if result.api_key.is_some() {
-        push_error(result, "--api-key-stdin cannot be combined with --api-key");
-    }
-    if matches!(result.mode, Some(Mode::Rpc | Mode::Acp))
-        || result.input_format == Some(InputFormat::StreamJson)
-        || result
-            .config_assignments
-            .iter()
-            .any(CliConfigInput::reads_stdin)
-    {
-        push_error(
-            result,
-            "--api-key-stdin cannot share stdin with RPC, ACP, stream-json or --settings -",
-        );
-    }
 }
 
 fn validate_headless_combinations(result: &mut Args) {

@@ -23,14 +23,14 @@ def section(text, start, end):
     return tail.split(end, 1)[0]
 
 
-def main_switches(args, remote):
+def main_switches(args, auth_flags, remote):
     parser = section(args, "fn parse_with_position(", "if arg.starts_with('-') {")
     direct = parser.split("match name {", 1)[0]
     # The final match strips the leading `--`; its arm literals are option names.
     long_arms = re.findall(r'^\s*((?:"[a-z][a-z-]*"\s*\|\s*)*"[a-z][a-z-]*")\s*=>',
                            parser.split("match name {", 1)[1], re.M)
     names = {"--" + name for arm in long_arms for name in re.findall(COMMAND, arm)}
-    api_switches = section(args, "match option {", "fn validate_api_key_flags")
+    api_switches = section(auth_flags, "match option {", "fn validate_api_key_flags")
     remote_switches = section(remote, "fn parse_flag(", "let value =")
     exact = set(re.findall(r'"(' + FLAG + r')(?:=)?"',
                            direct + api_switches + remote_switches))
@@ -71,7 +71,11 @@ def main_commands(read):
 def verify(read):
     help_text = read(HELP)
     wiki = read(REFERENCE)
-    source_switches = main_switches(read(CRATE / "cli/args.rs"), read(CRATE / "cli/args/remote.rs"))
+    source_switches = main_switches(
+        read(CRATE / "cli/args.rs"),
+        read(CRATE / "cli/args/auth_flags.rs"),
+        read(CRATE / "cli/args/remote.rs"),
+    )
     source_commands = main_commands(read)
     help_options = section(help_text, "Options:{bold_close}", "Built-in Tools:")
     help_switches = {

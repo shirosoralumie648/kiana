@@ -143,7 +143,7 @@ impl ModelRuntime {
             ..
         } = options;
         let prepared = self
-            .prepare_request_core(model, base, &ModelsRequestTransforms::default(), None)
+            .prepare_request_core(model, base, &ModelsRequestTransforms::default(), None, None)
             .await
             .map_err(|_| ())?;
         let (request_model, stream_options) = (prepared.model, prepared.options);

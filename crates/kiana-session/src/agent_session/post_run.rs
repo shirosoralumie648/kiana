@@ -69,6 +69,9 @@ impl Core {
         message: &AssistantMessage,
         after_retry: bool,
     ) -> Result<bool, AgentSessionError> {
+        if self.account_bound {
+            return Ok(false);
+        }
         if message.stop_reason != StopReason::Error {
             lock(&self.fallback_turn).overloads = 0;
             return Ok(false);

@@ -2,6 +2,7 @@
 //! The factory also runs on session navigation. Keep credentials and permission overrides
 //! scoped to the newly constructed session and surface initialization failures to the caller.
 
+pub(super) mod account;
 mod legacy_work;
 mod models;
 
@@ -122,6 +123,15 @@ pub(super) async fn create_runtime_factory(
         project_trust_context,
     )
     .await?;
+    let has_custom_extensions = captures.extension_factories.iter().any(|extension| {
+        !matches!(
+            extension,
+            InlineExtension::Named {
+                builtin: Some(true),
+                ..
+            }
+        )
+    });
     let xlsx_guard = kiana_host::xlsx_form_guard::XlsxFormGuardState::new(cwd.clone());
     let (services, integrations) = load_runtime_services(
         &mut captures,
@@ -152,13 +162,26 @@ pub(super) async fn create_runtime_factory(
         legacy_settings_diagnostic,
         &cwd,
     );
-    let mut built = models::session_models(
+    let (mut built, account_binding) = match account::prepare(
         &captures,
-        &model_runtime,
-        &settings_manager,
-        !session_manager.build_session_context().messages.is_empty(),
+        &services,
+        &mut session_manager,
+        has_custom_extensions,
     )
-    .await?;
+    .await?
+    {
+        Some((built, binding)) => (built, Some(binding)),
+        None => (
+            models::session_models(
+                &captures,
+                &model_runtime,
+                &settings_manager,
+                !session_manager.build_session_context().messages.is_empty(),
+            )
+            .await?,
+            None,
+        ),
+    };
     diagnostics.append(&mut built.diagnostics);
 
     let result = create_runtime_session(RuntimeSessionOptions {
@@ -169,6 +192,7 @@ pub(super) async fn create_runtime_factory(
         session_start_event,
         services,
         built,
+        account_binding,
         diagnostics,
         integrations,
         plan_mode,
@@ -322,6 +346,7 @@ struct RuntimeSessionOptions {
     session_start_event: Option<SessionStartEvent>,
     services: AgentSessionServices,
     built: BuiltSessionOptions,
+    account_binding: Option<kiana_config::auth::account_bindings::SessionAccountBinding>,
     diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
     integrations: RuntimeIntegrations,
     plan_mode: PlanMode,
@@ -340,6 +365,7 @@ async fn create_runtime_session(
         session_start_event,
         services,
         built,
+        account_binding,
         mut diagnostics,
         integrations,
         plan_mode,
@@ -398,6 +424,7 @@ async fn create_runtime_session(
         },
         SessionRuntimeExtensions {
             remote_tools,
+            account_binding,
             memory_enabled_override: captures.parsed.memory,
             cli_agent_definitions,
             structured_output_schema: captures.structured_output_schema,

@@ -374,6 +374,7 @@ pub(crate) struct Core {
     lsp_bridge: Mutex<Option<kiana_tools::lsp::SharedLspBridge>>,
     settings_manager: SettingsManager,
     model_runtime: ModelRuntime,
+    account_bound: bool,
     cache_warmer: Option<CacheWarmer>,
     cwd: String,
     remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
@@ -698,7 +699,6 @@ pub(crate) struct Core {
     /// 构造时 `agent.streamFunction` 是否是 [`stream_simple_stream_fn`] 的规范实例
     /// （TS 的 `agent.streamFunction === streamSimple`）。
     builtin_stream_function: bool,
-    /// 虚拟模型路由失败时由 `prepareRequest` 写入、由流函数包装取出并让请求失败。
     pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>>,
     /// 编译器签发的 dispatch attestation；流包装按 digest 匹配并消费。
     pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>>,

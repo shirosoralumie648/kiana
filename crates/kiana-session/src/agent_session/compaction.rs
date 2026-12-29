@@ -17,6 +17,11 @@ impl Core {
         selected_model: Model,
         signal: Option<CancellationToken>,
     ) -> Result<SummarizationAuth, AgentSessionError> {
+        if self.account_bound {
+            return Err(AgentSessionError::other(
+                "固定账号请求已暂停：当前不支持模型生成摘要。请缩短输入或开始新会话。",
+            ));
+        }
         // 虚拟模型先路由：摘要的输入/输出按实际模型计算。
         let (model, thinking_level) = if is_virtual_model(&selected_model) {
             let route = self

@@ -2,7 +2,20 @@
 
 本页讲什么：在同一个模型渠道上保存并使用多份凭据时，账号别名、授权来源、计费归属、固定绑定、明确同意切换、在途请求归属、子任务继承、失效暂停、凭据刷新、脱敏和持久化的实际行为。
 
-> 当前状态（#578）：账号身份、绑定策略、运行时、`CredentialStore` 包装器和 `account-bindings.json` 持久化已经实现并有单元测试；会话、委托和命令行界面尚未接入这些接口，所以现在还不能从用户入口直接操作多账号。剩余接线记在 #578 的遗留项里。
+## 在 Agent 文本命令中固定 OpenRouter 账号
+
+用 `kiana auth login --provider openrouter --account 工作 --api-key-stdin` 从标准输入保存一份经过验钥的 API key。用不同别名保存第二份。重新登录时使用相同别名会更新该账号的 key，原有会话绑定仍指向同一个账号。省略 `--account` 时，登录使用原来的渠道凭据。
+
+```sh
+kiana --app agent -p --no-tools --no-extensions --no-mcp --no-memory \
+  --provider openrouter --model MODEL --session-id SESSION_ID --account 工作 '你的问题'
+```
+
+`MODEL` 使用支持 Chat Completions 的内置模型完整 ID，`SESSION_ID` 使用会话 UUID。以后用同一个会话 ID 恢复时可以省略 `--account`。通过 `kiana auth switch-account --session-id SESSION_ID --account 个人` 切换该会话的后续请求；已固定账号的在途请求保留原账号，其他会话保留各自的绑定。渠道默认登录的变化不会重写固定绑定。
+
+每次准备好鉴权后，命令在 stderr 显示实际使用的账号别名、已保存凭据和未知的上游计费归属。找不到账号、绑定或有效凭据时，受影响的请求暂停。备用渠道、环境变量和其他账号均不会接管该请求。重新保存正确的 key 后可继续使用原会话。
+
+首个入口仅支持本机 Agent 文本命令和 OpenRouter 的内置 Chat Completions 接口。固定账号会话的 Work、子任务、定时唤醒、交互终端、模型钩子、模型摘要、扩展和自定义渠道接线仍由 #578 跟踪。该入口需要持久凭据存储，且不能开启会话连续性配置。
 
 ## 账号别名和身份
 
@@ -29,14 +42,14 @@
 
 ## 旧凭据失效时暂停
 
-- 账号凭据失效（`invalidate_account`）后，该作用域的解析返回 `AccountError::Paused`，包装器 `AccountBoundCredentialStore::read` 返回名为 `AccountPaused` 的 `AuthError`。
+- 账号凭据失效（`invalidate_account`）后，该作用域的解析返回 `AccountError::Paused`，请求级包装器返回名为 `AccountPaused` 的 `AuthError`。
 - 账号已登记但底层存储里找不到对应凭据时同样返回暂停错误（`凭据不存在，步骤已暂停`）。
-- 已配置账号的渠道不会回退到渠道旧键、另一个账号或环境变量；`resolve_provider_auth` 遇到读取错误也不会回退到环境变量。只有该渠道完全没有登记任何账号、作用域也没有绑定时，包装器才按原渠道键透传，保持旧行为。
+- 显式绑定请求只读取固定账号的复合键，读不到凭据时返回暂停。未绑定的 Agent 会话继续使用原有认证流程。
 - 重新写入或刷新该账号凭据后，账号恢复为 `Active`，暂停解除。
 
 ## 刷新令牌不等于换人
 
-`refresh_credential` 和 `AccountBoundCredentialStore::modify` 写回新凭据后会更新账号的凭据类型和授权来源，但保持账号 id、别名和邮箱不变；通过包装器刷新时，回调执行完会同步登记新凭据里的密钥用于脱敏。
+底层的 `refresh_credential` 和请求级凭据存储写回新凭据后会更新账号的凭据类型和授权来源，但保持账号 id、别名和邮箱不变；通过包装器刷新时，回调执行完会同步登记新凭据里的密钥用于脱敏。
 
 ## 摘要、日志和检查点
 

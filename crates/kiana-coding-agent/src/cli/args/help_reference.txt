@@ -57,6 +57,7 @@
   --model <pattern>              Model pattern or ID (supports "provider/id" and optional ":<thinking>")
   --fallback-model <provider/model>
                                  Override fallbackModels for this run (repeatable, in priority order)
+  --account <alias>              Pin an Agent text session to a saved OpenRouter account
   --api-key <key>                API key (defaults to env vars)
   --api-key-stdin                Read the API key from stdin
   --system-prompt <text>         System prompt (default: coding assistant prompt)
