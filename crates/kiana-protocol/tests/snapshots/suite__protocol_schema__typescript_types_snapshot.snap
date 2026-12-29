@@ -1299,6 +1299,21 @@ export type ResultBudget = {
   "used": number;
 };
 
+/** A visible text block in a response that contains an explicit model refusal. */
+export type ResultContentBlock = {
+  /** Channel of this text: `text` or `refusal`. */
+  "kind": ResultContentKind;
+  /** Display text as emitted by the assistant, including any display prefix. */
+  "text": string;
+};
+
+/** Text channel in a terminal response containing a refusal. */
+export type ResultContentKind = (
+/** Ordinary assistant text. */
+"text" | 
+/** Explicit provider refusal. */
+"refusal");
+
 /** Broad classification of a headless failure for CI and SDK consumers. */
 export type ResultErrorCategory = (
 /** 用法或配置错误（对应退出码 2）。 */
@@ -1318,6 +1333,8 @@ export type ResultErrorCategory = (
 export type ResultObject = {
   /** Limit and usage when a budget was exhausted. Omitted for other outcomes. */
   "budget"?: ResultBudget;
+  /** Ordered visible text blocks when the response contains a refusal. */
+  "content_blocks"?: (Array<ResultContentBlock> | null);
   /** Wall-clock time for this invocation in milliseconds, when measured. */
   "duration_ms"?: (number | null);
   /** Broad classification of a failed invocation, when known. */
