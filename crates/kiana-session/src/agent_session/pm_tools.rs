@@ -445,7 +445,7 @@ impl ToolDefinitionExecute for Execution {
 
 impl Core {
     pub(super) fn pm_tool_definitions(&self) -> Vec<(String, ToolDefinition)> {
-        let checks = json!({"type":"array","description":"Required. Supply exactly one of acceptanceCriteria or acceptance_criteria. Use agreed checks only. file:<path> exists checks presence, file:<path> json-valid checks syntax, file:<path> json-exact:<JSON> checks the literal ignoring whitespace outside strings. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One agreed deterministic check, up to 512 characters."}});
+        let checks = json!({"type":"array","description":"Required. Supply exactly one of acceptanceCriteria or acceptance_criteria. Use agreed checks only. Paths are relative to the registered project root, without its alias. Examples: file:inventory.py exists; file:report.txt non-empty; file:result.json json-valid; file:result.json json-exact:{\"ok\":true}; file:report.csv csv-columns:[\"id\",\"name\"]; file_written:inventory.py; tests_passed:pytest -q; run_answered:non_empty. When the user requests tests, include tests_passed: followed by the actual requested command. Test checks require recorded execution evidence; an answer alone is not evidence. run_answered only checks for a non-empty answer and does not establish that work was completed. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One agreed deterministic check, up to 512 characters."}});
         let tools = [
             (
                 HANDOFF,

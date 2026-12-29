@@ -151,6 +151,8 @@ Work v3 的 `BeginTopLevelRun` 与 `FinishTopLevelRun` 将活动 Run 和终态�
 
 ## 个人 PM 派工
 
+派工工具向管家说明可自动核验的条件格式和项目根目录相对路径，目前模型仍会看到 `acceptanceCriteria` 和兼容名 `acceptance_criteria`，只能填写其中一个。请求跑测试时，工具说明要求管家填写 `tests_passed:` 和命令，实际仍须由执行记录核验。路径别名及自然语言条件在派工前的自动检查尚未实现（#1138）。
+
 ### 普通 Worker 路径
 
 **已实现**。PM 通过 `task` 委派工具创建前台或请求的后台执行。新的具体委派在 PM Home 建立 Work 记录。普通问题直接由 PM 回答，不需要创建空 Work。对既有 Work 派工时，请求必须属于当前焦点和唯一写入所有者。
