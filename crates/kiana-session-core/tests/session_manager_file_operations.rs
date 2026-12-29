@@ -512,8 +512,14 @@ mod session_manager_custom_flat_session_directory {
     #[tokio::test]
     async fn continue_matches_list_for_equal_and_missing_activity() {
         let fixture = setup();
-        let a = format!("{}/a.jsonl", fixture.dir);
-        let b = format!("{}/b.jsonl", fixture.dir);
+        let a = std::path::Path::new(&fixture.dir)
+            .join("a.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let b = std::path::Path::new(&fixture.dir)
+            .join("b.jsonl")
+            .to_string_lossy()
+            .into_owned();
         write_session_header(&a, &fixture.project_a, "a", "");
         std::fs::copy(&a, &b).unwrap();
         for _ in 0..2 {
@@ -546,12 +552,21 @@ mod session_manager_custom_flat_session_directory {
         use std::fs::{File, FileTimes};
         use std::time::UNIX_EPOCH;
         let fixture = setup();
-        let a = format!("{}/a.jsonl", fixture.dir);
-        let b = format!("{}/b.jsonl", fixture.dir);
+        let a = std::path::Path::new(&fixture.dir)
+            .join("a.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let b = std::path::Path::new(&fixture.dir)
+            .join("b.jsonl")
+            .to_string_lossy()
+            .into_owned();
         for path in [&a, &b] {
             let header = format!(
-                "{{\"type\":\"session\",\"version\":4,\"id\":\"same\",\"timestamp\":\"invalid\",\"cwd\":\"{}\"}}\n",
-                fixture.project_a
+                "{}\n",
+                kiana_json::stringify_native(&serde_json::json!({
+                    "type": "session", "version": 4, "id": "same",
+                    "timestamp": "invalid", "cwd": fixture.project_a
+                }))
             );
             std::fs::write(path, header).unwrap();
             File::options()
@@ -573,15 +588,17 @@ mod session_manager_custom_flat_session_directory {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn large_selection_does_not_claim_to_detect_unsampled_in_place_rewrite() {
         use std::fs::{File, FileTimes};
         let fixture = setup();
         let path = format!("{}/large.jsonl", fixture.dir);
         let header = format!(
-            "{{\"type\":\"session\",\"version\":4,\"id\":\"large\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{}\"}}\n",
-            fixture.project_a
+            "{}\n",
+            kiana_json::stringify_native(&serde_json::json!({
+                "type": "session", "version": 4, "id": "large",
+                "timestamp": "2025-01-01T00:00:00Z", "cwd": fixture.project_a
+            }))
         );
         let body = format!(
             "{{\"type\":\"message\",\"id\":\"m\",\"message\":{{\"role\":\"user\",\"content\":\"{}\",\"timestamp\":1}}}}\n",

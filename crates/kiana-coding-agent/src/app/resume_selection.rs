@@ -61,7 +61,11 @@ mod tests {
         let dir = temp.path().to_str().unwrap();
         let path = temp.path().join("session.jsonl");
         let header = format!(
-            "{{\"type\":\"session\",\"version\":3,\"id\":\"selected\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"{dir}\"}}\n"
+            "{}\n",
+            kiana_json::stringify_native(&serde_json::json!({
+                "type": "session", "version": 3, "id": "selected",
+                "timestamp": "2025-01-01T00:00:00Z", "cwd": dir
+            }))
         );
         std::fs::write(&path, &header).unwrap();
         let list = || async {
