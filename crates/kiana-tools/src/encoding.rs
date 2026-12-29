@@ -593,6 +593,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_goldens_round_trip_as_bomless_utf16le() {
+        for (bytes, text) in [
+            ([0xf0, 0x80, 0x80, 0x80], "胰肀"),
+            ([0xf5, 0x80, 0x80, 0x80], "胵肀"),
+        ] {
+            let (decoded, detected) = decode(&bytes, None).unwrap();
+            assert_eq!(&*decoded, text);
+            assert_eq!(detected.encoding, UTF_16LE);
+            assert!(detected.bom.is_empty());
+            assert_eq!(encode_with_bom(&decoded, detected).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn refuses_ambiguous_utf16_and_gbk_bytes() {
         let bytes = [0xa0, 0x4e, 0xa0, 0x4e];
         assert_eq!(decode(&bytes, None), Err(DetectError::Uncertain));
