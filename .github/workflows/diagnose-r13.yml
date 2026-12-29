@@ -1,0 +1,62 @@
+name: Temporary R13 performance trace
+on:
+  push:
+    branches: [diag/d29-r13-final]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  CARGO_BUILD_JOBS: "4"
+  TERM: xterm-256color
+  COLORTERM: truecolor
+jobs:
+  performance-trace:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install and check isolated test dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap poppler-utils python3-pytest
+          bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: kiana-sdk-ci-ubuntu22
+          save-if: "false"
+      - name: Apply reviewed diagnostic only
+        run: |
+          base64 -d .github/diagnostics/r13-probe.b64 > "$RUNNER_TEMP/r13.patch"
+          git apply --check "$RUNNER_TEMP/r13.patch"
+          git apply "$RUNNER_TEMP/r13.patch"
+      - name: Build instrumented CLI
+        run: cargo build --locked -p kiana-coding-agent --bin kiana
+      - name: Prepare isolated trace wrapper
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, shlex
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          binary = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'target/debug/kiana'
+          assert binary.is_file()
+          wrapper = temp / 'r13-kiana'
+          wrapper.write_text('#!/bin/sh\nexport KIANA_PERF465_TRACE=' + shlex.quote(str(temp / 'r13-perf.csv')) + '\nexec ' + shlex.quote(str(binary)) + ' "$@"\n')
+          wrapper.chmod(0o700)
+          PY
+      - name: Original 160-step and idle assertions with instrumentation
+        env:
+          KIANA_TEST_BIN: ${{ runner.temp }}/r13-kiana
+        run: python3 -B .github/diagnostics/r13-python.py test_runtime_performance.RuntimePerformance.test_idle_cpu_and_per_step_overhead_after_160_tool_calls
+      - name: Validate and print bounded numeric stage trace
+        if: always()
+        run: python3 -B .github/diagnostics/r13-trace.py
