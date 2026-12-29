@@ -351,7 +351,7 @@ impl Ide {
                     SpaceEndpoint::Environment => environment::read(&space, query),
                     SpaceEndpoint::EnvironmentSelect => environment::select(&space, parse(body)?),
                     SpaceEndpoint::Rules => rules_api::list(self, &space),
-                    SpaceEndpoint::RulesSave => rules_api::save(self, &space, body, feed),
+                    SpaceEndpoint::RulesSave => rules_api::save(&space, body, feed),
                 }
             }
         }

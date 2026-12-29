@@ -64,12 +64,7 @@ fn diagnostic_line(message: &str) -> Option<u32> {
 }
 
 /// 把用户提交的规则写进 `<cwd>/.kiana/rules/<name>.md`。
-pub(super) fn save(
-    ide: &Ide,
-    space: &Space,
-    body: &[u8],
-    feed: &EventFeed,
-) -> Result<Value, IdeError> {
+pub(super) fn save(space: &Space, body: &[u8], feed: &EventFeed) -> Result<Value, IdeError> {
     if !space.trusted() {
         return Err(IdeError::new(
             StatusCode::FORBIDDEN,

@@ -27,7 +27,7 @@ fn ensure_private_terminal_dir(dir: PathBuf) -> io::Result<PathBuf> {
     if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::other("终端目录必须为当前用户独占的真实目录。"));
     }
-    Ok(dir.canonicalize()?)
+    dir.canonicalize()
 }
 
 fn socket_path_fits(dir: &Path, name: &str) -> bool {
