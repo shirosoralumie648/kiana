@@ -432,7 +432,7 @@ impl Account {
         let account = account.to_string();
         let phone_pub_owned = phone_pub.to_string();
         let at = now();
-        let outcome: Rc<RefCell<Option<Api<(String, u64)>>>> = Rc::new(RefCell::new(None));
+        let outcome = Rc::new(RefCell::new(None::<Api<(String, u64)>>));
         let slot = outcome.clone();
         storage
             .transaction(move |txn| async move {
@@ -529,7 +529,7 @@ impl Account {
         if let Some(phone_pub) = &pair.phone_pub {
             warn_failed(
                 "relay claimed",
-                pair_ws.server.send_with_str(&stringify_native(&json!({
+                pair_ws.server.send_with_str(stringify_native(&json!({
                     "t": "claimed",
                     "pair_id": id,
                     "phone_pub_b64": phone_pub,
@@ -635,7 +635,7 @@ impl Account {
         let account = account.to_string();
         let client_id = client_id.to_string();
         let stored = text.clone();
-        let outcome: Rc<RefCell<Option<Api<(u64, bool)>>>> = Rc::new(RefCell::new(None));
+        let outcome = Rc::new(RefCell::new(None::<Api<(u64, bool)>>));
         let slot = outcome.clone();
         self.state
             .storage()

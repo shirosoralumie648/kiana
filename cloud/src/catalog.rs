@@ -838,6 +838,7 @@ impl Meter {
         (total <= 9_007_199_254_740_991. && total.is_finite()).then_some(total)
     }
 
+    #[cfg(test)]
     pub fn search_cost_micros(&self, uses: u32, model: &Model) -> Option<u64> {
         self.search_cost_exact_micros(uses, model)
             .and_then(round_micros)
@@ -954,6 +955,7 @@ impl Meter {
         })
     }
 
+    #[cfg(test)]
     pub fn cost_micros(&self, model: &Model, input_estimate: u32) -> Option<u64> {
         round_micros(self.token_charge(model, input_estimate)?.micros)
     }
