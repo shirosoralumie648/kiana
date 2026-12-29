@@ -368,12 +368,25 @@ def table_row(state):
     return "| " + " | ".join(cells) + " |"
 
 
-def report_sha(summaries):
-    for platform in PLATFORMS:
-        sha = (summaries.get(platform) or {}).get("sha")
+NIGHTLY_VERSION_EVIDENCE = 1
+
+
+def version_evidence(states, planned_sha):
+    errors = []
+    if not isinstance(planned_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", planned_sha):
+        errors.append("计划提交号缺失或不是完整 SHA")
+    for state in states:
+        if state["platform"] not in PLATFORMS:
+            continue
+        summary = state["summary"]
+        sha = summary.get("sha") if summary else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            errors.append(f"{state['name']} 摘要缺少完整提交号（{sha!r}）")
+        elif sha != planned_sha:
+            errors.append(f"{state['name']} 摘要提交 {sha} 与计划提交 {planned_sha} 不一致")
         if sha:
-            return str(sha)
-    return git_head()
+            state["reasons"].append(f"摘要提交：{sha}")
+    return errors
 
 
 def issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_errors):
@@ -496,17 +509,23 @@ def report(run_id=None, run_number=None, results=None, results_dir=None, failure
     summaries, load_errors = find_summaries(results_dir)
     states = [platform_state(platform, results.get(platform), summaries.get(platform)) for platform in PLATFORMS]
     states += [extra_state(name, results.get(name)) for name in EXTRA_JOBS]
-    sha = report_sha(summaries)
+    sha = os.environ.get("NIGHTLY_PLANNED_SHA", "")
+    version_errors = version_evidence(states, sha)
     repo = gate_status.slug()
     run_url = f"https://github.com/{repo}/actions/runs/{run_id}" if repo else f"运行 {run_id}"
     allowed, failure_errors = read_failures(failures_path)
-    write_report_summary(states, sha, run_url, run_number, load_errors, failure_errors)
+    write_report_summary(states, sha, run_url, run_number, load_errors + version_errors, failure_errors)
     issue = record_issue()
     seen = seen_run(issue)
     if seen is not None and seen > run_number:
         print("已经有更新的结果，这次不改记录。")
         return 0
-    all_green = all(state["state"] == "green" for state in states) and not load_errors and not failure_errors
+    all_green = (
+        all(state["state"] == "green" for state in states)
+        and not load_errors
+        and not failure_errors
+        and not version_errors
+    )
     any_red = any(state["state"] == "red" for state in states) or bool(load_errors) or bool(failure_errors)
     if all_green:
         if issue:
@@ -520,14 +539,20 @@ def report(run_id=None, run_number=None, results=None, results_dir=None, failure
     if not any_red:
         print("有系统被取消或没有结果，不能算绿，记录保持不变。")
         return 0
-    body = issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_errors)
+    body = issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_errors + version_errors)
     if issue:
         gate_status.api(f"issues/{issue['number']}", "PATCH", {"body": body})
         print(f"更新 nightly-red issue #{issue['number']}")
         return 0
-    gate_status.api("labels", "POST", {"name": LABEL, "color": "d93f0b", "description": "每晚 Windows/macOS 全量测试有失败"})
+    gate_status.api(
+        "labels", "POST", {"name": LABEL, "color": "d93f0b", "description": "每晚 Windows/macOS 全量测试有失败"}
+    )
     made = gate_status.api("issues", "POST", {"title": TITLE, "body": body, "labels": [LABEL]})
-    twins = sorted(item["number"] for item in gate_status.api(f"issues?labels={LABEL}&state=open&per_page=5") or [] if "number" in item)
+    twins = sorted(
+        item["number"]
+        for item in gate_status.api(f"issues?labels={LABEL}&state=open&per_page=5") or []
+        if "number" in item
+    )
     if made and twins and made.get("number") != twins[0]:
         gate_status.api(f"issues/{made['number']}", "PATCH", {"state": "closed", "state_reason": "not_planned"})
     if made:

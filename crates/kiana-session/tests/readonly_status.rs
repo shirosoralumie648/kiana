@@ -52,6 +52,12 @@ fn add_usage(session: &AgentSession, model: &str, input: u64, output: u64, cost:
                     output,
                     cache_read: input,
                     cache_write: input * 2,
+                    cache_read_evidence: Some(kiana_ai::types::CacheReadEvidence {
+                        reported_read: input,
+                        reported_prompt: input * 4,
+                        reported_requests: 1,
+                        ..Default::default()
+                    }),
                     total_tokens: input * 4 + output,
                     cost: kiana_ai::types::UsageCost {
                         total: cost,
@@ -243,6 +249,7 @@ async fn usage_buckets_match_session_stats() {
                 "cacheWrite",
                 "total",
                 "cacheHitRate",
+                "cacheReadEvidence",
                 "contextPercent"
             ]
         );
@@ -281,7 +288,7 @@ async fn usage_zero_hit_rate() {
         assert!(json_output(session, "/usage --json")["contextPercent"].is_null());
         let usage = command(session, "/usage");
         assert!(usage.contains("上下文占用 未知"));
-        assert!(usage.contains("缓存命中 暂无数据"));
+        assert!(usage.contains("已报告请求的输入总量为 0"));
         let context = execute_headless(session, "/context --json")
             .await
             .unwrap()

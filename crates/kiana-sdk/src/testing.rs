@@ -29,6 +29,7 @@ pub use replay::ReplayTransport;
 pub fn sample_ok_result(session_id: impl Into<String>, text: impl Into<String>) -> ResultObject {
     ResultObject {
         subtype: ResultSubtype::Success,
+        content_blocks: None,
         result: text.into(),
         session_id: session_id.into(),
         num_turns: 1,

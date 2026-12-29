@@ -1,5 +1,6 @@
 //! 用户主动发起、单次确认的历史会话查找，与后台自动抽取隔离。
 mod search;
+mod source;
 
 use super::*;
 use kiana_memory::{content_digest, estimate_tokens};
@@ -17,6 +18,7 @@ pub(super) struct Pending {
     origin: String,
     branch: String,
     query: String,
+    source: Option<String>,
     destination: String,
     ticket: String,
     expires: u64,
@@ -207,8 +209,20 @@ impl SessionMemory {
         let cutoff = self.cutoff()?;
         let (digest, entries) = load(&self.session_source, &request.origin)?;
         let dialogue = turns(&entries, &request.branch, cutoff)?;
-        let range = search::span(&dialogue, &request.query, search::BUDGET)
-            .ok_or("没有找到能在预算内核对的相关片段。")?;
+        let range = if let Some(id) = &request.source {
+            let target = source::verified(self, id, &request.origin, &request.branch, &entries)?;
+            let position = dialogue
+                .iter()
+                .position(|turn| turn.id == target)
+                .ok_or(UNAVAILABLE)?;
+            if dialogue[position].tokens() > search::BUDGET {
+                return Err(UNAVAILABLE.into());
+            }
+            position..position + 1
+        } else {
+            search::span(&dialogue, &request.query, search::BUDGET)
+                .ok_or("没有找到能在预算内核对的相关片段。")?
+        };
         let excerpt = dialogue[range]
             .iter()
             .map(Turn::render)
@@ -230,6 +244,31 @@ impl SessionMemory {
     pub(crate) fn history_command(&self, destination: &str, args: &str) -> Result<String, String> {
         let mut words = args.split_whitespace();
         match words.next() {
+            Some("history-source") => {
+                *lock(&self.history) = None;
+                let origin = words.next().ok_or("请输入会话编号。")?;
+                let branch = words.next().ok_or("请输入分支编号。")?;
+                let id = words.next().ok_or("请输入项目记忆编号。")?;
+                if words.next().is_some() {
+                    return Err("请输入会话、分支和项目记忆编号。".into());
+                }
+                let mut request = Pending {
+                    origin: origin.into(),
+                    branch: branch.into(),
+                    query: String::new(),
+                    source: Some(id.into()),
+                    destination: destination.into(),
+                    ticket: String::new(),
+                    expires: now_millis() + 300_000,
+                    confirmed: false,
+                };
+                let (display, ticket) = self.selected(&request)?;
+                request.ticket = ticket.clone();
+                *lock(&self.history) = Some(request);
+                Ok(format!(
+                    "本地预览 · 尚未带入对话\n{display}\n\n5 分钟内确认一次 · /memory history-use {ticket}"
+                ))
+            }
             Some("history-cancel") if words.next().is_none() => {
                 *lock(&self.history) = None;
                 Ok("已清除历史预览。".into())
@@ -294,6 +333,7 @@ impl SessionMemory {
                     origin: id.into(),
                     branch: branch.into(),
                     query,
+                    source: None,
                     destination: destination.into(),
                     ticket: String::new(),
                     expires: now_millis() + 300_000,

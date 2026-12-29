@@ -516,7 +516,7 @@ test('alternating the same member in two teams retains only four matching pairs'
     const name=team.name;
     const mark=n=>name+'_'+String(n).padStart(2,'0');
     const input='QUESTION_'+mark(round)+' '+('x'.repeat(256));
-    reply='ANSWER_'+mark(round)+' '+('y'.repeat(256));
+    reply='ANSWER_'+mark(round)+' '+Array.from({length:256},(_,i)=>String.fromCharCode(0x4e00+i)).join('');
     const before=app.requests.length;
     const id=await act(web,{action:'talk',team:team.id,role:'plan',input});
     await wait(web,b=>b.turns.find(t=>t.id===id)?.state==='done');

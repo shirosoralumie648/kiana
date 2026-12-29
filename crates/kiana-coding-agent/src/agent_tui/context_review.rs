@@ -45,6 +45,8 @@ impl Ui {
             }
             "sources" => self.feed.note(false, sources(&branch)),
             _ => {
+                // A failed replacement must not leave an earlier goal armed for `/correct send`.
+                self.context_review = None;
                 let spec = serde_json::from_str(args)
                     .map_err(|_| "用 /correct {\"goal\":\"新目标\",\"replaced\":\"被取代的目标\",\"keep\":[\"引用编号\"]}。")?;
                 let prompt = prepare(spec, &branch)?;
@@ -139,9 +141,12 @@ fn prepare(spec: Spec, branch: &[SessionEntry]) -> Result<String, String> {
         let entry = branch
             .iter()
             .find(|entry| entry.id() == id)
-            .ok_or("所选消息不在当前分支。")?;
-        let (role, paragraphs) = snippets(entry).ok_or("该消息无可引用正文。")?;
-        let quotation = paragraphs.get(number).ok_or("未找到所选段落。")?;
+            .ok_or("引用未核实：消息不在当前分支，无法确认来源；更正未发送。")?;
+        let (role, paragraphs) =
+            snippets(entry).ok_or("引用未核实：消息没有可引用正文，无法确认来源；更正未发送。")?;
+        let quotation = paragraphs
+            .get(number)
+            .ok_or("引用未核实：该段不存在，无法确认来源；更正未发送。")?;
         if quotation.len() > 1400 {
             return Err("该段过长，请选择较短的段落或直接说明要保留的内容。".into());
         }
@@ -184,9 +189,41 @@ mod tests {
         assert!(!prompt.contains("已创建文件"));
         assert_eq!(
             prepare(spec(vec!["draft#1".into()]), &[]).unwrap_err(),
-            "所选消息不在当前分支。"
+            "引用未核实：消息不在当前分支，无法确认来源；更正未发送。"
         );
         assert!(prepare(spec(vec!["预算文件".into()]), &[]).is_err());
         assert!(prepare(spec(vec!["draft#0".into()]), &[]).is_err());
+    }
+
+    #[test]
+    fn missing_citation_body_or_paragraph_is_reported_as_unverified() {
+        let no_body: SessionEntry = serde_json::from_value(serde_json::json!({
+            "type": "message", "id": "empty",
+            "message": {"role": "user", "timestamp": 0, "content": "  "}
+        }))
+        .unwrap();
+        let one_paragraph: SessionEntry = serde_json::from_value(serde_json::json!({
+            "type": "message", "id": "short",
+            "message": {"role": "user", "timestamp": 0, "content": "Only this paragraph."}
+        }))
+        .unwrap();
+
+        for (keep, branch, expected) in [
+            (
+                "empty#1",
+                vec![no_body],
+                "引用未核实：消息没有可引用正文，无法确认来源；更正未发送。",
+            ),
+            (
+                "short#2",
+                vec![one_paragraph],
+                "引用未核实：该段不存在，无法确认来源；更正未发送。",
+            ),
+        ] {
+            assert_eq!(
+                prepare(spec(vec![keep.into()]), &branch).unwrap_err(),
+                expected
+            );
+        }
     }
 }

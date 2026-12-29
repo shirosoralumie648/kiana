@@ -3,10 +3,11 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use crate::auth::account_runtime::account_credential_key;
 use crate::auth::account_runtime::{
     AccountBindingRuntime, is_account_credential_key, lock_runtime,
 };
-use crate::auth::accounts::AccountError;
+use crate::auth::accounts::{AccountError, AccountRecord};
 use crate::auth::types::{
     AuthError, AuthOperationOptions, Credential, CredentialInfo, CredentialModifyFn,
     CredentialStore,
@@ -20,6 +21,7 @@ pub struct AccountBoundCredentialStore {
     inner: Arc<dyn CredentialStore>,
     runtime: Arc<Mutex<AccountBindingRuntime>>,
     scope_id: String,
+    pinned: Option<AccountRecord>,
 }
 
 impl fmt::Debug for AccountBoundCredentialStore {
@@ -38,7 +40,34 @@ impl AccountBoundCredentialStore {
             inner,
             runtime,
             scope_id: scope_id.into(),
+            pinned: None,
         }
+    }
+
+    /// Freeze the resolved account before any request authentication operation.
+    pub fn for_request(
+        runtime: Arc<Mutex<AccountBindingRuntime>>,
+        scope_id: &str,
+        provider_id: &str,
+    ) -> Result<Self, AccountError> {
+        let (inner, account) = {
+            let guard = lock_runtime(&runtime);
+            (
+                Arc::clone(guard.store()),
+                guard.resolve_account_for_scope(scope_id, provider_id)?,
+            )
+        };
+        Ok(Self {
+            inner,
+            runtime,
+            scope_id: scope_id.to_owned(),
+            pinned: Some(account),
+        })
+    }
+
+    /// Metadata for the frozen account. A dynamic scope wrapper has no request identity.
+    pub fn pinned_account(&self) -> Option<&AccountRecord> {
+        self.pinned.as_ref()
     }
 
     /// 共享运行时。
@@ -47,6 +76,15 @@ impl AccountBoundCredentialStore {
     }
 
     fn read_key(&self, provider_id: &str) -> Result<String, AuthError> {
+        if let Some(account) = &self.pinned {
+            if provider_id != account.provider_id {
+                return Err(AuthError::with_name(
+                    "AccountPaused",
+                    "请求已暂停：渠道与固定账号不匹配",
+                ));
+            }
+            return Ok(account_credential_key(provider_id, &account.account_id));
+        }
         lock_runtime(&self.runtime)
             .resolve_read_key(&self.scope_id, provider_id)
             .map_err(AccountError::into_auth_error)
@@ -65,28 +103,33 @@ impl CredentialStore for AccountBoundCredentialStore {
         if !is_account_credential_key(&key) {
             return Ok(credential);
         }
-        match credential {
-            Some(credential) => {
-                lock_runtime(&self.runtime)
-                    .registry()
-                    .add_credential_secrets(&credential);
-                Ok(Some(credential))
+        let usable = match &credential {
+            Some(Credential::ApiKey(key)) => key
+                .key
+                .as_ref()
+                .is_some_and(|value| !value.trim().is_empty()),
+            Some(Credential::OAuth(_)) => true,
+            None => false,
+        };
+        let guard = lock_runtime(&self.runtime);
+        if !usable {
+            let account = match &self.pinned {
+                Some(account) => account.clone(),
+                None => guard
+                    .resolve_account_for_scope(&self.scope_id, provider_id)
+                    .map_err(AccountError::into_auth_error)?,
+            };
+            return Err(AccountError::Paused {
+                account_id: account.account_id,
+                alias: account.alias,
+                reason: "凭据不存在或为空，步骤已暂停".into(),
             }
-            None => {
-                let error = {
-                    let guard = lock_runtime(&self.runtime);
-                    match guard.resolve_account_for_scope(&self.scope_id, provider_id) {
-                        Ok(account) => AccountError::Paused {
-                            account_id: account.account_id,
-                            alias: account.alias,
-                            reason: "凭据不存在，步骤已暂停".to_string(),
-                        },
-                        Err(error) => error,
-                    }
-                };
-                Err(error.into_auth_error())
-            }
+            .into_auth_error());
         }
+        if let Some(credential) = &credential {
+            guard.registry().add_credential_secrets(credential);
+        }
+        Ok(credential)
     }
 
     async fn list(&self, options: AuthOperationOptions) -> Result<Vec<CredentialInfo>, AuthError> {

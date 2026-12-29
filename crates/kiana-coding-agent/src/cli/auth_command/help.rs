@@ -23,7 +23,12 @@ pub fn get_auth_command_usage(kind: AuthCommandKind) -> String {
             format!("{app} auth status [--provider <provider>] [--model <model>] [--json] [--text]")
         }
         AuthCommandKind::Login => {
-            format!("{app} auth login [--provider <provider>] [--api-key-stdin]")
+            format!(
+                "{app} auth login [--provider <provider>] [--api-key-stdin] [--account <alias>]"
+            )
+        }
+        AuthCommandKind::SwitchAccount => {
+            format!("{app} auth switch-account --session-id <id> --account <alias>")
         }
         AuthCommandKind::Logout => {
             format!("{app} auth logout [--provider <provider> | <provider>]")
@@ -43,6 +48,7 @@ pub fn get_auth_command_name(kind: AuthCommandKind) -> &'static str {
         AuthCommandKind::Status => "auth status",
         AuthCommandKind::Login => "auth login",
         AuthCommandKind::Logout => "auth logout",
+        AuthCommandKind::SwitchAccount => "auth switch-account",
     }
 }
 
@@ -88,6 +94,7 @@ pub fn print_auth_command_help(output: &crate::cli::setup::Output) {
         AuthCommandKind::Status,
         AuthCommandKind::Login,
         AuthCommandKind::Logout,
+        AuthCommandKind::SwitchAccount,
     ] {
         help.push_str("  ");
         help.push_str(&get_auth_command_usage(kind));

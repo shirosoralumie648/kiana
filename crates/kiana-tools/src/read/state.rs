@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use kiana_core::file_read_cache::{
-    DEFAULT_PER_FILE_CHARS, FileReadSnapshot, ReadLineRange, truncate_chars,
-};
+use kiana_core::file_read_cache::{DEFAULT_PER_FILE_CHARS, FileReadSnapshot, ReadLineRange};
 
 use super::digest::{fingerprint_bytes, fingerprint_file};
 use super::{JsOptionalNumber, LineRange, PriorReadStatus, ReadRecord, RestoreOutcome};
@@ -37,6 +35,7 @@ pub(super) struct ReadSelection {
 struct ReadStateEntry {
     record: ReadRecord,
     selection: Option<ReadSelection>,
+    excerpt_range: Option<LineRange>,
     /// 读取时的规范化文本（去 BOM、LF），供 edit 判断外部改动是否只发生在目标段之外。
     baseline: Option<String>,
     /// 读取时识别出的编码，供 edit/write 按原编码写回。
@@ -80,6 +79,8 @@ struct ReadStateMap {
     by_identity: HashMap<FileIdentity, ReadStateEntry>,
     by_path: HashMap<PathBuf, FileIdentity>,
     remote: HashMap<PathBuf, ReadStateEntry>,
+    recency: Vec<PathBuf>,
+    comparison_warned: bool,
 }
 
 /// A single session's file baselines and the last selection delivered to its model.
@@ -111,32 +112,43 @@ impl ReadScope {
     /// [`Self::restore_snapshot`] 重新 arm read gate。快照里的 `content_excerpt`
     /// 只用于恢复提示，最多 [`DEFAULT_PER_FILE_CHARS`] 字符。
     pub fn snapshots(&self, limit: usize) -> Vec<FileReadSnapshot> {
-        let records: Vec<ReadRecord> = {
+        let records: Vec<ReadStateEntry> = {
             let map = self.lock_state();
-            map.by_identity
-                .values()
-                .map(|entry| entry.record.clone())
-                .collect()
+            let mut entries: Vec<_> = map.by_identity.values().collect();
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.record.captured_at_ms));
+            entries.into_iter().take(limit).cloned().collect()
         };
-        let mut records = records;
-        records.sort_by_key(|left| std::cmp::Reverse(left.captured_at_ms));
-        records.truncate(limit);
         records
             .into_iter()
-            .map(|record| {
-                let excerpt = read_prefix(&record.real_path, SNAPSHOT_PREFIX_BYTES)
-                    .ok()
-                    .map(|bytes| {
-                        truncate_chars(&String::from_utf8_lossy(&bytes), DEFAULT_PER_FILE_CHARS)
+            .map(|entry| {
+                let record = entry.record;
+                // Only buffered reads retain a decoded baseline. A range in the record
+                // represents complete lines delivered by read, never a disk prefix.
+                let excerpt = entry
+                    .selection
+                    .and(entry.baseline)
+                    .and_then(|baseline| {
+                        let range = entry.excerpt_range?;
+                        let lines: Vec<_> = baseline
+                            .split('\n')
+                            .skip(range.start.saturating_sub(1) as usize)
+                            .take((range.end - range.start + 1) as usize)
+                            .collect();
+                        if lines.len() as u64 != range.end - range.start + 1 {
+                            return None;
+                        }
+                        let excerpt = lines.join("\n");
+                        (excerpt.chars().count() <= DEFAULT_PER_FILE_CHARS).then_some(excerpt)
                     })
                     .unwrap_or_default();
                 FileReadSnapshot {
                     path: record.real_path.clone(),
                     content_hash: record.content_hash,
                     line_count: record.line_count,
-                    ranges: record
-                        .ranges
-                        .iter()
+                    ranges: entry
+                        .excerpt_range
+                        .into_iter()
+                        .chain(record.ranges.iter().copied())
                         .map(|range| ReadLineRange::new(range.start, range.end))
                         .collect(),
                     text: record.text,
@@ -430,6 +442,7 @@ impl ReadScope {
         let real_path = kiana_sandbox::resolve_real_path(absolute_path)
             .unwrap_or_else(|_| absolute_path.to_path_buf());
         let mut map = self.lock_state();
+        map.recency.retain(|path| path != &real_path);
         let mut identities: Vec<FileIdentity> = Vec::new();
         if let Some(identity) = map.by_path.remove(&real_path) {
             identities.push(identity);
@@ -451,6 +464,8 @@ impl ReadScope {
         map.by_identity.clear();
         map.by_path.clear();
         map.remote.clear();
+        map.recency.clear();
+        map.comparison_warned = false;
     }
 
     /// 当前记录数（诊断/测试）。
@@ -468,6 +483,7 @@ impl ReadScope {
             .chain(snapshot.remote.values_mut())
         {
             entry.selection = None;
+            entry.excerpt_range = None;
         }
         Self {
             inner: Mutex::new(snapshot),
@@ -486,19 +502,6 @@ impl ReadScope {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
-
-/// 快照预览最多读取的前缀字节数（`content_excerpt` 只需要几千字符）。
-const SNAPSHOT_PREFIX_BYTES: usize = 64 * 1024;
-
-/// 读取文件前 `limit` 个字节（不足则读取全部）。
-fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let mut reader = file.take(limit as u64);
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// 当前 Unix 毫秒；用于读记录的恢复排序。

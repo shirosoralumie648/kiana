@@ -40,6 +40,7 @@ mod manager;
 #[cfg(feature = "tui")]
 mod manager_menu;
 pub mod panel;
+mod project_review;
 mod prompt_updates;
 mod prompts;
 mod resource_registration;
@@ -243,6 +244,7 @@ struct State {
     configured_entries: Vec<McpServerEntry>,
     /// 配置读取/校验错误（逐字），由 `/mcp` 与 `report_problems` 展示。
     config_errors: Vec<String>,
+    manifest_errors: Vec<String>,
     /// 受信任项目的 `mcp.json`（`/mcp` 把全局服务器的改动写在这里）。
     project_config: Option<String>,
     /// 被 `mcp.json` 覆盖的已注册服务器说明。
@@ -312,6 +314,7 @@ impl State {
             policy_provider: None,
             configured_entries: Vec::new(),
             config_errors: Vec::new(),
+            manifest_errors: Vec::new(),
             project_config: None,
             overridden: Vec::new(),
             auto_enable_codemode: true,

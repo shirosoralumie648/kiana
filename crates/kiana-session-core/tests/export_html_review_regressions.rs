@@ -1,7 +1,7 @@
 //! Reviewer 回归测试：export-html 与 TS 参考实现的逐字差异。
 //!
 //! 每个 fixture 的期望载荷都由 Node 26 运行 `/home/ctyun/kiana-work/upstream-reference` 的
-//! `core/export-html/index.ts` 生成（`tests/golden/*.payload.json`）。覆盖：
+//! `core/export-html/index.ts` 生成（`tests/golden/*.payload.json`）；头部更新为迁移后的 v4。覆盖：
 //!
 //! 1. `leafId` 保存最后一条条目的原始 `id`（非字符串也按原类型写出；缺省则省略键）；
 //! 2. `preRenderCustomTools` 遍历原始 JSON 条目（未知内容块/缺省字段不跳过），
@@ -163,7 +163,10 @@ impl ToolHtmlRenderer for FakeRenderer {
 fn export_prerender(fixture_file: &str) -> (String, FakeRenderer) {
     let dir = tempfile::tempdir().expect("tempdir");
     let output = dir.path().join("out.html");
-    let manager = SessionManager::open(&fixture(fixture_file), None, None).expect("open");
+    let input = dir.path().join(fixture_file);
+    std::fs::copy(fixture(fixture_file), &input).expect("copy fixture");
+    let manager =
+        SessionManager::open(input.to_str().expect("utf8 path"), None, None).expect("open");
     let mut renderer = FakeRenderer { calls: Vec::new() };
     let path = export_session_to_html(
         &manager,
@@ -186,7 +189,7 @@ fn prerender_custom_tools_payload_matches_ts() {
     assert_eq!(
         payload,
         include_str!("golden/prerender.payload.json"),
-        "renderedTools 必须与 TS 逐字节相同"
+        "迁移头部后 renderedTools 必须与 TS 逐字节相同"
     );
     // `__proto__` 赋值后的字符串展开：整数索引键排在命名键之前。
     assert!(payload.contains("\"callHtml\":{\"0\":\"c\",\"1\":\"a\","));

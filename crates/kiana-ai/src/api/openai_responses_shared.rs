@@ -79,6 +79,9 @@
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
+#[path = "openai_responses_usage.rs"]
+mod response_usage;
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -105,7 +108,9 @@ use crate::types::{
 };
 use crate::utils::error_body::{ProviderErrorFields, ProviderErrorValue};
 use crate::utils::hash::short_hash;
-use crate::utils::provider_retry::{ProviderError, ProviderRetryOptions, retry_provider_request};
+use crate::utils::provider_retry::{
+    ProviderError, ProviderRetryOptions, retry_provider_request_before,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
@@ -650,7 +655,7 @@ async fn execute_request(
             .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
         let url = request.url.clone();
         let deadline = crate::timers::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        match crate::timers::timeout_at(deadline, client.execute(request, signal)).await {
+        match crate::timers::timeout_at(deadline, client.execute_model(request, signal)).await {
             Ok(result) => result,
             Err(_) => Err(HttpError::transport(
                 crate::http::TransportErrorKind::Timeout,
@@ -658,7 +663,7 @@ async fn execute_request(
             )),
         }
     } else {
-        client.execute(request, signal).await
+        client.execute_model(request, signal).await
     };
     let response = match request_result {
         Ok(response) => response,
@@ -710,26 +715,23 @@ async fn execute_request(
 /// "Request aborted"，此时 `AiError` 与 `last_failure` 里上一次失败的消息不同——
 /// `thrown_value` 依赖这一点避免把陈旧失败当成最终错误。
 ///
-/// 这里传空的 `no_retry_statuses`：重试策略与 OpenAI SDK 默认一致（`x-should-retry`
-/// 响应头优先；否则无状态码的传输错误、408/409/429/5xx 重试，其余立即失败）。
+/// 重试规则与 OpenAI SDK 一致，`x-should-retry` 优先。
 pub(crate) async fn request_with_retry(
     client: SharedHttpClient,
     request: HttpRequest,
-    signal: Option<tokio_util::sync::CancellationToken>,
-    max_retries: Option<u32>,
-    max_retry_delay_ms: Option<u64>,
+    options: &crate::types::StreamOptions,
     use_sdk_timeout: bool,
-    on_retry: Option<kiana_telemetry::error_class::RetryObserver>,
 ) -> (Result<HttpResponse, AiError>, Option<RequestFailure>) {
     let last_failure: Arc<Mutex<Option<RequestFailure>>> = Arc::new(Mutex::new(None));
+    let signal = options.signal.clone();
     let retry_options = ProviderRetryOptions {
-        max_retries: max_retries.map(u64::from),
-        max_retry_delay_ms,
+        max_retries: super::upstream_gateway::provider_retry_limit(options).map(u64::from),
+        max_retry_delay_ms: options.max_retry_delay_ms,
         signal: signal.clone().map(crate::utils::abort::AbortScope::from),
         no_retry_statuses: Vec::new(),
-        on_retry,
+        on_retry: options.on_retry.clone(),
     };
-    let result = retry_provider_request(
+    let result = retry_provider_request_before(
         || {
             let client = client.clone();
             let request = request.clone();
@@ -747,6 +749,7 @@ pub(crate) async fn request_with_retry(
             }
         },
         retry_options,
+        options.retry_deadline,
     )
     .await;
     let failure = last_failure
@@ -902,21 +905,26 @@ fn convert_tool_result_output(model: &Model, content: &[crate::types::UserConten
         return Value::String(sanitize_surrogates(&text));
     }
     let mut output: Vec<Value> = Vec::new();
-    if has_text {
-        output.push(json_object(vec![
-            ("type", Value::String("input_text".into())),
-            ("text", Value::String(sanitize_surrogates(&text_result))),
-        ]));
-    }
-    for image in images {
-        output.push(json_object(vec![
-            ("type", Value::String("input_image".into())),
-            ("detail", Value::String("auto".into())),
-            (
-                "image_url",
-                Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
-            ),
-        ]));
+    for block in content {
+        match block {
+            crate::types::UserContentBlock::Text(text) if has_text && !text.text.is_empty() => {
+                output.push(json_object(vec![
+                    ("type", Value::String("input_text".into())),
+                    ("text", Value::String(sanitize_surrogates(&text.text))),
+                ]));
+            }
+            crate::types::UserContentBlock::Text(_) => {}
+            crate::types::UserContentBlock::Image(image) => {
+                output.push(json_object(vec![
+                    ("type", Value::String("input_image".into())),
+                    ("detail", Value::String("auto".into())),
+                    (
+                        "image_url",
+                        Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
+                    ),
+                ]));
+            }
+        }
     }
     Value::Array(output)
 }
@@ -2202,33 +2210,7 @@ fn finalize_response(
     {
         output.response_id = Some(id.to_string());
     }
-    if let Some(usage) = field(response, "usage").filter(|value| truthy(Some(value))) {
-        let input_details = field(usage, "input_tokens_details");
-        let cached_tokens =
-            usage_count(input_details.and_then(|details| field(details, "cached_tokens")));
-        let cache_write_tokens =
-            usage_count(input_details.and_then(|details| field(details, "cache_write_tokens")));
-        let input_tokens = usage_count(field(usage, "input_tokens"));
-        // input 与 total_tokens 口径不同：input 扣除缓存命中与缓存写入（两者单列），
-        // total_tokens 直接采用 provider 报的值。
-        let input =
-            (i128::from(input_tokens) - i128::from(cached_tokens) - i128::from(cache_write_tokens))
-                .max(0) as u64;
-        output.usage = Usage {
-            input,
-            output: usage_count(field(usage, "output_tokens")),
-            cache_read: cached_tokens,
-            cache_write: cache_write_tokens,
-            cache_write1h: None,
-            reasoning: Some(usage_count(
-                field(usage, "output_tokens_details")
-                    .and_then(|details| field(details, "reasoning_tokens")),
-            )),
-            total_tokens: usage_count(field(usage, "total_tokens")),
-            cost: UsageCost::default(),
-            web_search_requests: web_search::responses_web_search_requests(usage),
-        };
-    }
+    response_usage::apply_usage(response, output);
     calculate_cost(model, &mut output.usage);
     if let Some(options) = options
         && let Some(apply) = &options.apply_service_tier_pricing

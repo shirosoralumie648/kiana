@@ -1,4 +1,5 @@
 """Validate the SQL migration, isolation, price snapshot, and full-day index."""
+from contextlib import closing
 from pathlib import Path
 import re
 import sqlite3
@@ -14,7 +15,7 @@ def database(web_search=True):
     db = sqlite3.connect(":memory:")
     db.execute("PRAGMA foreign_keys = ON")
     for path in sorted((CLOUD / "migrations").glob("*.sql")):
-        if not web_search and path.name.startswith("0024"):
+        if not web_search and path.name.startswith(("0024", "0028")):
             continue
         if path.name.startswith("0009"):
             db.executemany("INSERT INTO accounts VALUES(?,?,0)", [("owner", "1"), ("other", "2")])
@@ -89,6 +90,7 @@ class UsageRollup(unittest.TestCase):
             ).fetchone(),
             (None, 0, 0, 0),
         )
+        db.executescript((CLOUD / "migrations/0028_search_fee_completeness.sql").read_text())
         rows = db.execute(usage_query(), ("owner", START, START+DAY, START, START+DAY)).fetchall()
         self.assertEqual(sum(row[12] for row in rows), 12345)
         self.assertEqual(sum(row[14] for row in rows), 0)
@@ -183,6 +185,89 @@ class UsageRollup(unittest.TestCase):
         self.assertEqual(raw_by_key[""][5:17],
                          (1, 1, 1000, 1000, 0, 0, 0, 4700, 0, 0, 0, 0))
 
+    def test_search_fee_completeness_full_and_partial_days(self):
+        db = database()
+        db.execute("INSERT INTO accounts VALUES('fee-test','4',0)")
+        for name, model, device, uses, fee in [
+            ('timeout', 'unknown', 'laptop', None, None),
+            ('zero', 'zero', 'phone', 0, 0),
+            ('known', 'mixed', 'laptop', 1, 10000),
+            ('missing', 'mixed', 'laptop', None, None),
+            ('no-price', 'no-price', 'phone', 1, None),
+            ('free', 'free', 'phone', 1, 0),
+            ('interrupted', 'interrupted', 'laptop', 1, 10000),
+        ]:
+            db.execute("INSERT INTO model_requests (id,account_id,model,started_ms,device_id,search_requested) VALUES (?,'fee-test',?,?,?,1)",
+                       (name, model, START + 10, device))
+            db.execute("UPDATE model_requests SET finish='completed',search_uses=?,search_cost_micros=? WHERE id=?", (uses, fee, name))
+        query = usage_query()
+        full = db.execute(query, ('fee-test', START, START+DAY, START, START+DAY)).fetchall()
+        partial = db.execute(query, ('fee-test', START+1, START+20, START+DAY, START)).fetchall()
+        self.assertEqual(full, partial)
+        rows = {row[1]: row for row in full}
+        self.assertEqual(rows['unknown'][14:17], (0, 0, 1))
+        self.assertEqual(rows['unknown'][18:], (1, 0))
+        self.assertEqual(rows['zero'][14:17], (0, 0, 0))
+        self.assertEqual(rows['mixed'][14:17], (1, 10000, 1))
+        self.assertEqual(rows['mixed'][18:], (1, 0))
+        self.assertEqual(rows['no-price'][14:17], (1, 0, 0))
+        self.assertEqual(rows['no-price'][18:], (1, 0))
+        self.assertEqual(rows['free'][18:], (0, 0))
+        self.assertEqual(rows['interrupted'][13:17], (1, 1, 10000, 0))
+        self.assertEqual(rows['interrupted'][18:], (0, 0))
+
+    def test_fee_completeness_migration_does_not_infer_deleted_receipts(self):
+        db = database(web_search=False)
+        db.executescript((CLOUD / "migrations/0024_web_search.sql").read_text())
+        db.execute("INSERT INTO model_requests (id,account_id,model,started_ms) VALUES ('old2','owner','demo',?)", (START,))
+        db.execute("DELETE FROM model_requests WHERE account_id='owner'")
+        db.executescript((CLOUD / "migrations/0028_search_fee_completeness.sql").read_text())
+        rows = db.execute(usage_query(), ('owner', START, START+DAY, START, START+DAY)).fetchall()
+        self.assertEqual(rows[0][18:], (0, 2))
+        db.execute("INSERT INTO model_requests (id,account_id,model,started_ms,search_requested) VALUES ('new-free','owner','demo',?,1)", (START,))
+        db.execute("UPDATE model_requests SET finish='completed',search_uses=1,search_cost_micros=0 WHERE id='new-free'")
+        rows = db.execute(usage_query(), ('owner', START, START+DAY, START, START+DAY)).fetchall()
+        self.assertEqual(rows[0][5], 3)
+        self.assertEqual(rows[0][18:], (0, 2))
+
+    def test_partial_history_inflight_search_settles_after_migration(self):
+        db = database(web_search=False)
+        db.executescript((CLOUD / "migrations/0024_web_search.sql").read_text())
+        db.execute("INSERT INTO model_requests (id,account_id,model,started_ms,search_requested) VALUES ('inflight','owner','demo',?,1)", (START,))
+        db.execute("DELETE FROM model_requests WHERE id='old'")
+        db.executescript((CLOUD / "migrations/0028_search_fee_completeness.sql").read_text())
+        query = usage_query()
+        args = ('owner', START, START+DAY, START, START+DAY)
+        self.assertEqual(db.execute(query, args).fetchone()[18:], (1, 1))
+        db.execute("UPDATE model_requests SET finish='completed',search_uses=1,search_cost_micros=0 WHERE id='inflight'")
+        self.assertEqual(db.execute(query, args).fetchone()[18:], (0, 1))
+
+    def test_hourly_periods_and_expired_partial_day(self):
+        db = database()
+        db.execute("INSERT INTO accounts VALUES('period','5',0)")
+        hour = DAY // 24
+        db.executemany(
+            "INSERT INTO model_requests (id,account_id,model,started_ms) VALUES (?,'period','demo',?)",
+            [(f'period-{i}', START + i * hour + hour // 2) for i in range(180 * 24)],
+        )
+        end = START + 180 * DAY
+        now = end - DAY // 2
+        sql = usage_query()
+
+        def requests(start, stop):
+            rows = db.execute(sql, ('period', start, stop, ((start+DAY-1)//DAY)*DAY, stop//DAY*DAY)).fetchall()
+            return sum(row[5] for row in rows)
+
+        for days in (7, 30, 90):
+            start = end-days*DAY
+            self.assertEqual(requests(start, now), (days-1)*24+12)
+            self.assertEqual(requests(start-days*DAY, start-days*DAY + now-start), (days-1)*24+12)
+            self.assertEqual(requests(start-days*DAY, start), days*24)
+        db.execute("DELETE FROM model_requests WHERE account_id='period' AND started_ms<?", (now-31*DAY,))
+        start = end-90*DAY
+        self.assertEqual(requests(start-90*DAY, start-90*DAY + now-start), 2136)
+        self.assertEqual(requests(start-90*DAY, start), 2160)
+
     def test_partial_days_are_neither_doubled_nor_dropped(self):
         db = database()
         db.executemany("INSERT INTO model_requests (id,account_id,model,started_ms) VALUES (?,'owner','demo',?)",
@@ -209,7 +294,7 @@ class UsageRollup(unittest.TestCase):
             connection.close()
 
             def attempt(index):
-                with sqlite3.connect(filename, timeout=30) as worker:
+                with closing(sqlite3.connect(filename, timeout=30)) as worker, worker:
                     result = worker.execute(
                         sql,
                         (f"quota-{index}", "owner", "demo", "openai-completions",
@@ -232,11 +317,11 @@ class UsageRollup(unittest.TestCase):
         db.execute("INSERT INTO model_quota_push(session_digest,opted_at) VALUES('first',?)",(START,))
         query = (CLOUD / "src/service/push.rs").read_text()
         wake = re.search(r'stmt\(&db, "([^"]*UPDATE model_quota_push[^"]+)"', query, re.MULTILINE).group(1)
-        self.assertEqual(db.execute(wake,(START-1,"d","owner",START,START)).fetchall(),[])
-        self.assertEqual(db.execute(wake,(START,"d","other",START,START)).fetchall(),[])
-        self.assertEqual(db.execute(wake,(START,"d","owner",START,START)).fetchall(),
+        self.assertEqual(db.execute(wake,(START-1,"d","owner",START)).fetchall(),[])
+        self.assertEqual(db.execute(wake,(START,"d","other",START)).fetchall(),[])
+        self.assertEqual(db.execute(wake,(START,"d","owner",START)).fetchall(),
                          [("first","fixture-endpoint")])
-        self.assertEqual(db.execute(wake,(START+1,"d","owner",START,START)).fetchall(),[])
+        self.assertEqual(db.execute(wake,(START+1,"d","owner",START)).fetchall(),[])
         db.execute("UPDATE pm_push SET session_digest='second' WHERE session_digest='first'")
         self.assertEqual(db.execute("SELECT count(*) FROM model_quota_push").fetchone()[0],0)
 

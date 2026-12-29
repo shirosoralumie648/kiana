@@ -487,28 +487,24 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
-        let rows = self.card_rows(rows);
-        let top = total_rows - rows;
-        self.visible = cols >= 24 && rows >= 9;
+        let card_top = total_rows - self.card_rows(total_rows);
+        // Give the draft banner room while retaining at least eight card rows.
+        let banner_top = if self.guard.banner {
+            total_rows
+                .saturating_sub(12)
+                .max(total_rows.saturating_sub(8).min(2))
+        } else {
+            0
+        };
+        let top = card_top.max(banner_top);
+        let rows = total_rows - top;
+        self.visible =
+            cols >= 24 && total_rows >= 9 && rows >= if self.guard.banner { 8 } else { 9 };
         if self.visible && self.action.is_some() {
             self.present(Instant::now());
         }
         if !self.visible {
-            if self.action.is_some() {
-                self.selected = self.count().saturating_sub(1);
-            } else if self.plan {
-                self.selected = 0;
-            }
-            screen.row(0, 1, 8, Target::Key("\x1b"));
-            return t.frame(
-                &[
-                    t.ink(Peach, &self.locale.text("native.approval.reveal")),
-                    t.key("Esc", &self.locale.text("native.key.cancel")),
-                ],
-                cols,
-                total_rows,
-                None,
-            );
+            return self.render_too_small(t, cols, total_rows, screen);
         }
         let w = cols.saturating_sub(5).max(2);
         let mut hits = Hits::new(w, rows);

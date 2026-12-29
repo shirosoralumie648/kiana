@@ -356,3 +356,11 @@ fn apply_startup_model_guard(
         }
     }
 }
+
+/// Preserve whether a startup choice came from an explicit CLI selection.
+pub(super) fn takeover_sources(parsed: &Args, thinking_from_model: bool) -> (bool, bool) {
+    (
+        js_truthy(parsed.model.as_deref()).is_some(),
+        parsed.thinking.is_some() || thinking_from_model,
+    )
+}

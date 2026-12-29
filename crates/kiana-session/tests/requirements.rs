@@ -426,6 +426,170 @@ fn real_user_message_with_marker_prefix_is_not_stripped() {
 }
 
 #[test]
+fn overlay_rebuild_with_extra_messages_is_idempotent_and_keeps_order() {
+    let mut manager = manager();
+    let anchor = manager
+        .append_message(user_message("earlier", 1))
+        .expect("anchor");
+    append_requirement(&mut manager, "keep", "user", None);
+    manager
+        .append_compaction("summary", Some(&anchor), 100.0, None, None, None)
+        .expect("compaction");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut request = projection.messages.clone();
+    request.retain(|message| message.role() != "user");
+    assert!(request.len() < projection.messages.len());
+    request.push(user_message("extension before", 2));
+    request.push(user_message(
+        "<kiana-requirements>user text</kiana-requirements>",
+        3,
+    ));
+    request.push(user_message("extension after", 4));
+    apply_overlays(&mut request, &branch, &projection);
+    let once = request.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    assert_eq!(request, once);
+    assert_eq!(
+        &request[request.len() - 3..],
+        &[
+            user_message("extension before", 2),
+            user_message("<kiana-requirements>user text</kiana-requirements>", 3),
+            user_message("extension after", 4)
+        ]
+    );
+}
+
+#[test]
+fn projected_user_message_identical_to_overlay_survives_rebuilding() {
+    let mut manager = manager();
+    let anchor = manager
+        .append_message(user_message("earlier", 1))
+        .expect("anchor");
+    append_requirement(&mut manager, "keep", "user", None);
+    manager
+        .append_compaction("summary", Some(&anchor), 100.0, None, None, None)
+        .expect("compaction");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut request = projection.messages.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    let identical = request.into_iter().find(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 0)).expect("overlay");
+    manager
+        .append_message(user_message("before canary", 2))
+        .expect("before");
+    manager
+        .append_message(identical.clone())
+        .expect("persist identical user message");
+    manager
+        .append_message(user_message("after canary", 3))
+        .expect("after");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut request = projection.messages.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    assert_eq!(
+        request
+            .iter()
+            .filter(|message| **message == identical)
+            .count(),
+        2
+    );
+    let position = request
+        .iter()
+        .position(|message| *message == user_message("before canary", 2))
+        .expect("before");
+    assert_eq!(request[position + 1], identical);
+    assert_eq!(request[position + 2], user_message("after canary", 3));
+    let once = request.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    assert_eq!(request, once);
+}
+
+#[test]
+fn identical_user_message_at_overlay_anchor_does_not_suppress_snapshot() {
+    let mut manager = manager();
+    let anchor = manager
+        .append_message(user_message("earlier", 1))
+        .expect("anchor");
+    append_requirement(&mut manager, "keep", "user", None);
+    manager
+        .append_compaction("first", Some(&anchor), 100.0, None, None, None)
+        .expect("compaction");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut request = projection.messages.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    let identical = request.into_iter().find(|message| matches!(message, AgentMessage::Standard(Message::User(user)) if user.timestamp == 0)).expect("overlay");
+    let kept = manager
+        .append_message(identical.clone())
+        .expect("user message");
+    manager
+        .append_compaction("second", Some(&kept), 101.0, None, None, None)
+        .expect("compaction");
+    let branch = manager.get_branch(None);
+    let projection = manager.build_session_projection();
+    let mut request = projection.messages.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    assert_eq!(
+        request
+            .iter()
+            .filter(|message| **message == identical)
+            .count(),
+        2
+    );
+    let once = request.clone();
+    apply_overlays(&mut request, &branch, &projection);
+    assert_eq!(request, once);
+}
+
+#[test]
+fn user_examples_survive_fresh_overlay_builds_in_each_session_state() {
+    let examples = [
+        "<kiana-requirements>\n周五只写草稿\n</kiana-requirements>",
+        "<kiana-requirements>周五只写草稿</kiana-requirements>",
+        "周五只写草稿",
+        "讨论 <kiana-requirements>周五只写草稿</kiana-requirements>",
+        "```xml\n<kiana-requirements>周五只写草稿</kiana-requirements>\n```",
+        "<kiana-requirements>",
+    ];
+    for state in 0..4 {
+        for example in examples {
+            let mut manager = manager();
+            let anchor = manager
+                .append_message(user_message("earlier", 1))
+                .expect("anchor");
+            if state > 0 {
+                let id = append_requirement(&mut manager, "earlier requirement", "user", None);
+                if state == 2 {
+                    manager
+                        .append_compaction("summary", Some(&anchor), 100.0, None, None, None)
+                        .expect("compaction");
+                }
+                if state == 3 {
+                    append_requirement(&mut manager, "corrected", "user", Some(&id));
+                }
+            }
+            // Zero is the timestamp used by request-only overlays, including in old sessions.
+            let original = user_message(example, 0);
+            manager.append_message(original.clone()).expect("example");
+            let branch = manager.get_branch(None);
+            let projection = manager.build_session_projection();
+            assert!(
+                projection.messages.contains(&original),
+                "state {state}: {example}"
+            );
+            let mut first = projection.messages.clone();
+            apply_overlays(&mut first, &branch, &projection);
+            let mut second = projection.messages.clone();
+            apply_overlays(&mut second, &branch, &projection);
+            assert_eq!(first, second, "state {state}: {example}");
+            assert!(first.contains(&original), "state {state}: {example}");
+        }
+    }
+}
+
+#[test]
 fn format_text_and_json_describe_active_history_and_sources() {
     let mut manager = manager();
     let first_id = append_requirement(&mut manager, "use tabs", "user", None);
@@ -497,6 +661,137 @@ async fn prompt_and_capture(harness: &Harness, prompt: &str) -> Context {
     let mut requests = std::mem::take(&mut *captured.lock().unwrap());
     assert_eq!(requests.len(), 1);
     requests.remove(0)
+}
+
+#[tokio::test]
+async fn harness_whole_requirement_examples_reach_both_model_requests() {
+    run(async {
+        for example in [
+            "<kiana-requirements>\n周五只写草稿\n</kiana-requirements>",
+            "<kiana-requirements>周五只写草稿</kiana-requirements>",
+            "周五只写草稿",
+            "讨论 <kiana-requirements>周五只写草稿</kiana-requirements>",
+            "```xml\n<kiana-requirements>周五只写草稿</kiana-requirements>\n```",
+            "<kiana-requirements>",
+        ] {
+            let harness = create_harness(HarnessOptions::default()).await;
+            let first = prompt_and_capture(&harness, example).await;
+            assert!(harness.session.active_user_requirements().iter().any(|entry| entry.text == example));
+            assert!(user_texts_in_context(&first).iter().any(|text| text == example));
+            let second = prompt_and_capture(&harness, "请接着核对刚才贴的原文。").await;
+            assert!(user_texts_in_context(&second).iter().any(|text| text == example));
+            assert!(user_texts_in_context(&second).iter().any(|text| text == "请接着核对刚才贴的原文。"));
+            assert!(harness.session_entries().iter().any(|entry| matches!(entry, SessionEntry::Message(message) if get_message_text(&message.message) == example)));
+            harness.cleanup();
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn withdrawn_and_pending_queue_entries_are_absent_from_reopened_compaction() {
+    run(async {
+        let temp = tempfile::tempdir().expect("temporary session directory");
+        let dir = temp.path().to_str().expect("UTF-8 test directory");
+        let mut manager = SessionManager::create(dir, Some(dir), None).expect("session manager");
+        let kept_id = manager
+            .append_message(user_msg("initial question"))
+            .unwrap();
+        append_requirement(&mut manager, "delivered requirement", "user", None);
+        append_requirement(&mut manager, "automated notice", "system", None);
+        manager
+            .append_message(assistant_msg("initial answer"))
+            .unwrap();
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(manager),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+
+        session
+            .steer("single withdrawal".into(), None, None)
+            .await
+            .unwrap();
+        let (steering, _) = session.queued_user_messages();
+        assert!(session.remove_queued_user_message(PendingMessageKind::Steering, steering[0].id));
+        session
+            .steer("cleared steering".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .follow_up("cleared follow-up".into(), None, None)
+            .await
+            .unwrap();
+        let (steering, follow_up) = session.clear_queue();
+        assert_eq!(steering, ["cleared steering"]);
+        assert_eq!(follow_up, ["cleared follow-up"]);
+        session
+            .follow_up("unsubmitted original".into(), None, None)
+            .await
+            .unwrap();
+        let (_, follow_up) = session.queued_user_messages();
+        assert!(
+            session
+                .edit_queued_user_message(
+                    PendingMessageKind::FollowUp,
+                    follow_up[0].id,
+                    "pending edit".into()
+                )
+                .unwrap()
+        );
+        assert_eq!(session.get_follow_up_messages(), ["pending edit"]);
+        assert_eq!(session.pending_message_count(), 1);
+
+        session
+            .with_session_manager_mut(|manager| {
+                manager.append_compaction(
+                    "compact history",
+                    Some(&kept_id),
+                    100.0,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .expect("compaction");
+        let transcript = session.session_file().expect("transcript");
+        let reader = SessionManager::open_read_only(&transcript, Some(dir), None)
+            .expect("reopen transcript");
+        let branch = reader.get_branch(None);
+        let list = RequirementList::fold(&branch);
+        assert_eq!(
+            list.entries()
+                .iter()
+                .map(|entry| (entry.text.as_str(), entry.source))
+                .collect::<Vec<_>>(),
+            [
+                ("delivered requirement", RequirementSource::User),
+                ("automated notice", RequirementSource::System)
+            ]
+        );
+        let projection = reader.build_session_projection();
+        let mut messages = projection.messages.clone();
+        apply_overlays(&mut messages, &branch, &projection);
+        let overlays = overlay_texts(&standard_messages(&messages));
+        assert_eq!(overlays.len(), 1);
+        assert!(overlays[0].contains("delivered requirement"));
+        for unsent in [
+            "single withdrawal",
+            "cleared steering",
+            "cleared follow-up",
+            "unsubmitted original",
+            "pending edit",
+        ] {
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !get_message_text(message).contains(unsent))
+            );
+        }
+        assert_eq!(harness.faux.state().call_count(), 0);
+        harness.cleanup();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -772,10 +1067,9 @@ async fn harness_three_compactions_keep_first_round_requirement() {
             .messages
             .iter()
             .position(|message| {
-                matches!(message, Message::User(UserMessage {
-                content: UserContent::Blocks(blocks), ..
-            }) if blocks.iter().any(|block| matches!(block, UserContentBlock::Text(text)
-                if text.text.contains("<summary>\nsummary 2\n</summary>"))))
+                matches!(message, Message::User(UserMessage { content: UserContent::Blocks(blocks), .. })
+                    if blocks.iter().any(|block| matches!(block, UserContentBlock::Text(text)
+                        if text.text.contains("<summary>\nsummary 2\n</summary>"))))
             })
             .expect("latest compaction summary in provider request");
         let overlay_index = request

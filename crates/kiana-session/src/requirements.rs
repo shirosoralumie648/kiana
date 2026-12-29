@@ -25,7 +25,6 @@ pub const SCHEMA_VERSION: u64 = 1;
 /// `/requirements` 的用法错误文本。
 pub const REQUIREMENTS_COMMAND_USAGE: &str = "Usage: /requirements [--json | correct <id> <text>]";
 
-const OVERLAY_OPEN_PREFIX: &str = "<kiana-requirements";
 const OVERLAY_CLOSE: &str = "</kiana-requirements>";
 
 /// 要求条目的来源。
@@ -228,20 +227,54 @@ pub(crate) fn encode_requirement_data(
         .map_err(|error| format!("failed to encode requirement: {error}"))
 }
 
-/// 在请求消息副本上应用要求 overlay：先移除旧 overlay，再按压缩边界与更正位置重建。
-///
-/// - 无要求条目时不插入任何消息；
-/// - 有压缩时在最新 `compactionSummary` 之后插入压缩时清单快照；
-/// - 最新压缩之后的每条更正（同一锚点合并）在更正前一条已投影消息之后插入快照。
+/// 在会话投影的新副本上重建要求 overlay；不推测非投影消息的来源。
+/// 若输入与重建结果完全相同则保持幂等；无法区分的同文消息始终保留。
 pub fn apply_overlays(
     messages: &mut Vec<AgentMessage>,
     branch: &[SessionEntry],
     projection: &SessionProjection,
 ) {
-    let mut base: Vec<AgentMessage> = messages
-        .drain(..)
-        .filter(|message| !is_requirement_overlay(message))
-        .collect();
+    if *messages == projection.messages || !is_rebuilt_overlay_result(messages, branch, projection)
+    {
+        insert_overlays(messages, branch, projection);
+    }
+}
+
+// Trial removals never affect the input. A complete round trip checks both
+// content and insertion positions, including messages outside the projection.
+fn is_rebuilt_overlay_result(
+    messages: &[AgentMessage],
+    branch: &[SessionEntry],
+    projection: &SessionProjection,
+) -> bool {
+    let mut candidate = messages.to_vec();
+    let mut index = 0;
+    while index < candidate.len() {
+        let possible = matches!(&candidate[index], AgentMessage::Standard(Message::User(user))
+            if user.timestamp == 0 && kiana_ai::utils::text::content_text_user_content(&user.content, "").starts_with("<kiana-requirements version=\"1\" kind=\""));
+        if possible {
+            let removed = candidate.remove(index);
+            let mut rebuilt = candidate.clone();
+            insert_overlays(&mut rebuilt, branch, projection);
+            if rebuilt == messages {
+                return true;
+            }
+            // Keep trying later candidates. No trial removal is ever applied to input.
+            drop(removed);
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// 生产请求每次从干净的会话投影构造，因此只插入一次，不识别或删除用户消息。
+pub(crate) fn insert_overlays(
+    messages: &mut Vec<AgentMessage>,
+    branch: &[SessionEntry],
+    projection: &SessionProjection,
+) {
+    let mut base = std::mem::take(messages);
     let list = RequirementList::fold(branch);
     if list.is_empty() {
         *messages = base;
@@ -344,15 +377,6 @@ fn correction_anchor_index(
     base.iter()
         .position(|message| message_key(message) == key)
         .map_or(fallback, |index| index + 1)
-}
-
-fn is_requirement_overlay(message: &AgentMessage) -> bool {
-    let AgentMessage::Standard(Message::User(user)) = message else {
-        return false;
-    };
-    let text = kiana_ai::utils::text::content_text_user_content(&user.content, "");
-    let text = text.trim();
-    text.starts_with(OVERLAY_OPEN_PREFIX) && text.ends_with(OVERLAY_CLOSE)
 }
 
 /// 与 `agent_session::helpers::message_key` 相同的消息稳定键。

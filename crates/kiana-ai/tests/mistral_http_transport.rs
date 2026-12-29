@@ -979,3 +979,84 @@ fn usage(_: Usage, _: UsageCost) {}
 // 计数器避免未使用告警（部分用例共用）。
 #[allow(dead_code)]
 static _COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn tool_result_wire_preserves_interleaving_and_error_status() {
+    use kiana_ai::api::mistral_conversations::{to_chat_messages, to_mistral_wire_payload};
+    use kiana_ai::types::{ImageContent, TextContent, ToolResultMessage};
+    let text = |value: &str| {
+        UserContentBlock::Text(TextContent {
+            text: value.into(),
+            ..Default::default()
+        })
+    };
+    let image = |data: &str| {
+        UserContentBlock::Image(ImageContent {
+            data: data.into(),
+            mime_type: "image/png".into(),
+            ..Default::default()
+        })
+    };
+    let result = ToolResultMessage {
+        role: Default::default(),
+        tool_call_id: "call-1".into(),
+        tool_name: "read".into(),
+        content: vec![
+            image("QQ=="),
+            text("caption-one"),
+            image("Qg=="),
+            text("caption-two"),
+        ],
+        details: None,
+        usage: None,
+        nested_calls: None,
+        is_error: true,
+        timestamp: 0,
+        duration_ms: None,
+    };
+    let downgraded = to_chat_messages(&[Message::ToolResult(result.clone())], false);
+    assert_eq!(
+        downgraded[0]["content"],
+        json!([{ "type": "text", "text": "[tool error] caption-one\ncaption-two\n[tool image omitted: model does not support images]" }])
+    );
+    let mut text_only = result.clone();
+    text_only.content = vec![text("first"), text("second")];
+    assert_eq!(
+        to_chat_messages(&[Message::ToolResult(text_only)], true)[0]["content"],
+        json!([{ "type": "text", "text": "[tool error] first\nsecond" }])
+    );
+    let mut success = result.clone();
+    success.is_error = false;
+    let success_wire = to_mistral_wire_payload(
+        &json!({"messages": to_chat_messages(&[Message::ToolResult(success)], true)}),
+    );
+    assert_eq!(
+        success_wire["messages"][0]["content"][0]["image_url"],
+        "data:image/png;base64,QQ=="
+    );
+    assert_eq!(
+        success_wire["messages"][0]["content"][1]["text"],
+        "caption-one"
+    );
+    assert_eq!(
+        success_wire["messages"][0]["content"][2]["image_url"],
+        "data:image/png;base64,Qg=="
+    );
+    assert_eq!(
+        success_wire["messages"][0]["content"][3]["text"],
+        "caption-two"
+    );
+    let messages = to_chat_messages(&[Message::ToolResult(result)], true);
+    let wire = to_mistral_wire_payload(&json!({"messages": messages}));
+    assert_eq!(wire["messages"][0]["tool_call_id"], "call-1");
+    assert_eq!(
+        wire["messages"][0]["content"],
+        json!([
+            {"type":"text", "text":"[tool error]"},
+            {"type":"image_url", "image_url":"data:image/png;base64,QQ=="},
+            {"type":"text", "text":"caption-one"},
+            {"type":"image_url", "image_url":"data:image/png;base64,Qg=="},
+            {"type":"text", "text":"caption-two"}
+        ])
+    );
+}

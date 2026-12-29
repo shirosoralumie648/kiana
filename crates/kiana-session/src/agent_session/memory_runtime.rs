@@ -72,9 +72,13 @@ fn notify_user(core: &Core, message: &str, kind: NotifyKind) {
         ui.notify(message, Some(kind));
     } else {
         // `-p` 文本模式只从会话末尾的 assistant 消息写 stdout，无 live UI 时补一条回执消息。
-        push_local_assistant_reply(core, message);
-        kiana_config::logging::log(kiana_config::logging::LogLevel::Info, "memory", message);
+        deliver_memory_receipt(message, |text| push_local_assistant_reply(core, text));
     }
+}
+
+fn deliver_memory_receipt(message: &str, deliver: impl FnOnce(&str)) {
+    deliver(message);
+    kiana_core::tracing::info!(target: "memory", "memory notification delivered");
 }
 
 fn push_local_assistant_reply(core: &Core, text: &str) {
@@ -331,6 +335,50 @@ mod tests {
     use crate::memory_wiring::MemoryWiringOptions;
     use kiana_memory::MemoryConfig;
     use std::path::PathBuf;
+
+    #[test]
+    fn receipt_reaches_user_without_entering_log() {
+        use kiana_core::tracing::{self, Event, Metadata, Subscriber};
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Visitor<'a>(&'a mut Vec<String>);
+        impl Visit for Visitor<'_> {
+            fn record_debug(&mut self, _: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{value:?}"));
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                event.record(&mut Visitor(&mut self.0.lock().unwrap()));
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut delivered = String::new();
+        let receipt = "conversation sample; fake-key-523; /home/example/account";
+        tracing::subscriber::with_default(Capture(captured.clone()), || {
+            deliver_memory_receipt(receipt, |text| delivered.push_str(text));
+        });
+        assert_eq!(delivered, receipt);
+        let logs = captured.lock().unwrap().join(" ");
+        assert!(logs.contains("memory notification delivered"));
+        assert!(!logs.contains(receipt));
+        assert!(!logs.contains("fake-key-523"));
+        assert!(!logs.contains("/home/example/account"));
+    }
 
     fn sample_resolution() -> MemoryResolution {
         MemoryResolution {

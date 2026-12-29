@@ -70,6 +70,7 @@ use futures::StreamExt;
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
+use crate::api::anthropic_tool_ids::normalize_anthropic_history;
 use crate::api::constrained_sampling::{
     UnsupportedStrictSchemaKeywordCheck, get_json_schema_tool_parameters,
     resolve_json_schema_strict_sampling,
@@ -115,7 +116,8 @@ use crate::utils::openrouter_cost::{
 };
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::provider_retry::{
-    HeaderLookup, ProviderError, ProviderRetryOptions, retry_provider_request,
+    HeaderLookup, ProviderError, ProviderRetryOptions, RateLimitRetry,
+    retry_provider_request_before,
 };
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
@@ -1429,7 +1431,7 @@ async fn create_message_response(
     let request_url = request.url.clone();
     let timeout_error =
         || HttpError::transport(crate::http::TransportErrorKind::Timeout, &request_url);
-    let send = client.fetch.execute(request, signal);
+    let send = client.fetch.execute_model(request, signal);
     let timeout_ms = timeout_ms.filter(|timeout| *timeout > 0);
     let result = match (timeout_ms, signal) {
         (Some(timeout_ms), Some(token)) => {
@@ -2001,7 +2003,6 @@ async fn run_stream(
     };
     let mut usage_model = model.clone();
     let mut input_transformations: Option<Vec<Value>> = None;
-
     let result = run_stream_inner(
         model,
         normalized_context,
@@ -2015,7 +2016,7 @@ async fn run_stream(
 
     match result {
         Ok(()) => {}
-        Err(error) => {
+        Err(mut error) => {
             let aborted = options
                 .base
                 .signal
@@ -2026,7 +2027,9 @@ async fn run_stream(
             } else {
                 StopReason::Error
             };
-            output.error_message = Some(hosted_failure.message(error.message, aborted));
+            let retry = RateLimitRetry::import_error(&mut output, &mut error);
+            output.error_message =
+                Some(hosted_failure.message_with_retry(error.message, aborted, retry));
             let reason = if aborted {
                 ErrorReason::Aborted
             } else {
@@ -2051,6 +2054,7 @@ fn zero_usage() -> Usage {
         reasoning: None,
         total_tokens: 0,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
         web_search_requests: 0,
     }
 }
@@ -2304,10 +2308,7 @@ async fn run_stream_inner(
                         .collect::<Vec<_>>()
                 });
             let last_error_slot = Arc::new(Mutex::new(None::<AnthropicApiError>));
-            // SDK 在每次请求的 `authHeaders()` 里取 token cache 的 token；federation 交换失败
-            // 抛的是 `WorkloadIdentityError`（没有 `status`/`headers` 字段），`retryProviderRequest`
-            // 视为非 provider 错误**立即抛出**，不进入重试。这里在任何 HTTP 尝试之前交换一次，
-            // 失败直接冒泡（token 由模块级缓存复用）。
+            // Federation 鉴权失败在 HTTP 尝试之前直接返回。
             let token_auth = match client.federation.as_ref() {
                 Some(federation) => Some(
                     federation_access_token(
@@ -2334,7 +2335,7 @@ async fn run_stream_inner(
                 no_retry_statuses: Vec::new(),
                 on_retry: options.base.on_retry.clone(),
             };
-            let request_result = retry_provider_request(
+            let request_result = retry_provider_request_before(
                 || {
                     let client = &client;
                     let params = params.clone();
@@ -2370,6 +2371,7 @@ async fn run_stream_inner(
                     }
                 },
                 retry_options,
+                options.base.retry_deadline,
             )
             .await;
             match request_result {
@@ -2424,8 +2426,7 @@ async fn run_stream_inner(
                         );
                         continue;
                     }
-                    // 历史里的思考块或签名失效时剥掉后只重试一次，避免整段对话因为旧思考
-                    // 无法继续；已经剥过或没有可剥的内容则原样返回错误。
+                    // 历史思考签名失效时剥掉后只重试一次。
                     if !retried_invalid_thinking
                         && let Some(stripped) =
                             invalid_thinking_retry(&request_context, &last_error.message, output)
@@ -2964,26 +2965,6 @@ struct BuiltParams {
     provider_thinking_level: Option<AnthropicEffort>,
 }
 
-fn normalize_tool_call_id(id: &str) -> String {
-    // TS: `id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64)`。正则按 **UTF-16 code unit**
-    // 匹配，因此星平面字符（代理对）会变成两个下划线；`.slice(0, 64)` 同样按 code unit。
-    let replaced: Vec<u16> = id
-        .encode_utf16()
-        .map(|unit| {
-            let is_ascii_alphanumeric = u16::from(b'a') <= unit && unit <= u16::from(b'z')
-                || u16::from(b'A') <= unit && unit <= u16::from(b'Z')
-                || u16::from(b'0') <= unit && unit <= u16::from(b'9');
-            if is_ascii_alphanumeric || unit == u16::from(b'_') || unit == u16::from(b'-') {
-                unit
-            } else {
-                u16::from(b'_')
-            }
-        })
-        .take(64)
-        .collect();
-    String::from_utf16_lossy(&replaced)
-}
-
 /// `isAnthropicStrictUnsupportedKeyword(key, value)`。
 ///
 /// 判定 strict 模式下必须从 schema 剔除的关键字：固定的 11 个不支持关键字；`minItems` 只
@@ -3081,12 +3062,13 @@ fn convert_content_blocks(content: &[UserContentBlock]) -> Value {
     }
     let mut blocks: Vec<Value> = content
         .iter()
-        .map(|block| match block {
-            UserContentBlock::Text(text) => json!({
+        .filter_map(|block| match block {
+            UserContentBlock::Text(text) if text.text.is_empty() => None,
+            UserContentBlock::Text(text) => Some(json!({
                 "type": "text",
                 "text": sanitize_surrogates(&text.text),
-            }),
-            UserContentBlock::Image(image) => convert_image_block(image),
+            })),
+            UserContentBlock::Image(image) => Some(convert_image_block(image)),
         })
         .collect();
     let has_text = blocks
@@ -3333,7 +3315,10 @@ fn convert_messages(
                             tool_results
                                 .push(convert_tool_result(tool_message, Some(&split_blocks)));
                             error_images.push(json!({ "type": "text", "text": split.caption }));
-                            for image in &split.images {
+                            for (number, image) in split.images.iter().enumerate() {
+                                if split.images.len() > 1 {
+                                    error_images.push(json!({ "type": "text", "text": format!("[Error image {}]", number + 1) }));
+                                }
                                 error_images.push(convert_image_block(image));
                             }
                         }
@@ -3677,11 +3662,8 @@ fn build_params(
         .map(get_system_message_text)
         .unwrap_or_default();
     // 工具调用 ID 先按 Anthropic 的字符集与长度限制归一化（复刻 TS 正则的 UTF-16 语义）。
-    let transformed_messages = transform_messages_with(
-        &context.0.messages,
-        model,
-        Some(&|id, _model, _source| normalize_tool_call_id(id)),
-    );
+    let mut transformed_messages = transform_messages_with(&context.0.messages, model, None);
+    normalize_anthropic_history(&mut transformed_messages, model)?;
     let conversation_messages = if initial_system_message.is_some() {
         transformed_messages
             .get(1..)
@@ -3977,6 +3959,10 @@ fn map_stop_reason(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "anthropic_messages/ordered_tool_result_tests.rs"]
+mod ordered_tool_result_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4013,12 +3999,6 @@ mod tests {
             get_cache_control(&options, &model),
             (CacheRetention::None, None)
         );
-    }
-
-    #[test]
-    fn tool_call_ids_normalize_like_the_ts_regex() {
-        assert_eq!(normalize_tool_call_id("a.b/c"), "a_b_c");
-        assert_eq!(normalize_tool_call_id(&"x".repeat(80)), "x".repeat(64));
     }
 
     #[test]

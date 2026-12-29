@@ -1,10 +1,10 @@
-use super::display::{format_banner, format_notice, format_report};
+use super::display::format_banner;
 use super::source::*;
 use super::*;
 
 const RECHECK_SECONDS: i64 = 5 * 60;
 
-fn correct_reminder(wait: &mut ReplyWait, now: i64, reason: &str) {
+pub(super) fn correct_reminder(wait: &mut ReplyWait, now: i64, reason: &str) {
     let revision = wait.revision;
     if let Some(reminder) = &mut wait.reminder
         && reminder.status == ReplyNoticeStatus::Claimed
@@ -16,9 +16,10 @@ fn correct_reminder(wait: &mut ReplyWait, now: i64, reason: &str) {
     }
 }
 
-fn make_notice(wait: &ReplyWait, kind: ReplyNoticeKind) -> ReplyWaitNotice {
+pub(super) fn make_notice(wait: &ReplyWait, kind: ReplyNoticeKind) -> ReplyWaitNotice {
     ReplyWaitNotice {
         id: wait.id,
+        mode: wait.mode,
         kind,
         account: wait.account.clone(),
         thread_id: wait.thread_id.clone(),
@@ -31,6 +32,7 @@ fn make_notice(wait: &ReplyWait, kind: ReplyNoticeKind) -> ReplyWaitNotice {
         timezone: wait.timezone.clone(),
         last_verified_at: last_verified_at(wait),
         reason: wait.last_reason.clone(),
+        pending_goals: goals::pending(wait),
     }
 }
 
@@ -42,7 +44,7 @@ fn apply_reply(
     previous: Option<ReplyWaitOutcome>,
     now: i64,
 ) {
-    let late = reply.sent_at_unix > wait.deadline_at;
+    let late = is_late(&reply.sent_at, wait.deadline_at);
     correct_reminder(
         wait,
         now,
@@ -52,6 +54,7 @@ fn apply_reply(
             "按来源时间确认已回复，原提醒已更正"
         },
     );
+    wait.manually_confirmed = false;
     wait.status = ReplyWaitStatus::Answered;
     wait.outcome = Some(ReplyWaitOutcome::Answered);
     wait.evidence = Some(ReplyEvidence {
@@ -66,7 +69,7 @@ fn apply_reply(
     if view.coverage(wait, zone).is_ok() {
         wait.last_success_at = Some(now);
     }
-    wait.last_reason = None;
+    wait.last_reason = view.coverage(wait, zone).err();
     wait.next_check_at = None;
     if let Some(prev) = previous
         && prev != ReplyWaitOutcome::Answered
@@ -83,6 +86,38 @@ fn apply_reply(
             }),
         });
     }
+}
+
+fn update_answer(
+    wait: &mut ReplyWait,
+    view: &SourceView,
+    reply: &ParsedMessage,
+    zone: FixedOffset,
+    previous: Option<ReplyWaitOutcome>,
+    now: i64,
+) {
+    if let Some(old) = &wait.evidence {
+        if precise_time(&reply.sent_at) >= precise_time(&old.sent_at) {
+            wait.last_checked_at = Some(now);
+            wait.last_reason = view.coverage(wait, zone).err();
+            if wait.last_reason.is_none() {
+                wait.last_success_at = Some(now);
+            }
+            return;
+        }
+        if wait.prior_evidence.len() >= 64 {
+            wait.last_checked_at = Some(now);
+            wait.last_reason = Some("证据记录已满，无法保存更正".into());
+            return;
+        }
+        wait.prior_evidence.push(old.clone());
+        if let Some(correction) = &mut wait.correction {
+            correction.at = now;
+            correction.sent_at = Some(reply.sent_at.clone());
+            correction.note = Some("发现更早的匹配回复，按来源时间更正".into());
+        }
+    }
+    apply_reply(wait, view, reply, zone, previous, now);
 }
 
 fn inspect_and_apply(
@@ -109,25 +144,51 @@ fn inspect_and_apply(
             wait.source_synced_until = Some(synced);
         }
     }
+    if wait.mode == ReplyMode::Human && wait.status == ReplyWaitStatus::Waiting {
+        human::capture_clues(wait, &view);
+    }
+    if !wait.goals.is_empty() {
+        return goals::inspect(wait, &view, now);
+    }
     if let Some(reply) = view.matching_reply(wait) {
-        apply_reply(wait, &view, reply, zone, previous, now);
+        update_answer(wait, &view, reply, zone, previous, now);
+        return None;
+    }
+    if wait.status == ReplyWaitStatus::Answered {
+        wait.last_checked_at = Some(now);
+        wait.last_reason = Some(
+            view.coverage(wait, zone)
+                .err()
+                .unwrap_or_else(|| "当前来源未包含已记录的回复".into()),
+        );
         return None;
     }
     wait.last_checked_at = Some(now);
     wait.next_check_at = Some(now.saturating_add(RECHECK_SECONDS));
+    if wait.mode == ReplyMode::Human && wait.uncertain_reply.is_some() {
+        return human::unknown_notice(wait, now);
+    }
     match view.coverage(wait, zone) {
         Ok(()) => {
             wait.last_success_at = Some(now);
             wait.last_reason = None;
             let was_inconclusive = previous == Some(ReplyWaitOutcome::Inconclusive);
             wait.outcome = Some(ReplyWaitOutcome::NoReply);
-            if was_inconclusive && wait.correction.is_none() {
+            if was_inconclusive {
+                correct_reminder(wait, now, "来源已可确认，原提醒已更正");
                 wait.correction = Some(ReplyCorrection {
                     at: now,
                     previous: ReplyWaitOutcome::Inconclusive,
                     current: ReplyWaitOutcome::NoReply,
                     sent_at: None,
-                    note: Some("已从暂时无法确认更正为确认无回复，原提醒已更正".into()),
+                    note: Some(
+                        if wait.mode == ReplyMode::Human {
+                            "已从暂时无法确认更正为确认无人工回复，原提醒已更正"
+                        } else {
+                            "已从暂时无法确认更正为确认无回复，原提醒已更正"
+                        }
+                        .into(),
+                    ),
                 });
             }
             let already = wait.reminder.as_ref().is_some_and(|r| {
@@ -245,8 +306,18 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     let _lock = write_lock(root)?;
     let mut data = Waits::read(root)?;
     let notify = data.notify_inconclusive;
+    if !data.waits.iter().any(|wait| wait.id == id) {
+        return Err(format!(
+            "未找到这条活动回信等待；归档记录可用 :work agenda wait history {id} 查看，不能重查来源。"
+        ));
+    }
+    super::archive::ensure_no_pending(root, id)?;
     let wait = data.wait_mut(id)?;
-    if wait.status != ReplyWaitStatus::Waiting || now < wait.deadline_at {
+    if matches!(
+        wait.status,
+        ReplyWaitStatus::Cancelled | ReplyWaitStatus::Completed
+    ) || now < wait.deadline_at
+    {
         return Ok(CheckReport {
             wait: wait.clone(),
             notice: None,
@@ -266,28 +337,16 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     })
 }
 
-fn resolve_source(raw: &str) -> Result<String, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("来源路径不能为空。".into());
-    }
-    let path = Path::new(raw);
-    let resolved = if path.is_absolute() {
-        raw.to_owned()
-    } else {
-        std::env::current_dir()
-            .map_err(|_| "无法解析来源路径。")?
-            .join(path)
-            .to_string_lossy()
-            .into_owned()
-    };
-    if !valid_source(&resolved) {
-        return Err("来源路径过长或包含控制字符。".into());
-    }
-    Ok(resolved)
+pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait, String> {
+    add_at_mode(root, input, now, ReplyMode::Any)
 }
 
-pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait, String> {
+pub(super) fn add_at_mode(
+    root: &Path,
+    input: NewWait,
+    now: i64,
+    mode: ReplyMode,
+) -> Result<ReplyWait, String> {
     let account = input.account.trim().to_owned();
     let thread_id = input.thread_id.trim().to_owned();
     let from = input.from.trim().to_owned();
@@ -314,7 +373,14 @@ pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait,
     let _lock = write_lock(root)?;
     let mut data = Waits::read(root)?;
     if data.waits.len() >= LIMIT {
-        return Err("回信等待已满，请先清理已结束的记录。".into());
+        let active = data
+            .waits
+            .iter()
+            .filter(|w| w.status == ReplyWaitStatus::Waiting)
+            .count();
+        return Err(format!(
+            "回信等待已满（{active} 件未结束），用 :work agenda wait archive 预览并归档已结束记录。"
+        ));
     }
     let next = data.next_version()?;
     let wait = ReplyWait {
@@ -331,9 +397,17 @@ pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait,
         timezone,
         deadline_at: at,
         since: now,
+        mode,
+        automatic_reply: None,
+        uncertain_reply: None,
+        prior_uncertain: Vec::new(),
+        manually_confirmed: false,
+        goals: Vec::new(),
+        goal_reply: None,
         status: ReplyWaitStatus::Waiting,
         outcome: None,
         evidence: None,
+        prior_evidence: Vec::new(),
         reminder: None,
         last_checked_at: None,
         last_success_at: None,
@@ -382,6 +456,25 @@ pub(super) fn reschedule_at(
     wait.deadline_local = deadline_local.to_owned();
     wait.timezone = timezone;
     wait.deadline_at = at;
+    if let Some(evidence) = &mut wait.automatic_reply {
+        evidence.late = is_late(&evidence.sent_at, at);
+    }
+    if let Some(mut evidence) = wait.uncertain_reply.take() {
+        if wait.prior_uncertain.len() >= 64 {
+            return Err("未知来信的历史线索已满，无法改期。".into());
+        }
+        evidence.late = is_late(&evidence.sent_at, at);
+        wait.prior_uncertain.push(evidence);
+    }
+    for evidence in &mut wait.prior_uncertain {
+        evidence.late = is_late(&evidence.sent_at, at);
+    }
+    if let Some(evidence) = &mut wait.goal_reply {
+        evidence.late = is_late(&evidence.sent_at, at);
+    }
+    for evidence in &mut wait.prior_evidence {
+        evidence.late = is_late(&evidence.sent_at, at);
+    }
     wait.outcome = None;
     wait.evidence = None;
     wait.last_checked_at = None;
@@ -435,115 +528,4 @@ pub(super) fn set_prefer_at(root: &Path, notify: bool) -> Result<bool, String> {
     data.version = next;
     save(root, &data)?;
     Ok(true)
-}
-
-fn parse_id(raw: &str) -> Result<u32, String> {
-    raw.parse::<u32>().map_err(|_| USAGE.to_owned())
-}
-
-fn check_due(root: &Path, now: i64) -> Result<String, String> {
-    let owner = load(root)
-        .map_err(|_| "无法读取个人档案。")?
-        .ok_or("请先打开个人工作台。")?
-        .profile_id;
-    let notices = poll_at(root, &owner, || now)?;
-    if notices.is_empty() {
-        return Ok(
-            "本次没有到期的回信等待需要核查（未到检查时间时不读取来源，也不询问模型）。".into(),
-        );
-    }
-    let mut lines = vec![format!("本次产生 {} 条回信提醒：", notices.len())];
-    for notice in &notices {
-        lines.push(format_notice(notice));
-    }
-    Ok(lines.join("\n"))
-}
-
-pub(in crate::personal_home::agenda) fn command(
-    root: &Path,
-    args: &[&str],
-) -> Result<String, String> {
-    command_at(root, args, Utc::now().timestamp())
-}
-
-pub(super) fn command_at(root: &Path, args: &[&str], now: i64) -> Result<String, String> {
-    match args {
-        [] | ["help"] => Ok(format!(
-            "{USAGE}\n来源格式：JSON 快照或 JSONL，只读本地线程样本，不接真实邮箱、不发送邮件。"
-        )),
-        [
-            "add",
-            account,
-            thread,
-            from,
-            day,
-            time,
-            tz,
-            source,
-            rest @ ..,
-        ] => {
-            let text = if rest.is_empty() {
-                format!("等 {} 的回复", address(from))
-            } else {
-                rest.join(" ")
-            };
-            let input = NewWait {
-                account: (*account).into(),
-                thread_id: (*thread).into(),
-                from: (*from).into(),
-                deadline_local: format!("{day} {time}"),
-                timezone: (*tz).into(),
-                source: (*source).into(),
-                text,
-            };
-            let wait = add_at(root, input, now)?;
-            Ok(format!(
-                "已登记回信等待 #{}：账号 {} · 线程 {} · 等 {} 的回复 · 截止 {}（{}） · 事项：{} · 来源 {}。到期时只读核查原线程，不发送邮件，也不自动催促。用 :work agenda 查看；改期 :work agenda wait change {} <YYYY-MM-DD> <HH:MM> <时区>；取消 :work agenda wait cancel {}。",
-                wait.id,
-                wait.account,
-                wait.thread_id,
-                wait.from,
-                wait.deadline_local,
-                wait.timezone,
-                wait.text,
-                wait.source,
-                wait.id,
-                wait.id
-            ))
-        }
-        ["change", id, day, time, tz] => {
-            let wait = reschedule_at(root, parse_id(id)?, &format!("{day} {time}"), tz, now)?;
-            Ok(format!(
-                "已将回信等待 #{} 改期至 {}（{}）。旧提醒已撤销，旧触发不会重新激活。用 :work agenda 查看。",
-                wait.id, wait.deadline_local, wait.timezone
-            ))
-        }
-        ["cancel", id] => {
-            let wait = cancel_at(root, parse_id(id)?)?;
-            Ok(format!(
-                "已取消回信等待 #{}。旧提醒已撤销，旧触发不会重新激活。用 :work agenda 查看。",
-                wait.id
-            ))
-        }
-        ["check", id] => {
-            let report = check_at(root, parse_id(id)?, now)?;
-            Ok(format_report(&report))
-        }
-        ["check"] => check_due(root, now),
-        ["prefer", mode] if matches!(*mode, "notify" | "recheck") => {
-            let notify = *mode == "notify";
-            let changed = set_prefer_at(root, notify)?;
-            let action = if notify {
-                "无法确认时立即通知"
-            } else {
-                "无法确认时稍后复查，不立即打扰"
-            };
-            Ok(if changed {
-                format!("已设置为{action}。")
-            } else {
-                format!("当前已经是{action}。")
-            })
-        }
-        _ => Err(USAGE.into()),
-    }
 }

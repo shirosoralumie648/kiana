@@ -11,6 +11,7 @@ use super::store::{BatchItemStatus, BatchRecheck, BatchStore};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchRunOptions {
     pub only_failed: bool,
+    pub index: Option<usize>,
     pub role: String,
 }
 
@@ -61,6 +62,7 @@ pub fn parse_limits(args: &[&str]) -> Result<BatchLimits, String> {
 pub fn parse_run_options(args: &[&str]) -> Result<BatchRunOptions, String> {
     let mut options = BatchRunOptions {
         only_failed: false,
+        index: None,
         role: "scout".into(),
     };
     let mut index = 0usize;
@@ -69,6 +71,17 @@ pub fn parse_run_options(args: &[&str]) -> Result<BatchRunOptions, String> {
             "--only-failed" => {
                 options.only_failed = true;
                 index += 1;
+            }
+            "--index" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--index requires a value".to_string())?;
+                options.index = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "index must be an integer".to_string())?,
+                );
+                index += 2;
             }
             "--role" => {
                 let role = args
@@ -79,6 +92,9 @@ pub fn parse_run_options(args: &[&str]) -> Result<BatchRunOptions, String> {
             }
             other => return Err(format!("unknown batch run option: {other}")),
         }
+    }
+    if options.index.is_some() && !options.only_failed {
+        return Err("--index requires --only-failed".into());
     }
     if options.role.is_empty() {
         return Err("role must not be empty".into());
@@ -157,7 +173,9 @@ pub fn format_status(store: &BatchStore, batch_id: &str) -> Result<String, Batch
         format!(
             "已保存 {saved} · 失败 {failed} · 待核对 {reconciliation} · 待运行 {pending} · 已移除 {removed}"
         ),
-        format!("后台运行：{running} · 暂停：{paused} · 费用：${cost:.4} · token：{tokens}"),
+        format!(
+            "后台运行：{running} · 暂停：{paused} · 已结算费用：${cost:.4} · 已结算 token：{tokens}"
+        ),
     ];
     for (row, record) in spec.rows.iter().zip(items.iter()) {
         let removed_flag = if row.removed || record.removed {
@@ -170,8 +188,51 @@ pub fn format_status(store: &BatchStore, batch_id: &str) -> Result<String, Batch
             .error
             .as_ref()
             .map_or_else(String::new, |error| format!(" error={error}"));
+        let review_reason = record
+            .review_reason
+            .as_ref()
+            .map_or_else(String::new, |reason| format!(" review_reason={reason}"));
+        let prior_review_reason = record
+            .source_prior_review_reason
+            .as_ref()
+            .map_or_else(String::new, |reason| {
+                format!(" other_review_reason={reason}")
+            });
+        let receipt = if record.needs_review {
+            format!(
+                " receipt={}",
+                record
+                    .receipt
+                    .as_ref()
+                    .map_or("none", |value| value.id.as_str())
+            )
+        } else {
+            String::new()
+        };
+        let accounting = record
+            .partial_accounting
+            .as_ref()
+            .map_or_else(String::new, |observed| {
+                format!(
+                    " partial_attempt={} agent={} partial_cost={} partial_tokens={} observation={}",
+                    observed.attempt,
+                    observed.agent_id,
+                    observed.cost_usd,
+                    observed.tokens,
+                    observed.observation
+                )
+            });
+        let settlement = record
+            .manual_settlement
+            .as_ref()
+            .map_or_else(String::new, |value| {
+                format!(
+                    " manual_cost={} manual_tokens={} source={} stopped_confirmed={}",
+                    value.cost_usd, value.tokens, value.source, value.stopped_confirmed
+                )
+            });
         lines.push(format!(
-            "#{} {} [{}] attempts={} needs_review={}{removed_flag}{missing_flag}{error}",
+            "#{} {} [{}] attempts={} needs_review={}{removed_flag}{missing_flag}{error}{review_reason}{prior_review_reason}{receipt}{accounting}{settlement}",
             row.index,
             row.id,
             record.status.as_str(),
@@ -212,6 +273,7 @@ pub fn format_run_report(report: &BatchRunReport) -> String {
         None => "完成",
         Some(BatchStopReason::Paused) => "已暂停",
         Some(BatchStopReason::BudgetExhausted) => "预算耗尽",
+        Some(BatchStopReason::AccountingUncertain) => "费用未结算，已停止派工；账单待人工核对",
         Some(BatchStopReason::Cancelled) => "已取消",
     };
     let outdated = match report.outdated {
@@ -222,7 +284,7 @@ pub fn format_run_report(report: &BatchRunReport) -> String {
         ),
     };
     format!(
-        "Batch {} {stop} · 本次派发 {} · 已保存 {} · 失败 {} · 待核对 {} · 待运行 {} · 恢复保存 {} · 恢复待核对 {} · 费用 ${:.4} · token {}{outdated}",
+        "Batch {} {stop} · 本次派发 {} · 已保存 {} · 失败 {} · 待核对 {} · 待运行 {} · 恢复保存 {} · 恢复待核对 {} · 已结算费用 ${:.4} · 已结算 token {}{outdated}",
         report.batch_id,
         report.dispatched,
         report.saved,

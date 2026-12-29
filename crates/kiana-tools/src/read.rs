@@ -89,12 +89,10 @@ use crate::path_utils::resolve_read_path_async;
 use crate::pdf::{PdfReadSettings, read_pdf_pages_detailed};
 #[cfg(feature = "tui")]
 use crate::renderers::read::read_renderers;
-use crate::truncate::{
-    DEFAULT_MAX_BYTES, TruncatedBy, TruncationOptions, format_size, truncate_head,
-    truncate_head_with_partial_first_line,
-};
+use crate::truncate::{DEFAULT_MAX_BYTES, TruncatedBy, truncate_head_with_partial_first_line};
 
 mod digest;
+mod directory;
 mod fragment;
 mod page;
 pub(crate) mod pdf_assembly;
@@ -102,6 +100,7 @@ mod pdf_outcome;
 pub(crate) mod pdf_records;
 mod pdf_summary;
 mod registry;
+mod restricted_pdf;
 mod state;
 mod text;
 
@@ -701,6 +700,16 @@ fn invalid_input_error(error: impl std::fmt::Display) -> AgentToolError {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ReadOperations: Send + Sync {
+    /// Whether this backend permits the read tool to list directories.
+    fn allow_directory_listing(&self) -> bool {
+        true
+    }
+
+    /// Whether PDF rendering may open the path directly outside this backend.
+    fn allow_direct_pdf_read(&self) -> bool {
+        true
+    }
+
     /// Workspace backend when the operation resolves paths on a remote daemon.
     fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
         None
@@ -1350,14 +1359,14 @@ impl ToolDefinitionExecute for ReadExecute {
 
 /// `offset` 的 JS 语义：`Option<f64>` + 显式 null 区分。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum JsOptionalNumber {
+pub(crate) enum JsOptionalNumber {
     Undefined,
     Null,
     Number(f64),
 }
 
 impl JsOptionalNumber {
-    fn from_json(value: Option<&JsonValue>) -> Self {
+    pub(crate) fn from_json(value: Option<&JsonValue>) -> Self {
         match value {
             None => JsOptionalNumber::Undefined,
             Some(JsonValue::Null) => JsOptionalNumber::Null,
@@ -1373,12 +1382,12 @@ impl JsOptionalNumber {
     ///
     /// 因此显式 `"limit": null` 与缺省不同：它按 0 行处理，随后仍可能追加
     /// “more lines” 脚注；缺省 limit（或显式 limit 足够大覆盖到末尾）才会读到文件末尾。
-    fn is_defined(self) -> bool {
+    pub(crate) fn is_defined(self) -> bool {
         !matches!(self, JsOptionalNumber::Undefined)
     }
 
     /// 参与算术运算时的数值（null → 0）。
-    fn as_number(self) -> f64 {
+    pub(crate) fn as_number(self) -> f64 {
         match self {
             JsOptionalNumber::Undefined | JsOptionalNumber::Null => 0.0,
             JsOptionalNumber::Number(number) => number,
@@ -1564,102 +1573,6 @@ fn score_nearby_candidate(
 }
 
 impl ReadExecute {
-    /// 本地目录直接列出一层内容，过滤、排序、截断与 `ls` 保持一致。
-    async fn read_directory(&self, directory: &Path) -> AgentToolResult<JsonValue> {
-        if self
-            .path_filter
-            .as_ref()
-            .is_some_and(|filter| !filter(directory))
-        {
-            return read_failure(ToolOperationError::with_code(
-                "permission_denied",
-                "Permission denied: directory path is blocked.",
-            ));
-        }
-        let mut reader = match tokio::fs::read_dir(directory).await {
-            Ok(reader) => reader,
-            Err(error) => {
-                return read_failure(ToolOperationError::from_io("scandir", directory, error));
-            }
-        };
-        let mut names = Vec::new();
-        loop {
-            match reader.next_entry().await {
-                Ok(Some(entry)) => names.push(entry.file_name()),
-                Ok(None) => break,
-                Err(error) => {
-                    return read_failure(ToolOperationError::from_io("scandir", directory, error));
-                }
-            }
-        }
-        names.sort();
-        let mut entries = Vec::new();
-        for name in names {
-            let Some(name) = name.to_str().map(str::to_owned) else {
-                continue;
-            };
-            let full_path = directory.join(&name);
-            if self
-                .path_filter
-                .as_ref()
-                .is_some_and(|filter| !filter(&full_path))
-            {
-                continue;
-            }
-            entries.push(name);
-        }
-        entries.sort_by(|left, right| {
-            kiana_core::locale_compare(&left.to_lowercase(), &right.to_lowercase())
-        });
-        let mut results = Vec::new();
-        let mut entry_limit_reached = false;
-        for entry in entries {
-            if results.len() >= DIRECTORY_LISTING_LIMIT {
-                entry_limit_reached = true;
-                break;
-            }
-            let full_path = directory.join(&entry);
-            let suffix = match tokio::fs::metadata(&full_path).await {
-                Ok(metadata) if metadata.is_dir() => "/",
-                Ok(_) => "",
-                Err(_) => continue,
-            };
-            results.push(format!("{entry}{suffix}"));
-        }
-        let output = if results.is_empty() {
-            "(empty directory)".to_owned()
-        } else {
-            let raw_output = results.join("\n");
-            let truncation = truncate_head(
-                &raw_output,
-                &TruncationOptions::default().with_max_lines(crate::find::max_safe_integer_usize()),
-            );
-            let mut output = truncation.content.clone();
-            let mut notices = Vec::new();
-            if entry_limit_reached {
-                notices.push(format!(
-                    "{DIRECTORY_LISTING_LIMIT} entries limit reached. Use ls for more"
-                ));
-            }
-            if truncation.truncated {
-                notices.push(format!(
-                    "{} limit reached",
-                    format_size(DEFAULT_MAX_BYTES as u64)
-                ));
-            }
-            if !notices.is_empty() {
-                output.push_str(&format!("\n\n[{}]", notices.join(". ")));
-            }
-            output
-        };
-        let content = vec![UserContentBlock::Text(TextContent {
-            kind_text: TextKind::Text,
-            text: output,
-            text_signature: None,
-        })];
-        read_success(content, None)
-    }
-
     /// 路径不存在时，在 cwd（或最近的已存在目录）里找最多三个相近路径。
     async fn nearby_path_suggestions(
         &self,
@@ -1854,6 +1767,11 @@ impl ReadExecute {
                 "PDF page rendering is unavailable for remote workspace files.",
             )));
         }
+        if !self.operations.allow_direct_pdf_read() {
+            return self
+                .read_restricted_pdf_file(absolute_path, pages, signal)
+                .await;
+        }
         let read_state = self.read_state.for_context(ctx.as_ref());
         let file = absolute_path.to_string_lossy().to_string();
         let session_file = ctx.session_manager().get_session_file().map(str::to_owned);
@@ -1985,6 +1903,7 @@ impl ReadExecute {
         }
         // 本地目录直接列出内容；远程后端保持原有的文件读取路径。
         if remote.is_none()
+            && self.operations.allow_directory_listing()
             && tokio::fs::metadata(&absolute_path)
                 .await
                 .map(|metadata| metadata.is_dir())
@@ -1992,17 +1911,17 @@ impl ReadExecute {
         {
             return Ok(self.read_directory(&absolute_path).await);
         }
-        let extension = absolute_path.extension();
-        let local_ranges =
-            remote.is_none() && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+        let ext = absolute_path.extension();
+        let local_ranges = remote.is_none() && ext.is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+        let remote_range = remote.is_some() && !crate::office::is_office(&absolute_path);
         let fragment::PreviewRequest {
             preview_version,
             byte_range,
-        } = match fragment::parse_preview_request(&raw_params, remote.is_some(), local_ranges) {
+        } = match fragment::parse_preview_request(&raw_params, remote_range, local_ranges) {
             Ok(request) => request,
             Err(error) => return Ok(read_failure(error)),
         };
-        let pdf = extension.is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let pdf = ext.is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let pages = match raw_params.get("pages") {
             None => None,
             Some(_) if !pdf => {
@@ -2024,6 +1943,7 @@ impl ReadExecute {
         // 阶段 2：可读性预检。默认实现是 access(2)（R_OK）；目录已在上面直接列出。
         if let Err(error) = self.operations.access(&absolute_path).await {
             if remote.is_none()
+                && self.operations.allow_directory_listing()
                 && (error.code.as_deref() == Some("ENOENT") || error.message.starts_with("ENOENT:"))
             {
                 let suggestions = self
@@ -2054,12 +1974,13 @@ impl ReadExecute {
                 .await;
         }
 
-        if let Some(result) = crate::office::try_read(self, &absolute_path, &read_state).await {
+        let office = crate::office::try_read(self, &absolute_path, &read_state, &raw_params).await;
+        if let Some(result) = office {
             return Ok(result);
         }
 
         // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。
-        let notebook = extension.is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
+        let notebook = ext.is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
         let mime_type = if notebook {
             None
         } else {
@@ -2398,78 +2319,7 @@ pub fn create_read_tool(cwd: impl Into<String>, options: Option<ReadToolOptions>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn js_slice_matches_array_prototype_slice() {
-        let items = ["a", "b", "c", "d"];
-        assert_eq!(js_slice(&items, 0.0, None), vec!["a", "b", "c", "d"]);
-        assert_eq!(js_slice(&items, 1.5, Some(4.5)), vec!["b", "c", "d"]);
-        assert_eq!(js_slice(&items, 0.0, Some(-2.0)), vec!["a", "b"]);
-        assert_eq!(js_slice(&items, -2.0, None), vec!["c", "d"]);
-        assert_eq!(
-            js_slice(&items, -100.0, Some(100.0)),
-            vec!["a", "b", "c", "d"]
-        );
-        assert_eq!(js_slice(&items, 2.0, Some(1.0)), Vec::<&str>::new());
-        assert_eq!(js_slice(&items, -2.0, Some(-1.0)), vec!["c"]);
-    }
-
-    #[test]
-    fn offset_truthiness_follows_js() {
-        assert!(!js_truthy(0.0));
-        assert!(!js_truthy(-0.0));
-        assert!(!js_truthy(f64::NAN));
-        assert!(js_truthy(-1.0));
-        assert!(js_truthy(0.5));
-    }
-
-    #[test]
-    fn nan_limit_propagates_through_math_min_like_js() {
-        // TS: `Math.min(startLine + limit, allLines.length)` 在 limit 为 NaN 时得 NaN，
-        // `slice(startLine, NaN)` 为空数组，`userLimitedLines` 也是 NaN（不输出 more lines）。
-        let items = ["a", "b", "c"];
-        let start_line = 0.0;
-        let end_line = js_math_min(start_line + f64::NAN, items.len() as f64);
-        assert!(end_line.is_nan());
-        let user_limited_lines = end_line - start_line;
-        assert!(user_limited_lines.is_nan());
-        assert!(js_slice(&items, start_line, Some(end_line)).is_empty());
-        let within_file = start_line + user_limited_lines < items.len() as f64;
-        assert!(!within_file);
-        // Rust 的 `f64::min` 会错误地返回另一侧（这里不是 JS 语义）。
-        assert_eq!((f64::NAN).min(3.0), 3.0);
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod file_safety_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn oversized_image_is_rejected_before_loading() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        file.as_file().set_len(MAX_IMAGE_BYTES + 1).unwrap();
-        assert!(
-            LocalReadOperations
-                .read_file(file.path())
-                .await
-                .unwrap_err()
-                .message
-                .contains("exceeds maximum")
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn final_symlink_is_never_truncated() {
-        let dir = tempfile::tempdir().unwrap();
-        let original = dir.path().join("original");
-        let alias = dir.path().join("alias");
-        std::fs::write(&original, "old").unwrap();
-        std::os::unix::fs::symlink(&original, &alias).unwrap();
-        assert!(write_file_bytes(&alias, b"new").await.is_err());
-        assert_eq!(std::fs::read(original).unwrap(), b"old");
-    }
-}
+mod file_safety_tests;

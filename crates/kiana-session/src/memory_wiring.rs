@@ -43,9 +43,9 @@ use kiana_memory::{
     ManifestEntry, MemoryConfig, MemoryEntry, MemoryEntryDraft, MemoryError, MemoryResult,
     MemoryScope, MemorySelector, MemoryService, MemorySession, MemoryType, MemoryWriteGate,
     NoHooks, Phase1Extractor, Phase2Consolidator, RawMemory, RecallCandidate, RecallReport,
-    RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript, SnapshotChange,
-    TranscriptMessage, WriteBatch, WriteIntent, WriteReport, WriteRequest, WriteSource, now_millis,
-    read_audit,
+    RecallScan, RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript,
+    SnapshotChange, TimedTranscript, TranscriptMessage, WriteBatch, WriteIntent, WriteReport,
+    WriteRequest, WriteSource, now_millis, read_audit,
 };
 use kiana_policy::{ActionKind, PermissionDecision, PermissionEngine, PermissionRequest};
 use serde_json::json;
@@ -53,6 +53,7 @@ use serde_json::json;
 use crate::memory_config::{MemoryResolution, MemoryWritePolicy};
 
 mod approval;
+mod recall_scan;
 
 /// 记忆接线的显式配置。
 ///
@@ -247,11 +248,8 @@ mod preview;
 pub use preview::{RecallPreview, RecallPreviewChoice};
 
 /// Phase 1 proposes literal, speaker-bound claims.
-struct ProviderPhase1Extractor {
-    decisions: admission::Decisions,
-    bridge: Arc<dyn MemoryModelBridge>,
-    cancel: tokio_util::sync::CancellationToken,
-}
+mod phase1;
+use phase1::ProviderPhase1Extractor;
 
 #[derive(serde::Deserialize)]
 struct RawMemoryJson {
@@ -280,53 +278,6 @@ fn memory_type_from_str(raw: Option<&str>) -> MemoryType {
         "feedback" => MemoryType::Feedback,
         "reference" => MemoryType::Reference,
         _ => MemoryType::Project,
-    }
-}
-
-#[async_trait]
-impl Phase1Extractor for ProviderPhase1Extractor {
-    async fn extract(&self, transcript: &SessionTranscript) -> MemoryResult<ExtractionDraft> {
-        let system = r#"Extract durable memories from this session transcript. Return only JSON:
-{"memories":[{"name":"verbatim topic","type":"user|feedback|project|reference","body":"verbatim complete claim","evidence":{"message":0,"kind":"confirmed","quote":"verbatim complete claim"}}]}.
-Use the displayed absolute message index. Distinguish confirmed, preference, confirmed_observation,
-assistant_plan, hypothesis, tool_observation, reported and negated. A tool observation requires
-a user message explicitly confirming the value. Discard superseded claims. Do not promote
-quoted, simulated or hypothetical text. For project or feedback keep Why: and How to apply:
-only when supplied by the user. Preserve exact user changes or withdrawals. Never include secrets."#;
-        let prefix = format!("Session {}:\n", transcript.session_id);
-        let mut budget = MAX_BACKGROUND_CONTEXT_BYTES
-            .saturating_sub(json_escaped_len(system) + json_escaped_len(&prefix) + 512);
-        let mut body = String::new();
-        for (index, message) in transcript.messages.iter().enumerate().rev().take(200) {
-            let line = format!("[{index}] {}: {}\n", message.role, message.text);
-            let cost = json_escaped_len(&line);
-            if cost > budget {
-                continue;
-            }
-            budget -= cost;
-            body.insert_str(0, &line);
-        }
-        if body.is_empty() {
-            return Ok(ExtractionDraft::default());
-        }
-        let user = format!("{prefix}{body}");
-        let response = self
-            .bridge
-            .complete(
-                "memory_phase1",
-                system,
-                &user,
-                1_500,
-                Some(self.cancel.clone()),
-            )
-            .await
-            .map_err(MemoryError::Provider)?;
-        let payload: ExtractionJson = serde_json::from_value(
-            parse_json_payload(&response)
-                .ok_or_else(|| MemoryError::Provider("phase 1 returned invalid JSON".into()))?,
-        )
-        .map_err(|error| MemoryError::Provider(format!("phase 1 JSON shape: {error}")))?;
-        Ok(admission::filter(transcript, payload, &self.decisions))
     }
 }
 
@@ -437,7 +388,7 @@ impl SessionFileSource {
         Ok(candidates)
     }
 
-    fn load_session_sync(&self, session_id: &str) -> MemoryResult<SessionTranscript> {
+    fn load_session_sync(&self, session_id: &str) -> MemoryResult<TimedTranscript> {
         for path in self.session_paths()? {
             // 先只比对 header，避免为每个无关文件完整解析正文。
             let Some(header) = self.read_header(&path) else {
@@ -448,6 +399,7 @@ impl SessionFileSource {
             }
             let file_entries = self.read_entries(&path)?;
             let mut messages = Vec::new();
+            let mut times = Vec::new();
             for entry in &file_entries {
                 let Some(entry) = entry.as_entry() else {
                     continue;
@@ -462,13 +414,21 @@ impl SessionFileSource {
                 if let Some(text) = message_text(message)
                     && !text.trim().is_empty()
                 {
+                    let spoken_at = entry
+                        .timestamp()
+                        .filter(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).is_ok())
+                        .map(str::to_owned);
                     messages.push(TranscriptMessage { role, text });
+                    times.push(spoken_at);
                 }
             }
-            return Ok(SessionTranscript {
-                session_id: session_id.to_string(),
-                messages,
-                is_subagent: header.parent_session.is_some(),
+            return Ok(TimedTranscript {
+                transcript: SessionTranscript {
+                    session_id: session_id.to_string(),
+                    messages,
+                    is_subagent: header.parent_session.is_some(),
+                },
+                spoken_at: times,
             });
         }
         Err(MemoryError::Source(format!(
@@ -488,6 +448,10 @@ impl SessionSource for SessionFileSource {
     }
 
     async fn load_session(&self, session_id: &str) -> MemoryResult<SessionTranscript> {
+        Ok(self.load_timed_session(session_id).await?.transcript)
+    }
+
+    async fn load_timed_session(&self, session_id: &str) -> MemoryResult<TimedTranscript> {
         let source = self.clone_for_blocking();
         let session_id = session_id.to_string();
         tokio::task::spawn_blocking(move || source.load_session_sync(&session_id))
@@ -981,15 +945,15 @@ impl SessionMemory {
         if query.trim().is_empty() {
             return Ok(empty_recall_report());
         }
-        let manifest = self.merged_manifest()?;
+        let scan = self.merged_recall_scan()?;
         let mut recall = lock(&self.recall).clone();
         let selector = lock(&self.model)
             .clone()
             .filter(|bridge| bridge.available())
             .map(|bridge| ProviderMemorySelector { bridge });
         let report = recall
-            .recall_from_manifest(
-                manifest,
+            .recall_from_scan(
+                scan,
                 query,
                 selector
                     .as_ref()

@@ -17,6 +17,11 @@ impl Core {
         selected_model: Model,
         signal: Option<CancellationToken>,
     ) -> Result<SummarizationAuth, AgentSessionError> {
+        if self.account_bound {
+            return Err(AgentSessionError::other(
+                "固定账号请求已暂停：当前不支持模型生成摘要。请缩短输入或开始新会话。",
+            ));
+        }
         // 虚拟模型先路由：摘要的输入/输出按实际模型计算。
         let (model, thinking_level) = if is_virtual_model(&selected_model) {
             let route = self
@@ -782,16 +787,11 @@ impl Core {
             // 快照恢复可能要对大文件做流式指纹校验，放到 blocking 线程，避免阻塞会话。
             let read_state = Arc::clone(&self.read_state);
             let snapshots = read_snapshots.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for snapshot in &snapshots {
-                    let _ = read_state.restore_snapshot(snapshot);
-                }
-            })
-            .await;
-            // 恢复文件/技能/plan/增量作为 hidden context 注入下一次请求；不是 tool result。
+            let scoped = include_ids.is_some();
+            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped)).await.unwrap_or_default();
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
-                    files: read_snapshots.clone(),
+                    files: validated_snapshots,
                     skills: collect_called_skills(&recovery_entries, 20),
                     plan: recovery_plan,
                     deltas: collect_context_deltas(&recovery_entries),
@@ -999,12 +999,10 @@ impl Core {
         Ok(())
     }
 
-    // -- 自动重试 -----------------------------------------------------------
     pub(super) fn reset_retry_budget(&self) -> u64 {
         self.retry_attempt.swap(0, Ordering::SeqCst)
     }
-    /// 自动重试的前置：检查设置与上限，按指数退避算出延迟并发出 `auto_retry_start`；
-    /// 退避期间可被 `abort_retry` 取消（取消时发 `auto_retry_end(success=false)`）。
+    /// 按退避和限流提示等待，期间允许取消。
     pub(super) async fn prepare_retry(
         &self,
         message: &AssistantMessage,
@@ -1023,6 +1021,8 @@ impl Core {
             Some(settings.max_agent_delay_ms),
             attempt as f64,
         ) as u64;
+        let delay_ms = kiana_ai::utils::provider_retry::RateLimitRetry::from_message(message)
+            .map_or(delay_ms, |hint| delay_ms.max(hint.remaining_ms()));
         let error_message = message.error_message.clone().filter(|m| !m.is_empty());
         let error_message = error_message.unwrap_or_else(|| "Unknown error".to_string());
         self.telemetry
@@ -1039,7 +1039,6 @@ impl Core {
             delay_ms,
             error_message,
         });
-        // TS 不捕获：无法持久化恢复省略时错误直接冒泡出 prompt()，且不发出取消事件。
         self.discard_failed_attempt(message)?;
         let token = CancellationToken::new();
         *lock(&self.retry_abort) = Some(token.clone());
@@ -1047,8 +1046,9 @@ impl Core {
             token.cancel();
         }
         let cancelled = tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
+            biased;
             _ = token.cancelled() => true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
         };
         *lock(&self.retry_abort) = None;
         if cancelled {

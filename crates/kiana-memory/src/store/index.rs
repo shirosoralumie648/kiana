@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{MemoryEntry, MemoryStatus, MemoryVolatility, ReferenceIndex};
+use crate::entry::{MemoryEntry, MemoryStatus, MemoryVolatility, ReferenceIndex, expiration_at};
 use crate::error::{MemoryError, MemoryResult, io_error};
 use crate::index::{
     IndexEntry, IndexParseError, ParsedIndex, corrupt_index_error, parse_index, render_index,
@@ -29,10 +29,26 @@ impl MemoryStore {
     pub(crate) fn load_prompt_snapshot(
         &self,
         now_ms: u64,
-    ) -> MemoryResult<(StoreSnapshot, Option<String>)> {
+    ) -> MemoryResult<(StoreSnapshot, Option<String>, Vec<u64>)> {
         self.with_read_lock(|back_up_corrupt| {
             let snapshot = self.snapshot_at(now_ms, true, back_up_corrupt)?;
-            Ok((snapshot, self.read_summary_locked()?))
+            let deadlines = snapshot
+                .entries
+                .iter()
+                .map(|row| {
+                    let entry = self.read_entry_with_backup(&row.id, back_up_corrupt)?;
+                    let fallback = entry
+                        .ttl_started_at_ms
+                        .or(entry.last_verified_at_ms)
+                        .unwrap_or_else(|| self.entry_mtime_ms(&entry.id));
+                    Ok(entry.valid_until_ms.unwrap_or(u64::MAX).min(expiration_at(
+                        entry.last_verified_at_ms,
+                        entry.ttl_started_at_ms,
+                        fallback,
+                    )))
+                })
+                .collect::<MemoryResult<Vec<_>>>()?;
+            Ok((snapshot, self.read_summary_locked()?, deadlines))
         })
     }
 
@@ -41,6 +57,8 @@ impl MemoryStore {
     pub(crate) fn visible_index(
         &self,
         cached: &crate::service::MemorySnapshot,
+        deadlines: &[u64],
+        now_ms: u64,
     ) -> MemoryResult<Option<String>> {
         if cached.entries.is_empty() {
             return Ok(None);
@@ -49,12 +67,26 @@ impl MemoryStore {
             let Some(index) = self.read_index_optional(false)? else {
                 return Ok(None);
             };
-            if index.revision == cached.revision {
+            if index.revision == cached.revision
+                && deadlines.iter().all(|deadline| now_ms < *deadline)
+            {
                 return Ok(Some(cached.index.clone()));
             }
-            let visible = self.snapshot_at(now_millis(), true, false)?.entries;
-            let mut retained = cached.entries.clone();
-            retained.retain(|row| visible.contains(row));
+            let visible = if index.revision == cached.revision {
+                None
+            } else {
+                Some(self.snapshot_at(now_ms, true, false)?.entries)
+            };
+            let retained: Vec<_> = cached
+                .entries
+                .iter()
+                .zip(deadlines)
+                .filter(|(row, deadline)| {
+                    now_ms < **deadline
+                        && visible.as_ref().is_none_or(|entries| entries.contains(row))
+                })
+                .map(|(row, _)| row.clone())
+                .collect();
             Ok(if retained.is_empty() {
                 None
             } else if retained.len() == cached.entries.len() {

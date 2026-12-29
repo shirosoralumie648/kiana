@@ -32,7 +32,7 @@ fn usage() -> Usage {
         reasoning: None,
         total_tokens: 2,
         cost: UsageCost::default(),
-        web_search_requests: 0,
+        ..Default::default()
     }
 }
 
@@ -1718,7 +1718,7 @@ async fn foreground_timeout_promotes_command_and_delivers_output_tail() {
                     "call-promote",
                     "bash",
                     json!({
-                        "command": "echo start; echo x >> counter.txt; sleep 0.6; echo finished",
+                        "command": "echo start; echo x >> counter.txt; sleep 0.6; for i in $(seq 1 6000); do echo tick; done; echo finished",
                         "timeout": 0.1
                     }),
                 ),
@@ -1773,8 +1773,8 @@ async fn foreground_timeout_promotes_command_and_delivers_output_tail() {
         });
         assert_eq!(record.status.as_str(), "completed", "{record:?}");
         let output = std::fs::read_to_string(&record.output_path).expect("output file");
-        assert!(output.contains("start"), "{output:?}");
-        assert!(output.contains("finished"), "{output:?}");
+        let expected = format!("start\n{}finished\n", "tick\n".repeat(6000));
+        assert_eq!((output, record.output_truncated), (expected, false));
         let counter = std::fs::read_to_string(harness.temp_dir.path().join("counter.txt"))
             .expect("counter file");
         assert_eq!(counter, "x\n", "command started exactly once");

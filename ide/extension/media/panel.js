@@ -178,6 +178,7 @@ function ticket(t) {
     waiting: '等待确认',
   };
   const box = card([t.project, states[t.state] || t.state].filter(Boolean).join(' · '));
+  box.dataset.ticketId = t.id;
   box.append(el('p', t.objective));
   if (t.projection) {
     box.append(el('p', t.projection.routeDetail), el('p', t.projection.resultDetail));
@@ -636,7 +637,13 @@ function submit() {
     return;
   }
   $('send').disabled = true;
-  post('send', { text, tags, ...(sensitive ? { confirmSensitive: true } : {}) });
+  post('send', {
+    text,
+    tags,
+    mode: current.mode,
+    conversationId: current.conversationId || '',
+    ...(sensitive ? { confirmSensitive: true } : {}),
+  });
   clearSent();
 }
 function submitQueue() {
@@ -1161,6 +1168,32 @@ window.addEventListener('message', ({ data }) => {
   if (data.action === 'state') update(data);
   if (data.action === 'settings') settings(true);
   if (data.scope !== current.scope) return;
+  if (data.action === 'returnDraft') {
+    const target = { scope: data.scope, mode: data.mode, conversationId: data.conversationId };
+    const key = draftKey(target);
+    if (returned.get(key) !== data.id) {
+      returned.set(key, data.id);
+      const typed = key === draftKey(current) ? $('prompt').value : drafts.get(key) || '';
+      const value =
+        typed.trim() && typed.trim() !== data.text.trim() ? data.text + '\n\n' + typed : data.text;
+      if (key === draftKey(current)) $('prompt').value = value;
+      else drafts.set(key, value);
+      if (Array.isArray(data.tags)) {
+        const tags = tagsByDraft.get(key) || [];
+        for (const tag of data.tags) if (!tags.some((item) => item.id === tag.id)) tags.push(tag);
+        tagsByDraft.set(key, tags);
+      }
+      updateSend();
+    }
+  }
+  if (data.action === 'focusWorkTicket' && typeof data.id === 'string') {
+    const item = [...$('tickets').children].find((node) => node.dataset.ticketId === data.id);
+    if (item) {
+      item.scrollIntoView({ block: 'center' });
+      item.tabIndex = -1;
+      item.focus();
+    }
+  }
   if (data.action === 'addTag' && data.tag) {
     addTag(data.tag);
     if (data.focus) $('prompt').focus();

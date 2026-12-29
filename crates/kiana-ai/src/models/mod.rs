@@ -79,6 +79,7 @@
 pub mod cost;
 pub mod generated;
 pub mod provider;
+mod provider_epoch;
 mod refresh_tasks;
 pub mod store;
 pub mod thinking;
@@ -451,6 +452,12 @@ pub trait Models: Send + Sync {
     /// 按 id 取 provider。
     fn get_provider(&self, id: &str) -> Option<Arc<dyn Provider>>;
 
+    /// A provider and registry generation observed under the same lock.
+    /// Custom model implementations may decline to provide this evidence.
+    fn provider_snapshot(&self, _id: &str) -> Option<(Arc<dyn Provider>, u64)> {
+        None
+    }
+
     /// 一个或全部 provider 的 chat 模型（best-effort，provider 抛错视为无模型）。
     fn get_models(&self, provider: Option<&str>) -> Vec<Model>;
 
@@ -820,6 +827,7 @@ fn ai_error_from_auth_error(error: AuthError) -> AiError {
 struct ModelsState {
     // `id -> provider`，插入序即 `get_providers()` 的返回顺序（TS Map 语义）。
     providers: Mutex<IndexMap<String, Arc<dyn Provider>>>,
+    provider_epoch: std::sync::atomic::AtomicU64,
     // 凭证/目录/环境由调用方注入；未注入时用进程内默认实现（重启不保留）。
     credentials: Arc<dyn CredentialStore>,
     models_store: Arc<dyn ModelsStore>,
@@ -861,6 +869,7 @@ impl ModelsImpl {
     pub fn new(options: CreateModelsOptions) -> Self {
         let state = ModelsState {
             providers: Mutex::new(IndexMap::new()),
+            provider_epoch: std::sync::atomic::AtomicU64::new(0),
             credentials: options
                 .credentials
                 .unwrap_or_else(|| Arc::new(InMemoryCredentialStore::new())),
@@ -1842,12 +1851,11 @@ impl Models for ModelsImpl {
     }
 
     fn get_provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
-        self.state
-            .providers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
+        provider_epoch::get(&self.state, id)
+    }
+
+    fn provider_snapshot(&self, id: &str) -> Option<(Arc<dyn Provider>, u64)> {
+        provider_epoch::snapshot(&self.state, id)
     }
 
     fn get_models(&self, provider: Option<&str>) -> Vec<Model> {
@@ -2578,21 +2586,13 @@ impl MutableModels for ModelsImpl {
         // 先取代在途刷新，再插入：旧刷新之后的发布都会因代际过期被丢弃。顺序不能反——
         // 先插入会让旧刷新有机会在代际提升前完成发布。
         self.state.supersede_provider_refresh(provider.id());
-        self.state
-            .providers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(provider.id().to_owned(), provider);
+        provider_epoch::insert(&self.state, provider);
     }
 
     fn delete_provider(&self, id: &str) {
         // 先中止在途刷新再删除；`shift_remove` 保持其余 provider 的插入顺序（TS Map 的 delete）。
         self.state.supersede_provider_refresh(id);
-        self.state
-            .providers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shift_remove(id);
+        provider_epoch::remove(&self.state, id);
     }
 
     fn clear_providers(&self) {
@@ -2620,11 +2620,7 @@ impl MutableModels for ModelsImpl {
         for id in ids {
             self.state.supersede_provider_refresh(&id);
         }
-        self.state
-            .providers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        provider_epoch::clear(&self.state);
     }
 }
 

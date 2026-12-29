@@ -182,3 +182,103 @@ fn treats_whitespace_only_tool_result_text_as_no_text() {
     assert_eq!(responses[1], json!({"output": "(see attached image)"}));
     assert_eq!(responses[2], json!({"output": "beta text"}));
 }
+
+#[test]
+fn interleaved_error_images_are_associated_for_gemini_2_and_3() {
+    use kiana_ai::api::google_shared::{GoogleClientConfig, build_wire_body};
+    for (id, is_error) in [
+        ("gemini-2.5-flash", true),
+        ("gemini-2.5-flash", false),
+        ("gemini-3-pro-preview", true),
+        ("gemini-3-pro-preview", false),
+    ] {
+        let model = make_model(id);
+        let mut context = make_context(&model);
+        for message in &mut context.0.messages {
+            if let Message::ToolResult(result) = message {
+                if result.tool_call_id == "call_img" {
+                    let mut second = image_block();
+                    if let kiana_ai::types::UserContentBlock::Image(image) = &mut second {
+                        image.data = "def".into();
+                    }
+                    result.content = vec![
+                        image_block(),
+                        text_block("caption-one"),
+                        second,
+                        text_block("caption-two"),
+                    ];
+                    result.is_error = is_error;
+                } else if result.tool_call_id == "call_b" {
+                    let mut image = image_block();
+                    if let kiana_ai::types::UserContentBlock::Image(image) = &mut image {
+                        image.data = "ghi".into();
+                    }
+                    result.content = vec![image, text_block("other-caption")];
+                }
+            }
+        }
+        let contents = convert_messages(&model, &context);
+        let wire = build_wire_body(
+            &json!({"contents": contents}),
+            false,
+            &GoogleClientConfig::default(),
+        )
+        .expect("wire");
+        let contents = wire["contents"].as_array().unwrap();
+        let response = &contents[2]["parts"][1]["functionResponse"];
+        let second_response = if id.starts_with("gemini-3") {
+            &contents[2]["parts"][2]["functionResponse"]
+        } else {
+            &contents[4]["parts"][0]["functionResponse"]
+        };
+        if id.starts_with("gemini-3") {
+            assert_eq!(
+                second_response["response"]["output"][0]["$ref"],
+                "tool_result_5_image_block_1"
+            );
+            assert_eq!(second_response["parts"][0]["inlineData"]["data"], "ghi");
+        } else {
+            assert_eq!(
+                second_response["response"]["output"],
+                "[Image: tool_result_5_image_block_1]\nother-caption"
+            );
+            assert_eq!(
+                contents[5]["parts"][1]["text"],
+                "[Image: tool_result_5_image_block_1]"
+            );
+            assert_eq!(contents[5]["parts"][2]["inlineData"]["data"], "ghi");
+        }
+        let key = if is_error { "error" } else { "output" };
+        let other_key = if is_error { "output" } else { "error" };
+        assert!(response["response"].get(other_key).is_none());
+        if id.starts_with("gemini-3") {
+            assert_eq!(
+                response["response"][key],
+                json!([
+                    {"$ref":"tool_result_4_image_block_1"}, "caption-one",
+                    {"$ref":"tool_result_4_image_block_3"}, "caption-two"
+                ])
+            );
+            assert_eq!(
+                response["parts"][0]["inlineData"]["displayName"],
+                "tool_result_4_image_block_1"
+            );
+            assert_eq!(
+                response["parts"][1]["inlineData"]["displayName"],
+                "tool_result_4_image_block_3"
+            );
+            assert_eq!(response["parts"][0]["inlineData"]["data"], "abc");
+            assert_eq!(response["parts"][1]["inlineData"]["data"], "def");
+        } else {
+            assert_eq!(
+                response["response"][key],
+                "[Image: tool_result_4_image_block_1]\ncaption-one\n[Image: tool_result_4_image_block_3]\ncaption-two"
+            );
+            let parts = &contents[3]["parts"];
+            assert_eq!(parts[1]["text"], "[Image: tool_result_4_image_block_1]");
+            assert_eq!(parts[2]["inlineData"]["data"], "abc");
+            assert_eq!(parts[3]["text"], "[Image: tool_result_4_image_block_3]");
+            assert_eq!(parts[4]["inlineData"]["data"], "def");
+        }
+    }
+}

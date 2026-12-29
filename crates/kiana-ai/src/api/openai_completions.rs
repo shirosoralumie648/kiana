@@ -56,6 +56,10 @@
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
+#[path = "openai_completions_usage_merge.rs"]
+mod usage_merge;
+use usage_merge::merge_chunk_usage;
+
 use std::collections::HashMap;
 
 use futures::StreamExt;
@@ -92,9 +96,11 @@ use crate::models::{ProviderStreams, calculate_cost, clamp_thinking_level};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, CacheRetention, DoneReason,
     Model, ModelInputModality, ModelThinkingLevel, ProviderResponse, SimpleStreamOptions,
-    StopReason, StreamOptions, TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool,
-    ToolCall, TranscriptContext, Usage, UsageCost, UserContent, UserContentBlock,
+    StopReason, StreamOptions, ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool, ToolCall,
+    TranscriptContext, Usage, UsageCost, UserContent, UserContentBlock,
 };
+mod stream_text;
+
 use crate::utils::error_body::ProviderErrorValue;
 use crate::utils::hash::short_hash;
 use crate::utils::headers::headers_to_record;
@@ -1939,7 +1945,11 @@ pub fn convert_messages(
                     let has_text = !kiana_json::js_string::js_trim(&text_result).is_empty();
                     // 文本为空时给占位符：有图用 "(see attached image)"，否则
                     // "(no tool output)"。两个字符串是当前稳定契约，改动需同步测试（spec §2.10.10）。
-                    let tool_result_text = if has_text {
+                    let sends_images =
+                        has_images && model.input.contains(&ModelInputModality::Image);
+                    let tool_result_text = if sends_images {
+                        tool_result_with_image_markers(&tool_result.content, cursor - index + 1)
+                    } else if has_text {
                         text_result
                     } else if has_images {
                         "(see attached image)".to_string()
@@ -1961,27 +1971,12 @@ pub fn convert_messages(
                             .insert("name".into(), Value::String(tool_result.tool_name.clone()));
                     }
                     params.push(Value::Object(tool_result_msg));
-                    // 图片只在模型声明支持 image 输入时才搬运；不支持时直接丢弃图片数据
-                    // 而不报错。注意占位符只在**纯图片**（无文本）时才说明「有图」；
-                    // 同时含文本与图片时走文本分支，图片无提示丢弃。
-                    if has_images && model.input.contains(&ModelInputModality::Image) {
-                        for block in &tool_result.content {
-                            if let UserContentBlock::Image(image) = block {
-                                image_blocks.push(json_object(vec![
-                                    ("type", Value::String("image_url".into())),
-                                    (
-                                        "image_url",
-                                        json_object(vec![(
-                                            "url",
-                                            Value::String(format!(
-                                                "data:{};base64,{}",
-                                                image.mime_type, image.data
-                                            )),
-                                        )]),
-                                    ),
-                                ]));
-                            }
-                        }
+                    if sends_images {
+                        append_tool_images(
+                            &mut image_blocks,
+                            &tool_result.content,
+                            cursor - index + 1,
+                        );
                     }
                     cursor += 1;
                 }
@@ -2015,6 +2010,52 @@ pub fn convert_messages(
         index += 1;
     }
     Ok(params)
+}
+
+fn tool_result_with_image_markers(content: &[UserContentBlock], result_index: usize) -> String {
+    content
+        .iter()
+        .enumerate()
+        .map(|(block_index, block)| match block {
+            UserContentBlock::Text(text) => text.text.clone(),
+            UserContentBlock::Image(_) => format!(
+                "[Image: tool result {}, block {}]",
+                result_index,
+                block_index + 1
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Chat tool messages cannot contain images. Mark each image both at its original
+// position and next to the image in the following user message.
+fn append_tool_images(output: &mut Vec<Value>, content: &[UserContentBlock], result_index: usize) {
+    for (block_index, block) in content.iter().enumerate() {
+        if let UserContentBlock::Image(image) = block {
+            output.push(json_object(vec![
+                ("type", Value::String("text".into())),
+                (
+                    "text",
+                    Value::String(format!(
+                        "[Image: tool result {}, block {}]",
+                        result_index,
+                        block_index + 1
+                    )),
+                ),
+            ]));
+            output.push(json_object(vec![
+                ("type", Value::String("image_url".into())),
+                (
+                    "image_url",
+                    json_object(vec![(
+                        "url",
+                        Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
+                    )]),
+                ),
+            ]));
+        }
+    }
 }
 
 /// `{ role, content }`（保持键序）。
@@ -2053,51 +2094,6 @@ fn non_negative_u64(value: f64) -> u64 {
     } else {
         value as u64
     }
-}
-
-/// `parseChunkUsage(rawUsage, model)`。
-///
-/// 兼容三种 usage 形状：OpenAI 的 `prompt_tokens_details.cached_tokens`、DeepSeek 的
-/// `prompt_cache_hit_tokens`、顶层 `cached_tokens`（按此顺序取第一个非 `null` 值）。
-/// `input` 是 `prompt_tokens` 扣除缓存命中与缓存写入后的净值（下限 0），`total_tokens`
-/// 再把三者加回来；这与「只扣 cache read」的实现不同，不能随手改。
-/// 最后调用 `calculate_cost` 计算费用；OpenRouter 模型还会用 provider 上报的 cost 覆盖
-/// （见 `apply_open_router_accounting`）。
-fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
-    let prompt_tokens = js_number_or_zero(raw_usage.get("prompt_tokens"));
-    let prompt_details = raw_usage.get("prompt_tokens_details");
-    let cache_read_tokens =
-        nullish_number(prompt_details.and_then(|details| details.get("cached_tokens")))
-            .or_else(|| nullish_number(raw_usage.get("prompt_cache_hit_tokens")))
-            .or_else(|| nullish_number(raw_usage.get("cached_tokens")))
-            .unwrap_or(0.0);
-    let cache_write_tokens =
-        js_number_or_zero(prompt_details.and_then(|details| details.get("cache_write_tokens")));
-    let input = (prompt_tokens - cache_read_tokens - cache_write_tokens).max(0.0);
-    let output_tokens = js_number_or_zero(raw_usage.get("completion_tokens"));
-    let reasoning_tokens = js_number_or_zero(
-        raw_usage
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens")),
-    );
-    let mut usage = Usage {
-        input: non_negative_u64(input),
-        output: non_negative_u64(output_tokens),
-        cache_read: non_negative_u64(cache_read_tokens),
-        cache_write: non_negative_u64(cache_write_tokens),
-        cache_write1h: None,
-        reasoning: Some(non_negative_u64(reasoning_tokens)),
-        total_tokens: non_negative_u64(
-            input + output_tokens + cache_read_tokens + cache_write_tokens,
-        ),
-        cost: UsageCost::default(),
-        web_search_requests: 0,
-    };
-    calculate_cost(model, &mut usage);
-    if is_open_router_model(&model.provider, &model.base_url) {
-        apply_open_router_accounting(&mut usage, raw_usage);
-    }
-    usage
 }
 
 /// `applyOpenRouterReportedCost` 的宽松 JSON 入口。
@@ -2332,7 +2328,7 @@ struct CompletionsStreamState<'a> {
     output: &'a mut AssistantMessage,
     stream: &'a AssistantMessageEventStream,
     grammar: &'a IndexMap<String, String>,
-    text_block: Option<usize>,
+    text_block: Option<(usize, bool)>,
     thinking_block: Option<usize>,
     by_index: HashMap<i64, usize>,
     by_id: HashMap<String, usize>,
@@ -2347,23 +2343,6 @@ impl<'a> CompletionsStreamState<'a> {
 
     fn partial(&self) -> Box<AssistantMessage> {
         Box::new(self.output.clone())
-    }
-
-    /// 首次出现正文增量时创建唯一的 text 块并推 `text_start`；之后一律复用该下标。
-    fn ensure_text_block(&mut self) -> usize {
-        if let Some(index) = self.text_block {
-            return index;
-        }
-        self.output
-            .content
-            .push(AssistantContentBlock::Text(TextContent::default()));
-        let index = self.output.content.len() - 1;
-        self.text_block = Some(index);
-        self.push(AssistantMessageEvent::TextStart {
-            content_index: index,
-            partial: self.partial(),
-        });
-        index
     }
 
     /// 首次出现推理增量时创建唯一的 thinking 块并推 `thinking_start`。
@@ -2822,16 +2801,11 @@ async fn run_completions_inner(
         body: Some(json_body(&params)),
         timeout_ms: options.base.timeout_ms,
     };
-    // 阶段 4：带重试发送。即使最终失败也返回 `last_failure`，让错误文本能带上
-    // provider 的 status 与响应体。
     let (response, last_failure) = request_with_retry(
         client,
         request,
-        options.base.signal.clone(),
-        super::upstream_gateway::provider_retry_limit(&options.base),
-        options.base.max_retry_delay_ms,
+        &options.base,
         options.base.upstream_gateway.is_none(),
-        options.base.on_retry.clone(),
     )
     .await;
     let response = response.map_err(|error| CompletionsRunError {
@@ -2872,6 +2846,7 @@ async fn run_completions_inner(
 
     // 阶段 6：逐事件处理。每个上游事件先交给观察者（`on_provider_stream_event`），
     // 再进入本模块逻辑；观察者回调没有返回值，无法在此中断请求。
+    let mut receipt_state = usage_merge::ReceiptState::default();
     while let Some(event) = events.next().await {
         let chunk = event.map_err(CompletionsRunError::from)?;
         if let Some(on_event) = &options.base.on_provider_stream_event {
@@ -2897,7 +2872,8 @@ async fn run_completions_inner(
         // usage 既可能在顶层，也可能在 choice 里（Moonshot）；顶层优先，见下。
         let chunk_usage = chunk.get("usage").filter(|value| truthy(Some(value)));
         if let Some(usage) = chunk_usage {
-            state.output.usage = parse_chunk_usage(usage, model);
+            state.output.usage =
+                merge_chunk_usage(usage, model, &state.output.usage, &mut receipt_state);
         }
         let choice = chunk
             .get("choices")
@@ -2911,7 +2887,8 @@ async fn run_completions_inner(
         if chunk_usage.is_none()
             && let Some(usage) = choice.get("usage").filter(|value| truthy(Some(value)))
         {
-            state.output.usage = parse_chunk_usage(usage, model);
+            state.output.usage =
+                merge_chunk_usage(usage, model, &state.output.usage, &mut receipt_state);
         }
         // finish_reason 出现即记录原始值与映射结果；error 类映射会写 error_message，
         // 收尾时据此让整个请求失败。`has_finish_reason` 记录是否收到**非空字符串**
@@ -2979,22 +2956,7 @@ async fn run_completions_inner(
             }
         }
 
-        // 正文增量：首个非空 content 创建 text 块，之后追加到同一块。
-        if let Some(content) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|content| !content.is_empty())
-        {
-            let index = state.ensure_text_block();
-            if let Some(AssistantContentBlock::Text(block)) = state.output.content.get_mut(index) {
-                block.text.push_str(content);
-            }
-            state.push(AssistantMessageEvent::TextDelta {
-                content_index: index,
-                delta: content.to_string(),
-                partial: state.partial(),
-            });
-        }
+        state.append_text_deltas(delta);
 
         // 工具调用分片：ensure 负责归并/新建块，apply 负责解析参数；即使解析出的 delta
         // 为空串也照常推 `toolcall_delta`（TS 行为，客户端可能依赖事件计数）。
@@ -3054,6 +3016,10 @@ async fn run_completions_inner(
         || state.output.stop_reason == StopReason::Pending
     {
         return Err(AiError::new(AiErrorKind::Other, "Stream ended without finish_reason").into());
+    }
+
+    if state.output.is_model_refusal() && state.output.stop_reason != StopReason::Length {
+        return Err(AiError::new(AiErrorKind::Other, "模型明确拒答").into());
     }
 
     // 成功路径：先推 done（携带最终消息），再 end 关闭事件流；两者都用克隆，
@@ -3119,7 +3085,7 @@ async fn run_completions(
         &mut streamed_reasoning_details,
     )
     .await;
-    let Err(failure) = result else {
+    let Err(mut failure) = result else {
         return;
     };
     // 取消优先：即使内层报的是网络/解析错误，只要令牌已取消就记为 aborted。
@@ -3130,11 +3096,10 @@ async fn run_completions(
         StopReason::Error
     };
     apply_streamed_reasoning_details_to_output(output, &streamed_reasoning_details);
-    // 统一格式化：`formatProviderError(normalizeProviderError(error))` 的等价物，
-    // 同时产出结构化值供后续探测 `error.error.metadata.raw`。
+    let retry =
+        crate::utils::provider_retry::RateLimitRetry::import_error(output, &mut failure.error);
     let (mut message, value) =
         format_thrown_error_with_value(failure.error, failure.last_failure, None);
-    // OpenRouter 等 provider 在 error.error.metadata.raw 里给出补充信息。
     if let ProviderErrorValue::Error(fields) = &value
         && let Some(raw) = fields
             .error_body
@@ -3149,8 +3114,7 @@ async fn run_completions(
             message.push_str(&raw);
         }
     }
-    // 错误消息写回 output，随 error 事件一起交给调用方；`stop_reason` 已在上面改写。
-    output.error_message = Some(hosted_failure.message(message, aborted));
+    output.error_message = Some(hosted_failure.message_with_retry(message, aborted, retry));
     let reason = if aborted {
         crate::types::ErrorReason::Aborted
     } else {

@@ -118,6 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn work_conversation_displays_fallback_model_and_reason() {
+        let mut turn = Conversation::default();
+        turn.push(&AgentSessionEvent::FallbackModelSwitched {
+            from: "provider/primary".into(),
+            to: "provider/backup".into(),
+            reason: "network_error".into(),
+            attempts: 3,
+            warning: "主模型连不上，这次由备用模型回答".into(),
+        });
+        let text = turn.render(Theme::Plain, 100, view()).lines.join("\n");
+        assert!(text.contains("主模型连不上"), "{text}");
+        assert!(
+            text.contains("provider/primary → provider/backup"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn work_conversation_uses_the_interface_locale() {
         let mut turn = Conversation::pair("看看", "改好了", "Kiana", Locale::English);
         let item = json!({"id":1,"type":"dynamicToolCall","tool":"read","status":"completed",

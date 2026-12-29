@@ -73,14 +73,16 @@ class JUnitTests(TempCase):
     def test_counts_pass_skip_fail_error_and_flaky(self):
         path = self.tmp / "junit.xml"
         path.write_text(
-            junit_text([
-                ("kiana_core::lib", "passes", ""),
-                ("kiana_core::lib", "skipped", "skipped"),
-                ("kiana_core::lib", "fails", "failure"),
-                ("kiana_core::lib", "errors", "error"),
-                ("kiana_core::lib", "flaky", "flakyFailure"),
-                ("kiana_core::lib", "flaky_error", "flakyError"),
-            ]),
+            junit_text(
+                [
+                    ("kiana_core::lib", "passes", ""),
+                    ("kiana_core::lib", "skipped", "skipped"),
+                    ("kiana_core::lib", "fails", "failure"),
+                    ("kiana_core::lib", "errors", "error"),
+                    ("kiana_core::lib", "flaky", "flakyFailure"),
+                    ("kiana_core::lib", "flaky_error", "flakyError"),
+                ]
+            ),
             encoding="utf-8",
         )
         report, error = nightly_report.read_junit(path)
@@ -116,9 +118,7 @@ class SummaryTests(unittest.TestCase):
     def summary(self, report, exit_code=0, allowed=None, failure_errors=None):
         if allowed is None:
             allowed = {"windows": {}, "macos": {}}
-        return nightly_report.build_summary(
-            "windows", "abc123", exit_code, report, None, allowed, failure_errors or []
-        )
+        return nightly_report.build_summary("windows", "abc123", exit_code, report, None, allowed, failure_errors or [])
 
     def test_green_when_no_failures(self):
         summary = self.summary({"passed": ["a", "b", "c"], "failed": [], "skipped": ["d"], "flaky": []})
@@ -232,17 +232,30 @@ class CollectTests(TempCase):
             "GITHUB_OUTPUT": str(output),
             "NO_COLOR": "1",
         }
-        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
-            nightly_report, "git_head", return_value="abc123def4567890"
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(nightly_report, "git_head", return_value="abc123def4567890"),
         ):
-            code = nightly_report.main([
-                "collect",
-                "--platform", platform,
-                "--failures", str(failures),
-                "--summary", str(summary_path),
-                "--junit", str(junit),
-                "--", sys.executable, str(child), str(junit), str(marker), str(source), str(exit_code),
-            ])
+            code = nightly_report.main(
+                [
+                    "collect",
+                    "--platform",
+                    platform,
+                    "--failures",
+                    str(failures),
+                    "--summary",
+                    str(summary_path),
+                    "--junit",
+                    str(junit),
+                    "--",
+                    sys.executable,
+                    str(child),
+                    str(junit),
+                    str(marker),
+                    str(source),
+                    str(exit_code),
+                ]
+            )
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         step_text = step.read_text(encoding="utf-8") if step.exists() else ""
         output_text = output.read_text(encoding="utf-8") if output.exists() else ""
@@ -251,11 +264,13 @@ class CollectTests(TempCase):
 
     def test_collect_writes_summary_and_step_summary(self):
         code, summary, step, output, marker = self.run_collect(
-            source_xml=junit_text([
-                ("kiana_core::lib", "passes", ""),
-                ("kiana_core::lib", "skips", "skipped"),
-                ("kiana_core::lib", "fails", "failure"),
-            ]),
+            source_xml=junit_text(
+                [
+                    ("kiana_core::lib", "passes", ""),
+                    ("kiana_core::lib", "skips", "skipped"),
+                    ("kiana_core::lib", "fails", "failure"),
+                ]
+            ),
             exit_code=1,
         )
         self.assertEqual(code, 0)
@@ -269,8 +284,19 @@ class CollectTests(TempCase):
         self.assertEqual(summary["new_failures"], ["kiana_core::lib::fails"])
         self.assertEqual(summary["known_failures"], [])
         self.assertEqual(summary["stale_failures"], [])
-        for key in ("platform", "sha", "ok", "ran", "skipped", "passed", "failed",
-                    "known_failures", "new_failures", "stale_failures", "error"):
+        for key in (
+            "platform",
+            "sha",
+            "ok",
+            "ran",
+            "skipped",
+            "passed",
+            "failed",
+            "known_failures",
+            "new_failures",
+            "stale_failures",
+            "error",
+        ):
             self.assertIn(key, summary)
         self.assertIn("跑了 2 条，跳过 1 条", step)
         self.assertIn("名单外失败", step)
@@ -330,8 +356,9 @@ class CollectTests(TempCase):
         failures.write_text("# empty\n", encoding="utf-8")
         summary_path = self.tmp / "nightly-summary.json"
         output = self.tmp / "github-output.txt"
-        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}, clear=False), mock.patch.object(
-            nightly_report, "git_head", return_value="abc123"
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}, clear=False),
+            mock.patch.object(nightly_report, "git_head", return_value="abc123"),
         ):
             code = nightly_report.collect(
                 "macos",
@@ -381,7 +408,7 @@ class ReportCase(TempCase):
     def write_summary(self, folder, platform, **fields):
         base = {
             "platform": platform,
-            "sha": "deadbeefcafe1234",
+            "sha": "deadbeefcafe" + "0" * 28,
             "ok": True,
             "ran": 10,
             "skipped": 2,
@@ -397,7 +424,14 @@ class ReportCase(TempCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(base, ensure_ascii=False), encoding="utf-8")
 
-    def run_report(self, results=None, run_number="7", run_id="12345", git_head="fallbacksha"):
+    def run_report(
+        self,
+        results=None,
+        run_number="7",
+        run_id="12345",
+        git_head="fallbacksha",
+        planned_sha="deadbeefcafe" + "0" * 28,
+    ):
         if results is None:
             results = {
                 "windows": {"result": "success", "outputs": {"artifact": "yes"}},
@@ -412,12 +446,15 @@ class ReportCase(TempCase):
             "NIGHTLY_RESULTS_DIR": str(self.results_dir),
             "GITHUB_STEP_SUMMARY": str(self.step_summary),
             "GITHUB_SHA": "schedule-default-branch-sha",
+            "NIGHTLY_PLANNED_SHA": planned_sha,
         }
-        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
-            gate_status, "api", self.api
-        ), mock.patch.object(gate_status, "slug", return_value="owner/repo"), mock.patch.object(
-            nightly_report, "git_head", return_value=git_head
-        ), mock.patch.object(nightly_report, "FAILURES", self.failures):
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(gate_status, "api", self.api),
+            mock.patch.object(gate_status, "slug", return_value="owner/repo"),
+            mock.patch.object(nightly_report, "git_head", return_value=git_head),
+            mock.patch.object(nightly_report, "FAILURES", self.failures),
+        ):
             return nightly_report.main(["report"])
 
     def writes(self):
@@ -440,17 +477,60 @@ class ReportCase(TempCase):
         self.assertIn("- Windows：跑了 10 条，跳过 2 条，通过", step)
         self.assertIn("- macOS：跑了 10 条，跳过 2 条，通过", step)
         self.assertIn("| 系统 | 状态 | 跑了 | 跳过 | 通过 | 失败 | 名单内 | 名单外 | 名单过期 | 说明 |", step)
-        self.assertIn("| Windows | 通过 | 10 | 2 | 10 | 0 | 0 | 0 | 0 |  |", step)
-        self.assertIn("| macOS | 通过 | 10 | 2 | 10 | 0 | 0 | 0 | 0 |  |", step)
+        self.assertIn(
+            "| Windows | 通过 | 10 | 2 | 10 | 0 | 0 | 0 | 0 | 摘要提交：deadbeefcafe0000000000000000000000000000 |",
+            step,
+        )
+        self.assertIn(
+            "| macOS | 通过 | 10 | 2 | 10 | 0 | 0 | 0 | 0 | 摘要提交：deadbeefcafe0000000000000000000000000000 |", step
+        )
         writes = self.writes()
-        self.assertEqual([call[:2] for call in writes], [
-            ("POST", "issues/5/comments"),
-            ("PATCH", "issues/5"),
-        ])
+        self.assertEqual(
+            [call[:2] for call in writes],
+            [
+                ("POST", "issues/5/comments"),
+                ("PATCH", "issues/5"),
+            ],
+        )
         self.assertIn("变绿", writes[0][2]["body"])
         self.assertEqual(writes[1][2]["state"], "closed")
         self.assertIn("- 未引用快照：通过", step)
         self.assert_no_gate_red()
+
+    def test_version_evidence_blocks_closure_and_preserves_failure(self):
+        planned = "deadbeefcafe" + "0" * 28
+        for windows, macos in [
+            ("a" * 40, "b" * 40),
+            (planned, ""),
+            ("", ""),
+            (planned, planned[:12] + "1" * 28),
+            ("a" * 40, "a" * 40),
+        ]:
+            with self.subTest(windows=windows, macos=macos):
+                self.calls.clear()
+                self.write_summary("nightly-windows", "windows", sha=windows)
+                self.write_summary("nightly-macos", "macos", sha=macos)
+                self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
+                self.assertEqual(self.run_report(), 0)
+                self.assertEqual(self.writes(), [])
+                self.assertIn("摘要", self.step_text())
+        self.calls.clear()
+        self.write_summary("nightly-windows", "windows", sha="a" * 40, ok=False, new_failures=["real::failure"])
+        self.write_summary("nightly-macos", "macos", sha="b" * 40)
+        self.assertEqual(self.run_report(), 0)
+        self.assertIn("real::failure", self.writes()[0][2]["body"])
+        self.assertIn("不一致", self.writes()[0][2]["body"])
+
+    def test_missing_or_invalid_plan_blocks_closure(self):
+        self.write_summary("nightly-windows", "windows")
+        self.write_summary("nightly-macos", "macos")
+        self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
+        for planned_sha in ("", "deadbeefcafe", "z" * 40):
+            with self.subTest(planned_sha=planned_sha):
+                self.calls.clear()
+                self.assertEqual(self.run_report(planned_sha=planned_sha), 0)
+                self.assertEqual(self.writes(), [])
+                self.assertIn("计划提交号缺失或不是完整 SHA", self.step_text())
 
     def test_snapshots_failure_creates_red_issue(self):
         self.write_summary("nightly-windows", "windows")
@@ -537,10 +617,13 @@ class ReportCase(TempCase):
         self.failures.write_text("windows kiana_core::lib::known 已知原因\n", encoding="utf-8")
         self.assertEqual(self.run_report(), 0)
         writes = self.writes()
-        self.assertEqual([call[:2] for call in writes], [
-            ("POST", "labels"),
-            ("POST", "issues"),
-        ])
+        self.assertEqual(
+            [call[:2] for call in writes],
+            [
+                ("POST", "labels"),
+                ("POST", "issues"),
+            ],
+        )
         label = writes[0][2]
         self.assertEqual(label["name"], "nightly-red")
         created = writes[1][2]
@@ -580,9 +663,7 @@ class ReportCase(TempCase):
 
     def test_old_run_does_not_overwrite_newer_record(self):
         self.issues = [{"number": 5, "body": "<!-- nightly-red run=9 -->"}]
-        self.write_summary(
-            "nightly-windows", "windows", ok=False, new_failures=["a::b"], error="名单外失败 1 条"
-        )
+        self.write_summary("nightly-windows", "windows", ok=False, new_failures=["a::b"], error="名单外失败 1 条")
         self.write_summary("nightly-macos", "macos")
         self.assertEqual(self.run_report(run_number="7"), 0)
         self.assertEqual(self.writes(), [])
@@ -607,9 +688,7 @@ class ReportCase(TempCase):
         self.assertEqual(self.writes(), [])
 
     def test_cancelled_with_other_red_updates_issue(self):
-        self.write_summary(
-            "nightly-macos", "macos", ok=False, new_failures=["a::mac"], error="名单外失败 1 条"
-        )
+        self.write_summary("nightly-macos", "macos", ok=False, new_failures=["a::mac"], error="名单外失败 1 条")
         results = {
             "windows": {"result": "cancelled", "outputs": {}},
             "macos": {"result": "failure", "outputs": {"artifact": "yes"}},
@@ -623,13 +702,13 @@ class ReportCase(TempCase):
         self.assertIn("任务 cancelled，不算绿", body)
         self.assertIn("a::mac", body)
 
-    def test_missing_summary_is_red_and_uses_git_head_fallback(self):
+    def test_missing_summary_is_red_and_uses_planned_sha(self):
         self.write_summary("nightly-macos", "macos", sha="")
         self.assertEqual(self.run_report(git_head="fallback123456"), 0)
         created = [call for call in self.writes() if call[:2] == ("POST", "issues")]
         self.assertEqual(len(created), 1)
         body = created[0][2]["body"]
-        self.assertIn("`dev` 提交：`fallback1234`", body)
+        self.assertIn("`dev` 提交：`deadbeefcafe`", body)
         self.assertIn("任务成功但没有摘要", body)
         self.assertIn("| Windows | 失败 | — | — | — | — | — | — | — |", body)
         self.assertNotIn("schedule-default-branch-sha", body)
@@ -647,9 +726,7 @@ class ReportCase(TempCase):
         self.assertIn("任务 failure，没有摘要", created[0][2]["body"])
 
     def test_summary_is_grouped_by_platform_not_folder_name(self):
-        self.write_summary(
-            "nightly-macos", "windows", ok=False, new_failures=["a::win"], error="名单外失败 1 条"
-        )
+        self.write_summary("nightly-macos", "windows", ok=False, new_failures=["a::win"], error="名单外失败 1 条")
         self.write_summary("nightly-windows", "macos")
         self.assertEqual(self.run_report(), 0)
         created = [call for call in self.writes() if call[:2] == ("POST", "issues")]
@@ -669,8 +746,7 @@ class ReportCase(TempCase):
         )
         self.write_summary("nightly-macos", "macos")
         self.failures.write_text(
-            "windows kiana_core::lib::known 已知原因\n"
-            "windows kiana_core::lib::fixed 旧原因\n",
+            "windows kiana_core::lib::known 已知原因\nwindows kiana_core::lib::fixed 旧原因\n",
             encoding="utf-8",
         )
         self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
@@ -711,9 +787,7 @@ class ReportCase(TempCase):
         self.assertIn("失败名单：", self.step_text())
 
     def test_report_exception_is_a_warning_and_exit_zero(self):
-        self.write_summary(
-            "nightly-windows", "windows", ok=False, new_failures=["a::b"], error="名单外失败 1 条"
-        )
+        self.write_summary("nightly-windows", "windows", ok=False, new_failures=["a::b"], error="名单外失败 1 条")
         self.write_summary("nightly-macos", "macos")
         self.api_error = RuntimeError("boom")
         buffer = io.StringIO()
@@ -767,7 +841,7 @@ class WorkflowTests(unittest.TestCase):
         windows = self.job(text, "windows")
         self.assertIn("runs-on: windows-latest", windows)
         self.assertIn("timeout-minutes: 180", windows)
-        self.assertIn("ref: dev", windows)
+        self.assertIn("ref: ${{ needs.resolve.outputs.sha }}", windows)
         self.assertIn("persist-credentials: false", windows)
         self.assertIn('python-version: "3.12"', windows)
         self.assertIn("choco install fd ripgrep --yes --no-progress", windows)
@@ -790,7 +864,7 @@ class WorkflowTests(unittest.TestCase):
         macos = self.job(text, "macos")
         self.assertIn("runs-on: macos-15", macos)
         self.assertIn("timeout-minutes: 180", macos)
-        self.assertIn("ref: dev", macos)
+        self.assertIn("ref: ${{ needs.resolve.outputs.sha }}", macos)
         self.assertIn("brew install fd ripgrep", macos)
         self.assertIn("set -euo pipefail", macos)
         self.assertIn("target/debug/kiana-env", macos)
@@ -806,7 +880,7 @@ class WorkflowTests(unittest.TestCase):
         snapshots = self.job(text, "snapshots")
         self.assertIn("runs-on: ubuntu-24.04", snapshots)
         self.assertIn("timeout-minutes: 120", snapshots)
-        self.assertIn("ref: dev", snapshots)
+        self.assertIn("ref: ${{ needs.resolve.outputs.sha }}", snapshots)
         self.assertIn("persist-credentials: false", snapshots)
         self.assertIn('python-version: "3.12"', snapshots)
         self.assertIn('toolchain: "1.99.1"', snapshots)
@@ -820,14 +894,15 @@ class WorkflowTests(unittest.TestCase):
             snapshots,
         )
         report = self.job(text, "report")
-        self.assertIn("needs: [windows, macos, snapshots]", report)
-        self.assertIn("if: ${{ !cancelled() }}", report)
+        self.assertIn("grep -Fx 'NIGHTLY_VERSION_EVIDENCE = 1' scripts/nightly_report.py", report)
+        self.assertIn("needs: [resolve, windows, macos, snapshots]", report)
+        self.assertIn("if: ${{ !cancelled() && needs.resolve.result == 'success' }}", report)
         self.assertIn("runs-on: ubuntu-24.04", report)
         self.assertIn("timeout-minutes: 10", report)
         self.assertIn("actions: read", report)
         self.assertIn("contents: read", report)
         self.assertIn("issues: write", report)
-        self.assertIn("ref: dev", report)
+        self.assertIn("ref: ${{ needs.resolve.outputs.sha }}", report)
         self.assertIn("persist-credentials: false", report)
         self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", report)
         self.assertIn("pattern: nightly-*", report)

@@ -7,6 +7,33 @@ pub(super) struct Retry {
     pub(super) ready: bool,
 }
 
+pub(super) struct SteerDraft {
+    pub(super) text: String,
+    pub(super) images: Vec<Value>,
+    pub(super) path_images: bool,
+}
+
+// Limits cover encoded image payload retained across all scopes; the editor
+// separately bounds each text draft.
+const MAX_STEER_SNAPSHOTS: usize = 32;
+const MAX_STEER_BYTES: usize = 96 * 1024 * 1024;
+
+pub(super) fn snapshot_bytes(images: &[Value]) -> usize {
+    images.iter().fold(0usize, |size, image| {
+        size.saturating_add(image["data"].as_str().map_or(0, str::len))
+    })
+}
+
+pub(super) fn fits_steer_budget(count: usize, bytes: usize, next: usize) -> bool {
+    count < MAX_STEER_SNAPSHOTS && bytes.saturating_add(next) <= MAX_STEER_BYTES
+}
+
+impl SteerDraft {
+    pub(super) fn bytes(&self) -> usize {
+        snapshot_bytes(&self.images)
+    }
+}
+
 fn attachment_notice(missing: &[String], skipped: &[String]) -> Option<String> {
     let mut notes = Vec::new();
     if !missing.is_empty() {
@@ -19,20 +46,25 @@ fn attachment_notice(missing: &[String], skipped: &[String]) -> Option<String> {
 }
 
 impl Ui {
+    pub(super) fn steer_budget_available(&self, images: &[Value], extra: usize) -> bool {
+        let (saved_count, saved_bytes) = self.sessions.steer_usage();
+        let count = saved_count
+            .saturating_add(self.steering.len())
+            .saturating_add(self.rejected_steering.len());
+        let bytes = self
+            .steering
+            .values()
+            .chain(self.rejected_steering.iter())
+            .fold(saved_bytes, |sum, draft| sum.saturating_add(draft.bytes()));
+        fits_steer_budget(count, bytes, snapshot_bytes(images).saturating_add(extra))
+    }
+
     fn background_notice_seen(&mut self, packet: &Value) -> bool {
         if packet["type"] != "hook_notification" || packet["hookEvent"] != "background_model" {
             return true;
         }
         self.session.acknowledge_background_model_notice();
         !std::mem::replace(&mut self.background_notice_shown, true)
-    }
-
-    fn note_unfinished_plan(&mut self, status: &Value) {
-        if status == "completed"
-            && let Some(notice) = super::plan::remaining_notice(&self.session.plan_state())
-        {
-            self.feed.note(false, notice);
-        }
     }
 
     pub(super) async fn retry_turn(&mut self, rpc: &mut Rpc) -> Result<(), String> {
@@ -162,8 +194,15 @@ impl Ui {
         if self.approval.is_some() {
             return Err("请先完成计划确认。".into());
         }
+        if self.reclaim_paths && (files::has_inline_mention(text) || self.images.is_empty()) {
+            return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
+        }
         let busy = self.events.active();
         let id = Uuid::new_v4().to_string();
+        let direct_images = if extension { &[][..] } else { &self.images };
+        if busy && !self.steer_budget_available(direct_images, 0) {
+            return Err("追加恢复空间已满，当前草稿已保留。请先取回或放弃被拒绝的追加；未收到回执的请求需等待回执。".into());
+        }
         // A turn can settle between the last painted delta and dispatch.
         // Let the host start a normal prompt if it is already idle when it
         // receives the request. An unconditional steer would wait forever.
@@ -196,7 +235,22 @@ impl Ui {
         self.idle.touch(Instant::now());
         self.after_abort = None;
         if busy {
-            self.steering.insert(id);
+            self.steering.insert(
+                id,
+                SteerDraft {
+                    text: text.to_owned(),
+                    images: if extension {
+                        Vec::new()
+                    } else {
+                        self.images.clone()
+                    },
+                    path_images: !attached.images.is_empty(),
+                },
+            );
+            self.feed.note(
+                false,
+                "追加请求等待回执；未收到回执时状态未知，不会自动重发。",
+            );
         } else {
             self.retry = Retry {
                 request: (!extension).then_some(request),
@@ -208,6 +262,8 @@ impl Ui {
             self.notifier.start();
             self.progress = Default::default();
         }
+        self.reclaim_paths = false;
+        self.recovered_steer = false;
         if !extension {
             self.interruption = None;
             self.references.retain(|r| !r.included(text));
@@ -350,7 +406,6 @@ impl Ui {
     }
 
     fn finish_turn(&mut self, status: &Value) {
-        self.note_unfinished_plan(status);
         let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
         self.retry.ready =
             self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
@@ -379,10 +434,19 @@ impl Ui {
     }
 
     fn steering_response(&mut self, id: &str, packet: &Value) -> bool {
-        if !self.steering.remove(id) {
+        if packet["command"] != "prompt" || !self.steering.contains_key(id) {
             return false;
         }
+        if packet["success"] != true && packet["success"] != false {
+            return true;
+        }
+        let draft = self.steering.remove(id).expect("checked steer id");
         if packet["success"] == false {
+            self.rejected_steering.push_back(draft);
+            self.feed.note(
+                false,
+                "追加被拒绝。清空输入后按 ↑ 取回；空输入按 Ctrl+C 放弃一条。",
+            );
             self.feed
                 .note(true, packet["error"].as_str().unwrap_or("未能追加消息"));
             self.queue.pause();

@@ -224,6 +224,8 @@ pub struct FakeDaemonConfig {
     pub open_reply_gate: Option<String>,
     /// File or directory handle to return; defaults to 1.
     pub file_handle: Option<u64>,
+    /// Return EACCES when opening a file.
+    pub deny_open: bool,
     /// `readdir` 回复前的延迟。
     pub readdir_delay_ms: u64,
     /// `readdir` 回复的条目（原始 JSON）；缺省为空。
@@ -403,6 +405,10 @@ fn serve_fake_daemon(token: &str, config: FakeDaemonConfig) {
             .unwrap_or("");
         let reply = match op {
             "hello" => Some((2, hello.clone())),
+            "open" if config.deny_open => Some((
+                3,
+                serde_json::json!({"code":"EACCES", "message":"permission denied"}),
+            )),
             "open" => {
                 if let Some(gate) = &config.open_reply_gate {
                     while !std::path::Path::new(gate).exists() {
@@ -418,6 +424,14 @@ fn serve_fake_daemon(token: &str, config: FakeDaemonConfig) {
                 2,
                 serde_json::json!({"handle": config.file_handle.unwrap_or(1)}),
             )),
+            "lstat"
+                if config.deny_open
+                    && json.get("path").and_then(serde_json::Value::as_str) == Some("/work") =>
+            {
+                let mut directory = info.clone();
+                directory["kind"] = serde_json::json!("directory");
+                Some((2, directory))
+            }
             "fstat" | "lstat" => Some((2, info.clone())),
             "pread" => Some((2, serde_json::json!({}))),
             "scanLines" => Some((

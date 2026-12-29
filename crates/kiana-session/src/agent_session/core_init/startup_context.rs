@@ -35,3 +35,21 @@ pub(super) fn startup_continuity(
     }
     continuity_options.map(|options| ContinuityRuntime::for_header(options, header))
 }
+
+pub(super) fn session_execution_refusal(
+    session_manager: &mut SessionManager,
+    continuity: Option<&ContinuityRuntime>,
+) -> Option<String> {
+    // I-02：先取 writer lease 再取 execution claim，被拒绝的进程不得写合成 tool result，Busy 路径零写入。
+    let writer_lease_refusal = session_manager
+        .acquire_existing_writer_lease()
+        .err()
+        .map(|error| error.to_string());
+    writer_lease_refusal.or_else(|| {
+        continuity.and_then(|runtime| {
+            runtime
+                .begin_session(session_manager.get_session_id())
+                .err()
+        })
+    })
+}

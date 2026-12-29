@@ -6,6 +6,7 @@ mod compare;
 mod composer;
 mod controls;
 mod exit_prompt;
+mod pr_watches;
 mod reminders;
 mod reply;
 mod transcript;
@@ -18,6 +19,7 @@ mod nav;
 mod pages;
 mod palette;
 mod pointer;
+mod usage_feedback;
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use pointer::Target;
 mod chat_refresh;
@@ -174,6 +176,7 @@ struct Ui {
     reminders: reminders::Reminders,
     brief_prompt: brief_prompt::BriefPrompt,
     unlocks: unlocks::Unlocks,
+    pr_watches: pr_watches::PrWatches,
     refresh_error: Option<String>,
     history: Vec<(String, String)>,
     waiting: String,
@@ -219,6 +222,7 @@ impl Ui {
             reminders: reminders::Reminders::new(&session),
             brief_prompt: Default::default(),
             unlocks: Default::default(),
+            pr_watches: Default::default(),
             session,
             extension_keys,
             office,
@@ -367,7 +371,7 @@ impl Ui {
     async fn poll_updates(&mut self, (cols, rows): (usize, usize)) -> bool {
         let visible = cols >= 24 && rows > 8;
         let mut draw = visible && self.poll_reminders().await;
-        draw |= visible && rows >= 12 && self.poll_unlocks().await;
+        draw |= self.poll_home_notices(visible && rows >= 12).await;
         if self
             .quit_confirmation
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
@@ -480,6 +484,7 @@ async fn handle_work_inputs(
             }
             continue;
         }
+        ui.usage_review_check_size(screen.size());
         let result = match input {
             Input::Pointer(p) => {
                 if stale || draw && p.gesture == mouse::Gesture::Click {
@@ -571,6 +576,7 @@ pub(super) async fn open(
     }
     wake::record_idle_window(&mut idle, &ui.session);
     _guard.disarm().cancel();
+    ui.stop_pr_watches().await;
     ui.local.stop().await;
     ui.close_web().await;
     if let Some(reply) = ui.pending.take() {

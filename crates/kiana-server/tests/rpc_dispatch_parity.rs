@@ -305,6 +305,7 @@ impl MockState {
                     cache_read: 0.0,
                     cache_write: 0.0,
                     total: 30.0,
+                    cache_read_evidence: None,
                 },
                 cost: 0.5,
                 context_usage: None,
@@ -2308,33 +2309,7 @@ async fn get_commands_orders_extension_prompt_skill() {
         .await;
 }
 
-#[tokio::test]
-async fn session_stats_export_html_and_abort_commands() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let harness = harness();
-            start(&harness).await;
-
-            send(&harness.server, r#"{"id":"s","type":"get_session_stats"}"#).await;
-            let record = harness.stdout.response_for("s").expect("response");
-            assert_eq!(record["data"]["userMessages"], json!(1));
-            assert_eq!(record["data"]["tokens"]["total"], json!(30));
-
-            send(&harness.server, r#"{"id":"e","type":"export_html"}"#).await;
-            let record = harness.stdout.response_for("e").expect("response");
-            assert_eq!(record["data"], json!({"path": "/tmp/export.html"}));
-
-            send(&harness.server, r#"{"id":"a","type":"abort"}"#).await;
-            let record = harness.stdout.response_for("a").expect("response");
-            assert_eq!(record.get("data"), None);
-            assert_eq!(harness.facade.state().abort_count, 1);
-
-            send(&harness.server, r#"{"id":"b","type":"abort_bash"}"#).await;
-            assert_eq!(harness.facade.state().abort_bash_count, 1);
-        })
-        .await;
-}
+mod rpc_dispatch_stats;
 
 // ============================================================================
 // 会话替换（双 rebind）

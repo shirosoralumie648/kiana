@@ -2,6 +2,8 @@
 //! choose option values, text fields support ordinary Chinese input.
 use super::*;
 mod build;
+mod dispatch_edit;
+mod usage_feedback;
 
 #[derive(Clone)]
 pub(super) struct Field {
@@ -78,9 +80,20 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
+    DispatchEdit,
     Reissue(String),
     Confirm(Box<Action>),
     SourceText(String, String, String),
+    UsageFeedback {
+        ticket: String,
+        uid: String,
+        run: String,
+        digest: String,
+        base_digest: String,
+        review_delivery: String,
+        newer: Option<String>,
+        review: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -175,6 +188,7 @@ impl Form {
             return Err("该团队已经修改，请按 Esc 退出后重新打开。".into());
         }
         match &self.edit {
+            Edit::UsageFeedback { .. } => Err("请先核对反馈。".into()),
             Edit::Flat => self.flat_command(),
             Edit::Confirm(cmd) => Ok(*cmd.clone()),
             Edit::Team(id) => {
@@ -463,6 +477,9 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
+        if matches!(self.edit, Edit::DispatchEdit) {
+            return self.submit_dispatch_edit(ui);
+        }
         if let Edit::Reissue(id) = &self.edit {
             return ui.open_card(Some(id), Some(&self.get(0)));
         }
@@ -539,7 +556,7 @@ impl Form {
 }
 
 impl Ui {
-    pub(super) fn form_key(&mut self, k: &str) -> Result<()> {
+    pub(super) fn form_key_plain(&mut self, k: &str) -> Result<()> {
         let Some(form) = self.form.as_mut() else {
             return Ok(());
         };

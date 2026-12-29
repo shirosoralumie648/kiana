@@ -35,8 +35,16 @@ pub(crate) fn parse(entries: &HashMap<String, Vec<u8>>) -> Result<String, Office
         out: String::new(),
     };
     renderer.render_blocks(body);
+    if renderer.out.len() > MAX_RENDERED_BYTES {
+        return Err(OfficeReadError::TooLarge(
+            "Word 解析文本超过 32 MiB".to_string(),
+        ));
+    }
     Ok(renderer.out)
 }
+
+// 与单个 ZIP 条目的现有上限一致，避免嵌套路径重复放大内存。
+const MAX_RENDERED_BYTES: usize = 32 * 1024 * 1024;
 
 struct Context<'a> {
     styles: &'a StyleLevels,
@@ -61,6 +69,9 @@ struct Renderer<'a> {
 impl Renderer<'_> {
     fn render_blocks(&mut self, container: &Element) {
         for block in container.children() {
+            if self.out.len() > MAX_RENDERED_BYTES {
+                break;
+            }
             match xml::local_name(&block.name) {
                 "p" => {
                     let data = collect_paragraph(block, self.context.rels);
@@ -124,14 +135,29 @@ impl Renderer<'_> {
     }
 
     fn render_table(&mut self, table: &Element, no: usize) {
+        self.render_table_at(table, &format!("Table {no}"));
+    }
+
+    fn render_table_at(&mut self, table: &Element, path: &str) {
         let rows: Vec<&Element> = table.children_named("tr").collect();
-        self.out
-            .push_str(&format!("Table {no}: {} 行\n", rows.len()));
+        self.out.push_str(&format!("{path}: {} 行\n", rows.len()));
         for (row_index, row) in rows.iter().enumerate() {
-            let mut column = 1usize;
+            if self.out.len() > MAX_RENDERED_BYTES {
+                break;
+            }
+            let mut column = row
+                .first_named("trPr")
+                .and_then(|props| props.first_named("gridBefore"))
+                .and_then(|before| before.attr("val"))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0)
+                .saturating_add(1);
             for cell in row.children_named("tc") {
+                if self.out.len() > MAX_RENDERED_BYTES {
+                    break;
+                }
                 let (span, vmerge) = cell_props(cell);
-                let text = cell_text(cell, self.context.rels);
+                let cell_path = format!("{path} R{}C{}", row_index + 1, column);
                 let mut notes = String::new();
                 if span > 1 {
                     notes.push_str(&format!(" [跨 {span} 列]"));
@@ -141,13 +167,60 @@ impl Renderer<'_> {
                     Some(_) => notes.push_str(" [纵向合并续]"),
                     None => {}
                 }
-                self.out.push_str(&format!(
-                    "Table {no} R{}C{}: {text}{notes}\n",
-                    row_index + 1,
-                    column
-                ));
-                column += span;
+                self.render_cell(cell, &cell_path, &notes);
+                column = column.saturating_add(span);
             }
+        }
+    }
+
+    fn render_cell(&mut self, cell: &Element, path: &str, notes: &str) {
+        let mut parts = Vec::new();
+        let mut printed = false;
+        let mut nested_no = 0;
+        let mut pending: Vec<&Element> = cell.children().collect();
+        pending.reverse();
+        while let Some(child) = pending.pop() {
+            if self.out.len() > MAX_RENDERED_BYTES {
+                return;
+            }
+            match xml::local_name(&child.name) {
+                "p" => {
+                    let data = collect_paragraph(child, self.context.rels);
+                    let text = data.text.trim();
+                    if !text.is_empty() {
+                        parts.push(text.to_string());
+                    }
+                }
+                "tbl" => {
+                    if !printed || !parts.is_empty() {
+                        self.out.push_str(&format!(
+                            "{path}: {}{}\n",
+                            parts.join(" "),
+                            if printed { "" } else { notes }
+                        ));
+                        parts.clear();
+                        printed = true;
+                    }
+                    nested_no += 1;
+                    self.render_table_at(child, &format!("{path} Table {nested_no}"));
+                }
+                "sdt" => {
+                    if let Some(content) = child.first_named("sdtContent") {
+                        pending.extend(content.children().collect::<Vec<_>>().into_iter().rev());
+                    }
+                }
+                "customXml" => {
+                    pending.extend(child.children().collect::<Vec<_>>().into_iter().rev())
+                }
+                _ => {}
+            }
+        }
+        if !printed || !parts.is_empty() {
+            self.out.push_str(&format!(
+                "{path}: {}{}\n",
+                parts.join(" "),
+                if printed { "" } else { notes }
+            ));
         }
     }
 }
@@ -166,29 +239,6 @@ fn cell_props(cell: &Element) -> (usize, Option<String>) {
         .first_named("vMerge")
         .map(|element| element.attr("val").unwrap_or("continue").to_string());
     (span, vmerge)
-}
-
-fn cell_text(cell: &Element, rels: &HashMap<String, String>) -> String {
-    let mut parts = Vec::new();
-    for child in cell.children() {
-        match xml::local_name(&child.name) {
-            "p" => {
-                let data = collect_paragraph(child, rels);
-                let text = data.text.trim();
-                if !text.is_empty() {
-                    parts.push(text.to_string());
-                }
-            }
-            "tbl" => {
-                let text = plain_text(child);
-                if !text.trim().is_empty() {
-                    parts.push(text.trim().to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    parts.join(" ")
 }
 
 #[derive(Default)]
@@ -284,7 +334,7 @@ fn push_image(drawing: &Element, rels: &HashMap<String, String>, data: &mut Para
         .push(format!("{target} (name=\"{name}\", descr=\"{descr}\")"));
 }
 
-/// 只取文本，不处理修订标记（用于批注、修订和表格里的嵌套结构）。
+/// 只取文本，不处理修订标记（用于批注和修订）。
 fn plain_text(element: &Element) -> String {
     let mut out = String::new();
     for node in &element.children {
@@ -400,3 +450,7 @@ fn parse_comments(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "docx_tests.rs"]
+mod tests;

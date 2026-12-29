@@ -58,6 +58,8 @@
 //! - 所有来自任务记录的自由文本先经 [`sanitize_status_text`] 去 ANSI/控制字符并折叠成
 //!   单行，避免终端注入。
 
+mod closeout;
+mod external_events;
 mod tasks;
 mod text;
 mod work;
@@ -66,6 +68,7 @@ mod work_format;
 pub use work::WORK_COMMAND_USAGE;
 use work::execute_work_read;
 
+pub(crate) use closeout::sanitize_closeout_notice;
 pub use tasks::{format_task_records, format_tasks};
 pub use text::sanitize_status_text;
 pub use work_format::format_run_details;
@@ -289,6 +292,9 @@ pub async fn execute_headless_with_cancel(
         return Some(execute_sandbox(session, args));
     }
     if name == "work" {
+        if args.split_whitespace().next() == Some("event") {
+            return Some(Err("/work event is available only interactively.".into()));
+        }
         let settings = session.settings_manager();
         if settings
             .resolved()
@@ -307,6 +313,9 @@ pub async fn execute_headless_with_cancel(
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
+    }
+    if name == "tasks" && (args == "closeout" || args.starts_with("closeout ")) {
+        return Some(closeout::execute_closeout(session, args).await);
     }
     if name == "tasks" && !args.is_empty() {
         return Some(tasks::execute_tasks_args(session, args).await);
@@ -542,7 +551,7 @@ fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
         | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
         | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
         | "clear" | "legacy" | "skills" | "set-budget" | "unprotect" | "watch" | "unwatch"
-        | "watches" | "observe" | "paired" => Some(WorkDispatch::Write),
+        | "watches" | "observe" | "paired" | "batch" | "event" => Some(WorkDispatch::Write),
         _ => None,
     }
 }
@@ -616,6 +625,14 @@ pub async fn execute_work_headless(
 
 /// Interactive and legacy Work dispatch. The strict headless path only calls the read handler.
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if let ["event", rest @ ..] = parts.as_slice() {
+        return external_events::execute(&session.work_engine(), rest).await;
+    }
+    execute_work_inner(session, args).await
+}
+
+async fn execute_work_inner(session: &AgentSession, args: &str) -> Result<String, String> {
     let engine = session.work_engine();
     let parts: Vec<&str> = args.split_whitespace().collect();
     if matches!(parts.first().copied(), Some("run-compare" | "run-annotate")) {

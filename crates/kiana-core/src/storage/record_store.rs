@@ -24,11 +24,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::file_durability::{
-    create_dir_all, is_path_link, lock_file, lock_file_blocking, open_lock, replace_file,
-    sync_directory,
+    create_dir_all, is_path_link, lock_file, lock_file_blocking, open_existing_lock, open_lock,
+    replace_file, sync_directory,
 };
 
-const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
+mod integer;
+
+use integer::contains_large_integer;
 const TEMP_RECORD: &str = ".tmp-record-store";
 
 /// 记录存储错误。
@@ -113,6 +115,31 @@ impl JsonRecordStore {
             background: false,
             cleaned_collections: Arc::default(),
         })
+    }
+
+    /// Read one record and a collection together under an existing ledger lock.
+    /// Does not create directories, create the lock, or clean temporary files.
+    pub fn read_existing_pair<T: DeserializeOwned, U: DeserializeOwned>(
+        root: impl Into<PathBuf>,
+        collection: &str,
+        id: &str,
+        other_collection: &str,
+    ) -> Result<(Option<T>, Vec<U>), JsonRecordStoreError> {
+        let root = root.into();
+        let lock_path = root.join(".lock");
+        let file = open_existing_lock(&lock_path)
+            .map_err(|error| JsonRecordStoreError::io(&lock_path, error))?;
+        let _guard =
+            lock_file(file).map_err(|error| JsonRecordStoreError::io(&lock_path, error))?;
+        let store = Self {
+            root,
+            background: false,
+            cleaned_collections: Arc::default(),
+        };
+        Ok((
+            store.get_unlocked(collection, id)?,
+            store.list_unlocked(other_collection)?,
+        ))
     }
 
     /// 在 Tokio 后台线程创建根目录与锁文件。
@@ -340,6 +367,50 @@ impl JsonRecordStore {
         })
     }
 
+    /// Insert a new record only when a guard record satisfies the predicate.
+    pub fn insert_if<G, T>(
+        &self,
+        guard: (&str, &str),
+        target: (&str, &str),
+        predicate: impl FnOnce(&G) -> bool,
+        value: &T,
+    ) -> Result<bool, JsonRecordStoreError>
+    where
+        G: DeserializeOwned,
+        T: Serialize,
+    {
+        self.with_lock(|| {
+            let Some(guard) = self.get_unlocked::<G>(guard.0, guard.1)? else {
+                return Ok(false);
+            };
+            if !predicate(&guard) || self.get_unlocked::<Value>(target.0, target.1)?.is_some() {
+                return Ok(false);
+            }
+            self.put_unlocked(target.0, target.1, value)?;
+            Ok(true)
+        })
+    }
+
+    /// Atomically compute and write a record from its current value (or absence).
+    pub fn upsert<T>(
+        &self,
+        collection: &str,
+        id: &str,
+        mutate: impl FnOnce(Option<T>) -> Option<T>,
+    ) -> Result<bool, JsonRecordStoreError>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        self.with_lock(|| {
+            let current = self.get_unlocked(collection, id)?;
+            let Some(updated) = mutate(current) else {
+                return Ok(false);
+            };
+            self.put_unlocked(collection, id, &updated)?;
+            Ok(true)
+        })
+    }
+
     /// 在锁内读改写一条记录；`mutate` 返回 `Some(value)` 时写回并返回该值，
     /// `None` 表示放弃写入（记录保持不变）。
     pub fn update<T, R>(
@@ -390,13 +461,12 @@ impl JsonRecordStore {
             .expect("record path has a collection directory");
         let payload =
             serde_json::to_value(value).map_err(|error| JsonRecordStoreError::json(path, error))?;
-        let text =
-            if record_version(&payload).is_some_and(|version| version > MAX_SAFE_JSON_INTEGER) {
-                // CAS versions must round-trip exactly even above JavaScript's safe integer range.
-                kiana_json::stringify_native(&kiana_json::sort_js_keys(&payload))
-            } else {
-                kiana_json::stringify_pretty(&payload, 2)
-            };
+        let text = if contains_large_integer(&payload) {
+            // Native records must preserve integer identities, including nested process fingerprints.
+            kiana_json::stringify_native(&kiana_json::sort_js_keys(&payload))
+        } else {
+            kiana_json::stringify_pretty(&payload, 2)
+        };
         self.prepare_collection(parent, false)?;
         publish_record(path, parent, &text)
     }

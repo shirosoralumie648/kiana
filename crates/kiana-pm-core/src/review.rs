@@ -131,6 +131,11 @@ impl Desk {
             return Err(Error::Conflict);
         }
         let objective = rework_objective(parent, reason)?;
+        let expired_time = parent
+            .time
+            .as_ref()
+            .and_then(|t| t.deadline)
+            .is_some_and(|deadline| deadline <= now);
         let draft = Draft {
             project: parent.project.clone(),
             device: None,
@@ -138,11 +143,23 @@ impl Desk {
             network: parent.network,
             acceptance_criteria: parent.acceptance_criteria.clone(),
             timeout_seconds: 3600,
+            explicit_timeout: parent.timeout_seconds,
+            time: if expired_time {
+                None
+            } else {
+                parent.time.clone()
+            },
+            time_unresolved: expired_time
+                || parent.time_unresolved
+                || !super::timing::plain_untimed(reason),
         };
         let mut child = self.new_ticket(&id, &objective, &draft, now)?;
         child.rework_of = Some(parent.task_id.clone());
         let mut dispatched_to = None;
-        if let (Some(project), Some(device)) = (parent.project.clone(), parent.device.clone()) {
+        if child.time.is_none()
+            && !child.time_unresolved
+            && let (Some(project), Some(device)) = (parent.project.clone(), parent.device.clone())
+        {
             let name = devices
                 .iter()
                 .find(|d| d.id == device)
@@ -155,11 +172,18 @@ impl Desk {
                     name: name.clone(),
                 },
                 now,
-            ));
+            )?);
             dispatched_to = Some(name);
         }
         if dispatched_to.is_none() {
-            child.attention = Some("choose_device".into());
+            child.attention = Some(
+                if child.time_unresolved {
+                    "choose_time"
+                } else {
+                    "choose_device"
+                }
+                .into(),
+            );
         }
         let review = decider.manual(
             ReviewDecision::Rework,
@@ -175,10 +199,13 @@ impl Desk {
             ticket.updated_at = now;
             ticket.manual_review = Some(review);
         }
+        let needs_time = child.time_unresolved;
         self.tickets.push(child);
         let mut text = format!("已退回返工（{}）：{reason}。已生成返工单 {id}", decider.who);
         if let Some(name) = dispatched_to {
             text.push_str(&format!("，派回 {name}。"));
+        } else if needs_time {
+            text.push_str("，等待明确时间要求。");
         } else {
             text.push_str("，等待选择设备。");
         }
@@ -267,17 +294,16 @@ fn actor_label(actor: &str, kind: &str, device: Option<&str>) -> String {
 }
 
 fn rework_objective(parent: &Ticket, reason: &str) -> Result<String, Error> {
-    let header = format!("返工要求：{reason}\n\n");
     let separator = "\n\n";
     let reserve = parent.objective.len().clamp(64, 1024);
-    let budget = 4096usize.saturating_sub(header.len() + separator.len() + reserve);
+    let budget = 4096usize.saturating_sub(separator.len() + reserve);
     let handoff = handoff_prompt(parent, reason, budget);
-    let fixed = separator.len() + header.len() + handoff.len();
+    let fixed = separator.len() + handoff.len();
     if fixed >= 4096 {
-        return Err(Error::Invalid);
+        return Err(Error::ReworkObjectiveTooLong);
     }
     let original = truncate_bytes(&parent.objective, 4096 - fixed);
-    let objective = format!("{original}{separator}{header}{handoff}");
+    let objective = format!("{original}{separator}{handoff}");
     validate_brief(&objective, &parent.acceptance_criteria).map_err(|_| Error::Invalid)?;
     Ok(objective)
 }
@@ -308,17 +334,25 @@ fn handoff_prompt(parent: &Ticket, reason: &str, budget: usize) -> String {
         })
         .collect();
     let mut fallback = String::new();
-    for limit in [240usize, 160, 100, 64, 40, 24, 12, 8, 4] {
-        let prompt = render_handoff(parent, reason, &rows, limit);
-        if prompt.len() <= budget {
-            return prompt;
+    for limit in [240usize, 160, 100, 64, 40, 24, 12, 8, 4, 0] {
+        for include_receipt in [true, false] {
+            let prompt = render_handoff(parent, reason, &rows, limit, include_receipt);
+            if prompt.len() <= budget {
+                return prompt;
+            }
+            fallback = prompt;
         }
-        fallback = prompt;
     }
     fallback
 }
 
-fn render_handoff(parent: &Ticket, reason: &str, rows: &[HandoffRow], limit: usize) -> String {
+fn render_handoff(
+    parent: &Ticket,
+    reason: &str,
+    rows: &[HandoffRow],
+    limit: usize,
+    include_receipt: bool,
+) -> String {
     let mut pending = Vec::new();
     let mut recheck = Vec::new();
     for row in rows {
@@ -336,15 +370,16 @@ fn render_handoff(parent: &Ticket, reason: &str, rows: &[HandoffRow], limit: usi
     let mut data = json!({
         "workUid": parent.task_id,
         "runId": parent.receipt.as_ref().and_then(|r| r["runId"].as_str()),
-        "userRequestedChange": safe_text(reason, 512),
+        "userRequestedChange": reason,
         "pendingTotal": pending.len(),
         "historicalTotal": 0,
         "recheckTotal": recheck.len(),
-        "pending": pending.iter().take(10).collect::<Vec<_>>(),
+        "pending": pending.iter().take(if limit == 0 { 0 } else { 10 }).collect::<Vec<_>>(),
         "historical": Vec::<Value>::new(),
-        "recheck": recheck.iter().take(10).collect::<Vec<_>>(),
+        "recheck": recheck.iter().take(if limit == 0 { 0 } else { 10 }).collect::<Vec<_>>(),
         "priorTestFailure": Value::Null,
-        "priorReceipt": parent.receipt.clone().unwrap_or(Value::Null),
+        "priorReceipt": if include_receipt { parent.receipt.clone().unwrap_or(Value::Null) } else { Value::Null },
+        "priorReceiptTicketId": parent.task_id,
     });
     if pending.is_empty() && recheck.is_empty() {
         data["next"] =
@@ -358,8 +393,8 @@ fn render_handoff(parent: &Ticket, reason: &str, rows: &[HandoffRow], limit: usi
 
 fn safe_text(text: &str, limit: usize) -> String {
     // kiana-pm-core cannot depend on kiana-core's secret redactor. Criterion
-    // text and the reason were already validated by the PM, so only strip
-    // control characters and bound the length here.
+    // text was already validated by the PM, so only strip control
+    // characters and bound the length here.
     text.chars()
         .filter(|c| !c.is_control())
         .take(limit)
@@ -397,6 +432,14 @@ mod reason_tests {
         );
         assert_eq!(
             parse_reason(ReviewDecision::Rework, Some("改".repeat(513))),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_reason(ReviewDecision::Rework, Some("a".repeat(512))),
+            Ok(Some("a".repeat(512)))
+        );
+        assert_eq!(
+            parse_reason(ReviewDecision::Rework, Some("a".repeat(513))),
             Err(Error::Invalid)
         );
         assert_eq!(

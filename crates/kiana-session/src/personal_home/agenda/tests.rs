@@ -304,3 +304,78 @@ fn restarts_persist_once_only_claims_and_missed_status() {
             .contains("已错过 2042-03-07 08:00")
     );
 }
+
+#[test]
+fn chinese_single_day_queries_filter_before_limit_and_exclude_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    prepare(root).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    for n in 0..8 {
+        edit(root, add("2026-12-31", &format!("today-{n}")), None).unwrap();
+    }
+    let tomorrow_id = edit(root, add("2027-01-01", "带回执"), None).unwrap();
+    for query in [
+        "我的安排，明天要办什么",
+        "我的安排，明天 要办什么",
+        "我的安排，明天，要办什么",
+    ] {
+        let text = attachment_at(root, query, today);
+        assert!(text.contains("\"date\":\"2027-01-01\""), "{text}");
+        assert!(
+            text.contains(&format!("\"id\":{tomorrow_id}")) && text.contains("带回执"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"omitted\":0") && !text.contains("today-"),
+            "{text}"
+        );
+    }
+    let yesterday = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+    let empty_today = attachment_at(root, "我的待办 今天有什么事", yesterday);
+    assert!(empty_today.contains("\"pending\":[]") && empty_today.contains("\"omitted\":0"));
+    edit(root, AgendaEdit::Done { id: tomorrow_id }, None).unwrap();
+    let empty = attachment_at(root, "我的待办 明天要办什么", today);
+    assert!(empty.contains("\"pending\":[]") && empty.contains("\"omitted\":0"));
+    for n in 0..10 {
+        edit(root, add("2027-01-01", &format!("next-{n}")), None).unwrap();
+    }
+    let text = attachment_at(root, "我的待办 明天要办什么", today);
+    assert!(
+        text.contains("\"omitted\":2") && !text.contains("带回执"),
+        "{text}"
+    );
+}
+
+#[test]
+fn relative_day_parsing_respects_ambiguity_and_calendar_boundaries() {
+    let year_end = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let leap_end = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
+    assert_eq!(
+        query_date("我的安排 明天要办什么", year_end)
+            .unwrap()
+            .0
+            .as_deref(),
+        Some("2027-01-01")
+    );
+    assert_eq!(
+        query_date("我的安排 明天要办什么", leap_end)
+            .unwrap()
+            .0
+            .as_deref(),
+        Some("2028-03-01")
+    );
+    for query in [
+        "我的安排 明天以后",
+        "我的安排 明天 之前",
+        "我的安排 明天集团",
+        "我的安排 明天，后天有什么事",
+        "我的安排 今天 到明天",
+        "我的安排 明天 和今天",
+        "my agenda tomorrow and today",
+        "my agenda 2027-01-01 through 2027-01-03",
+    ] {
+        assert_eq!(query_date(query, year_end), Ok((None, true)), "{query}");
+    }
+    assert_eq!(query_date("我的安排", year_end), Ok((None, false)));
+}

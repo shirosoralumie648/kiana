@@ -51,7 +51,7 @@ impl Ui {
             return Err(Editor::TOO_LONG.into());
         }
         if self.form.is_some() {
-            return self.form_key(k);
+            return self.form_key(k).await;
         }
         if self.find.is_some() {
             self.find_key(k);
@@ -294,8 +294,8 @@ impl Ui {
         let Some((input, editing)) = self.edit_send_input(&key) else {
             return Ok(());
         };
-        if input.is_empty() {
-            return Ok(());
+        if editing {
+            return self.save_queued_edit(&key, &input);
         }
         if self.route_team(&input)? {
             self.finish_send_draft(&key, editing);
@@ -463,7 +463,7 @@ impl Ui {
             "progress" => self.root(Page::Progress),
             "ultra" => Box::pin(self.compare(args, None)).await?,
             "dispatch" => self.open_card(None, None)?,
-            "board" | "tasks" => self.root(Page::Tasks),
+            "board" | "tasks" => self.tasks_command(cmd, args).await?,
             "files" | "artifacts" => self.root(Page::Files),
             "people" | "members" => self.root(Page::People),
             "flows" => self.root(Page::Flows),
@@ -533,6 +533,9 @@ impl Ui {
                 }
                 let words: Vec<_> = args.split_whitespace().collect();
                 match words.as_slice() {
+                    ["pr-open" | "pr-dismiss" | "pr-notices", args @ ..] => {
+                        return self.pr_notice_command(op, args);
+                    }
                     ["unlock", ticket] => return self.open_named_unlock(ticket),
                     ["unlock", ..] => return Err("用法 /work unlock <工单编号>".into()),
                     ["portfolio"] => return self.open_project_brief(None),
@@ -545,9 +548,7 @@ impl Ui {
                     args,
                 ))
                 .await?;
-                if op == "agenda" {
-                    self.recheck_reminders();
-                }
+                self.after_work_operation(op);
                 self.go(Page::Document(format!("Work   /   {op}"), text));
                 self.refresh()?;
             }
@@ -562,37 +563,38 @@ impl Ui {
 }
 
 fn desk_work_operation(op: &str) -> bool {
-    matches!(
-        op,
-        "team"
-            | "agenda"
-            | "unlock"
-            | "watch"
-            | "unwatch"
-            | "watches"
-            | "observe"
-            | "paired"
-            | "plan-note"
-            | "requirement"
-            | "profile"
-            | "personal"
-            | "portfolio"
-            | "incoming"
-            | "outbox"
-            | "timeline"
-            | "brief"
-            | "share"
-            | "share-result"
-            | "receive"
-            | "offer"
-            | "list"
-            | "bench"
-            | "status"
-            | "approvals"
-            | "memory"
-            | "skills"
-            | "set-budget"
-            | "unprotect"
-            | "runs"
-    )
+    pr_watches::is_operation(op)
+        || matches!(
+            op,
+            "team"
+                | "agenda"
+                | "unlock"
+                | "watch"
+                | "unwatch"
+                | "watches"
+                | "observe"
+                | "paired"
+                | "plan-note"
+                | "requirement"
+                | "profile"
+                | "personal"
+                | "portfolio"
+                | "incoming"
+                | "outbox"
+                | "timeline"
+                | "brief"
+                | "share"
+                | "share-result"
+                | "receive"
+                | "offer"
+                | "list"
+                | "bench"
+                | "status"
+                | "approvals"
+                | "memory"
+                | "skills"
+                | "set-budget"
+                | "unprotect"
+                | "runs"
+        )
 }

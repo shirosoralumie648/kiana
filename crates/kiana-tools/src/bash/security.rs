@@ -54,6 +54,10 @@ pub async fn with_background_task<F: std::future::Future>(execution: F) -> F::Ou
 /// started it. The shell is a session leader, so killing its process group
 /// stops the command and its descendants even when Kiana dies from SIGKILL
 /// (macOS has no parent-death signal).
+///
+/// The watchdog starts inside a command substitution, so it is not a job of the
+/// user's shell: a bare `wait` in the command would otherwise never return, and
+/// `$!` and `jobs` would show it.
 pub(super) fn guard_parent_death(script: &str, sandboxed: bool) -> String {
     if sandboxed || !cfg!(unix) || background_task() {
         return script.to_owned();
@@ -62,12 +66,11 @@ pub(super) fn guard_parent_death(script: &str, sandboxed: bool) -> String {
     format!(
         "__kiana_parent_pid={parent}\n\
          __kiana_self_pid=$$\n\
-         (\n\
+         __kiana_watchdog_pid=$( (\n\
            trap '' INT HUP QUIT\n\
            while command kill -0 \"$__kiana_parent_pid\" 2>/dev/null && command kill -0 \"$__kiana_self_pid\" 2>/dev/null; do command sleep 0.1; done\n\
            if ! command kill -0 \"$__kiana_parent_pid\" 2>/dev/null; then command kill -KILL \"-$__kiana_self_pid\" 2>/dev/null; fi\n\
-         ) </dev/null >/dev/null 2>&1 &\n\
-         __kiana_watchdog_pid=$!\n\
+         ) </dev/null >/dev/null 2>&1 & echo $!)\n\
          unset __kiana_parent_pid __kiana_self_pid\n\
          {script}\n\
          __kiana_status=$?\n\

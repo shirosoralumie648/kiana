@@ -2,6 +2,46 @@
 use super::*;
 
 impl Core {
+    pub(super) async fn attach_checked_contexts(
+        &self,
+        context: &mut AgentContext,
+        model: &Model,
+        scoped: &crate::work_context::ScopedProjection,
+    ) {
+        self.attach_request_contexts(context, model, scoped).await;
+        if let Some(error) = self.check_final_request_fits(model, context) {
+            self.reject_prompt_note_request();
+            *lock(&self.pending_stream_error) = Some(error);
+        }
+    }
+
+    // Overlays are added after compaction so they survive rebuilding the request.
+    // Reject an oversized final request instead of sending it to the provider.
+    fn check_final_request_fits(
+        &self,
+        model: &Model,
+        context: &AgentContext,
+    ) -> Option<kiana_ai::AiError> {
+        if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
+            return None;
+        }
+        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
+            model,
+            transcript_for_context(context),
+        );
+        match precheck_input_with_defaults(&transcript, model) {
+            Ok(_) => {}
+            Err(_) if self.compiled_history_fits(model, &transcript) => return None,
+            Err(error) => return Some(error.into()),
+        }
+        let room = estimate_answer_room(
+            &transcript,
+            model.context_window.unwrap_or(0),
+            model.max_tokens,
+        );
+        (!room.fits()).then(|| super::super::helpers::answer_room_error(&room, false, false, false))
+    }
+
     /// 把压缩后的 hidden context 注入本次请求副本。
     ///
     /// 只对请求副本生效（不持久化、不是 tool result）；如果加上附件后估算超过模型窗口，

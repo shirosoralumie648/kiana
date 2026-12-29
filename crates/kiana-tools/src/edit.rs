@@ -66,9 +66,9 @@ use crate::index::multi_edit::{
 };
 use crate::path_utils::{display_path_relative_to, resolve_to_cwd};
 use crate::read::{
-    PriorReadStatus, R_OK, ReadRecord, ReadStateRegistry, ToolOperationError, W_OK, access_path,
-    fingerprint_bytes, prior_read_verification_error, read_before_write_error, read_file_bytes,
-    read_not_text_error, read_range_not_seen_error, write_file_bytes,
+    R_OK, ReadRecord, ReadStateRegistry, ToolOperationError, W_OK, access_path, fingerprint_bytes,
+    prior_read_verification_error, read_before_write_error, read_file_bytes, read_not_text_error,
+    read_range_not_seen_error, write_file_bytes,
 };
 #[cfg(feature = "tui")]
 pub use crate::renderers::edit::EditRenderState;
@@ -407,25 +407,6 @@ struct EditExecute {
     diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
-fn verify_edit_baseline(
-    prior: PriorReadStatus,
-    real_path: &Path,
-    display_path: &str,
-) -> Result<Option<ReadRecord>, AgentToolError> {
-    match prior {
-        PriorReadStatus::Fresh(record) => Ok(Some(record)),
-        PriorReadStatus::Missing => Err(read_before_write_error(real_path)),
-        PriorReadStatus::Changed(reason) => Err(multi_edit_error(MultiEditError::FileChanged {
-            path: display_path.to_string(),
-            reason,
-        })),
-        PriorReadStatus::Unverifiable(reason) => {
-            Err(prior_read_verification_error(real_path, &reason))
-        }
-        PriorReadStatus::NotText => Err(read_not_text_error(real_path)),
-    }
-}
-
 /// 多 edit 引擎的错误 → 工具错误（保留稳定 name 便于日志筛选）。
 fn multi_edit_error(error: MultiEditError) -> AgentToolError {
     let name = match error.code() {
@@ -540,7 +521,7 @@ impl ToolDefinitionExecute for EditExecute {
                     .await
                     .map_err(operation_error)?;
                 if remote.is_some() {
-                    gate.record = verify_edit_baseline(
+                    gate.record = encoding_io::verify_edit_baseline(
                         read_state.check_remote_read(&real_path, &buffer),
                         &real_path,
                         &path,
@@ -647,23 +628,15 @@ impl ToolDefinitionExecute for EditExecute {
                 };
                 let final_bytes = encoding_io::encode_for_edit(&final_text, detected)?;
                 if let Some(remote) = remote {
-                    let target = remote
-                        .write_target(&absolute_path)
-                        .await
-                        .map_err(operation_error)?;
-                    let current = self
-                        .operations
-                        .read_file(&target)
-                        .await
-                        .map_err(operation_error)?;
-                    if target != real_path
-                        || fingerprint_bytes(&buffer) != fingerprint_bytes(&current)
-                    {
-                        return Err(multi_edit_error(MultiEditError::FileChanged {
-                            path: path.clone(),
-                            reason: "file changed before writing the edit".to_owned(),
-                        }));
-                    }
+                    encoding_io::verify_remote_edit_baseline(
+                        remote,
+                        &*self.operations,
+                        &absolute_path,
+                        &real_path,
+                        &buffer,
+                        &path,
+                    )
+                    .await?;
                 }
                 self.operations
                     .write_bytes(&real_path, &final_bytes)
@@ -671,7 +644,13 @@ impl ToolDefinitionExecute for EditExecute {
                     .map_err(operation_error)?;
                 // 写成功后旧读快照立即失效，用写出的字节建立新基线；完整读过的文件
                 // 记录覆盖全文件（并行 edit 的第二个调用仍可继续），截断读只清空范围。
-                read_state.record_write(&real_path, &final_bytes, gate.covers_all_lines());
+                crate::write_evidence::record_edit(
+                    &read_state,
+                    &real_path,
+                    &buffer,
+                    &final_bytes,
+                    gate.covers_all_lines(),
+                );
                 // 注意：写入已经完成。这里被取消会返回 Operation aborted，但文件保留新内容。
                 throw_if_aborted()?;
 

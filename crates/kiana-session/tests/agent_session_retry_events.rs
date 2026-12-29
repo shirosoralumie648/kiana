@@ -934,3 +934,70 @@ async fn cancelling_content_retry_clears_reminder_for_next_prompt() {
     })
     .await;
 }
+
+/// A refusal wins over a transient-looking error and over length recovery.
+#[tokio::test]
+async fn model_refusal_stops_recovery_and_is_preserved_in_the_session() {
+    use kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC;
+    use kiana_ai::types::AssistantMessageDiagnostic;
+    use kiana_session_core::session_manager::SessionManager;
+
+    run(async {
+        for stop in [StopReason::Error, StopReason::Length] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().to_str().unwrap();
+            let manager = SessionManager::create(directory, Some(directory), None).unwrap();
+            let executed = Arc::new(AtomicUsize::new(0));
+            let harness = create_harness(HarnessOptions {
+                settings: Some(content_retry_settings()),
+                session_manager: Some(manager),
+                temp_dir: Some(temp),
+                tools: Some(vec![echo_tool(Arc::clone(&executed))]),
+                ..Default::default()
+            })
+            .await;
+            let mut refusal = faux_assistant_message(
+                "模型拒答：无法完成这个虚构请求。",
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(stop),
+                    error_message: (stop == StopReason::Error).then(|| "529: overloaded".into()),
+                    ..Default::default()
+                },
+            );
+            refusal
+                .content
+                .push(AssistantContentBlock::ToolCall(faux_tool_call(
+                    "echo",
+                    tool_args(&[("text", "unexpected execution")]),
+                )));
+            refusal.diagnostics = Some(vec![AssistantMessageDiagnostic {
+                kind: MODEL_REFUSAL_DIAGNOSTIC.into(),
+                ..Default::default()
+            }]);
+            harness.set_responses(vec![
+                FauxResponseStep::Message(refusal),
+                faux_text_response("unexpected retry"),
+            ]);
+            harness
+                .session
+                .prompt("test".to_string(), PromptOptions::default())
+                .await
+                .unwrap();
+
+            assert_eq!(harness.faux.state().call_count(), 1);
+            assert_eq!(executed.load(Ordering::SeqCst), 0);
+            assert_eq!(will_retry_flags(&harness), [false]);
+            assert!(retry_start_events(&harness).is_empty());
+            let file = harness.session.session_file().unwrap();
+            harness.session.dispose();
+            let reopened = SessionManager::open(&file, None, None).unwrap();
+            assert!(reopened.get_entries().iter().any(|entry| {
+                let replay = json!(entry);
+                replay["message"]["diagnostics"][0]["type"] == MODEL_REFUSAL_DIAGNOSTIC
+                    && replay["message"]["content"][0]["text"] == "模型拒答：无法完成这个虚构请求。"
+            }));
+            harness.cleanup();
+        }
+    })
+    .await;
+}

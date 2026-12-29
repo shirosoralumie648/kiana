@@ -47,8 +47,9 @@ class SummaryStub(agent.Model):
             time.sleep(.3)
         else:
             self.server.normal += 1
-            # Neutral filler makes the cut fall inside the last assistant reply.
-            text = "记录。" * 400 + f"\nTURN_{self.server.normal}_END"
+            # Neutral filler makes the cut fall inside the last assistant reply. Number the
+            # lines: identical ones trip the loop guard, which fails the turn and pauses the queue.
+            text = "".join(f"第{i}条记录。" for i in range(170)) + f"\nTURN_{self.server.normal}_END"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()

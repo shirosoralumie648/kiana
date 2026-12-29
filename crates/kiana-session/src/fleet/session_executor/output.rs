@@ -2,8 +2,34 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::super::{ExecCell, FleetContext, FleetRead, FleetReceipt, localization};
+use super::super::{ExecCell, FleetContext, FleetError, FleetRead, FleetReceipt, localization};
 use crate::subagent::SubagentRunOutcome;
+
+pub(super) fn initial_prompt(context: &FleetContext, resuming: bool) -> Result<String, FleetError> {
+    let mut task = context.task();
+    let incoming_localization = context
+        .handoff()
+        .is_some_and(|handoff| !handoff.context.localization.is_empty());
+    if localization::enabled(&task) || incoming_localization {
+        task.push_str(localization::GUIDANCE);
+    }
+    if resuming {
+        task.push_str("\n\nResume from the existing transcript and confirm the current state of interrupted work.");
+    } else if let Some(handoff) = context.handoff() {
+        let handoff = serde_json::to_value(handoff).map_err(super::executor_error)?;
+        task.push_str("\n\nHandoff evidence from the preceding agent:\n");
+        task.push_str(&kiana_json::stringify_native(&handoff));
+    }
+    Ok(task)
+}
+
+pub(super) fn retry_prompt(context: &FleetContext) -> Result<String, FleetError> {
+    let mut prompt = initial_prompt(context, false)?;
+    prompt.push_str(
+        "\n\nThe previous answer did not match the workflow output schema. Return a JSON value that matches it.",
+    );
+    Ok(prompt)
+}
 
 pub(super) async fn read_outcome(
     outcome: &SubagentRunOutcome,

@@ -402,7 +402,7 @@ impl AgentSession {
         let verify = runtime_options.pm_assignment
             && runtime_options.pm_verify_on_completion
             && self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm;
-        let notification_scope = self.core.active_notification_scope();
+        let (notification_scope, parent_turn_id) = self.background_origin();
         let prepared = self
             .prepare_work(definition, runtime_options, prompt, work_options)
             .await?;
@@ -443,7 +443,7 @@ impl AgentSession {
         let (scope_work_id, scope_work_uid) = notification_scope;
         let spec = crate::background::BackgroundTaskSpec::new(
             parent_session_id.clone(),
-            format!("work:{}", work_id.0),
+            parent_turn_id,
             "agent",
         )
         .with_description(description)

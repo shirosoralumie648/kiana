@@ -8,6 +8,7 @@ use kiana_session::agent_session_services::AgentSessionServices;
 use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 use std::rc::Rc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::task::LocalSet;
 
 fn launch_for(cwd: &str) -> Launch {
@@ -163,6 +164,98 @@ async fn ultra_command_rejects_attachments_even_when_a_view_already_exists() {
                 "Ultra 任务只接受文字，请先移除附件或关闭 Ultra。"
             );
             assert!(ui.ultra.visible());
+            session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn submit_drops_an_older_correction_when_replacement_preparation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    LocalSet::new()
+        .run_until(async {
+            let session = test_session(dir.path()).await;
+            let runtime = test_runtime(&session, dir.path());
+            let (mut rpc, reader) = Rpc::duplex_for_test(runtime);
+            let mut reader = tokio::io::BufReader::new(reader);
+            let mut ui = Ui::new(
+                session.clone(),
+                launch_for(session.session_cwd().as_str()),
+                false,
+            );
+
+            async fn submit(ui: &mut Ui, rpc: &mut Rpc, input: &str) -> Result<(), String> {
+                ui.draft = Editor::new(input);
+                ui.submit(rpc).await
+            }
+
+            async fn assert_no_request(reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>) {
+                let mut bytes = [0u8; 64];
+                assert!(futures::FutureExt::now_or_never(reader.read(&mut bytes)).is_none());
+            }
+
+            let old = r#"/correct {"goal":"整理整份周报","replaced":"只列提纲"}"#;
+            let missing_reference =
+                r#"/correct {"goal":"只列问题","replaced":"整篇改写","keep":["gone#1"]}"#;
+            let missing_replaced = r#"/correct {"goal":"只列问题"}"#;
+            let empty_goal = r#"/correct {"goal":"  ","replaced":"整篇改写"}"#;
+            for invalid in [missing_reference, missing_replaced, empty_goal] {
+                submit(&mut ui, &mut rpc, old).await.unwrap();
+                assert!(submit(&mut ui, &mut rpc, invalid).await.is_err());
+                assert!(submit(&mut ui, &mut rpc, "/correct send").await.is_err());
+                assert_no_request(&mut reader).await;
+            }
+
+            let latest = r#"/correct {"goal":"只列问题","replaced":"整理整份周报"}"#;
+            submit(&mut ui, &mut rpc, latest).await.unwrap();
+            submit(&mut ui, &mut rpc, "/correct sources").await.unwrap();
+            submit(&mut ui, &mut rpc, "/correct send").await.unwrap();
+            let mut line = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reader.read_until(b'\n', &mut line),
+            )
+            .await
+            .expect("内存 RPC 请求应及时到达")
+            .unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(request["type"], "prompt");
+            assert!(
+                request["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("当前目标：只列问题")
+            );
+            assert!(
+                !request["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("当前目标：整理整份周报")
+            );
+            ui.events.event(&json!({"type":"agent_settled"}));
+            assert!(submit(&mut ui, &mut rpc, "/correct send").await.is_err());
+            assert_no_request(&mut reader).await;
+
+            submit(&mut ui, &mut rpc, old).await.unwrap();
+            submit(&mut ui, &mut rpc, "/correct cancel").await.unwrap();
+            assert!(submit(&mut ui, &mut rpc, "/correct send").await.is_err());
+            assert_no_request(&mut reader).await;
+
+            submit(&mut ui, &mut rpc, old).await.unwrap();
+            ui.images.push(json!({}));
+            assert!(submit(&mut ui, &mut rpc, "/correct send").await.is_err());
+            ui.images.clear();
+            assert!(submit(&mut ui, &mut rpc, "/correct send").await.is_err());
+            assert_no_request(&mut reader).await;
+
+            submit(&mut ui, &mut rpc, old).await.unwrap();
+            session.with_session_manager_mut(|manager| {
+                manager
+                    .append_custom_entry("test.history_changed", None)
+                    .unwrap();
+            });
+            assert!(submit(&mut ui, &mut rpc, "/correct send").await.is_err());
+            assert_no_request(&mut reader).await;
             session.dispose();
         })
         .await;

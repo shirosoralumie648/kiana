@@ -997,3 +997,99 @@ async fn background_model_off_skips_memory_recall_and_extraction_requests() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn provider_request_excludes_expired_and_revoked_index_rows() {
+    use kiana_ai::providers::faux::FauxResponseStep;
+    use kiana_ai::utils::transcript::get_current_system_prompt;
+    use std::sync::{Arc, Mutex};
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ScopePaths::at_root(MemoryScope::Project, dir.path());
+        let service = MemoryService::trusted(
+            MemoryStore::open(paths.clone(), MemoryConfig::default()).unwrap(),
+        );
+        service
+            .apply(
+                WriteBatch::new()
+                    .add(MemoryEntryDraft::new(
+                        "temporary agreement",
+                        "temporary visible row",
+                        MemoryType::User,
+                        "temporary body",
+                    ))
+                    .add(MemoryEntryDraft::new(
+                        "revoked agreement",
+                        "revoked visible row",
+                        MemoryType::User,
+                        "revoked body",
+                    ))
+                    .add(MemoryEntryDraft::new(
+                        "unrelated agreement",
+                        "unrelated visible row",
+                        MemoryType::User,
+                        "unrelated body",
+                    )),
+                WriteSource::User,
+            )
+            .unwrap();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let until = now.saturating_sub(1);
+        let mut entry = service.store().read_entry("temporary-agreement").unwrap();
+        entry.valid_until_ms = Some(until);
+        fs::write(paths.entry_path(&entry.id), entry.to_file_bytes()).unwrap();
+        // Keep the on-disk index unchanged so loading must filter the expired row.
+        let harness = create_harness(HarnessOptions {
+            settings: Some(bypass_settings_with_background_model()),
+            memory: Some(MemoryWiringOptions {
+                enabled: true,
+                auto_extract: false,
+                root: Some(dir.path().to_path_buf()),
+                user_scope: false,
+                user_root: None,
+                session_dir: None,
+            }),
+            ..Default::default()
+        })
+        .await;
+        let before = harness.session.memory_prompt_index().unwrap();
+        assert!(!before.contains("temporary visible row"));
+        assert!(before.contains("revoked visible row") && before.contains("unrelated visible row"));
+        let revoked = service.store().read_entry("revoked-agreement").unwrap();
+        service
+            .set_recall_hold(&revoked.id, revoked.revision, Some(0), now)
+            .unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let responses = (0..4)
+            .map(|_| {
+                let captured = Arc::clone(&captured);
+                FauxResponseStep::message_factory(move |input| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().unwrap().push(get_current_system_prompt(
+                            &input.context.as_context().messages,
+                        ));
+                        faux_assistant_message("[]", Default::default())
+                    }
+                })
+            })
+            .collect();
+        harness.set_responses(responses);
+        harness
+            .session
+            .prompt("unrelated agreement".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let requests = captured.lock().unwrap();
+        let request = requests
+            .iter()
+            .find(|prompt| prompt.contains("unrelated visible row"))
+            .expect("provider request must include the unrelated memory index");
+        assert!(!request.contains("temporary visible row"));
+        assert!(!request.contains("revoked visible row"));
+    })
+    .await;
+}

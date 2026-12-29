@@ -10,10 +10,11 @@ use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::fleet::{AgentId, AgentStatus, scope};
+use crate::fleet::{AgentId, AgentStatus, WorkflowOutputRetry, scope};
 use crate::workflow::{
     AgentInvocation, CommandInvocation, CommandOutput, FleetReview, FleetStep, FleetWorkflowHost,
-    WorkflowDefinition, WorkflowHost, WorkflowRun, with_cancel,
+    WorkflowDefinition, WorkflowHost, WorkflowRun, check_schema, mark_workflow_may_write,
+    with_cancel,
 };
 
 use super::dispatch::ActiveFleetAgents;
@@ -176,39 +177,27 @@ impl WorkWorkflowHost {
     }
 
     async fn finish_member(&self, id: AgentId, member: AgentInvocation) -> Result<Value, String> {
-        let mut first = Some(id);
-        let mut remaining = member.retries;
-        loop {
-            let attempt = async {
-                let value = match first.take() {
-                    Some(id) => self.finish(id).await?,
-                    None => self.agent(member.clone()).await?,
-                };
-                output_schema(&member, value)
-            };
-            let result = match member.timeout_ms {
-                Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), attempt)
-                    .await
-                    .unwrap_or_else(|_| Err(format!("fleet node exceeded its {ms} ms timeout"))),
-                None => attempt.await,
-            };
-            if result.is_ok() || remaining == 0 {
-                return result;
-            }
-            if self
+        let attempt = async { output_schema(&member, self.finish(id).await?) };
+        let result = match member.timeout_ms {
+            Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), attempt)
+                .await
+                .unwrap_or_else(|_| Err(format!("fleet node exceeded its {ms} ms timeout"))),
+            None => attempt.await,
+        };
+        if result.is_err()
+            && self
                 .work
                 .fleet()
                 .inspect(id)
                 .is_ok_and(|agent| !agent.status.is_terminal())
-            {
-                self.work
-                    .fleet()
-                    .cancel(id, crate::fleet::CancelPolicy::Retain)
-                    .await
-                    .map_err(error_text)?;
-            }
-            remaining -= 1;
+        {
+            self.work
+                .fleet()
+                .cancel(id, crate::fleet::CancelPolicy::Retain)
+                .await
+                .map_err(error_text)?;
         }
+        result
     }
 
     async fn compare_hypotheses(
@@ -236,6 +225,7 @@ impl WorkWorkflowHost {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let timeouts: Vec<_> = members.iter().map(|member| member.timeout_ms).collect();
+        mark_workflow_may_write();
         let results = self
             .work
             .compare_explorations(alternatives, reviewer, &timeouts)
@@ -280,6 +270,16 @@ impl WorkWorkflowHost {
 
 #[async_trait::async_trait(?Send)]
 impl WorkflowHost for WorkWorkflowHost {
+    fn tracks_agent_effects(&self) -> bool {
+        true
+    }
+
+    fn workflow_uses_english(&self) -> bool {
+        self.command_host
+            .as_ref()
+            .is_none_or(WorkflowHost::workflow_uses_english)
+    }
+
     fn authorization(&self) -> Option<futures::future::LocalBoxFuture<'_, Result<(), String>>> {
         let (session, owner, revision) = self.owner.as_ref()?;
         Some(Box::pin(async move {
@@ -292,15 +292,55 @@ impl WorkflowHost for WorkWorkflowHost {
         }))
     }
 
+    async fn recover_agent(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        operation_id: &str,
+    ) -> Result<crate::workflow::AgentRecovery, String> {
+        use crate::workflow::AgentRecovery;
+
+        let fleet = self.work.fleet();
+        let Some(id) = fleet.completed_workflow_agent(
+            run_id,
+            node_id,
+            operation_id,
+            Some(self.work.work_uid()),
+        ) else {
+            return Ok(AgentRecovery::Unknown);
+        };
+        let read = fleet.read(id).map_err(error_text)?;
+        if read
+            .output
+            .as_ref()
+            .is_some_and(|output| output.get("change_request").is_some())
+        {
+            // Collection may apply a Work change request. The Fleet result does
+            // not confirm whether the original collection already applied it.
+            return Ok(AgentRecovery::Unknown);
+        }
+        self.finish(id).await.map(AgentRecovery::Completed)
+    }
+
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String> {
+        self.agent_with_cancel(invocation, &CancellationToken::new())
+            .await
+    }
+
+    async fn agent_with_cancel(
+        &self,
+        invocation: AgentInvocation,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
         let package = self.prepare(&invocation).map_err(error_text)?;
         let id = self
             .work
-            .dispatch(WorkActor::MasterPm, package)
+            .dispatch_workflow_batch(vec![package], vec![workflow_output(&invocation)], cancel)
             .await
-            .map_err(error_text)?;
+            .map_err(error_text)?
+            .remove(0);
         let _active = ActiveFleetAgents::new(self.work.fleet(), vec![id]);
-        self.finish(id).await
+        with_cancel(cancel, self.finish(id)).await
     }
 
     async fn command_step(
@@ -340,11 +380,23 @@ impl WorkflowHost for WorkWorkflowHost {
         members: Vec<AgentInvocation>,
         first_pass: bool,
     ) -> Result<Vec<Value>, String> {
+        self.fleet_with_cancel(members, first_pass, &CancellationToken::new())
+            .await
+    }
+
+    async fn fleet_with_cancel(
+        &self,
+        members: Vec<AgentInvocation>,
+        first_pass: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Value>, String> {
         if self.work.strategy() == WorkStrategy::UltraWork {
-            return Ok(self
-                .compare_hypotheses("fleet", members, first_pass)
-                .await?
-                .outputs);
+            return Ok(with_cancel(
+                cancel,
+                self.compare_hypotheses("fleet", members, first_pass),
+            )
+            .await?
+            .outputs);
         }
         let packages = members
             .iter()
@@ -353,7 +405,11 @@ impl WorkflowHost for WorkWorkflowHost {
             .map_err(error_text)?;
         let ids = self
             .work
-            .dispatch_batch(WorkActor::MasterPm, packages)
+            .dispatch_workflow_batch(
+                packages,
+                members.iter().map(workflow_output).collect(),
+                cancel,
+            )
             .await
             .map_err(error_text)?;
         let _active = ActiveFleetAgents::new(self.work.fleet(), ids.clone());
@@ -361,21 +417,24 @@ impl WorkflowHost for WorkWorkflowHost {
             .into_iter()
             .zip(members)
             .map(|(id, member)| self.finish_member(id, member));
-        if !first_pass {
-            return futures::future::join_all(running)
-                .await
-                .into_iter()
-                .collect();
-        }
-        let mut pending = running.collect::<FuturesUnordered<_>>();
-        let mut last_error = "fleet has no members".to_owned();
-        while let Some(result) = pending.next().await {
-            match result {
-                Ok(value) => return Ok(vec![value]),
-                Err(error) => last_error = error,
+        with_cancel(cancel, async {
+            if !first_pass {
+                return futures::future::join_all(running)
+                    .await
+                    .into_iter()
+                    .collect();
             }
-        }
-        Err(last_error)
+            let mut pending = running.collect::<FuturesUnordered<_>>();
+            let mut last_error = "fleet has no members".to_owned();
+            while let Some(result) = pending.next().await {
+                match result {
+                    Ok(value) => return Ok(vec![value]),
+                    Err(error) => last_error = error,
+                }
+            }
+            Err(last_error)
+        })
+        .await
     }
 
     async fn fleet_step(
@@ -409,12 +468,13 @@ fn hypothesis_field(inputs: &Value, name: &str) -> Result<String, String> {
 }
 
 fn output_schema(member: &AgentInvocation, value: Value) -> Result<Value, String> {
-    if member.output_schema.is_null()
-        || kiana_ai::utils::validation::check_json_schema(&member.output_schema, &value)
-    {
-        Ok(value)
-    } else {
-        Err("output does not match the declared workflow schema".into())
+    check_schema(&member.output_schema, value)
+}
+
+fn workflow_output(member: &AgentInvocation) -> WorkflowOutputRetry {
+    WorkflowOutputRetry {
+        schema: member.output_schema.clone(),
+        remaining: member.retries,
     }
 }
 

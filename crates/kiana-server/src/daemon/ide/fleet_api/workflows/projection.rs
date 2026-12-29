@@ -36,7 +36,7 @@ impl Workflows {
         if let Some(run) = self.runs.borrow().get(&run_id) {
             // Attach diagnostic detail only on the owning conversation's
             // authorized read. The Space-wide progress feed omits it.
-            let mut view = run.view();
+            let mut view = run.view()?;
             view["activity"] = json!(
                 state
                     .fleet
@@ -71,13 +71,13 @@ impl Run {
             engine,
             checkpoints,
             driving: Cell::new(false),
-            pause_requested: Cell::new(false),
             failure: RefCell::default(),
             published: RefCell::default(),
         }
     }
 
-    pub(super) fn view(&self) -> Value {
+    pub(super) fn view(&self) -> Result<Value, IdeError> {
+        let (engine_status, pause_id) = self.engine.status_and_pause().map_err(workflow_error)?;
         let status = if self.engine.cancellation_token().is_cancelled() {
             WorkflowStatus::Failed {
                 node_id: self.id.clone(),
@@ -88,22 +88,23 @@ impl Run {
                 node_id: self.id.clone(),
                 message: error.clone(),
             }
-        } else if self.driving.get() && self.work_uid.is_some() && terminal(&self.engine.status()) {
+        } else if self.driving.get() && self.work_uid.is_some() && terminal(&engine_status) {
             // A finished graph can still be writing its signed terminal to
             // the Work ledger. Do not race clients into reading the old tip.
             WorkflowStatus::Running {
                 node_id: self.id.clone(),
             }
         } else {
-            self.engine.status()
+            engine_status
         };
-        RunView {
+        Ok(RunView {
             id: self.id.clone(),
             work_uid: self.work_uid.clone(),
             status,
             definition: self.engine.definition().clone(),
             graph_revision: self.engine.graph_revision(),
-            pause_requested: self.pause_requested.get(),
+            pause_requested: pause_id.is_some(),
+            pause_id,
             strategy: self.project.as_ref().map(WorkProject::strategy),
             reviews: self.engine.reviews(),
             budget: self
@@ -111,11 +112,11 @@ impl Run {
                 .as_ref()
                 .and_then(|project| project.budget().ok()),
         }
-        .render(&self.checkpoints)
+        .render(&self.checkpoints))
     }
 
-    pub(super) fn project(&self, workflow: &str, feed: &SpaceFeed) -> Value {
-        let view = self.view();
+    pub(super) fn project(&self, workflow: &str, feed: &SpaceFeed) -> Result<Value, IdeError> {
+        let view = self.view()?;
         let mut published = self.published.borrow_mut();
         if published.as_ref() != Some(&view) {
             // The feed is Space-wide. An authenticated read of the owning
@@ -134,7 +135,7 @@ impl Run {
             );
             *published = Some(view.clone());
         }
-        view
+        Ok(view)
     }
 }
 
@@ -152,6 +153,7 @@ struct RunView {
     definition: WorkflowDefinition,
     graph_revision: u64,
     pause_requested: bool,
+    pause_id: Option<String>,
     budget: Option<WorkBudgetStatus>,
     strategy: Option<WorkStrategy>,
     reviews: Vec<FleetReview>,
@@ -168,7 +170,8 @@ impl RunView {
         Self {
             id: saved.run_id,
             work_uid: saved.work_uid,
-            pause_requested: matches!(status, WorkflowStatus::Paused),
+            pause_requested: saved.snapshot.pause_id.is_some(),
+            pause_id: saved.snapshot.pause_id,
             status,
             definition: saved.snapshot.definition,
             graph_revision: saved.snapshot.graph_revision,
@@ -224,7 +227,7 @@ impl RunView {
             "run_id": self.id, "work_uid": self.work_uid,
             "graph_revision": self.graph_revision, "status": status,
             "node_id": node_id, "message": message, "outcome": outcome, "nodes": nodes,
-            "pause_requested": self.pause_requested, "budget": budget, "strategy":self.strategy,
+            "pause_requested": self.pause_requested, "pause_id": self.pause_id, "budget": budget, "strategy":self.strategy,
             "reviews": self.reviews, "review_count": self.reviews.len(),
         })
     }

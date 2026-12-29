@@ -136,7 +136,12 @@ pub(crate) fn draw<A: Clone + PartialEq>(
     let width_of_core_hints = || {
         let mut width = 0;
         let mut count = 0usize;
-        for hint in hints.iter().filter(|hint| !hint.is_pointer()).take(2) {
+        for hint in hints
+            .iter()
+            .filter(|hint| !hint.is_pointer())
+            .take_while(|hint| !matches!(hint.key, Some("Ctrl+P" | "/")))
+            .take(2)
+        {
             width += hint.width();
             count += 1;
         }
@@ -214,7 +219,6 @@ mod tests {
     use super::*;
     use crate::terminal_ui::mouse::{Gesture, Pointer};
     use crate::terminal_ui::style::Blue;
-
     #[test]
     fn footer_keeps_only_whole_visible_shortcuts_and_reserves_permission() {
         let hints = [
@@ -356,3 +360,7 @@ mod tests {
         assert_eq!(at(&hits, 0), Some("hit"));
     }
 }
+
+#[cfg(test)]
+#[path = "footer/priority_tests.rs"]
+mod priority_tests;

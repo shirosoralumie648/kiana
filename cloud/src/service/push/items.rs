@@ -1,7 +1,8 @@
 //! Category-only notification items, resolved dismissal and quiet-hour pruning.
 use super::device::Table;
 use super::*;
-use kiana_pm_core::Desk;
+use kiana_pm_core::{Desk, Ticket};
+use kiana_protocol::mesh_sync::relay::work::WorkApproval;
 use serde_json::Map;
 
 const RESOLVED_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
@@ -14,15 +15,27 @@ pub(super) fn safe_token(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
-pub(super) fn item(kind: &str, ticket_id: &str, request_id: Option<&str>) -> Option<Value> {
+pub(super) fn item(
+    kind: &str,
+    ticket_id: &str,
+    request_id: Option<&str>,
+    instance_id: Option<&str>,
+) -> Option<Value> {
     if !matches!(kind, "approval" | "accepted" | "review") || !safe_token(ticket_id) {
         return None;
     }
     let mut object = Map::new();
     object.insert("kind".into(), Value::String(kind.into()));
     object.insert("ticketId".into(), Value::String(ticket_id.into()));
-    if let Some(request_id) = request_id.filter(|id| safe_token(id)) {
+    let request_id = request_id.filter(|id| safe_token(id));
+    if let Some(request_id) = request_id {
         object.insert("requestId".into(), Value::String(request_id.into()));
+    }
+    if let Some(instance_id) = instance_id {
+        if kind != "approval" || request_id.is_none() || !safe_token(instance_id) {
+            return None;
+        }
+        object.insert("instanceId".into(), Value::String(instance_id.into()));
     }
     Some(Value::Object(object))
 }
@@ -37,7 +50,46 @@ pub(super) fn clean_item(value: &Value) -> Option<Value> {
         .get("requestId")
         .and_then(Value::as_str)
         .filter(|id| safe_token(id));
-    item(kind, ticket, request)
+    let instance = match value.get("instanceId") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
+    item(kind, ticket, request, instance)
+}
+
+pub(super) fn key(item: &Value) -> String {
+    let mut key = format!(
+        "{}:{}",
+        item["kind"].as_str().unwrap_or_default(),
+        item["ticketId"].as_str().unwrap_or_default()
+    );
+    for part in ["requestId", "instanceId"] {
+        if let Some(value) = item[part].as_str() {
+            key.push(':');
+            key.push_str(value);
+        }
+    }
+    key
+}
+
+pub(super) fn waiting_approval(ticket: &Ticket, card: &WorkApproval) -> bool {
+    !ticket.uncertain_approvals.contains(&card.request_id)
+        && !ticket
+            .pending_approvals
+            .iter()
+            .any(|pending| pending.request_id == card.request_id)
+}
+
+pub(super) fn find_approval<'a>(
+    ticket: &'a Ticket,
+    request: &str,
+    instance: Option<&str>,
+) -> Option<&'a WorkApproval> {
+    ticket.approvals.iter().find(|card| {
+        card.request_id == request
+            && card.instance_id.as_deref() == instance
+            && waiting_approval(ticket, card)
+    })
 }
 
 pub(super) fn clean_items(raw: &str) -> Vec<Value> {
@@ -119,11 +171,40 @@ pub(super) async fn clear_resolved(
 
 /// Items stay until the browser fetches them, so a later revision adds to
 /// what is still waiting instead of replacing it. The newest 20 are kept.
-pub(super) fn waiting_items() -> &'static str {
-    "(SELECT json_group_array(json(value)) FROM (
-        SELECT value FROM (SELECT value,0 AS age FROM json_each(?)
-          UNION ALL SELECT value,1 FROM json_each(items))
-        GROUP BY value ORDER BY min(age),value LIMIT 20))"
+pub(super) fn waiting_items(incoming: &str) -> String {
+    bounded_items(
+        "items",
+        "item_overflow",
+        "item_overflow",
+        &format!(
+            "SELECT value,0 AS age,-CAST(key AS INTEGER) AS position FROM json_each({incoming})
+            UNION ALL SELECT value,1,CAST(key AS INTEGER) FROM json_each(items)"
+        ),
+    )
+}
+
+pub(super) fn paused_items(incoming: &str, overflow: &str) -> String {
+    bounded_items(
+        "paused_items",
+        "paused_overflow",
+        overflow,
+        &format!(
+            "SELECT value,0 AS age,CAST(key AS INTEGER) AS position FROM json_each({incoming})
+            UNION ALL SELECT value,1,CAST(key AS INTEGER) FROM json_each(paused_items)"
+        ),
+    )
+}
+
+/// Set both queue and overflow together. The ordered subquery supplies
+/// JSON items in queue order, and the presence of a 21st distinct item
+/// records overflow even when the first 20 items serialize identically.
+pub(super) fn bounded_items(items: &str, overflow: &str, prior: &str, candidates: &str) -> String {
+    let unique = format!("SELECT value FROM ({candidates}) GROUP BY value");
+    format!(
+        "{items}=(SELECT json_group_array(json(value)) FROM ({unique}
+          ORDER BY min(age),min(CASE WHEN age=0 THEN position END),min(position),value LIMIT 20)),
+         {overflow}=max({prior},EXISTS({unique} LIMIT 1 OFFSET 20))"
+    )
 }
 
 /// A ticket that needs review again is no longer handled. Without this the
@@ -144,7 +225,7 @@ pub(super) async fn reopen(db: &D1Database, desk: &str, items: &[Value]) -> Api<
 }
 
 fn item_key() -> &'static str {
-    "(json_extract(value,'$.kind') || ':' || json_extract(value,'$.ticketId') || coalesce(':' || json_extract(value,'$.requestId'),''))"
+    "(json_extract(value,'$.kind') || ':' || json_extract(value,'$.ticketId') || coalesce(':' || json_extract(value,'$.requestId'),'') || coalesce(':' || json_extract(value,'$.instanceId'),''))"
 }
 
 pub(super) async fn prune_deferred(

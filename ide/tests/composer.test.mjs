@@ -1191,3 +1191,69 @@ test('Work mode refuses references, images, queueing and steering instead of dro
   await receive({ action: 'mode', value: 'agent' });
   assert.equal(state().mode, 'agent');
 });
+
+test('Git 状态入口展示分组和子模块范围并打开所选子模块', async () => {
+  const oldPick = vscode.window.showQuickPick;
+  const oldExecute = vscode.commands.executeCommand;
+  const calls = [];
+  try {
+    vscode.window.showQuickPick = async (items) => {
+      assert.ok(items.some((item) => item.label === 'sub' && /Staged/.test(item.description)));
+      assert.ok(items.some((item) => item.label === 'file' && /Working Tree/.test(item.description)));
+      assert.ok(
+        items.some((item) => /内部修改/.test(item.description) && /范围未知/.test(item.description)),
+      );
+      return items.find((item) => /范围未知/.test(item.description));
+    };
+    vscode.commands.executeCommand = async (...args) => calls.push(args);
+    const host = {
+      ready: true,
+      syncVersion: 1,
+      project: async (route) => {
+        assert.equal(route, 'git/status?submodules=1');
+        return {
+          changelists: [
+            { label: 'Staged', files: [{ path: 'sub', status: 'modified' }] },
+            { label: 'Working Tree', files: [{ path: 'file', status: 'untracked' }] },
+          ],
+          submodules: [
+            {
+              path: 'sub',
+              pointer_changed: false,
+              tracked_modified: true,
+              untracked: true,
+              scope: 'unknown',
+            },
+          ],
+        };
+      },
+    };
+    const project = {
+      host,
+      root: '/project',
+      name: 'Project',
+      selected: true,
+      panel: { selectionRevision: 1 },
+    };
+    await Project.prototype.gitStatus.call(project);
+    assert.equal(calls[0][0], 'vscode.openFolder');
+    assert.equal(calls[0][1].fsPath, '/project/sub');
+    assert.equal(calls[0][2], true);
+    calls.length = 0;
+    vscode.window.showQuickPick = async (items) => {
+      project.panel.selectionRevision += 1;
+      return items[0];
+    };
+    await Project.prototype.gitStatus.call(project);
+    assert.equal(calls.length, 0);
+    vscode.window.showQuickPick = async (items) => {
+      host.syncVersion += 1;
+      return items[0];
+    };
+    await Project.prototype.gitStatus.call(project);
+    assert.equal(calls.length, 0);
+  } finally {
+    vscode.window.showQuickPick = oldPick;
+    vscode.commands.executeCommand = oldExecute;
+  }
+});

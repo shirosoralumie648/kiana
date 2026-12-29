@@ -3,7 +3,7 @@
 //! refresh holds a pending instruction to start a child.
 use super::*;
 use kiana_session::personal_home::portfolio::{
-    DispatchCard, wait_for_follow_up_ack, wait_for_follow_up_ack_async,
+    CardEditError, DispatchCard, wait_for_follow_up_ack, wait_for_follow_up_ack_async,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -23,6 +23,7 @@ pub struct DispatchReview {
     card: DispatchCard,
     policy: Option<DispatchPolicy>,
     token: String,
+    recovery_token: String,
     revision: u64,
     issued: Instant,
 }
@@ -36,6 +37,39 @@ pub enum DispatchChoice {
 }
 
 impl DispatchReview {
+    fn current(&self, chat: &Conversation, exec: Option<&dyn DeskExecutor>) -> bool {
+        chat.idle_at(self.revision)
+            && self.issued.elapsed() <= Duration::from_secs(120)
+            && self.policy
+                == exec
+                    .filter(|_| self.card.linked())
+                    .and_then(|e| e.dispatch_policy(self.card.project(), self.card.sources()))
+    }
+
+    fn edit(
+        &mut self,
+        chat: &Conversation,
+        exec: Option<&dyn DeskExecutor>,
+        operation: CardEdit,
+    ) -> Result<(), String> {
+        if !self.current(chat, exec) {
+            return Err(STALE.into());
+        }
+        match operation {
+            CardEdit::Add { text } => self.card.add_check(&text),
+            CardEdit::EditObjective { id, text } => self.card.edit_objective(&id, &text),
+            CardEdit::NoteObjective { id, text } => self.card.note_objective(&id, &text),
+            CardEdit::Edit { id, text } => self.card.edit_check(&id, &text),
+            CardEdit::Delete { id } => self.card.delete_check(&id),
+            CardEdit::Move { id, before } => self.card.move_check(&id, before.as_deref()),
+            CardEdit::Note { id, text } => self.card.note_check(&id, &text),
+        }
+        .map_err(|e| e.to_string())?;
+        // A response lost in transit must not let an older painted card authorize
+        // the new contents, nor may a replay mutate it a second time.
+        self.token = Uuid::new_v4().simple().to_string();
+        Ok(())
+    }
     fn prepare(
         session: &AgentSession,
         exec: Option<&dyn DeskExecutor>,
@@ -63,6 +97,7 @@ impl DispatchReview {
             card,
             policy,
             token: Uuid::new_v4().simple().to_string(),
+            recovery_token: Uuid::new_v4().simple().to_string(),
             revision,
             issued: Instant::now(),
         }
@@ -170,6 +205,48 @@ fn follow_up_message(id: &str, acknowledged: bool) -> String {
 }
 
 impl DeskClient {
+    /// Edit the in-memory card while the original review and policy are still valid.
+    pub fn edit_dispatch(
+        &self,
+        exec: Option<&dyn DeskExecutor>,
+        review: &mut DispatchReview,
+        kind: &str,
+        id: &str,
+        text: &str,
+    ) -> Result<(), CardEditError> {
+        let id = id.to_owned();
+        let operation = match kind {
+            "add" => CardEdit::Add {
+                text: text.to_owned(),
+            },
+            "edit_objective" => CardEdit::EditObjective {
+                id,
+                text: text.to_owned(),
+            },
+            "note_objective" => CardEdit::NoteObjective {
+                id,
+                text: text.to_owned(),
+            },
+            "edit" => CardEdit::Edit {
+                id,
+                text: text.to_owned(),
+            },
+            "note" => CardEdit::Note {
+                id,
+                text: text.to_owned(),
+            },
+            "delete" => CardEdit::Delete { id },
+            "move" => CardEdit::Move {
+                id,
+                before: (!text.is_empty()).then(|| text.to_owned()),
+            },
+            _ => return Err(STALE.into()),
+        };
+        review
+            .edit(&self.conversation.borrow(), exec, operation)
+            .map_err(Into::into)
+    }
+
     /// Open an ordinary dispatch confirmation for a still-valid local event.
     pub fn review_ticket_unlock(
         &self,
@@ -244,6 +321,18 @@ impl DeskClient {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CardEdit {
+    Add { text: String },
+    EditObjective { id: String, text: String },
+    NoteObjective { id: String, text: String },
+    Edit { id: String, text: String },
+    Delete { id: String },
+    Move { id: String, before: Option<String> },
+    Note { id: String, text: String },
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Preview {
@@ -255,6 +344,15 @@ enum Request {
         revision: u64,
         token: String,
         choice: DispatchChoice,
+    },
+    Edit {
+        revision: u64,
+        token: String,
+        operation: CardEdit,
+    },
+    Recover {
+        revision: u64,
+        recovery_token: String,
     },
     Read {
         id: String,
@@ -286,6 +384,7 @@ impl Desk {
                 };
                 let mut data = review.view();
                 data["token"] = json!(review.token);
+                data["recoveryToken"] = json!(review.recovery_token);
                 self.dispatch_review.replace(Some(review));
                 json_status(StatusCode::OK, &data)
             }
@@ -325,6 +424,45 @@ impl Desk {
                     }
                     Err(_) => stale(),
                 }
+            }
+            Request::Edit {
+                revision,
+                token,
+                operation,
+            } => {
+                let mut pending = self.dispatch_review.borrow_mut();
+                let Some(review) = pending.as_mut() else {
+                    return stale();
+                };
+                if review.token != token || review.revision != revision {
+                    return stale();
+                }
+                if let Err(message) = review.edit(&self.conversation.borrow(), exec, operation) {
+                    return text_response(StatusCode::CONFLICT, message);
+                }
+                let mut data = review.view();
+                data["token"] = json!(review.token);
+                data["recoveryToken"] = json!(review.recovery_token);
+                json_status(StatusCode::OK, &data)
+            }
+            Request::Recover {
+                revision,
+                recovery_token,
+            } => {
+                let pending = self.dispatch_review.borrow();
+                let Some(review) = pending.as_ref() else {
+                    return stale();
+                };
+                if review.revision != revision
+                    || review.recovery_token != recovery_token
+                    || !review.current(&self.conversation.borrow(), exec)
+                {
+                    return stale();
+                }
+                let mut data = review.view();
+                data["token"] = json!(review.token);
+                data["recoveryToken"] = json!(review.recovery_token);
+                json_status(StatusCode::OK, &data)
             }
             Request::Read { id, state } => match self.session.acknowledge_delivery(&id, &state) {
                 Ok(()) => json_status(StatusCode::OK, &json!({"read":true})),

@@ -38,15 +38,10 @@ pub(super) fn collect_startup_doctor_checks(agent_dir: String, session_cwd: Stri
         ));
         checks.extend(crate::doctor::collect_config_checks(agent));
         let summary = kiana_core::doctor::summarize(&checks);
-        kiana_config::logging::log(
-            kiana_config::logging::LogLevel::Info,
-            "kiana::doctor",
-            &format!(
-                "checks={} warnings={} failures={}",
-                checks.len(),
-                summary.warn,
-                summary.fail
-            ),
+        kiana_core::tracing::info!(
+            target: "kiana::doctor",
+            "checks={} warnings={} failures={}",
+            checks.len(), summary.warn, summary.fail
         );
     });
 }
@@ -252,7 +247,8 @@ async fn start_cron_background(
         &services.settings_manager.get_global_settings(),
         sandbox,
     )
-    .with_settings_source(&services.settings_manager);
+    .with_settings_source(&services.settings_manager)
+    .with_ledger_root(root.clone());
 
     let state_root = root.join("state");
     let (runner, receiver) = cron_turn_channel();
@@ -283,6 +279,9 @@ fn report_cron_tick(
 ) {
     match report {
         Ok(report) => {
+            for warning in &report.warnings {
+                output.write_line_stderr(&format!("cron warning: {warning}"));
+            }
             for notice in &report.notices {
                 output.write_line_stderr(&format!(
                     "cron notice: {} ({:?})",

@@ -3,8 +3,10 @@
 
 use super::*;
 
+mod closeout;
 mod condensation;
 mod handoff;
+mod turn_context;
 
 pub(super) use handoff::PromptQueueHandoff;
 use handoff::RunPromptDelivery;
@@ -228,7 +230,12 @@ impl Core {
         };
         // TS: `hasConfiguredAuth(p) || (await checkAuth(p)) !== undefined` —— 短路求值，
         // 且 checkAuth 的 rejection 会原样 reject prompt()（不能当成“未配置”）。
-        let configured = if self.model_runtime.has_configured_auth(&model.provider) {
+        let configured = if self.account_bound {
+            self.model_runtime
+                .validate_account_model(&model)
+                .map_err(|error| AgentSessionError::other(error.message))?;
+            true
+        } else if self.model_runtime.has_configured_auth(&model.provider) {
             true
         } else {
             match self
@@ -250,6 +257,8 @@ impl Core {
                 provider: model.provider,
             });
         }
+        ensure_replay_session()?;
+        self.prepare_run_owner().await?;
         self.wait_for_prompt_delivery(new_turn).await;
         ensure_replay_session()?;
         if self.is_streaming_active() {
@@ -291,6 +300,13 @@ impl Core {
             return Err(AgentSessionError::other(PROMPT_CANCELLED));
         }
         drop(ide_cancel);
+        if let Some(manager) = self
+            .continuity
+            .as_ref()
+            .and_then(|c| c.background_manager())
+        {
+            manager.clear_closeout(&self.session_id());
+        }
         let on_started: Option<Arc<dyn Fn() + Send + Sync>> = preflight.map(|preflight| {
             Arc::new(move || preflight(PromptDisposition::Started)) as Arc<dyn Fn() + Send + Sync>
         });
@@ -307,19 +323,6 @@ impl Core {
             None,
         )
         .await
-    }
-
-    fn turn_context_runtime(&self) -> Option<IdeRuntimeHandle> {
-        if self
-            .settings_manager
-            .get_ide_settings()
-            .context_sharing
-            .enabled
-        {
-            lock(&self.ide_runtime).clone()
-        } else {
-            None
-        }
     }
 
     fn queue_streaming_prompt(
@@ -612,8 +615,24 @@ impl Core {
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
         let _follower_activity = self.follower_activity();
+        self.prepare_run_owner().await?;
         self.start_run_with_input(trigger, on_started, None, None, None)
             .await
+    }
+
+    fn ensure_run_writable(&self) -> Result<(), AgentSessionError> {
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "会话正在只读跟随，不能发送消息。请先接手这个会话。",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn prepare_run_owner(&self) -> Result<(), AgentSessionError> {
+        self.ensure_run_writable()?;
+        self.prepare_takeover_tools().await?;
+        self.ensure_run_writable()
     }
 
     pub(super) async fn start_run_with_input(
@@ -624,11 +643,7 @@ impl Core {
         requirement: Option<(String, RequirementSource)>,
         replay_seed: Option<RecoveryReplaySeed>,
     ) -> Result<(), AgentSessionError> {
-        if self.with_session(SessionManager::is_read_only) {
-            return Err(AgentSessionError::other(
-                "会话正在只读跟随，不能发送消息。请先接手这个会话。",
-            ));
-        }
+        self.ensure_run_writable()?;
         if self.is_streaming_active() || self.prompt_queue_handoff.is_closed() {
             return Err(AgentSessionError::other(
                 "Cannot start a run while another run is active.",
@@ -803,7 +818,7 @@ impl Core {
                     break;
                 }
                 // 监听器记录的持久化失败：TS 里监听器抛错会立刻中断 agent.prompt。
-                if lock(&self.persistence_error).is_some() {
+                if self.should_stop_post_run() {
                     break;
                 }
                 if self.handle_post_agent_run().await? {
@@ -843,6 +858,9 @@ impl Core {
         self.finish_desk_recall(run.is_ok() && persistence_error.is_none());
         if let Some(share) = share {
             Box::pin(self.finish_pm_sync(share, run.is_ok() && persistence_error.is_none())).await;
+        }
+        if run.is_ok() && persistence_error.is_none() {
+            self.begin_background_closeout().await;
         }
         self.emit_agent_settled().await;
         match persistence_error {
@@ -1196,15 +1214,13 @@ impl Core {
             self.read_state.clear();
             let read_state = Arc::clone(&self.read_state);
             let snapshots = read_snapshots.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for snapshot in &snapshots {
-                    let _ = read_state.restore_snapshot(snapshot);
-                }
-            })
-            .await;
+            let scoped = include_ids.is_some();
+            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped))
+                .await
+                .map_err(|error| AgentSessionError::other(format!("recovery snapshot restore failed: {error}")))?;
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
-                    files: read_snapshots.clone(),
+                    files: validated_snapshots,
                     skills: collect_called_skills(&recovery_entries, 20),
                     plan: recovery_plan,
                     deltas: collect_context_deltas(&recovery_entries),

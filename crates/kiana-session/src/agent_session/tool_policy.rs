@@ -133,18 +133,11 @@ impl Core {
         if let Some(reason) = self.check_pm_call(&context) {
             return Some(blocked_tool_result(reason));
         }
-        if provenance_parent.is_none()
-            && let Some(reason) =
-                self.record_tool_dispatch(&context.tool_call.id, &context.tool_call.name)
+        if let Err(reason) = self
+            .prepare_tool_capture(&context, provenance_parent.as_deref(), lease)
+            .await
         {
             return Some(blocked_tool_result(reason));
-        }
-        // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
-        // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
-        self.checkpoint_before_mutating_tool(&context);
-        if let Some(lease) = lease {
-            self.begin_tool_provenance(&context, provenance_parent.as_deref(), lease)
-                .await;
         }
         extension_result
     }
@@ -236,24 +229,6 @@ impl Core {
                 }
                 Ok(allow)
             }
-        }
-    }
-
-    /// mutating tool 前的 checkpoint 入口（continuity 关闭时是 no-op）。
-    fn checkpoint_before_mutating_tool(&self, context: &BeforeToolCallContext) {
-        let Some(continuity) = &self.continuity else {
-            return;
-        };
-        let session_id = self.session_id();
-        let turn_id = format!(
-            "{session_id}:{}:{}",
-            self.run_sequence.load(Ordering::SeqCst),
-            self.turn_index.load(Ordering::SeqCst)
-        );
-        if let Some(crate::checkpoint::CheckpointOutcome::Created(metadata)) = continuity
-            .checkpoint_before_tool(Path::new(&self.cwd), &turn_id, &context.tool_call.name)
-        {
-            self.queue_checkpoint_mapping(session_id, metadata, &context.tool_call);
         }
     }
 

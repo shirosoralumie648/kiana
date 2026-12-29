@@ -88,12 +88,76 @@ pub enum WorkDecision {
     Deny,
 }
 
+/// Reject text the local approval endpoint cannot safely accept unchanged.
+/// Match the local endpoint’s credential redaction before sending the message.
+pub fn valid_deny_reason(reason: &str) -> bool {
+    if reason
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .is_empty()
+        || reason.len() > 512
+        || reason.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    let prefixes = [
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "api_key:",
+        "access_token=",
+        "refresh_token=",
+        "token=",
+        "token:",
+        "password=",
+        "password:",
+        "secret=",
+        "secret:",
+        "ghp_",
+        "github_pat_",
+        "ksh:",
+    ];
+    !lower.char_indices().any(|(i, _)| {
+        let boundary = i == 0
+            || !lower[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !boundary {
+            return false;
+        }
+        let tail = &lower[i..];
+        if prefixes.iter().any(|prefix| tail.starts_with(prefix)) {
+            return true;
+        }
+        tail.strip_prefix("sk-").is_some_and(|tail| {
+            let tail = tail.trim_start();
+            if matches!(tail.chars().next(), Some('\'' | '"')) {
+                return true;
+            }
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '\'' | '"' | '}' | ']')
+                })
+                .unwrap_or(tail.len());
+            end >= 12
+        })
+    })
+}
+
 /// Local and relayed views use the same redacted, action-bound projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkApproval {
     /// 这条审批请求的 ID，审批决定必须回显它。
     pub request_id: String,
+    /// Opaque identity of the approval instance; absent on legacy devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     /// 所属工单的 ID。
     pub ticket_id: String,
     /// 所属项目标识。
@@ -142,6 +206,18 @@ pub struct WorkResult {
     pub receipt: Option<Value>,
 }
 
+/// Outcome of a decision observed by the executor. Unknown is never proof of application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkApprovalOutcome {
+    /// The local endpoint confirmed the decision.
+    Applied,
+    /// The executor can prove the request was not pending before attempting it.
+    NotPending,
+    /// The endpoint may have applied the decision but its response was lost.
+    Unknown,
+}
+
 /// Structured stream messages, carried by the existing StreamChunk frame.
 /// Unknown content is never interpreted as an approval or acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +248,40 @@ pub enum WorkMessage {
         /// 可选的理由；没有时省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Probe support only after the account service has upgraded.
+    ApprovalCapabilityProbeV2 {},
+    /// Device supports decision identities and durable receipts for this connection.
+    ApprovalCapabilityV2 {},
+    /// A decision with an account-generated stable identity.
+    ApprovalDecisionV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Identity of the exact approval instance shown to the user.
+        instance_id: String,
+        /// Stable identity for this decision attempt.
+        decision_id: String,
+        /// Requested decision.
+        decision: WorkDecision,
+        /// Original user reason, never included in the receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Durable executor outcome for the identified decision.
+    ApprovalResultV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Decision identity.
+        decision_id: String,
+        /// Actual observed outcome.
+        outcome: WorkApprovalOutcome,
+    },
+    /// Account has durably recorded this receipt.
+    ApprovalReceiptAckV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Decision identity.
+        decision_id: String,
     },
     /// Close sibling cards after either the project or the PM decides.
     ApprovalClosed {
@@ -223,6 +333,7 @@ mod tests {
     fn approval_round_trip_keeps_task_and_request_identity() {
         let message = WorkMessage::ApprovalRequest(WorkApproval {
             request_id: "req".into(),
+            instance_id: None,
             ticket_id: "ticket".into(),
             project: "docs".into(),
             work_id: 2,
@@ -254,6 +365,23 @@ mod tests {
         let mut unsafe_number = body;
         unsafe_number["expiresAt"] = json!(1_u64 << 55);
         assert!(WorkMessage::parse(&kiana_json::js_object::stringify(&unsafe_number)).is_err());
+    }
+
+    #[test]
+    fn approval_receipt_v2_round_trips_without_a_reason() {
+        let message = WorkMessage::ApprovalResultV2 {
+            request_id: "request".into(),
+            decision_id: "decision".into(),
+            outcome: WorkApprovalOutcome::Unknown,
+        };
+        let MeshWireFrame::StreamChunk { content, .. } = message.frame("task").unwrap() else {
+            panic!("stream");
+        };
+        assert_eq!(WorkMessage::parse(&content).unwrap(), message);
+        let value = kiana_json::parse(&content).unwrap();
+        assert_eq!(value["outcome"], "unknown");
+        assert!(value.get("reason").is_none());
+        assert!(WorkMessage::parse(&content.replace("unknown", "maybe")).is_err());
     }
 
     #[test]

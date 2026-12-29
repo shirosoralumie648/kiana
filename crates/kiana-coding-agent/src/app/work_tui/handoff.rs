@@ -1,8 +1,10 @@
 //! 把项目回执和 Work 结果整理成交接卡：先说结论，再列改动、验证、风险、
 //! 下一步和助手原话。UUID、run 编号、修订和原始记录只放进默认收起的“技术细节”。
 mod details;
+mod opinions;
 mod text;
 use super::*;
+pub(super) use details::feedback_target;
 use details::state;
 use kiana_session::personal_home::portfolio;
 use kiana_session::provenance::FileChangeKind;
@@ -17,6 +19,7 @@ pub(super) struct Extra {
     pub(super) assistant: Option<String>,
     pub(super) steps: Vec<Step>,
     pub(super) terminal: Option<Terminal>,
+    pub(super) opinions: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -79,26 +82,100 @@ pub(super) struct Terminal {
     pub(super) acceptance_failed: bool,
 }
 
+fn receipt_matches(
+    t: &Value,
+    work_id: i64,
+    uid: &str,
+    revision: u64,
+    lifecycle: &str,
+    run: &str,
+) -> bool {
+    !run.is_empty()
+        && t["outdated"] == false
+        && t["receipt"]["workId"].as_i64() == Some(work_id)
+        && t["receipt"]["workUid"].as_str() == Some(uid)
+        && t["receipt"]["progress"]["revision"].as_u64() == Some(revision)
+        && t["receipt"]["lifecycle"].as_str() == Some(lifecycle)
+        && t["receipt"]["runId"].as_str() == Some(run)
+}
+
+fn brief_matches(t: &Value, objective: &str, checks: &[String]) -> bool {
+    t["objective"].as_str() == Some(objective)
+        && t["checks"].as_array().is_some_and(|rows| {
+            rows.len() == checks.len()
+                && rows
+                    .iter()
+                    .map(Value::as_str)
+                    .eq(checks.iter().map(|check| Some(check.as_str())))
+        })
+}
+
 /// 异步读取项目侧 Work 结果和已验收工单的助手答复；读不到就保持未知，不伪造。
 pub(super) async fn load(session: &AgentSession, id: &str, t: &Value) -> Extra {
     let mut extra = Extra::default();
+    let mut matching_result = None;
     let work_id = t["receipt"]["workId"]
         .as_i64()
         .or_else(|| t["receipt"]["workId"].as_u64().map(|value| value as i64));
     if let Some(work_id) = work_id {
         match session.work_engine().status(WorkId::new(work_id)).await {
             Ok(header) => {
-                if let Some(result) = header.tip_run().and_then(|run| run.terminal_result()) {
-                    merge_result(&mut extra, result);
+                if let Some(run) = header.tip_run()
+                    && let Some(result) = run.terminal_result()
+                {
+                    let matches = header.active_run_id.is_none()
+                        && run.work_id == header.work_id
+                        && result.work_id == header.work_id
+                        && result.run_id.as_ref() == Some(&run.run_id)
+                        && brief_matches(t, &header.objective, &header.acceptance_criteria)
+                        && receipt_matches(
+                            t,
+                            header.work_id.0,
+                            &header.work_uid,
+                            header.revision,
+                            header.state.as_str(),
+                            &run.run_id.0,
+                        );
+                    if matches {
+                        merge_result(&mut extra, result);
+                        if matches!(state(t), "accepted" | "needs_review" | "failed")
+                            && matches!(
+                                header.state.as_str(),
+                                "accepted" | "submitted" | "rejected"
+                            )
+                            && matches!(&result.terminal, WorkTerminal::Success { .. })
+                        {
+                            matching_result = Some(result.clone());
+                        }
+                    } else {
+                        extra.files_error = true;
+                    }
                 }
             }
             Err(_) => extra.files_error = true,
         }
     }
-    if state(t) == "accepted"
-        && let Ok(reply) = portfolio::project_reply(session, id).await
+    if matches!(state(t), "accepted" | "needs_review" | "failed")
+        && let Ok(reply) = portfolio::project_handoff_reply(session, id).await
         && !reply.text.trim().is_empty()
     {
+        if !reply.truncated
+            && reply.work_id == work_id.unwrap_or_default()
+            && t["receipt"]["workUid"].as_str() == Some(reply.work_uid.as_str())
+            && t["receipt"]["runId"].as_str() == Some(reply.run_id.as_str())
+            && t["receipt"]["progress"]["revision"].as_u64() == Some(reply.revision)
+            && let Some(result) = matching_result.as_ref()
+        {
+            let checks = t["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            extra.opinions =
+                opinions::resolve(&reply.text, result, &checks, state(t) == "accepted");
+        }
         extra.assistant = Some(reply.text);
     }
     extra
@@ -221,6 +298,32 @@ pub(super) fn card(t: &Value, extra: Option<&Extra>, details_open: bool) -> Stri
         sections.push(format!("风险\n{lines}"));
     }
     sections.push(format!("要你做什么\n{}", text::next_text(t, extra, &risks)));
+    if let Some(opinions) = t["opinions"].as_array().filter(|items| !items.is_empty()) {
+        let lines = opinions
+            .iter()
+            .map(|item| {
+                let before = item["before"].as_str().unwrap_or("（原条目不可用）");
+                let after = item["after"].as_str().unwrap_or("（已删除）");
+                let note = item["note"].as_str().unwrap_or_default();
+                let note = if note.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n  意见：{note}")
+                };
+                let decision = item["id"]
+                    .as_str()
+                    .and_then(|id| extra.and_then(|extra| extra.opinions.get(id)))
+                    .map(String::as_str)
+                    .unwrap_or("待核：没有对应依据");
+                format!("- {before} → {after}{note}\n  {decision}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("你提过的意见\n{lines}"));
+    }
+    if details::feedback_target(t).is_some() {
+        sections.push("实际使用遇到问题？按 B 反馈，需在原 Work 所属会话操作。".into());
+    }
     sections.push(format!("助手说\n{}", assistant_text(extra)));
     sections.push(details::technical(t, extra, details_open).join("\n"));
     sections.join("\n\n")
@@ -251,6 +354,8 @@ type Loading = tokio::task::JoinHandle<(String, Value, Extra)>;
 #[derive(Default)]
 pub(super) struct Desk {
     pub(super) details: bool,
+    pub(super) usage_feedback_drafts: BTreeMap<String, Form>,
+    pub(super) usage_review_gate: usage_feedback::ReviewGate,
     pub(super) cache: BTreeMap<String, (Value, Extra)>,
     tasks: BTreeMap<String, (Value, Loading)>,
 }

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::session_writer_lease::SessionWriterLease;
+use crate::session_writer_lease::{SessionWriterLease, bound::BoundSelection};
 
 use super::super::migration::{migrate_stored_to_current_version, stored_session_version};
 use super::super::paths::resolve_path_default;
@@ -12,21 +12,27 @@ use super::SessionManager;
 use super::persistence::lease_error_to_session_error;
 
 impl SessionManager {
-    /// 普通打开时先独占写租约，再加载和迁移；不会向现有写者发送接手请求。
+    /// Open while holding a fresh lease before reading or migrating the file.
     pub fn open_exclusive(
-        session_file: &str,
+        path: &str,
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
-        let resolved = resolve_path_default(session_file);
+        let resolved = resolve_path_default(path);
         if let Some(parent) = Path::new(&resolved).parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| node_fs_error(error, "mkdir", &parent.to_string_lossy()))?;
         }
-        let lease = SessionWriterLease::try_acquire_fresh(Path::new(&resolved))
+        let lease = SessionWriterLease::acquire_for_open(Path::new(&resolved))
             .map_err(lease_error_to_session_error)?;
-        let manager =
-            Self::open_with_access(&resolved, session_dir, cwd_override, false, Some(lease))?;
+        let manager = Self::open_with_access(
+            &resolved,
+            session_dir,
+            cwd_override,
+            false,
+            false,
+            Some(lease),
+        )?;
         if let Some(lease) = &manager.writer_lease {
             lease.enable_sharing();
         }
@@ -60,12 +66,29 @@ impl SessionManager {
             }
             return Ok(false);
         }
+        self.verify_selection_prefix(&session_file)?;
         let before = self.file_identity.clone();
+        if self.read_only && self.selected_snapshot.is_some() {
+            // Do not expose entries loaded from a file that fails the second check.
+            let mut refreshed = self.clone();
+            refreshed.refresh_file_identity()?;
+            self.verify_selection_prefix(&session_file)?;
+            let previous = self.selected_snapshot.as_ref().expect("checked above");
+            let snapshot =
+                super::super::SessionFileSnapshot::from_file(&std::fs::File::open(&session_file)?)?;
+            let digest = Self::hash_selected_prefix(&session_file, previous, snapshot.len())?;
+            Self::verify_selection_snapshot(&session_file, &snapshot)?;
+            refreshed.selected_snapshot = Some(snapshot);
+            refreshed.selected_digest = Some(digest);
+            let changed = refreshed.file_identity != before;
+            *self = refreshed;
+            return Ok(changed);
+        }
         self.refresh_file_identity()?;
         Ok(self.file_identity != before)
     }
 
-    /// 打开会话并立即接手写权：先写接手标记等旧写者释放，再取得 lease 打开。
+    /// 使用旧版租约协议打开并接手；此接口不绑定模型或分支选择。
     ///
     /// 旧版本文件在打开时会迁移重写，因此必须先拿到 lease 再打开，避免迁移撞上
     /// 旧写者；失败时原文件不变。
@@ -83,7 +106,7 @@ impl SessionManager {
         Ok(manager)
     }
 
-    /// 接手成为唯一写者：请求旧持有者降级，等它释放 lease 后切换为可写。
+    /// 使用旧版租约协议请求写权；此接口不绑定模型或分支选择。
     ///
     /// 先采纳磁盘上最新条目，再对只读期间发现的旧版本文件做备份与迁移重写。
     /// 失败时保持只读并释放刚取得的 lease。
@@ -105,9 +128,25 @@ impl SessionManager {
             timeout,
         )
         .map_err(lease_error_to_session_error)?;
+        self.finish_writer_upgrade(lease, None)
+    }
+
+    pub(super) fn finish_writer_upgrade(
+        &mut self,
+        lease: SessionWriterLease,
+        expected: Option<&BoundSelection>,
+    ) -> Result<(), SessionManagerError> {
         self.writer_lease = Some(lease);
         self.read_only = false;
         let result: Result<(), SessionManagerError> = self.with_refreshed_writer(|manager| {
+            manager.verify_current_selection()?;
+            if expected.is_some_and(|selection| manager.bound_selection() != *selection) {
+                return Err(SessionManagerError::SessionFileConflict {
+                    path: manager.session_file.clone().unwrap_or_default(),
+                    reason: "bound selection changed after writer release; ownership is uncertain"
+                        .into(),
+                });
+            }
             let header_version = manager
                 .file_entries
                 .iter()
@@ -122,11 +161,18 @@ impl SessionManager {
                 manager.rewrite_current_file()?;
                 manager.needs_migration = false;
             }
+            manager.verify_current_file_identity()?;
             Ok(())
         });
         if result.is_err() {
             self.writer_lease = None;
             self.read_only = true;
+        } else {
+            self.selected_snapshot = None;
+            self.selected_digest = None;
+            if let Some(lease) = &self.writer_lease {
+                lease.enable_sharing();
+            }
         }
         result
     }

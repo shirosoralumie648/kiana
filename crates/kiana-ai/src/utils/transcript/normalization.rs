@@ -10,7 +10,7 @@ use crate::types::{Context, Message, SystemContent, SystemMessage, Tool, Transcr
 ///
 /// 生成的消息 `timestamp` 固定为 `0`（`docs/wiki/reference/spec/agent-codemode.md` §5.1 的
 /// `createInitialSystemMessage` 条目与 `docs/wiki/reference/spec/ai-core.md` §2.2.27 都规定恒为 `0`，未说明
-/// 理由）；回放时 [`get_current_system_message`] 会保留**第一条** system 消息的时间戳，
+/// 理由）；回放时 [`super::get_current_system_message`] 会保留**第一条** system 消息的时间戳，
 /// 后续真实消息的时间戳不会覆盖它。
 pub fn create_initial_system_message(
     system_prompt: Option<&str>,

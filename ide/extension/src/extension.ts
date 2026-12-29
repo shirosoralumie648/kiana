@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Activity } from './editor';
 import { Project } from './project';
+import { focusWorkTicket } from './work_ticket_focus';
 import { openRules, saveRuleFromConversation } from './rules';
 
 const command = vscode.commands.executeCommand;
@@ -25,6 +26,7 @@ export class Panel implements vscode.WebviewViewProvider {
   view: vscode.WebviewView | undefined;
   readonly activity = new Activity();
   current!: Project;
+  selectionRevision = 0;
   private roots = new Map<string, Project>();
   private media: vscode.Uri;
   constructor(readonly context: vscode.ExtensionContext) {
@@ -47,6 +49,7 @@ export class Panel implements vscode.WebviewViewProvider {
       register('newConversation', (p) => p.newConversation()),
       register('activityView', () => command('kiana.activity.focus')),
       register('refresh', (p) => p.reconnect()),
+      register('gitStatus', (p) => p.gitStatus()),
       register('approvals', (p) => p.openApprovals()),
       register('settings', async () => {
         await focus();
@@ -57,6 +60,11 @@ export class Panel implements vscode.WebviewViewProvider {
       register('rules', (p) => openRules(p)),
       register('saveRule', (p) => saveRuleFromConversation(p)),
       register('workTerminal', (p) => p.newTerminal(true)),
+      register('workTicket', async (p, id) => {
+        if (typeof id !== 'string') return;
+        if (!(await focusWorkTicket(p, () => this.current, id, focus)))
+          await vscode.window.showInformationMessage('项目已切换，请从当前工单列表重新打开。');
+      }),
       register('hunk', (p, scope, ...args) => {
         if (p.scope === scope) return p.hunk(...args);
         return vscode.window.showInformationMessage(
@@ -133,7 +141,10 @@ export class Panel implements vscode.WebviewViewProvider {
   private select(project: Project) {
     const previous = this.current;
     this.current = project;
-    if (project !== previous) previous?.visible(false);
+    if (project !== previous) {
+      this.selectionRevision += 1;
+      previous?.visible(false);
+    }
     if (project.root) void this.context.workspaceState.update('selectedProject', project.storageKey);
     project.render();
     void project.safe(async () => {

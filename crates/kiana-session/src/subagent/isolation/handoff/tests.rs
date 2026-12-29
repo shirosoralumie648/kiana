@@ -1008,3 +1008,44 @@ fn run_shell_command(
         std::thread::sleep(Duration::from_millis(40));
     }
 }
+
+/// 取消检查时，它启动的测试进程也要停：在项目外继续跑会占着机器和文件。
+/// 走的是 `run_merge_check_command` 用的同一条命令执行路径。
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_a_check_stops_the_programs_it_started() {
+    use kiana_tools::bash_executor::{BashExecutorOptions, execute_bash_with_operations};
+
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let survived = dir.path().join("survived");
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let seen = started.clone();
+    let waiter = tokio::spawn(async move {
+        for _ in 0..250 {
+            if seen.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+    });
+    let operations = kiana_tools::bash::create_local_bash_operations(None);
+    let result = execute_bash_with_operations(
+        "(touch started; sleep 2; touch survived) & wait",
+        &dir.path().to_string_lossy(),
+        &*operations,
+        Some(BashExecutorOptions {
+            on_chunk: None,
+            signal: Some(cancel),
+        }),
+    )
+    .await
+    .unwrap();
+    waiter.await.unwrap();
+    assert!(result.cancelled);
+    assert!(started.exists());
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!survived.exists(), "取消后子进程还在跑");
+}

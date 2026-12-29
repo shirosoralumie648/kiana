@@ -177,6 +177,8 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+mod identity;
+pub use identity::approval_instance_id;
 mod journal;
 pub use journal::{decision_data, parse_decision, parse_request, request_data};
 

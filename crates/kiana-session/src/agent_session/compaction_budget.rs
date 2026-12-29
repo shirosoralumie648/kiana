@@ -55,6 +55,10 @@ pub(super) fn prepare_history(
     let mut requests = 0;
     let mut has_tool = false;
     for message in active {
+        // System state is not summary input and cannot consume the fallback retention budget.
+        if message.role() == "system" {
+            continue;
+        }
         has_tool |= message.role() == "toolResult";
         if message.role() == "user" {
             requests += 1;
@@ -511,6 +515,57 @@ impl Core {
                 keep_recent_tokens: settings.keep_recent_tokens as u64,
             },
             Err(_) => CompactionSettings::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_budget_excludes_system_messages_in_chat_and_work() {
+        let mut manager = SessionManager::in_memory("/", None, None).unwrap();
+        manager
+            .append_message(AgentMessage::Standard(Message::System(SystemMessage {
+                role: SystemRole::System,
+                content: SystemContent::Text("system ".repeat(20_000)),
+                sections: None,
+                tools_added: None,
+                tools_removed: None,
+                timestamp: 1,
+            })))
+            .unwrap();
+        for n in 0..3 {
+            manager
+                .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                    role: UserRole::User,
+                    content: UserContent::Text(format!("request {n}: {}", "detail ".repeat(300))),
+                    timestamp: n + 2,
+                })))
+                .unwrap();
+        }
+        let entries = manager.current_branch_shared();
+        let settings = CompactionSettings::default();
+        let config = PruneConfig::default();
+        let ids = entries.iter().map(|entry| entry.id().to_owned()).collect();
+        let work = (None, Vec::new(), ids);
+        for scope in [None, Some(&work)] {
+            let (_, candidate) = prepare_history(&entries, scope, &settings, &config);
+            let candidate = candidate.expect("older conversation should be summarized");
+            assert!(!candidate.messages_to_summarize.is_empty());
+            assert!(
+                candidate
+                    .messages_to_summarize
+                    .iter()
+                    .all(|m| m.role() != "system")
+            );
+            assert!(
+                candidate
+                    .messages_to_summarize
+                    .iter()
+                    .any(|m| m.role() == "user")
+            );
         }
     }
 }

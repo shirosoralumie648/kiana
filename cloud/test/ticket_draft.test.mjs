@@ -92,7 +92,7 @@ class StubElement {
     this.dispatchEvent({type: 'click', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }});
     let form = this.parentNode;
     while (form && form.tagName !== 'FORM') form = form.parentNode;
-    if (form?.method === 'dialog') {
+    if (form?.method === 'dialog' && this.type !== 'button') {
       let dialog = form.parentNode;
       while (dialog && dialog.tagName !== 'DIALOG') dialog = dialog.parentNode;
       dialog?.close(this.value || '');
@@ -616,3 +616,106 @@ test('工单状态变为不可重派时关闭打开中的确认弹窗并收起�
   assert.equal(page.host.querySelectorAll('textarea').length, 0, 'rerun form removed for running ticket');
   assert.equal(page.posts.length, 0);
 });
+
+
+test('返工字节边界及失败后保留输入', async t => {
+  const page = await openPage(t, fixture());
+  await page.ready();
+  globalThis.fetch = (original => async (url, options = {}) => {
+    if (String(new URL(String(url)).pathname) === '/api/pm' && options.method === 'POST') {
+      page.posts.push({body: JSON.parse(options.body)});
+      return new Response(JSON.stringify({error: 'pm_rework_objective_too_long'}), {status: 400, headers: {'content-type': 'application/json'}});
+    }
+    return original(url, options);
+  })(globalThis.fetch);
+  page.host.querySelectorAll('button').find(b => b.textContent === '退回返工').click();
+  const dialog = await until(() => page.doc.querySelector('dialog[open]'), 'rework dialog');
+  const area = dialog.querySelector('textarea');
+  const confirm = dialog.querySelectorAll('button').find(b => b.textContent === '确认退回返工');
+  area.value = '中' + 'a'.repeat(510);
+  confirm.click();
+  assert.match(dialog.textContent, /512 字节/u);
+  assert.equal(page.posts.length, 0);
+  area.value = '中\n"' + 'a'.repeat(507);
+  assert.equal(new TextEncoder().encode(area.value).length, 512);
+  confirm.click();
+  await until(() => dialog.textContent.includes('返工交接材料超过目标 4096 字节上限'), 'failure retains input');
+  assert.equal(page.posts.length, 1);
+  assert.equal(page.posts[0].body.action.reason, area.value);
+  assert.equal(dialog.open, true);
+});
+
+
+test('返工提交响应丢失且工单先刷新时保留输入', async t => {
+  const page = await openPage(t, fixture());
+  await page.ready();
+  let rejectPost;
+  globalThis.fetch = (original => async (url, options = {}) => {
+    if (new URL(String(url)).pathname === '/api/pm' && options.method === 'POST') {
+      page.posts.push({body: JSON.parse(options.body)});
+      return await new Promise((_, reject) => { rejectPost = reject; });
+    }
+    return original(url, options);
+  })(globalThis.fetch);
+  page.host.querySelectorAll('button').find(b => b.textContent === '退回返工').click();
+  const dialog = await until(() => page.doc.querySelector('dialog[open]'), 'rework dialog');
+  const area = dialog.querySelector('textarea');
+  const confirm = dialog.querySelectorAll('button').find(b => b.textContent === '确认退回返工');
+  area.value = '请保留这份返工要求';
+  confirm.click();
+  await until(() => rejectPost, 'post pending');
+  page.setDetail(fixture({revision: 13, ticket: {state: 'reworked'}}));
+  await page.refresh();
+  assert.equal(dialog.open, true);
+  assert.equal(area.value, '请保留这份返工要求');
+  rejectPost(new Error('response lost'));
+  await until(() => dialog.textContent.includes('原单已显示退回'), 'server state shown');
+  assert.equal(dialog.open, true);
+  assert.equal(area.value, '请保留这份返工要求');
+  assert.equal(confirm.disabled, true, 'ambiguous response cannot be resubmitted');
+  assert.equal(page.posts.length, 1);
+});
+
+test('返工响应不明且原单仍待核对时禁止再次提交', async t => {
+  const page = await openPage(t, fixture());
+  await page.ready();
+  globalThis.fetch = (original => async (url, options = {}) => {
+    if (new URL(String(url)).pathname === '/api/pm' && options.method === 'POST') {
+      page.posts.push({body: JSON.parse(options.body)});
+      throw new Error('response lost');
+    }
+    return original(url, options);
+  })(globalThis.fetch);
+  page.host.querySelectorAll('button').find(b => b.textContent === '退回返工').click();
+  const dialog = await until(() => page.doc.querySelector('dialog[open]'), 'rework dialog');
+  const area = dialog.querySelector('textarea');
+  const confirm = dialog.querySelectorAll('button').find(b => b.textContent === '确认退回返工');
+  area.value = '待核对的要求';
+  confirm.click();
+  await until(() => dialog.textContent.includes('提交结果尚未确认'), 'unknown outcome shown');
+  assert.equal(confirm.disabled, true);
+  assert.equal(area.value, '待核对的要求');
+  dialog.close('cancel');
+  page.host.querySelectorAll('button').find(b => b.textContent === '退回返工').click();
+  assert.equal(page.doc.querySelector('dialog[open]'), null);
+  assert.equal(page.posts.length, 1);
+});
+
+
+for (const status of [401, 403, 404]) {
+  test(`返工提交返回 ${status} 时清除原账号工单及输入`, async t => {
+    const page = await openPage(t, fixture());
+    await page.ready();
+    globalThis.fetch = (original => async (url, options = {}) => {
+      if (new URL(String(url)).pathname === '/api/pm' && options.method === 'POST')
+        return new Response(JSON.stringify({error: 'denied'}), {status, headers: {'content-type': 'application/json'}});
+      return original(url, options);
+    })(globalThis.fetch);
+    page.host.querySelectorAll('button').find(b => b.textContent === '退回返工').click();
+    const dialog = await until(() => page.doc.querySelector('dialog[open]'), 'rework dialog');
+    dialog.querySelector('textarea').value = '账号私有要求';
+    dialog.querySelectorAll('button').find(b => b.textContent === '确认退回返工').click();
+    await until(() => page.host.childNodes.length === 0, 'ticket view cleared');
+    assert.equal(page.doc.querySelector('dialog[open]'), null);
+  });
+}

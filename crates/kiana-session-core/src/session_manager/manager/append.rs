@@ -1,5 +1,10 @@
 //! Appends typed entries to the active branch and schedules persistence.
 
+#[cfg(unix)]
+use std::path::Path;
+
+#[cfg(unix)]
+use crate::session_writer_lease::SessionWriterLease;
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{JsonValue, Usage};
 
@@ -7,6 +12,8 @@ use crate::messages::convert_to_llm;
 
 use super::super::entry_ids::generate_id;
 use super::super::js::{now_epoch_millis, now_iso_string};
+#[cfg(unix)]
+use super::super::node_fs_error;
 use super::super::projection_messages::text_block_array;
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
@@ -305,10 +312,28 @@ impl SessionManager {
             if !check(manager) {
                 return Ok(None);
             }
+            #[cfg(unix)]
+            manager.sync_session_parent_before_append()?;
             manager
                 .append_custom_to_history(custom_type, Some(data))
                 .map(Some)
         })
+    }
+
+    /// Confirm the path of an already-published journal before promising
+    /// durability for a caller-guarded append.
+    #[cfg(unix)]
+    fn sync_session_parent_before_append(&self) -> Result<(), SessionManagerError> {
+        if let Some(path) = self.writer_lease.as_ref().map(SessionWriterLease::key) {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| node_fs_error(error, "fsync", &path.to_string_lossy()))?;
+        }
+        Ok(())
     }
 
     /// 在持锁并已校验历史的情况下追加自定义条目。

@@ -303,6 +303,8 @@ pub(super) struct WebSearchRound {
     start_content_len: usize,
     base_usage: Usage,
     web_search_requests: u32,
+    cache_read_reported: bool,
+    input_reported: bool,
     continuations: usize,
 }
 
@@ -322,6 +324,8 @@ impl WebSearchRound {
         self.start_content_len = output.content.len();
         self.base_usage = output.usage.clone();
         self.web_search_requests = 0;
+        self.cache_read_reported = false;
+        self.input_reported = false;
     }
 
     /// `message_start` 的 usage：字段缺失时按 0 计入本轮，再叠加到基线用量上。
@@ -331,6 +335,12 @@ impl WebSearchRound {
         output: &mut AssistantMessage,
         usage_model: &Model,
     ) {
+        self.input_reported = obj(usage, "input_tokens")
+            .and_then(crate::api::usage_token_count)
+            .is_some();
+        self.cache_read_reported = obj(usage, "cache_read_input_tokens")
+            .and_then(crate::api::usage_token_count)
+            .is_some();
         output.usage.input = self.base_usage.input + token_count(obj(usage, "input_tokens"));
         output.usage.output = self.base_usage.output + token_count(obj(usage, "output_tokens"));
         output.usage.cache_read =
@@ -362,13 +372,19 @@ impl WebSearchRound {
         usage_model: &Model,
     ) {
         if let Some(usage) = usage {
-            if let Some(value) = non_null(obj(usage, "input_tokens")) {
+            if let Some(value) = obj(usage, "input_tokens")
+                .filter(|value| crate::api::usage_token_count(value).is_some())
+            {
+                self.input_reported = true;
                 output.usage.input = self.base_usage.input + token_count(Some(value));
             }
             if let Some(value) = non_null(obj(usage, "output_tokens")) {
                 output.usage.output = self.base_usage.output + token_count(Some(value));
             }
-            if let Some(value) = non_null(obj(usage, "cache_read_input_tokens")) {
+            if let Some(value) = obj(usage, "cache_read_input_tokens")
+                .filter(|value| crate::api::usage_token_count(value).is_some())
+            {
+                self.cache_read_reported = true;
                 output.usage.cache_read = self.base_usage.cache_read + token_count(Some(value));
             }
             if let Some(value) = non_null(obj(usage, "cache_creation_input_tokens")) {
@@ -398,6 +414,30 @@ impl WebSearchRound {
     }
 
     fn recalculate_usage(&self, output: &mut AssistantMessage, usage_model: &Model) {
+        let round = if !self.input_reported {
+            crate::types::CacheReadEvidence {
+                legacy_unknown: true,
+                ..Default::default()
+            }
+        } else if self.cache_read_reported {
+            crate::types::CacheReadEvidence::reported(
+                output.usage.input.saturating_sub(self.base_usage.input),
+                output
+                    .usage
+                    .cache_read
+                    .saturating_sub(self.base_usage.cache_read),
+                output
+                    .usage
+                    .cache_write
+                    .saturating_sub(self.base_usage.cache_write),
+            )
+        } else {
+            crate::types::CacheReadEvidence::unreported()
+        };
+        output.usage.cache_read_evidence = Some(match &self.base_usage.cache_read_evidence {
+            Some(base) => base.combine(&round),
+            None => round,
+        });
         output.usage.total_tokens = output.usage.input
             + output.usage.output
             + output.usage.cache_read
@@ -446,4 +486,40 @@ impl WebSearchRound {
 /// 读取事件下标（`content_block_start` / `content_block_delta` / `content_block_stop` 共用）。
 pub(super) fn event_index(event: &Value) -> i64 {
     u64_field(event, "index").unwrap_or(0) as i64
+}
+
+#[cfg(test)]
+mod cache_evidence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round_receipts_are_merged_once_and_keep_writes_in_denominator() {
+        let model = Model::default();
+        let mut output = AssistantMessage::default();
+        let mut round = WebSearchRound::default();
+        round.begin_round(&output);
+        round.apply_message_start_usage(&json!({"input_tokens": 100, "cache_read_input_tokens": 800, "cache_creation_input_tokens": 100}), &mut output, &model);
+        round.apply_message_delta_usage(Some(&json!({"output_tokens": 20})), &mut output, &model);
+        let evidence = output.usage.cache_read_evidence.as_ref().unwrap();
+        assert_eq!(
+            (
+                evidence.reported_read,
+                evidence.reported_prompt,
+                evidence.reported_requests
+            ),
+            (800, 1000, 1)
+        );
+        round.begin_round(&output);
+        round.apply_message_start_usage(&json!({"input_tokens": 1000}), &mut output, &model);
+        let evidence = output.usage.cache_read_evidence.unwrap();
+        assert_eq!(
+            (
+                evidence.reported_prompt,
+                evidence.reported_requests,
+                evidence.unreported_requests
+            ),
+            (1000, 1, 1)
+        );
+    }
 }

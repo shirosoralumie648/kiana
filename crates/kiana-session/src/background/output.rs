@@ -104,6 +104,31 @@ impl BackgroundTaskOutput {
         Ok(())
     }
 
+    /// Record that input was discarded before the output handle was attached.
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    /// Append raw bytes, preserving the original byte stream up to the limit.
+    pub fn append_bytes(&mut self, bytes: &[u8]) -> io::Result<AppendOutcome> {
+        let remaining = self.max_bytes.saturating_sub(self.written);
+        let take = bytes
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        if take < bytes.len() {
+            self.truncated = true;
+        }
+        if take > 0 {
+            self.file.write_all(&bytes[..take])?;
+            self.file.flush()?;
+            self.written = self.written.saturating_add(take as u64);
+        }
+        Ok(AppendOutcome {
+            written: take as u64,
+            truncated: self.truncated,
+        })
+    }
+
     /// 追加文本。超过上限的部分被丢弃。
     pub fn append(&mut self, text: &str) -> io::Result<AppendOutcome> {
         if text.is_empty() {

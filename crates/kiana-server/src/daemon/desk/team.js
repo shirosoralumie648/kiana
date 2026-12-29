@@ -365,7 +365,7 @@ function workTeams(a) {
     };
     text.oninput=update;update();
     text.onkeydown=e=>{
-      if (e.key==='Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer: coarse)').matches){
+      if (e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !matchMedia('(pointer: coarse)').matches){
         e.preventDefault();if (!sendBtn.disabled) sendBtn.click();
       }
     };

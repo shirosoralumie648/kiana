@@ -587,6 +587,8 @@ class EventQueue {
 /**
  * A single turn's event stream, obtained from {@link KianaSession.query}.
  * Iteration and the collection helpers consume the same events and share the cached result.
+ * Concurrent readers reject with KianaSdkError before consuming an event. Close a
+ * retained iterator when stopping early to release its reader.
  */
 export class KianaQuery implements AsyncIterable<ProtocolEvent> {
   private readonly queue: EventQueue;
@@ -594,6 +596,7 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
   private readonly signal: AbortSignal | undefined;
   private finalResult: ResultObject | undefined;
   private finished = false;
+  private reading = false;
   private readonly abortListener: (() => void) | undefined;
 
   /**
@@ -618,6 +621,22 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
 
   /** Reads the next event, or returns `undefined` when the stream closes. */
   async nextEvent(): Promise<ProtocolEvent | undefined> {
+    this.acquireReader();
+    try {
+      return await this.readEvent();
+    } finally {
+      this.reading = false;
+    }
+  }
+
+  private acquireReader(): void {
+    if (this.reading) {
+      throw new KianaSdkError("This query already has an active event reader");
+    }
+    this.reading = true;
+  }
+
+  private async readEvent(): Promise<ProtocolEvent | undefined> {
     let step;
     try {
       step = await this.queue.next();
@@ -638,12 +657,17 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
 
   /** Yields remaining protocol events in delivery order. */
   async *[Symbol.asyncIterator](): AsyncIterator<ProtocolEvent> {
-    while (true) {
-      const event = await this.nextEvent();
-      if (!event) {
-        return;
+    this.acquireReader();
+    try {
+      while (true) {
+        const event = await this.readEvent();
+        if (!event) {
+          return;
+        }
+        yield event;
       }
-      yield event;
+    } finally {
+      this.reading = false;
     }
   }
 

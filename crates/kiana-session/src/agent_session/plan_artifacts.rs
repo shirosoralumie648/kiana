@@ -382,7 +382,10 @@ pub(super) fn assistant_error_is_retryable(
     if raw.is_some_and(kiana_ai::http::HttpError::unreachable_endpoint) {
         return false;
     }
-    let status = raw.and_then(provider_status_from_message);
+    let hint = kiana_ai::utils::provider_retry::RateLimitRetry::from_message(message);
+    let status = hint
+        .map(|_| 429)
+        .or_else(|| raw.and_then(provider_status_from_message));
     let typed = TypedProviderError {
         status,
         message: raw,

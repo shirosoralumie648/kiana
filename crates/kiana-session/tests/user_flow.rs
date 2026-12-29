@@ -310,7 +310,7 @@ nodes:
 "#;
 
 #[tokio::test]
-async fn flow_resume_reruns_only_the_failed_node_and_its_downstream() {
+async fn flow_resume_requires_explicit_retry_for_a_possibly_dispatched_node() {
     common::run(async {
         let harness = common::create_harness(common::HarnessOptions::default()).await;
         let approver = approve_fixture_commands(
@@ -342,7 +342,18 @@ async fn flow_resume_reruns_only_the_failed_node_and_its_downstream() {
         );
 
         std::fs::write(root.join("ok"), "ready").unwrap();
-        let resumed = flow(&harness, &format!("/flow resume {run_id}"))
+        let blocked = flow(&harness, &format!("/flow resume {run_id}"))
+            .await
+            .unwrap();
+        assert!(
+            blocked.contains("reconcile before explicit replay"),
+            "{blocked}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("counts.txt")).unwrap(),
+            "1\n2\n3\n"
+        );
+        let resumed = flow(&harness, &format!("/flow resume {run_id} --retry"))
             .await
             .unwrap();
         assert!(resumed.contains("已结束"), "{resumed}");
@@ -491,7 +502,7 @@ async fn another_session_in_the_same_project_resumes_a_failed_run() {
         );
 
         std::fs::write(root.join("ready"), "yes").unwrap();
-        let resumed = flow(&harness, &format!("/flow resume {run_id}"))
+        let resumed = flow(&harness, &format!("/flow resume {run_id} --retry"))
             .await
             .unwrap();
         assert!(resumed.contains("已结束"), "{resumed}");

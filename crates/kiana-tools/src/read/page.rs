@@ -4,7 +4,7 @@ use encoding_rs::DecoderResult;
 use tokio::io::{AsyncReadExt, BufReader};
 
 use crate::ast_truncate::MAX_SOURCE_BYTES;
-use crate::truncate::{DEFAULT_MAX_LINES, TruncationResult};
+use crate::truncate::{DEFAULT_MAX_LINES, TruncationOptions, TruncationResult};
 
 use super::digest::{FNV_OFFSET_BASIS, FNV_PRIME};
 use super::state::DigestMeta;
@@ -365,6 +365,7 @@ fn finish(
             selection: request.selection,
             baseline: None,
             encoding: Some(encoding),
+            excerpt_safe: false,
         },
     );
     if record.is_some_and(|(_, unchanged)| unchanged) {

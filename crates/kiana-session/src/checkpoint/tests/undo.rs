@@ -6,10 +6,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use crate::checkpoint::undo::apply_restore_undo_with_sync;
+use crate::checkpoint::undo::apply_restore_undo_report_with_sync;
 use crate::checkpoint::{
-    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, TakeOutcome,
-    apply_restore_undo,
+    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, CheckpointOutcome,
+    TakeOutcome, apply_restore_undo,
 };
 use crate::provenance::FileChangeKind;
 
@@ -69,7 +69,11 @@ fn fixture(mode: u8) -> Fixture {
 
 impl Fixture {
     fn snapshot(&self) -> String {
-        match self.manager.take(&self.workdir, "test", true).unwrap() {
+        match self
+            .manager
+            .take(&self.workdir.canonicalize().unwrap(), "test", true)
+            .unwrap()
+        {
             TakeOutcome::Created(m) | TakeOutcome::Unchanged(m) => m.commit,
             TakeOutcome::Skipped(s) => panic!("skipped: {s:?}"),
         }
@@ -102,6 +106,22 @@ impl Fixture {
     fn ledger(&self) -> AgentWriteLedger {
         self.manager.ledger(&self.workdir).unwrap()
     }
+}
+
+#[test]
+fn public_checkpoint_can_be_previewed_using_original_path() {
+    let fx = fixture(1);
+    let before = fx.tree();
+    let commit = match fx.manager.ensure_checkpoint(&fx.workdir, "test").unwrap() {
+        CheckpointOutcome::Created(meta) | CheckpointOutcome::Unchanged(meta) => meta.commit,
+        outcome => panic!("unexpected checkpoint outcome: {outcome:?}"),
+    };
+    let preview = fx
+        .manager
+        .preview_restore(&fx.workdir, &commit, &fx.ledger())
+        .unwrap();
+    assert!(preview.affected_files.is_empty());
+    assert_eq!(fx.tree(), before);
 }
 
 fn observe(ledger: &mut AgentWriteLedger, items: &[(FileChangeKind, &str, Option<&str>)]) {
@@ -183,20 +203,31 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                         }
                     }
                 }
+                let changed_tree = sub.tree();
                 let report = sub
                     .manager
                     .restore(&sub.workdir, Some(&base_commit), &ledger)
                     .unwrap();
                 let case = format!("apply={apply} record={record} mode={mode}");
-                if apply == 3 && !record {
-                    // 没有记录就分不清是谁删的：不擅自放回去，但要说出文件名。
+                if !record {
+                    // 没有记录时不能凭相同内容认定是谁改名或删除。
                     let skipped: Vec<_> = report
                         .skipped_details
                         .iter()
                         .map(|d| d.path.as_str())
                         .collect();
-                    assert_eq!(skipped, ["check.py"], "{case}");
-                    assert!(!sub.workdir.join("check.py").exists(), "{case}");
+                    let expected = match apply {
+                        0 | 1 => vec!["check.py", "renamed.py"],
+                        2 => vec!["lib/src/a.py", "lib/src/b.py", "src/a.py", "src/b.py"],
+                        _ => vec!["check.py"],
+                    };
+                    assert_eq!(skipped, expected, "{case}");
+                    assert!(
+                        report.skipped_details.iter().all(|d| !d.reason.is_empty()),
+                        "{case}"
+                    );
+                    assert!(report.restored.is_empty(), "{case}");
+                    assert_eq!(sub.tree(), changed_tree, "{case}");
                     continue;
                 }
                 assert!(
@@ -207,6 +238,226 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                 assert_eq!(sub.tree(), base_tree, "{case}");
             }
         }
+    }
+}
+
+#[test]
+fn preview_preserves_unrecorded_renames_and_keeps_recorded_changes() {
+    for scenario in 0..4 {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join("draft.txt"), "same\n").unwrap();
+        if scenario == 2 {
+            fs::write(fx.workdir.join("draft2.txt"), "same\n").unwrap();
+        }
+        let commit = match fx.manager.ensure_checkpoint(&fx.workdir, "test").unwrap() {
+            CheckpointOutcome::Created(meta) | CheckpointOutcome::Unchanged(meta) => meta.commit,
+            outcome => panic!("unexpected checkpoint outcome: {outcome:?}"),
+        };
+        fs::write(fx.workdir.join("check.py"), "agent change\n").unwrap();
+        fs::rename(fx.workdir.join("draft.txt"), fx.workdir.join("notes.txt")).unwrap();
+        if scenario == 2 {
+            fs::rename(fx.workdir.join("draft2.txt"), fx.workdir.join("notes2.txt")).unwrap();
+        }
+        let mut ledger = fx.ledger();
+        observe(&mut ledger, &[(FileChangeKind::Modify, "check.py", None)]);
+        if scenario == 0 {
+            let sha = sha_of(&fx.workdir.join("notes.txt"));
+            observe(
+                &mut ledger,
+                &[
+                    (FileChangeKind::Delete, "draft.txt", Some(&sha)),
+                    (FileChangeKind::Create, "notes.txt", None),
+                ],
+            );
+        }
+        if scenario == 3 {
+            fs::write(fx.workdir.join("notes.txt"), "user edit\n").unwrap();
+        }
+        let before = fx.tree();
+        let preview = fx
+            .manager
+            .preview_restore(&fx.workdir, &commit, &ledger)
+            .unwrap();
+        assert!(
+            preview.affected_files.contains(&"check.py".to_string()),
+            "scenario={scenario}"
+        );
+        for path in ["draft.txt", "notes.txt"] {
+            if scenario == 0 {
+                assert!(
+                    preview.affected_files.contains(&path.to_string()),
+                    "scenario={scenario} path={path}"
+                );
+            } else {
+                assert!(
+                    !preview.affected_files.contains(&path.to_string()),
+                    "scenario={scenario} path={path}"
+                );
+                assert!(
+                    preview.skipped_no_ledger.contains(&path.to_string()),
+                    "scenario={scenario} path={path}"
+                );
+            }
+        }
+        if scenario == 2 {
+            for path in ["draft2.txt", "notes2.txt"] {
+                assert!(preview.skipped_no_ledger.contains(&path.to_string()));
+                assert!(!preview.affected_files.contains(&path.to_string()));
+            }
+        }
+        assert_eq!(fx.tree(), before, "scenario={scenario}");
+    }
+}
+
+#[test]
+fn incomplete_move_record_keeps_both_ends_on_restore() {
+    for recorded_source in [false, true] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join("draft.txt"), "draft\n").unwrap();
+        let commit = fx.snapshot();
+        fs::rename(fx.workdir.join("draft.txt"), fx.workdir.join("notes.txt")).unwrap();
+        let mut ledger = fx.ledger();
+        if recorded_source {
+            observe(&mut ledger, &[(FileChangeKind::Delete, "draft.txt", None)]);
+        } else {
+            observe(&mut ledger, &[(FileChangeKind::Create, "notes.txt", None)]);
+        }
+        let before = fx.tree();
+        let preview = fx
+            .manager
+            .preview_restore(&fx.workdir, &commit, &ledger)
+            .unwrap();
+        assert!(
+            preview.affected_files.is_empty(),
+            "recorded_source={recorded_source}"
+        );
+        let report = fx
+            .manager
+            .restore(&fx.workdir, Some(&commit), &ledger)
+            .unwrap();
+        assert!(
+            report.restored.is_empty(),
+            "recorded_source={recorded_source}"
+        );
+        assert!(report.into_undo_files().is_empty());
+        assert_eq!(fx.tree(), before, "recorded_source={recorded_source}");
+    }
+}
+
+#[test]
+fn restore_and_redo_keep_unrecorded_renames_and_replay_recorded_changes() {
+    for recorded_move in [false, true] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join("draft.txt"), "draft\n").unwrap();
+        let initial = fx.tree();
+        let commit = fx.snapshot();
+        fs::write(fx.workdir.join("check.py"), "agent change\n").unwrap();
+        fs::rename(fx.workdir.join("draft.txt"), fx.workdir.join("notes.txt")).unwrap();
+        let mut ledger = fx.ledger();
+        observe(&mut ledger, &[(FileChangeKind::Modify, "check.py", None)]);
+        if recorded_move {
+            let sha = sha_of(&fx.workdir.join("notes.txt"));
+            observe(
+                &mut ledger,
+                &[
+                    (FileChangeKind::Delete, "draft.txt", Some(&sha)),
+                    (FileChangeKind::Create, "notes.txt", None),
+                ],
+            );
+        }
+        let before_restore = fx.tree();
+        let report = fx
+            .manager
+            .restore(&fx.workdir, Some(&commit), &ledger)
+            .unwrap();
+        assert!(report.restored.contains(&"check.py".to_string()));
+        if recorded_move {
+            assert_eq!(fx.tree(), initial);
+        } else {
+            assert!(!fx.workdir.join("draft.txt").exists());
+            assert_eq!(
+                fs::read_to_string(fx.workdir.join("notes.txt")).unwrap(),
+                "draft\n"
+            );
+            assert!(report.skipped_no_ledger.contains(&"draft.txt".to_string()));
+            assert!(report.skipped_no_ledger.contains(&"notes.txt".to_string()));
+        }
+        let mut undo_files = report.into_undo_files();
+        let undone = apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+        assert!(undone.contains(&"check.py".to_string()));
+        assert!(undo_files.is_empty());
+        assert_eq!(fx.tree(), before_restore, "recorded_move={recorded_move}");
+    }
+}
+
+#[test]
+fn redo_failed_move_destination_write_keeps_source_and_can_retry() {
+    for (source, dest) in [("a.txt", "z.txt"), ("z.txt", "a.txt")] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join(source), "draft\n").unwrap();
+        let commit = fx.snapshot();
+        fs::rename(fx.workdir.join(source), fx.workdir.join(dest)).unwrap();
+        let mut ledger = fx.ledger();
+        let sha = sha_of(&fx.workdir.join(dest));
+        observe(
+            &mut ledger,
+            &[
+                (FileChangeKind::Delete, source, Some(&sha)),
+                (FileChangeKind::Create, dest, None),
+            ],
+        );
+        let report = fx
+            .manager
+            .restore(&fx.workdir, Some(&commit), &ledger)
+            .unwrap();
+        let mut undo_files = report.into_undo_files();
+        assert!(
+            apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
+                Err(std::io::Error::other("injected destination sync failure"))
+            })
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(fx.workdir.join(source)).unwrap(),
+            "draft\n"
+        );
+        assert!(!fx.workdir.join(dest).exists());
+        assert_eq!(undo_files.len(), 2);
+        apply_restore_undo(&fx.workdir, &mut undo_files).unwrap();
+        assert!(!fx.workdir.join(source).exists());
+        assert_eq!(
+            fs::read_to_string(fx.workdir.join(dest)).unwrap(),
+            "draft\n"
+        );
+        assert!(undo_files.is_empty());
+    }
+}
+
+#[test]
+fn restore_failed_move_source_write_keeps_destination() {
+    for (source, dest) in [("a.txt", "z.txt"), ("z.txt", "a.txt")] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join(source), "draft\n").unwrap();
+        let commit = fx.snapshot();
+        fs::rename(fx.workdir.join(source), fx.workdir.join(dest)).unwrap();
+        let before = fx.tree();
+        let mut ledger = fx.ledger();
+        let sha = sha_of(&fx.workdir.join(dest));
+        observe(
+            &mut ledger,
+            &[
+                (FileChangeKind::Delete, source, Some(&sha)),
+                (FileChangeKind::Create, dest, None),
+            ],
+        );
+        assert!(
+            fx.manager
+                .restore_inner_with_sync(&fx.workdir, Some(&commit), &ledger, false, |_| {
+                    Err(std::io::Error::other("injected source sync failure"))
+                })
+                .is_err()
+        );
+        assert_eq!(fx.tree(), before, "source={source} dest={dest}");
     }
 }
 
@@ -242,12 +493,19 @@ fn untracked_rename_and_edited_rename_keep_user_content_with_reasons() {
             .manager
             .restore(&fx.workdir, Some(&commit), &ledger)
             .unwrap();
-        assert!(
-            report.skipped_details.is_empty(),
-            "{:?}",
-            report.skipped_details
-        );
-        assert_eq!(fx.tree(), before);
+        if record {
+            assert!(
+                report.skipped_details.is_empty(),
+                "{:?}",
+                report.skipped_details
+            );
+            assert_eq!(fx.tree(), before);
+        } else {
+            assert!(report.restored.is_empty());
+            assert_eq!(report.skipped_no_ledger, ["notes2.txt", "untracked.txt"]);
+            assert!(fx.workdir.join("notes2.txt").exists());
+            assert!(!fx.workdir.join("untracked.txt").exists());
+        }
     }
 
     // Rename followed by user edit on destination: neither end moves, reason shown.
@@ -286,7 +544,7 @@ fn untracked_rename_and_edited_rename_keep_user_content_with_reasons() {
             report
                 .skipped_details
                 .iter()
-                .any(|d| d.path == "check.py" && d.reason.contains("两端"))
+                .any(|d| d.path == "check.py" && !d.reason.is_empty())
         );
     }
 }
@@ -388,7 +646,7 @@ fn unledgered_rename_does_not_pair_edited_snapshot_file() {
         report
             .skipped_details
             .iter()
-            .any(|d| d.path == "check.py" && d.reason.contains("两端"))
+            .any(|d| d.path == "check.py" && d.reason.contains("来源未确认"))
     );
     assert!(
         report
@@ -425,7 +683,7 @@ fn apply_restore_undo_keeps_finished_files_when_a_later_file_fails() {
     assert_eq!(paths, vec!["check.py", "src/a.py"]);
 
     // Inject an fsync failure while undoing the second file.
-    let error = apply_restore_undo_with_sync(&fx.workdir, &mut undo_files, |_| {
+    let error = apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
         Err(std::io::Error::other("injected fsync failure"))
     })
     .unwrap_err();
@@ -668,7 +926,7 @@ fn undo_keeps_restored_file_when_fsync_fails() {
         .restore(&fx.workdir, Some(&commit), &ledger)
         .unwrap();
     let mut undo_files = report.into_undo_files();
-    let error = apply_restore_undo_with_sync(&fx.workdir, &mut undo_files, |_| {
+    let error = apply_restore_undo_report_with_sync(&fx.workdir, &mut undo_files, |_| {
         Err(std::io::Error::other("injected fsync failure"))
     })
     .unwrap_err();
@@ -880,3 +1138,248 @@ fn restore_and_undo_follow_symlink_target() {
         "undo must leave the symlink in place"
     );
 }
+
+fn observed_edit(path: &str, before: &str, after: &str) -> super::super::history::ToolFileChange {
+    use super::super::history::{FileRevision, ToolFileChange};
+    use crate::subagent::result::sha256_hex;
+
+    let revision = |text: &str| FileRevision {
+        sha: sha256_hex(text.as_bytes()),
+        text: Some(text.to_owned()),
+    };
+    ToolFileChange {
+        path: path.into(),
+        before: Some(revision(before)),
+        after: Some(revision(after)),
+        peer: None,
+        proven: true,
+        allow_merge: true,
+    }
+}
+
+#[test]
+fn sequential_branch_restores_reload_evidence_and_preserve_user_content() {
+    for mode in 0..3 {
+        let fx = fixture(mode);
+        let path = "src/a.py";
+        let values = ["a=1\n", "a=2\n", "a=3\n", "a=4\n"];
+        let mut steps = Vec::new();
+        for (index, revisions) in values.windows(2).enumerate() {
+            let checkpoint = fx.snapshot();
+            fs::write(fx.workdir.join(path), revisions[1]).unwrap();
+            let dispatch = format!("dispatch-{index}");
+            fx.manager
+                .store_tool_history(
+                    &fx.workdir,
+                    "session",
+                    &dispatch,
+                    vec![observed_edit(path, revisions[0], revisions[1])],
+                )
+                .unwrap();
+            steps.push((checkpoint, dispatch, revisions[0]));
+        }
+        let user = "def 我的函数():\n    return 42\n";
+        fs::write(fx.workdir.join(path), format!("{}{user}", values[3])).unwrap();
+        let reopened = CheckpointManager::new(fx.manager.state_dir(), CheckpointOptions::default());
+        for (checkpoint, dispatch, before) in steps.into_iter().rev() {
+            let history = reopened
+                .load_tool_history(&fx.workdir, "session", &[Some(dispatch)])
+                .unwrap();
+            let report = reopened
+                .restore_branch(&fx.workdir, &checkpoint, &history, false)
+                .unwrap();
+            assert_eq!(report.restored, [path]);
+            assert!(report.skipped_user_edits.is_empty());
+            assert_eq!(
+                fs::read_to_string(fx.workdir.join(path)).unwrap(),
+                format!("{before}{user}")
+            );
+        }
+    }
+}
+
+#[test]
+fn conflicting_branch_rewind_reports_lines_and_preserves_the_entire_file() {
+    let fx = fixture(2);
+    let path = "src/a.py";
+    let before = "a=1\n# middle\nb=2\n";
+    let after = "a=3\n# middle\nb=4\n";
+    let user = "a=99\n# middle\nb=4\n";
+    let file = fx.workdir.join(path);
+    fs::write(&file, before).unwrap();
+    let commit = fx.snapshot();
+    fs::write(&file, user).unwrap();
+    let history = vec![Some(vec![observed_edit(path, before, after)])];
+    let report = fx
+        .manager
+        .restore_branch(&fx.workdir, &commit, &history, false)
+        .unwrap();
+    assert_eq!(report.skipped_user_edits, [path]);
+    assert!(report.restored.is_empty());
+    assert!(
+        report.skipped_details[0]
+            .reason
+            .contains("工作区第 1 行冲突")
+    );
+    assert!(
+        report.skipped_details[0]
+            .reason
+            .contains("第 1 行、第 3 行")
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), user);
+}
+
+#[test]
+fn incomplete_or_ignored_branch_evidence_never_replaces_files() {
+    let fx = fixture(2);
+    let commit = fx.snapshot();
+    let path = "src/a.py";
+    fs::write(fx.workdir.join(path), "a=7\n").unwrap();
+    fs::write(fx.workdir.join(".env"), "SECRET=2\n").unwrap();
+    fx.manager
+        .store_tool_history(
+            &fx.workdir,
+            "session",
+            "with-history",
+            vec![
+                observed_edit(path, "a=1\n", "a=7\n"),
+                observed_edit(".env", "SECRET=1\n", "SECRET=2\n"),
+            ],
+        )
+        .unwrap();
+    let present = Some("with-history".into());
+    let history = fx
+        .manager
+        .load_tool_history(&fx.workdir, "session", &[present.clone()])
+        .unwrap();
+    let ignored = history[0]
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|file| file.path == ".env")
+        .unwrap();
+    assert!(!ignored.proven);
+    assert!(ignored.before.is_none() && ignored.after.is_none());
+    let history = fx
+        .manager
+        .load_tool_history(
+            &fx.workdir,
+            "session",
+            &[present, Some("interrupted".into())],
+        )
+        .unwrap();
+    let report = fx
+        .manager
+        .restore_branch(&fx.workdir, &commit, &history, false)
+        .unwrap();
+    assert!(report.restored.is_empty());
+    assert_eq!(fs::read_to_string(fx.workdir.join(path)).unwrap(), "a=7\n");
+    assert_eq!(
+        fs::read_to_string(fx.workdir.join(".env")).unwrap(),
+        "SECRET=2\n"
+    );
+}
+
+#[test]
+fn rollback_keeps_a_user_edit_made_while_a_later_replacement_syncs() {
+    let fx = fixture(2);
+    let commit = fx.snapshot();
+    let first = fx.workdir.join("src/a.py");
+    let second = fx.workdir.join("src/b.py");
+    fs::write(&first, "agent first\n").unwrap();
+    fs::write(&second, "agent second\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(
+        &mut ledger,
+        &[
+            (FileChangeKind::Modify, "src/a.py", None),
+            (FileChangeKind::Modify, "src/b.py", None),
+        ],
+    );
+    let calls = std::cell::Cell::new(0);
+    let error = fx
+        .manager
+        .restore_inner_with_sync(&fx.workdir, Some(&commit), &ledger, false, |file| {
+            file.sync_all()?;
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::write(&second, "user concurrent edit\n")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        CheckpointError::RestoreFailed {
+            rolled_back: true,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(first).unwrap(), "agent first\n");
+    assert_eq!(
+        fs::read_to_string(second).unwrap(),
+        "user concurrent edit\n"
+    );
+}
+
+#[test]
+fn redo_does_not_recreate_a_file_the_user_deleted_during_preparation() {
+    let fx = fixture(2);
+    let commit = fx.snapshot();
+    let file = fx.workdir.join("src/a.py");
+    fs::write(&file, "agent edit\n").unwrap();
+    let mut ledger = fx.ledger();
+    observe(&mut ledger, &[(FileChangeKind::Modify, "src/a.py", None)]);
+    let mut pending = fx
+        .manager
+        .restore(&fx.workdir, Some(&commit), &ledger)
+        .unwrap()
+        .into_undo_files();
+    let err = apply_restore_undo_report_with_sync(&fx.workdir, &mut pending, |stage| {
+        stage.sync_all()?;
+        fs::remove_file(&file)
+    })
+    .unwrap_err();
+    assert!(matches!(err, CheckpointError::RestoreRace { .. }));
+    assert!(!file.exists());
+    assert_eq!(pending.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_editor_that_kept_the_old_inode_can_still_save_after_undo_and_redo() {
+    use std::io::Write;
+
+    let fx = fixture(2);
+    let file = fx.workdir.join("src/a.py");
+    let commit = fx.snapshot();
+    fs::write(&file, "a=7\nuser line\n").unwrap();
+    let mut old_editor = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    let history = vec![Some(vec![observed_edit("src/a.py", "a=1\n", "a=7\n")])];
+    let report = fx
+        .manager
+        .restore_branch(&fx.workdir, &commit, &history, false)
+        .unwrap();
+    let old_archive = report.retained_originals[0].recovery_path.clone();
+    assert!(old_archive.starts_with(fx.manager.state_dir()));
+    writeln!(old_editor, "saved after undo").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a=1\nuser line\n");
+    assert_eq!(
+        fs::read_to_string(&old_archive).unwrap(),
+        "a=7\nuser line\nsaved after undo\n"
+    );
+
+    let mut redo_editor = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    let redo =
+        crate::checkpoint::apply_restore_undo_report(&fx.workdir, &mut report.into_undo_files())
+            .unwrap();
+    writeln!(redo_editor, "saved after redo").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a=7\nuser line\n");
+    assert_eq!(
+        fs::read_to_string(&redo.retained_originals[0].recovery_path).unwrap(),
+        "a=1\nuser line\nsaved after redo\n"
+    );
+}
+
+#[path = "undo_batch.rs"]
+mod batch_tests;

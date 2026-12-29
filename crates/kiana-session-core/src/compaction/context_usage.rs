@@ -170,6 +170,9 @@ fn usage_from_json_lenient(value: &JsonValue) -> Option<Usage> {
                 .and_then(|cost| cost.get("totalFromProvider"))
                 .and_then(JsonValue::as_bool),
         },
+        cache_read_evidence: object
+            .get("cacheReadEvidence")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
         web_search_requests: json_token_count(object.get("webSearchRequests"))
             .unwrap_or(0)
             .min(u32::MAX as u64) as u32,

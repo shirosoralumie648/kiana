@@ -63,7 +63,7 @@ test('stopped planning cannot dispatch; stale confirmation fails; staged retry l
   assert.equal(detail.timeline[0].kind,'created');
   assert.equal((await command('stale',{type:'cancel',taskId:ticket.taskId},detail.revision-1)).status,409);
   ws.send({type:'stream_chunk',taskId:ticket.taskId,content:JSON.stringify({
-    type:'approval_request',requestId:'approval-1',ticketId:'local-ticket',project:'docs',
+    type:'approval_request',requestId:'approval-1',instanceId:'fixture-instance',ticketId:'local-ticket',project:'docs',
     workId:1,runId:'device-run',tool:'exec',summary:'read-only summary marker',reason:'Confirm fixture step',
     expiresAt:Date.now()+60_000,allowOnce:false,allowTicket:false
   })});
@@ -72,8 +72,8 @@ test('stopped planning cannot dispatch; stale confirmation fails; staged retry l
     return current.ticket.approvals.length===1&&current;
   });
   assert.ok(detail.timeline.some(event=>event.kind==='execution_acknowledged'));
-  assert.equal((await command('decide',{type:'decide',taskId:ticket.taskId,requestId:'approval-1',
-    decision:'deny',confirmed:true},detail.revision)).status,200);
+  assert.equal((await command('decide',{type:'decide',taskId:ticket.taskId,requestId:'approval-1',instanceId:'fixture-instance',
+    decision:'deny',reason:'这次只留草稿',confirmed:true},detail.revision)).status,200);
   assert.match((await ws.read('stream_chunk')).content,/approval_decision/u);
   detail=await (await f.send(path,owner)).json();
   assert.deepEqual(detail.approvalHistory.map(({actorKind,executorDevice,tool,outcome})=>({actorKind,executorDevice,tool,outcome})),
@@ -118,7 +118,7 @@ test('real local D1 serves bounded history pages on ten thousand archived rows',
   const sql=`WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
    INSERT INTO pm_console_messages(desk,revision,position,at,role,text)
    SELECT desk,0,n,${Date.now()},'user',printf('synthetic archive row %05d',n)
-   FROM (SELECT desk FROM pm_console_snapshots LIMIT 1),numbers`;
+   FROM (SELECT desk FROM pm_console_snapshots_v2 LIMIT 1),numbers`;
   const cwd=fileURLToPath(new URL('..',import.meta.url));
   const wrangler=fileURLToPath(new URL('../node_modules/wrangler/bin/wrangler.js',import.meta.url));
   const env={...process.env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};

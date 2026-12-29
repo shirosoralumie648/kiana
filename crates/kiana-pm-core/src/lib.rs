@@ -6,6 +6,7 @@
 mod advice;
 mod brief;
 mod planner;
+mod progress;
 pub use advice::{Advice, Proposal};
 pub use brief::WorkProposal;
 pub use planner::PlanReview;
@@ -17,6 +18,7 @@ pub mod reasons;
 mod review;
 mod routing;
 mod store;
+mod timing;
 
 pub use history::{Outcome, RecentRate, TaskKind, recent_rate};
 use kiana_protocol::mesh_sync::relay::{
@@ -79,6 +81,10 @@ pub fn valid_alias(alias: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn text_ok(value: &str, limit: usize) -> bool {
     !value.trim().is_empty()
         && value.len() <= limit
@@ -100,6 +106,7 @@ pub fn validate_brief(objective: &str, checks: &[String]) -> Result<(), String> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    ReworkObjectiveTooLong,
     Conflict,
     Full,
     Unavailable,
@@ -136,6 +143,13 @@ pub enum Action {
         network: bool,
         #[serde(default)]
         timeout_seconds: Option<u32>,
+        #[serde(default)]
+        time: Option<TicketTime>,
+    },
+    SetTime {
+        task_id: String,
+        time: Option<TicketTime>,
+        confirmed: bool,
     },
     Redispatch {
         task_id: String,
@@ -167,6 +181,8 @@ pub enum Action {
     Decide {
         task_id: String,
         request_id: String,
+        #[serde(default)]
+        instance_id: Option<String>,
         decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
         #[serde(default)]
         reason: Option<String>,
@@ -268,6 +284,16 @@ pub struct Message {
     pub task_id: Option<String>,
 }
 
+/// One-off time constraints. Instants are Unix milliseconds; timezone records
+/// the user's explicit zone for display and subsequent confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TicketTime {
+    pub earliest_start: Option<u64>,
+    pub deadline: Option<u64>,
+    pub timezone: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ticket {
@@ -282,6 +308,12 @@ pub struct Ticket {
     pub attention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TicketTime>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub time_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
     pub expires_at: u64,
     pub updated_at: u64,
     pub ticket_id: Option<String>,
@@ -309,6 +341,57 @@ pub struct Ticket {
     pub rework_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     answered: Vec<String>,
+    /// Decisions awaiting an authenticated device result. User text is not stored here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<PendingApproval>,
+    /// A card disappeared from an unverified device observation. Never infer a decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_approvals: Vec<String>,
+    /// Durable receipt identities for idempotent acknowledgement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_receipts: Vec<ApprovalReceipt>,
+}
+
+/// An approval decision remains uncertain until the assigned device confirms it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub decision_id: String,
+    pub instance_id: Option<String>,
+    pub decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
+    pub submitted_at: u64,
+}
+
+/// A device result already recorded for this decision identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalReceipt {
+    pub request_id: String,
+    pub decision_id: String,
+    pub outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+}
+
+impl Ticket {
+    /// Whether a matching result is already durable and can be acknowledged.
+    pub fn knows_approval_receipt(
+        &self,
+        request_id: &str,
+        decision_id: &str,
+        outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+    ) -> bool {
+        use kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome;
+        (outcome == WorkApprovalOutcome::Unknown
+            && self
+                .pending_approvals
+                .iter()
+                .any(|p| p.request_id == request_id && p.decision_id == decision_id))
+            || self.approval_receipts.iter().any(|receipt| {
+                receipt.request_id == request_id
+                    && receipt.decision_id == decision_id
+                    && receipt.outcome == outcome
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

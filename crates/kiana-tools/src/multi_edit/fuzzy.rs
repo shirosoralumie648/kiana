@@ -42,11 +42,12 @@ pub(super) fn matches(content: &str, old_text: &str) -> Vec<CandidateMatch> {
     let mut candidates: Vec<(usize, f64)> = Vec::new();
     let stripped_search = non_whitespace(&search_block).collect::<String>();
     for (start, window) in normalized_lines.windows(window_size).enumerate() {
-        let last = window_size - 1;
-        // A fuzzy match replaces whole lines, so the boundary lines cannot contain
-        // a prefix or suffix that was omitted from oldText.
-        if !non_whitespace(&window[0]).eq(non_whitespace(&normalized_search[0]))
-            || !non_whitespace(&window[last]).eq(non_whitespace(&normalized_search[last]))
+        // Only indentation and trailing whitespace are safe to disregard. Internal
+        // whitespace may be data, for example inside a string literal.
+        if window
+            .iter()
+            .zip(&normalized_search)
+            .any(|(actual, expected)| actual.trim() != expected.trim())
         {
             continue;
         }
@@ -110,6 +111,16 @@ enum IndentUnit {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IndentError;
+
+pub(super) fn align_preserving_punctuation(
+    target: &str,
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<String, IndentError> {
+    let preserved = preserve_original_punctuation(old_text, target, new_text)?;
+    align(target, content, old_text, &preserved)
+}
 
 /// 把替换文本按文件实际的缩进单位换算到目标块所在层级。
 ///
@@ -282,20 +293,63 @@ pub(super) fn preserve_original_punctuation(
     old_text: &str,
     original: &str,
     new_text: &str,
-) -> String {
+) -> Result<String, IndentError> {
     if new_text.is_empty() || original.is_empty() {
-        return new_text.to_string();
+        return Ok(new_text.to_string());
     }
     let old_chars: Vec<char> = old_text.chars().collect();
     let original_chars: Vec<char> = original.chars().collect();
-    let mut origin_map: Vec<Option<char>> = vec![None; old_chars.len()];
-    for (old_index, original_index) in lcs_char_pairs(&old_chars, &original_chars, chars_equivalent)
+    let old_spaces = internal_whitespace_positions(&old_chars);
+    let original_spaces = internal_whitespace_positions(&original_chars);
+    if old_spaces.len() != original_spaces.len() {
+        return Err(IndentError);
+    }
+    let origin_pairs = lcs_char_pairs(&old_chars, &original_chars, chars_equivalent);
+    if old_chars.len().saturating_mul(original_chars.len()) > 1_000_000
+        && has_unmapped_punctuation(&original_chars, &origin_pairs, false)
     {
+        return Err(IndentError);
+    }
+    let mut origin_map: Vec<Option<char>> = vec![None; old_chars.len()];
+    for (old_index, original_index) in origin_pairs {
         origin_map[old_index] = original_chars.get(original_index).copied();
     }
     let new_chars: Vec<char> = new_text.chars().collect();
     let mut result = new_chars.clone();
-    for (old_index, new_index) in lcs_char_pairs(&old_chars, &new_chars, chars_identical) {
+    let new_pairs = lcs_char_pairs(&old_chars, &new_chars, chars_identical);
+    if old_chars.len().saturating_mul(new_chars.len()) > 1_000_000
+        && has_unmapped_punctuation(&old_chars, &new_pairs, true)
+    {
+        return Err(IndentError);
+    }
+    // An equivalent Unicode space can be restored only if the unchanged old
+    // position maps to a position in the replacement. Otherwise it is ambiguous.
+    let new_spaces = internal_whitespace_positions(&new_chars);
+    // Only a shared prefix or suffix gives an unambiguous position without
+    // choosing between repeated LCS matches. Precompute indices and lines so
+    // many equivalent spaces stay linear in the size of the text.
+    let mut stable = vec![None; old_chars.len()];
+    for (old_index, new_index) in prefix_suffix_pairs(&old_chars, &new_chars, chars_identical) {
+        stable[old_index] = Some(new_index);
+    }
+    let old_lines = line_numbers(&old_chars);
+    let new_lines = line_numbers(&new_chars);
+    for (ordinal, (&old_index, &original_index)) in
+        old_spaces.iter().zip(&original_spaces).enumerate()
+    {
+        if old_chars[old_index] == original_chars[original_index] {
+            continue;
+        }
+        if old_spaces.len() != new_spaces.len() {
+            return Err(IndentError);
+        }
+        let new_index = new_spaces[ordinal];
+        if stable[old_index] != Some(new_index) || old_lines[old_index] != new_lines[new_index] {
+            return Err(IndentError);
+        }
+        result[new_index] = original_chars[original_index];
+    }
+    for (old_index, new_index) in new_pairs {
         let Some(original_char) = origin_map.get(old_index).copied().flatten() else {
             continue;
         };
@@ -303,7 +357,59 @@ pub(super) fn preserve_original_punctuation(
             result[new_index] = original_char;
         }
     }
-    result.into_iter().collect()
+    Ok(result.into_iter().collect())
+}
+
+fn line_numbers(chars: &[char]) -> Vec<usize> {
+    let mut line = 0;
+    chars
+        .iter()
+        .map(|ch| {
+            let current = line;
+            if *ch == '\n' {
+                line += 1;
+            }
+            current
+        })
+        .collect()
+}
+
+fn internal_whitespace_positions(chars: &[char]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let end = chars[start..]
+            .iter()
+            .position(|ch| *ch == '\n')
+            .map_or(chars.len(), |offset| start + offset);
+        let line = &chars[start..end];
+        let first = line
+            .iter()
+            .position(|ch| !ch.is_whitespace())
+            .unwrap_or(line.len());
+        let last = line
+            .iter()
+            .rposition(|ch| !ch.is_whitespace())
+            .map_or(first, |index| index + 1);
+        positions.extend(
+            (first..last)
+                .filter(|index| line[*index].is_whitespace())
+                .map(|index| start + index),
+        );
+        start = end.saturating_add(1);
+    }
+    positions
+}
+
+fn has_unmapped_punctuation(chars: &[char], pairs: &[(usize, usize)], left: bool) -> bool {
+    let mut mapped = vec![false; chars.len()];
+    for &(a, b) in pairs {
+        mapped[if left { a } else { b }] = true;
+    }
+    chars
+        .iter()
+        .zip(mapped)
+        .any(|(ch, mapped)| !mapped && punctuation_class(*ch).is_some())
 }
 
 fn punctuation_class(character: char) -> Option<u8> {

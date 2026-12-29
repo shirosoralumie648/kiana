@@ -7,6 +7,7 @@ use crate::bash::{BashOperationError, TimeoutPolicy, js_number_text};
 
 tokio::task_local! {
     static MANAGED_TIMEOUT: ();
+    static RAW_OUTPUT: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
 }
 
 /// Run a shell tool call whose execution lifetime is managed by the host.
@@ -48,5 +49,81 @@ pub(crate) fn resolve_timeout_ms_clamped(
             }
             Ok((seconds * 1000.0, None))
         }
+    }
+}
+
+thread_local! {
+    static PREVIEW_NOTICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark a synchronous UI-only callback, restoring the previous flag even on panic.
+pub(crate) fn with_preview_notice<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PREVIEW_NOTICE.set(self.0);
+        }
+    }
+    let reset = Reset(PREVIEW_NOTICE.replace(true));
+    let result = f();
+    drop(reset);
+    result
+}
+
+/// Capture the raw shell byte stream for a host-managed task.
+pub async fn with_raw_output<F: std::future::Future>(
+    callback: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>,
+    execution: F,
+) -> F::Output {
+    RAW_OUTPUT.scope(callback, execution).await
+}
+
+pub(crate) fn raw_output_callback() -> Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>> {
+    let callback = RAW_OUTPUT.try_with(Clone::clone).ok();
+    if let Some(callback) = &callback {
+        callback(&[]);
+    }
+    callback
+}
+
+/// Capture even after the preview accumulator has failed, until the stream closes.
+pub(crate) fn capture_if_accepting(
+    callback: &Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    data: &[u8],
+    accepting: bool,
+) -> bool {
+    if accepting
+        && !PREVIEW_NOTICE.get()
+        && let Some(callback) = callback
+    {
+        callback(data);
+    }
+    accepting
+}
+
+#[cfg(test)]
+mod raw_capture_tests {
+    use super::*;
+    use crate::output_accumulator::{OutputAccumulator, OutputAccumulatorOptions};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn raw_capture_continues_after_accumulator_failure() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let callback: Option<Arc<dyn Fn(&[u8]) + Send + Sync>> = Some(Arc::new(move |data| {
+            sink.lock().unwrap().extend_from_slice(data);
+        }));
+        let mut accumulator = OutputAccumulator::new(OutputAccumulatorOptions::default());
+        accumulator.finish().unwrap();
+        let mut failed = false;
+        for data in [b"first".as_slice(), b"second", b"third"] {
+            if capture_if_accepting(&callback, data, true) && !failed {
+                failed = accumulator.append(data).is_err();
+            }
+        }
+        assert!(failed);
+        assert_eq!(*captured.lock().unwrap(), b"firstsecondthird");
+        assert!(!capture_if_accepting(&callback, b"late", false));
     }
 }

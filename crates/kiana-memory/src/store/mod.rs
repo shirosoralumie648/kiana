@@ -144,6 +144,17 @@ pub struct Manifest {
     pub errors: Vec<ScanError>,
 }
 
+/// Recall-only scan: keep inactive headers as context, but do not offer them as candidates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecallScan {
+    /// All read headers, including context required for scope and alias validation.
+    pub manifest: Manifest,
+    /// Number of entries belonging to the original, unexpanded manifest.
+    pub base_count: usize,
+    /// Paths whose reliable headers show an inactive validity interval.
+    pub inactive_paths: Vec<PathBuf>,
+}
+
 /// 单次写入操作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOperation {

@@ -273,3 +273,266 @@ async fn prompt_waits_for_full_agent_loop_when_retry_produces_tool_calls() {
     })
     .await;
 }
+
+struct RetryAfterHttp {
+    calls: Mutex<Vec<(tokio::time::Instant, std::time::Instant)>>,
+}
+
+impl kiana_ai::http::HttpClient for RetryAfterHttp {
+    fn execute<'a>(
+        &'a self,
+        _request: kiana_ai::http::HttpRequest,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<kiana_ai::http::HttpResponse, kiana_ai::http::HttpError>,
+    > {
+        Box::pin(async move {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((tokio::time::Instant::now(), std::time::Instant::now()));
+                calls.len() == 1
+            };
+            let (status, headers, body) = if first {
+                (
+                    429,
+                    [("retry-after".into(), "6".into())].into_iter().collect(),
+                    r#"{"error":{"message":"slow down"}}"#,
+                )
+            } else {
+                (
+                    200,
+                    Default::default(),
+                    concat!(
+                        "data: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"}}]}\n\n",
+                        "data: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                )
+            };
+            Ok(kiana_ai::http::HttpResponse {
+                response: kiana_ai::types::ProviderResponse { status, headers },
+                body: Box::pin(futures::stream::once(
+                    async move { Ok(body.as_bytes().into()) },
+                )),
+            })
+        })
+    }
+}
+
+async fn rate_limit_harness(
+    provider_retries: u32,
+    session_retries: i64,
+    cap_ms: i64,
+) -> (Harness, Arc<RetryAfterHttp>) {
+    let http = Arc::new(RetryAfterHttp {
+        calls: Mutex::default(),
+    });
+    let transport = Arc::clone(&http);
+    let harness = create_harness(HarnessOptions {
+        settings: Some(retry_settings(session_retries, Some(cap_ms))),
+        stream_fn: Some(Arc::new(move |mut model, context, options| {
+            let transport = Arc::clone(&transport);
+            Box::pin(async move {
+                model.api = "openai-completions".into();
+                model.base_url = "https://mock.example.test/v1".into();
+                let mut options = options.unwrap_or_default();
+                options.base.api_key = Some("test-key".into());
+                options.base.max_retries = Some(provider_retries);
+                options.base.fetch = Some(transport);
+                kiana_ai::api::openai_completions::stream_simple(&model, &context, options)
+            })
+        })),
+        ..Default::default()
+    })
+    .await;
+    (harness, http)
+}
+
+#[tokio::test(start_paused = true)]
+async fn respects_retry_after_with_either_retry_layer_enabled() {
+    run(async {
+        for (provider_retries, session_retries) in [(0, 1), (1, 0), (1, 1)] {
+            let (harness, http) =
+                rate_limit_harness(provider_retries, session_retries, 10_000).await;
+            harness
+                .session
+                .prompt("Test".into(), PromptOptions::default())
+                .await
+                .unwrap();
+            {
+                let calls = http.calls.lock().unwrap();
+                assert_eq!(
+                    calls.len(),
+                    2,
+                    "provider retries {provider_retries}, session retries {session_retries}"
+                );
+                let virtual_wait = calls[1].0 - calls[0].0;
+                let wall_time_spent_handling_response = calls[1].1 - calls[0].1;
+                assert!(virtual_wait + wall_time_spent_handling_response >= Duration::from_secs(6));
+            }
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_stops_when_retry_after_exceeds_the_wait_cap() {
+    run(async {
+        let (harness, http) = rate_limit_harness(0, 1, 1000).await;
+        let error = harness
+            .session
+            .prompt("Test".into(), PromptOptions::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Retry after"), "{error}");
+        assert!(error.to_string().contains("slow down"), "{error}");
+        assert_eq!(http.calls.lock().unwrap().len(), 1);
+        assert!(harness.events_of_type("auto_retry_start").is_empty());
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_rate_limit_retry_when_agent_wall_clock_budget_is_too_short() {
+    run(async {
+        for provider_retries in [0, 1] {
+            let (harness, http) = rate_limit_harness(provider_retries, 1, 10_000).await;
+            let config = kiana_agent_core::budget::BudgetConfig::new()
+                .with_max_wall_clock(Duration::from_secs(3));
+            let budget = kiana_agent_core::budget::budget_handle(config, &harness.agent.model());
+            harness.agent.set_budget(Some(budget));
+            let error = harness
+                .session
+                .prompt("Test".into(), PromptOptions::default())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Retry after"), "{error}");
+            assert_eq!(http.calls.lock().unwrap().len(), 1);
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancels_a_session_wait_for_retry_after() {
+    run(async {
+        let (harness, http) = rate_limit_harness(0, 1, 10_000).await;
+        let retry_started = Arc::new(tokio::sync::Notify::new());
+        let sink = retry_started.clone();
+        let _unsubscribe = harness.session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                sink.notify_one();
+            }
+        }));
+        let session = harness.session.clone();
+        let prompt = tokio::task::spawn_local(async move {
+            session
+                .prompt("Test".into(), PromptOptions::default())
+                .await
+        });
+        retry_started.notified().await;
+        harness.session.abort_retry();
+        prompt.await.unwrap().unwrap();
+        assert_eq!(http.calls.lock().unwrap().len(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// Exercise the real streaming parser through the session and `/usage` formatter.
+struct CacheEvidenceHttp {
+    calls: AtomicUsize,
+}
+
+impl kiana_ai::http::HttpClient for CacheEvidenceHttp {
+    fn execute<'a>(
+        &'a self,
+        _request: kiana_ai::http::HttpRequest,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<kiana_ai::http::HttpResponse, kiana_ai::http::HttpError>,
+    > {
+        Box::pin(async move {
+            let usage = match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    r#"{"prompt_tokens":1000,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":800}}"#
+                }
+                1 => {
+                    r#"{"prompt_tokens":100,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}"#
+                }
+                _ => r#"{"prompt_tokens":1000,"completion_tokens":1}"#,
+            };
+            let body = format!(
+                concat!(
+                    "data: {{\"id\":\"test\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Done\"}}}}]}}\n\n",
+                    "data: {{\"id\":\"test\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                usage
+            );
+            Ok(kiana_ai::http::HttpResponse {
+                response: kiana_ai::types::ProviderResponse {
+                    status: 200,
+                    headers: Default::default(),
+                },
+                body: Box::pin(futures::stream::once(async move {
+                    Ok(body.into_bytes().into())
+                })),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn provider_cache_receipts_flow_into_session_usage_display() {
+    run(async {
+        let transport = Arc::new(CacheEvidenceHttp {
+            calls: AtomicUsize::new(0),
+        });
+        let harness = create_harness(HarnessOptions {
+            stream_fn: Some(Arc::new(move |mut model, context, options| {
+                let transport = Arc::clone(&transport);
+                Box::pin(async move {
+                    model.api = "openai-completions".into();
+                    model.base_url = "https://mock.example.test/v1".into();
+                    let mut options = options.unwrap_or_default();
+                    options.base.api_key = Some("test-key".into());
+                    options.base.fetch = Some(transport);
+                    kiana_ai::api::openai_completions::stream_simple(&model, &context, options)
+                })
+            })),
+            ..Default::default()
+        })
+        .await;
+        for prompt in ["first", "second", "third"] {
+            harness
+                .session
+                .prompt(prompt.into(), PromptOptions::default())
+                .await
+                .unwrap();
+        }
+        let stats = harness.session.get_session_stats();
+        let evidence = stats.tokens.cache_read_evidence.unwrap();
+        assert_eq!(
+            (evidence.reported_read, evidence.reported_prompt),
+            (800, 1100)
+        );
+        assert_eq!(
+            (evidence.reported_requests, evidence.unreported_requests),
+            (2, 1)
+        );
+        let display = kiana_session::readonly_commands::format_usage(
+            &harness.session,
+            kiana_session::readonly_commands::OutputFormat::Text,
+        );
+        assert!(display.contains("73%"), "{display}");
+        assert!(display.contains("1 次请求未报告"), "{display}");
+        harness.cleanup();
+    })
+    .await;
+}

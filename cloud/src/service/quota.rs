@@ -34,6 +34,57 @@ struct Ceilings {
     monthly: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+enum CeilingUpdate {
+    Missing,
+    Present(Option<u64>),
+}
+
+impl Default for CeilingUpdate {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl CeilingUpdate {
+    fn value(self) -> Option<u64> {
+        match self {
+            Self::Missing => None,
+            Self::Present(value) => value,
+        }
+    }
+
+    fn present(self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+}
+
+fn deserialize_ceiling_update<'de, D>(deserializer: D) -> Result<CeilingUpdate, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(CeilingUpdate::Present)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CeilingPatch {
+    expected_account_id: String,
+    expected_unit: Unit,
+    #[serde(default, deserialize_with = "deserialize_ceiling_update")]
+    five_hour: CeilingUpdate,
+    #[serde(default, deserialize_with = "deserialize_ceiling_update")]
+    weekly: CeilingUpdate,
+    #[serde(default, deserialize_with = "deserialize_ceiling_update")]
+    monthly: CeilingUpdate,
+}
+
+impl CeilingPatch {
+    fn values(&self) -> [CeilingUpdate; 3] {
+        [self.five_hour, self.weekly, self.monthly]
+    }
+}
+
 impl Ceilings {
     fn values(&self) -> [Option<u64>; 3] {
         [self.five_hour, self.weekly, self.monthly]
@@ -170,7 +221,7 @@ pub(super) async fn windows(
 pub(super) async fn status(db: &D1Database, env: &Env, account: &str) -> Api {
     let at = now();
     let Some(policy) = windows(db, env, account, at, false).await? else {
-        return json(json!({"unit":null,"windows":[],"timezone":"UTC"}));
+        return json(json!({"accountId":account,"unit":null,"windows":[],"timezone":"UTC"}));
     };
     let used = balances(db, account, &policy).await?;
     let windows = policy
@@ -216,6 +267,26 @@ async fn balances(db: &D1Database, account: &str, policy: &Admission) -> Api<[u6
     .await?
     .ok_or(CONFIG_ERROR)?;
     Ok(["a", "b", "c"].map(|name| row[name].as_u64().unwrap_or_default()))
+}
+
+/// Recheck a deferred quota warning against current limits and balances.
+/// No new window or notice record is created by this read-only check.
+pub(super) async fn alert_still_active(
+    db: &D1Database,
+    env: &Env,
+    account: &str,
+    at: u64,
+) -> Api<bool> {
+    let Some(policy) = windows(db, env, account, at, false).await? else {
+        return Ok(false);
+    };
+    let used = balances(db, account, &policy).await?;
+    Ok(policy.windows.iter().zip(used).any(|(window, used)| {
+        window.end > at
+            && window
+                .limit
+                .is_some_and(|limit| used.saturating_mul(100) >= limit.saturating_mul(75))
+    }))
 }
 
 pub(super) async fn notice(
@@ -279,6 +350,52 @@ pub(super) async fn update_soft(
             number(limits.five_hour),
             number(limits.weekly),
             number(limits.monthly),
+        ],
+    )
+    .await?;
+    status(db, env, account).await
+}
+
+pub(super) async fn patch_soft(
+    req: &mut Request,
+    db: &D1Database,
+    env: &Env,
+    account: &str,
+) -> Api {
+    let settings = config(env)?.ok_or(NOT_FOUND)?;
+    let update: CeilingPatch = body(req, 1024).await?;
+    if update.expected_account_id != account || update.expected_unit != settings.unit {
+        return Err(Fault(409, "quota_context_changed"));
+    }
+    if update
+        .values()
+        .into_iter()
+        .zip(settings.ceilings().values())
+        .any(|(soft, hard)| {
+            soft.value()
+                .is_some_and(|soft| soft == 0 || hard.is_none_or(|hard| soft > hard))
+        })
+    {
+        return Err(INVALID);
+    }
+    let number = |field: CeilingUpdate| field.value().map_or(wasm_bindgen::JsValue::NULL, ms);
+    let present = |field: CeilingUpdate| ms(if field.present() { 1 } else { 0 });
+    run(
+        db,
+        "INSERT INTO model_quota_soft VALUES(?,?,?,?,?)
+        ON CONFLICT(account_id) DO UPDATE SET unit=excluded.unit,
+        five_hour=CASE WHEN model_quota_soft.unit<>excluded.unit OR ? THEN excluded.five_hour ELSE model_quota_soft.five_hour END,
+        weekly=CASE WHEN model_quota_soft.unit<>excluded.unit OR ? THEN excluded.weekly ELSE model_quota_soft.weekly END,
+        monthly=CASE WHEN model_quota_soft.unit<>excluded.unit OR ? THEN excluded.monthly ELSE model_quota_soft.monthly END",
+        &[
+            account.into(),
+            settings.unit.name().into(),
+            number(update.five_hour),
+            number(update.weekly),
+            number(update.monthly),
+            present(update.five_hour),
+            present(update.weekly),
+            present(update.monthly),
         ],
     )
     .await?;

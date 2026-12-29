@@ -102,7 +102,7 @@ pub(super) async fn wait_for_child(
             }
             _ = offline_sleep.as_mut(), if !offline_hinted => {
                 offline_hinted = true;
-                on_data(OFFLINE_HINT.as_bytes());
+                crate::bash_timeout::with_preview_notice(|| on_data(OFFLINE_HINT.as_bytes()));
             }
         }
     };
@@ -153,5 +153,58 @@ mod tests {
         ] {
             assert!(may_use_network(remote), "{remote}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_hint_is_preview_only_and_not_raw_process_output() {
+        use std::process::Stdio;
+        use std::sync::{Arc, Mutex};
+
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf 'start\\n'; exec sleep 30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let preview = Arc::new(Mutex::new(Vec::new()));
+        let sink = raw.clone();
+        let callback: Option<Arc<dyn Fn(&[u8]) + Send + Sync>> = Some(Arc::new(move |bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+        }));
+        let notice = tokio::sync::Notify::new();
+        let update = |bytes: &[u8]| {
+            preview.lock().unwrap().extend_from_slice(bytes);
+            crate::bash_timeout::capture_if_accepting(&callback, bytes, true);
+            if bytes == OFFLINE_HINT.as_bytes() {
+                notice.notify_one();
+            }
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let sandbox = SandboxManager::new(kiana_sandbox::SandboxPolicy::read_only(), temp.path());
+        let cancel = CancellationToken::new();
+        let wait = wait_for_child(
+            &mut child,
+            "curl example.com",
+            &update,
+            None,
+            Some(&cancel),
+            Some(&sandbox),
+        );
+        tokio::pin!(wait);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::select! {
+                _ = notice.notified() => cancel.cancel(),
+                _ = &mut wait => panic!("child ended before the hint"),
+            }
+            wait.await.0.expect("wait succeeded");
+        })
+        .await
+        .expect("hint and child cleanup");
+        assert_eq!(*raw.lock().unwrap(), b"start\n");
+        assert!(String::from_utf8_lossy(&preview.lock().unwrap()).contains(OFFLINE_HINT));
     }
 }

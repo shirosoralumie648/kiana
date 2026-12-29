@@ -4,6 +4,44 @@
 use super::*;
 use crate::subagent::result::sha256_hex;
 use kiana_pm_core::{Desk, Store};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    desk: Desk,
+}
+
+fn read_snapshot(bytes: &[u8]) -> io::Result<Desk> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    if value.get("version").is_some() {
+        let snapshot: Snapshot = serde_json::from_value(value).map_err(io::Error::other)?;
+        if !matches!(snapshot.version, 2 | 3) {
+            return Err(io::Error::other("unsupported account PM snapshot version"));
+        }
+        if snapshot.version == 2 {
+            return old_snapshot(snapshot.desk);
+        }
+        Ok(snapshot.desk)
+    } else {
+        let desk = serde_json::from_value(value).map_err(io::Error::other)?;
+        old_snapshot(desk)
+    }
+}
+
+fn old_snapshot(desk: Desk) -> io::Result<Desk> {
+    if desk.tickets.iter().any(|ticket| {
+        !ticket.pending_approvals.is_empty()
+            || !ticket.uncertain_approvals.is_empty()
+            || !ticket.approval_receipts.is_empty()
+    }) {
+        return Err(io::Error::other(
+            "approval state requires account PM snapshot v3",
+        ));
+    }
+    Ok(desk)
+}
 
 pub struct AccountDesk {
     path: PathBuf,
@@ -28,13 +66,20 @@ impl Store for AccountDesk {
     type Failure = io::Error;
     async fn load(&self) -> io::Result<Desk> {
         match private_bytes(&self.path, 2 * 1024 * 1024) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Ok(bytes) => read_snapshot(&bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Desk::default()),
             Err(e) => Err(e),
         }
     }
     async fn save(&self, state: &Desk) -> io::Result<()> {
-        write_atomic(&self.path, &private_json(state)?, AtomicWriteMode::Private)
+        write_atomic(
+            &self.path,
+            &private_json(&Snapshot {
+                version: 3,
+                desk: state.clone(),
+            })?,
+            AtomicWriteMode::Private,
+        )
     }
 }
 
@@ -42,6 +87,67 @@ impl Store for AccountDesk {
 mod tests {
     use super::*;
     use kiana_pm_core::{Action, Request, apply};
+
+    #[tokio::test]
+    async fn old_and_v2_snapshots_migrate_to_v3_and_future_versions_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let desk = AccountDesk::open(root.path(), "https://accounts.example", "first").unwrap();
+        for bytes in [
+            private_json(&Desk::default()).unwrap(),
+            private_json(&Snapshot {
+                version: 2,
+                desk: Desk::default(),
+            })
+            .unwrap(),
+        ] {
+            write_atomic(&desk.path, &bytes, AtomicWriteMode::Private).unwrap();
+            let loaded = desk.load().await.unwrap();
+            desk.save(&loaded).await.unwrap();
+            let written = private_bytes(&desk.path, 2 * 1024 * 1024).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!(value["version"], 3);
+            assert!(serde_json::from_slice::<Desk>(&written).is_err());
+            assert_eq!(read_snapshot(&written).unwrap().revision, loaded.revision);
+        }
+        let future = private_json(&Snapshot {
+            version: 4,
+            desk: Desk::default(),
+        })
+        .unwrap();
+        assert!(read_snapshot(&future).is_err());
+    }
+
+    #[tokio::test]
+    async fn ticket_time_survives_account_reopen_and_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || AccountDesk::open(root.path(), "https://accounts.example", "first").unwrap();
+        let desk = open();
+        let request: Request = serde_json::from_str(
+            r#"{"id":"time","action":{"type":"message","text":"@docs 检查 README.md 是否存在"}}"#,
+        )
+        .unwrap();
+        let (mut state, _) = apply(&desk, &[], request, 1_000).await.unwrap();
+        state.tickets[0].time = Some(kiana_pm_core::TicketTime {
+            earliest_start: Some(10_000),
+            deadline: Some(20_000),
+            timezone: "+08:00".into(),
+        });
+        desk.save(&state).await.unwrap();
+        drop(desk);
+        let desk = open();
+        let state = desk.load().await.unwrap();
+        assert_eq!(
+            state.tickets[0].time.as_ref().unwrap().earliest_start,
+            Some(10_000)
+        );
+        desk.save(&state).await.unwrap();
+        drop(desk);
+        let state = open().load().await.unwrap();
+        assert_eq!(
+            state.tickets[0].time.as_ref().unwrap().deadline,
+            Some(20_000)
+        );
+    }
 
     #[tokio::test]
     async fn one_writer_per_account_and_no_portfolio_format_changes() {

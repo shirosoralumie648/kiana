@@ -17,6 +17,8 @@ pub(crate) struct Dispatch {
     run_id: String,
     node_id: String,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
 }
 
 /// Scope the future, not the thread. Interleaved runs on the same LocalSet
@@ -32,6 +34,7 @@ pub(crate) async fn within_node<T>(
             run_id: run_id.into(),
             node_id: node_id.into(),
             revision,
+            operation_id: crate::workflow::current_workflow_operation_id(),
         },
         step,
     )
@@ -142,6 +145,27 @@ pub struct WorkflowActivity {
 impl Fleet {
     pub(super) fn requests(&self, agent: AgentId) -> Option<ProviderActivity> {
         self.0.executor.provider_activity(agent)
+    }
+
+    /// An exact, unique match against the admission binding and owning Work.
+    pub(crate) fn completed_workflow_agent(
+        &self,
+        run: &str,
+        node: &str,
+        operation: &str,
+        work: Option<&WorkUid>,
+    ) -> Option<AgentId> {
+        let entries = self.0.entries.borrow();
+        let mut attempts = entries.values().filter_map(|entry| {
+            let state = entry.state.borrow();
+            let binding = state.binding.as_ref()?;
+            (binding.matches(run, work, state.request.work_uid.as_ref())
+                && binding.origin.node_id == node
+                && binding.origin.operation_id.as_deref() == Some(operation))
+            .then_some((state.id, state.status))
+        });
+        let (id, status) = attempts.next()?;
+        (status == AgentStatus::Completed && attempts.next().is_none()).then_some(id)
     }
 
     /// Read the native dispatch bindings for a run the caller has authorized.

@@ -243,6 +243,7 @@ fn cache_warm_usage_entry_model_key_uses_raw_provider_and_model() {
             reasoning: None,
             total_tokens: 100_000,
             cost: zero_cost(),
+            cache_read_evidence: None,
             web_search_requests: 0,
         },
         ..Default::default()

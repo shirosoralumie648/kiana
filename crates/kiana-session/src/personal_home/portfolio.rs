@@ -10,11 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod approvals;
 mod cards;
+mod opinions;
+mod receipt_history;
+use receipt_history::HistoricalReceipt;
 mod origin;
 pub(crate) use origin::{Quote, capture, message_time, task_text};
 pub(crate) mod plan;
 pub(crate) use cards::check_proposal;
-pub use cards::{ConfirmedDispatch, DispatchCard};
+pub use cards::{CardEditError, ConfirmedDispatch, DispatchCard};
 mod activity;
 mod locations;
 mod relay;
@@ -54,11 +57,18 @@ pub use run_receipt::{
 };
 mod auto;
 pub use auto::{apply_boundary, rework};
+mod pr_watch;
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
-    ProjectQuestion, ProjectReply, answer_decision, answer_decision_with_sources, project_reply,
-    reconcile, review, review_decision, take, take_reviewed, take_reviewed_with_sources,
+    HandoffReplyUnavailable, ProjectQuestion, ProjectReply, answer_decision,
+    answer_decision_with_sources, project_handoff_reply, project_reply, reconcile, review,
+    review_decision, take, take_reviewed, take_reviewed_with_sources,
+};
+pub use pr_watch::{PrWatchError, PrWatchNotice, PrWatchRefresh};
+pub(crate) use pr_watch::{
+    command as pr_watch_command, dismiss as dismiss_pr_watch, refresh as refresh_pr_watches,
+    review as review_pr_watch,
 };
 pub(crate) use projection::{
     DeskTopic, DeskView, OfferBook, desk_attachment, desk_root, desk_scope,
@@ -74,7 +84,7 @@ pub use ticket_watch::{
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
-const VERSION: u32 = origin::VERSION;
+const VERSION: u32 = 10;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +115,12 @@ struct Ticket {
     updated_at_ms: u64,
     objective: String,
     acceptance_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objective_item: Option<opinions::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    check_items: Vec<opinions::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opinions: Vec<opinions::Opinion>,
     // Verbatim user quotes, redacted and never paraphrased.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     origin: Vec<Quote>,
@@ -123,6 +139,8 @@ struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_run_id: Option<String>,
     receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipt_history: Vec<HistoricalReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site_check: Option<SiteCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,7 +291,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(Portfolio {
-                version: VERSION,
+                version: origin::VERSION,
                 profile: owner.into(),
                 projects: BTreeMap::new(),
                 charters: BTreeMap::new(),
@@ -316,7 +334,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                     .is_none_or(|p| p.check_results.is_empty() && p.stop_reason.is_none())
         })
     {
-        state.version = VERSION;
+        state.version = origin::VERSION;
     }
     validate(&state, owner)?;
     charter::classify(&mut state)?;
@@ -327,6 +345,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
 
 fn validate(state: &Portfolio, owner: &str) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
+    let mut history_ids = std::collections::HashSet::new();
     if state.profile != owner
         || state.version < 5
         || state.version > VERSION
@@ -348,6 +367,7 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
                     .is_some_and(|a| state.version < teams::VERSION || !a.valid())
                 || !dependencies::valid_after(&t.after, |id| ids.contains(id))
                 || !ids.insert(t.id.as_str())
+                || !receipt_history::valid(t, state.version, &mut history_ids)
                 || t.receipt.as_ref().is_some_and(|r| {
                     !r.valid(t.acceptance_criteria.len())
                         || state.version < activity::VERSION
@@ -371,6 +391,17 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
                 || uuid::Uuid::parse_str(&t.id).is_err()
                 || validate_brief(&t.objective, &t.acceptance_criteria).is_err()
                 || (!t.origin.is_empty() && state.version < origin::VERSION)
+                || (t.objective_item.is_some()
+                    && (state.version < opinions::VERSION
+                        || !opinions::valid(
+                            t.objective_item.as_ref(),
+                            &t.objective,
+                            &t.check_items,
+                            &t.opinions,
+                            &t.acceptance_criteria,
+                        )))
+                || (t.objective_item.is_none()
+                    && (!t.check_items.is_empty() || !t.opinions.is_empty()))
                 || !t.origin.iter().all(Quote::valid)
                 || t.delivery.as_ref().is_some_and(|d| !d.valid())
         })
@@ -396,6 +427,9 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
         .map(|t| (t.id.clone(), t.state))
         .collect();
     let result = f(&mut state)?;
+    if state.tickets.iter().any(|t| !t.receipt_history.is_empty()) {
+        state.version = state.version.max(10);
+    }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;
     site::invalidate(&mut state);
@@ -563,4 +597,4 @@ pub fn cancel(root: &Path, id: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod replay;
+pub(crate) mod replay;

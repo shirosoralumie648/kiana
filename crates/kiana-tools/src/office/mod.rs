@@ -18,7 +18,6 @@ use kiana_agent_core::AgentToolResult;
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
 
 use crate::read::{ReadExecute, ReadScope};
-use crate::truncate::TruncationOptions;
 
 use error::OfficeReadError;
 
@@ -76,14 +75,32 @@ impl OfficeFormat {
     }
 }
 
+pub(crate) fn is_office(path: &Path) -> bool {
+    OfficeFormat::from_path(path).is_some()
+}
+
 /// `read` 工具在 PDF 分支之后调用：扩展名是 `.docx/.xlsx/.pptx` 时读字节并解析。
 /// 不是这三种扩展名返回 `None`，调用方继续走原有文本/图片分支。
 pub(crate) async fn try_read(
     execute: &ReadExecute,
     absolute_path: &Path,
     read_state: &ReadScope,
+    params: &JsonValue,
 ) -> Option<AgentToolResult<JsonValue>> {
     let format = OfficeFormat::from_path(absolute_path)?;
+    if params.get("previewVersion").is_some() {
+        return Some(crate::read::read_failure(
+            crate::read::ToolOperationError::with_code(
+                "invalid_preview_range",
+                "Office 暂不支持 previewVersion。",
+            ),
+        ));
+    }
+    let byte_range = params
+        .get("byteStart")
+        .and_then(JsonValue::as_u64)
+        .zip(params.get("byteEnd").and_then(JsonValue::as_u64))
+        .and_then(|(start, end)| Some(usize::try_from(start).ok()?..usize::try_from(end).ok()?));
     let buffer = match execute.operations.read_file(absolute_path).await {
         Ok(buffer) => buffer,
         Err(error) => return Some(crate::read::read_failure(error)),
@@ -99,7 +116,23 @@ pub(crate) async fn try_read(
         Ok(text) => text,
         Err(error) => return Some(crate::read::read_failure(error.into_operation_error())),
     };
-    let text = truncate_office_text(&text, execute.text.max_output_bytes);
+    let offset = crate::read::JsOptionalNumber::from_json(params.get("offset"));
+    let limit = crate::read::JsOptionalNumber::from_json(params.get("limit"));
+    let text = match page_office_text(
+        &text,
+        execute.text.output_bytes(),
+        execute.text.line_numbers,
+        offset,
+        limit,
+        byte_range,
+    ) {
+        Ok(text) => text,
+        Err(message) => {
+            return Some(crate::read::read_failure(
+                crate::read::ToolOperationError::with_code("invalid_offset", message),
+            ));
+        }
+    };
     read_state.record_read(absolute_path, &buffer, Vec::new(), false);
     let content = vec![UserContentBlock::Text(TextContent {
         kind_text: TextKind::Text,
@@ -148,22 +181,143 @@ fn verify_main_part(
     Ok(())
 }
 
-fn truncate_office_text(text: &str, max_output_bytes: usize) -> String {
-    let result = crate::truncate::truncate_head(
-        text,
-        &TruncationOptions::new().with_max_bytes(max_output_bytes),
-    );
-    if !result.truncated {
-        return result.content;
+// Offset is always a 1-based line in the parsed document, including headings.
+fn page_office_text(
+    text: &str,
+    max_bytes: usize,
+    line_numbers: bool,
+    offset: crate::read::JsOptionalNumber,
+    limit: crate::read::JsOptionalNumber,
+    byte_range: Option<std::ops::Range<usize>>,
+) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = if offset.is_defined() {
+        (offset.as_number() - 1.0).max(0.0) as usize
+    } else {
+        0
+    };
+    if start >= lines.len() && (start > 0 || !lines.is_empty()) {
+        return Err(format!(
+            "Offset {} is beyond end of file ({} lines total)",
+            offset.as_number(),
+            lines.len()
+        ));
     }
-    format!(
-        "{}\n\n[内容已截断：原始 {} 行 / {} 字节，已显示 {} 行 / {} 字节]",
-        result.content,
-        result.total_lines,
-        result.total_bytes,
-        result.output_lines,
-        result.output_bytes
-    )
+    if let Some(range) = byte_range {
+        let line = lines
+            .get(start)
+            .ok_or_else(|| "字节范围没有对应行".to_string())?;
+        if range.start >= range.end
+            || range.end != line.len()
+            || !line.is_char_boundary(range.start)
+        {
+            return Err(
+                "Office 字节范围必须从 UTF-8 字符边界开始，byteEnd 为该行字节长度。".to_string(),
+            );
+        }
+        return office_line_fragment(
+            line,
+            start,
+            range.start,
+            lines.len(),
+            max_bytes,
+            line_numbers,
+        );
+    }
+    let requested = if limit.is_defined() {
+        limit.as_number().max(0.0) as usize
+    } else {
+        usize::MAX
+    };
+    let end = start
+        .saturating_add(requested.min(crate::truncate::DEFAULT_MAX_LINES))
+        .min(lines.len());
+    let mut content = String::new();
+    let mut next = start;
+    for line in &lines[start..end] {
+        let rendered = if line_numbers {
+            format!("{}\t{line}", next + 1)
+        } else {
+            (*line).to_string()
+        };
+        let separator = usize::from(next > start);
+        // Leave room for the continuation note if more lines remain.
+        let note = if next + 1 < lines.len() {
+            format!("\n\n[内容已截断：继续读取请使用 offset={}]", next + 2)
+        } else {
+            String::new()
+        };
+        if content.len() + separator + rendered.len() + note.len() > max_bytes {
+            break;
+        }
+        if separator != 0 {
+            content.push('\n');
+        }
+        content.push_str(&rendered);
+        next += 1;
+    }
+    if next < lines.len() {
+        if next == start {
+            return Err(if requested == 0 {
+                "limit 必须大于 0 才能继续读取".to_string()
+            } else {
+                return office_line_fragment(
+                    lines[start],
+                    start,
+                    0,
+                    lines.len(),
+                    max_bytes,
+                    line_numbers,
+                );
+            });
+        }
+        content.push_str(&format!(
+            "\n\n[内容已截断：继续读取请使用 offset={}]",
+            next + 1
+        ));
+    }
+    Ok(content)
+}
+
+fn office_line_fragment(
+    line: &str,
+    index: usize,
+    from: usize,
+    total: usize,
+    max_bytes: usize,
+    line_numbers: bool,
+) -> Result<String, String> {
+    let prefix = if line_numbers {
+        format!("{}\t", index + 1)
+    } else {
+        String::new()
+    };
+    let mut end = line.len().min(from.saturating_add(max_bytes));
+    while end > from {
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == from {
+            break;
+        }
+        let note = if end < line.len() {
+            format!(
+                "\n\n[继续：offset={}, limit=1, byteStart={}, byteEnd={}]",
+                index + 1,
+                end,
+                line.len()
+            )
+        } else if index + 1 < total {
+            format!("\n\n[继续：offset={}]", index + 2)
+        } else {
+            String::new()
+        };
+        if prefix.len() + end - from + note.len() <= max_bytes {
+            return Ok(format!("{prefix}{}{note}", &line[from..end]));
+        }
+        end -= 1;
+    }
+    Err("输出上限太小，无法返回一个字符和续读提示。".to_string())
 }
 
 #[cfg(test)]

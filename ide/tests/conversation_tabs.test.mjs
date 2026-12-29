@@ -105,6 +105,11 @@ async function harness(t, options = {}) {
     promptCalls: [],
     subscribeCalls: [],
     streams: new Set(),
+    beforeSnapshot: undefined,
+    beforePrompt: undefined,
+    beforeSwitch: undefined,
+    beforeHistory: undefined,
+    beforeApproval: undefined,
   };
   const addSession = (id, extra = {}) => {
     const match = /^s(\d+)$/.exec(id);
@@ -150,10 +155,14 @@ async function harness(t, options = {}) {
   };
   const rpc = {
     hello: () => ({ protocol: 1 }),
-    'foreground.snapshot': () => view(),
+    'foreground.snapshot': async () => {
+      if (hostData.beforeSnapshot) await hostData.beforeSnapshot();
+      return view();
+    },
     'session.planning.get': () => null,
     'config.get': () => ({ values: { editor: [] }, version: 1 }),
-    'sessions.messages': (params) => {
+    'sessions.messages': async (params) => {
+      if (hostData.beforeHistory) await hostData.beforeHistory(params);
       const session = params?.session_id ? hostData.sessions.get(params.session_id) : currentSession();
       if (!session) throw Object.assign(new Error('unknown session'), { code: 'E_NOT_FOUND' });
       return { items: session.messages };
@@ -177,7 +186,8 @@ async function harness(t, options = {}) {
       hostData.newCalls++;
       return { cancelled: false };
     },
-    switch_session: (params) => {
+    switch_session: async (params) => {
+      if (hostData.beforeSwitch) await hostData.beforeSwitch(params);
       const target = hostData.sessions.get(params?.sessionPath);
       hostData.switchCalls.push(params?.sessionPath);
       if (!target) throw Object.assign(new Error('unknown session'), { code: 'E_NOT_FOUND' });
@@ -207,7 +217,8 @@ async function harness(t, options = {}) {
       currentSession().contextUsage = { tokens: 200, context_window: 1000, percent: 20 };
       return { summary: '压缩完成' };
     },
-    'session.prompt': (params) => {
+    'session.prompt': async (params) => {
+      if (hostData.beforePrompt) await hostData.beforePrompt(params);
       const session = hostData.sessions.get(params?.session_id);
       if (!session) throw Object.assign(new Error('unknown session'), { code: 'E_NOT_FOUND' });
       if (session.turn) throw Object.assign(new Error('turn active'), { code: 'E_CONFLICT' });
@@ -217,7 +228,8 @@ async function harness(t, options = {}) {
       session.turn = { turn_id: 'turn-' + hostData.seq, conversation_scope: {} };
       return { turn_id: session.turn.turn_id, accepted_seq: hostData.seq };
     },
-    'detail.read': (params) => {
+    'detail.read': async (params) => {
+      if (hostData.beforeApproval) await hostData.beforeApproval(params);
       for (const session of hostData.sessions.values()) {
         const found = session.approvals.find((item) => item.approval_id === params?.id);
         if (found) return { view: { data: found } };
@@ -259,7 +271,7 @@ async function harness(t, options = {}) {
       const call = JSON.parse(raw);
       try {
         const handler = rpc[call.method];
-        body = { result: handler ? handler(call.params) : {} };
+        body = { result: handler ? await handler(call.params) : {} };
       } catch (err) {
         body = { error: { code: err.code || 'E_INTERNAL', message: err.message } };
       }
@@ -630,4 +642,254 @@ test('重命名、分支、归档、关闭标签、删除、压缩和带摘要�
     state().conversationTabs.map((tab) => tab.id),
     ['s2', 's3'],
   );
+});
+
+test('关闭当前标签遇到占用时保留原会话，解除占用后才关闭', async (t) => {
+  const ctx = await harness(t, { s1: { name: '同名', messages: [entry('e1', 'user', 'first-only')] } });
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始对话没有加载');
+  await project.receive({ action: 'newConversation' });
+  await waitFor(() => state().ready && state().conversationId === 's2', '新对话没有加载');
+  await project.receive({ action: 'renameConversation', id: 's2', name: '同名' });
+  ctx.hostData.sessions.get('s1').locked = true;
+  await project.receive({ action: 'closeConversation', id: 's2' });
+  assert.equal(state().conversationId, 's2');
+  assert.equal(state().activeConversation, 's2');
+  assert.equal(ctx.hostData.current, 's2');
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1', 's2'],
+  );
+  await project.receive({ action: 'send', text: 'second-only' });
+  assert.equal(ctx.hostData.promptCalls.at(-1).session_id, 's2');
+  ctx.hostData.sessions.get('s2').turn = null;
+  await project.safe(() => project.refresh());
+  ctx.hostData.sessions.get('s1').locked = false;
+  await project.receive({ action: 'closeConversation', id: 's2' });
+  assert.equal(state().conversationId, 's1');
+  assert.equal(state().activeConversation, 's1');
+  assert.equal(ctx.hostData.current, 's1');
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1'],
+  );
+});
+
+test('发送等待快照时切换，原文退回原会话而不会发到新会话', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  await project.receive({ action: 'selectConversation', id: 's1' });
+  let release;
+  let entered;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  ctx.hostData.beforeSnapshot = async () => {
+    ctx.hostData.beforeSnapshot = undefined;
+    entered();
+    await blocked;
+  };
+  const send = project.receive({ action: 'send', text: 'only-a', mode: 'agent', conversationId: 's1' });
+  await started;
+  await project.receive({ action: 'selectConversation', id: 's2' });
+  release();
+  await send;
+  assert.equal(ctx.hostData.promptCalls.length, 0);
+  assert.equal(state().conversationId, 's2');
+  assert.notEqual(state().unsent?.text, 'only-a');
+  await project.receive({ action: 'selectConversation', id: 's1' });
+  assert.equal(state().unsent?.text, 'only-a');
+});
+
+test('发送已指向原会话后切换，拒绝时原文只退回原会话', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  await project.receive({ action: 'selectConversation', id: 's1' });
+  let release;
+  let entered;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  ctx.hostData.beforePrompt = async (params) => {
+    assert.equal(params.session_id, 's1');
+    entered();
+    await blocked;
+    throw Object.assign(new Error('conflict'), { code: 'E_CONFLICT' });
+  };
+  const send = project.receive({ action: 'send', text: 'only-a', mode: 'agent', conversationId: 's1' });
+  await started;
+  await project.receive({ action: 'selectConversation', id: 's2' });
+  release();
+  await send;
+  assert.equal(state().conversationId, 's2');
+  assert.notEqual(state().unsent?.text, 'only-a');
+  await project.receive({ action: 'selectConversation', id: 's1' });
+  assert.equal(state().unsent?.text, 'only-a');
+  assert.equal(ctx.hostData.sessions.get('s2').messages.length, 0);
+});
+
+test('发送请求已指向原会话后切换，延迟成功仍只写入原会话', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  await project.receive({ action: 'selectConversation', id: 's1' });
+  let release;
+  let entered;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  ctx.hostData.beforePrompt = async (params) => {
+    assert.equal(params.session_id, 's1');
+    entered();
+    await blocked;
+  };
+  const send = project.receive({ action: 'send', text: 'only-a', mode: 'agent', conversationId: 's1' });
+  await started;
+  await project.receive({ action: 'selectConversation', id: 's2' });
+  release();
+  await send;
+  assert.equal(state().conversationId, 's2');
+  assert.equal(ctx.hostData.sessions.get('s1').messages.at(-1).message.content, 'only-a');
+  assert.equal(ctx.hostData.sessions.get('s2').messages.length, 0);
+  assert.notEqual(state().unsent?.text, 'only-a');
+});
+
+test('关闭正在切换的标签时忽略交错操作，切换结束后标签和 Host 一致', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  let release;
+  let entered;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  ctx.hostData.beforeSwitch = async () => {
+    entered();
+    await blocked;
+  };
+  const closing = project.receive({ action: 'closeConversation', id: 's2' });
+  await started;
+  await project.receive({ action: 'selectConversation', id: 's2' });
+  await project.receive({ action: 'closeConversation', id: 's1' });
+  await project.receive({ action: 'newConversation' });
+  release();
+  await closing;
+  assert.equal(ctx.hostData.current, 's1');
+  assert.equal(state().conversationId, 's1');
+  assert.equal(state().activeConversation, 's1');
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1'],
+  );
+  assert.equal(ctx.hostData.newCalls, 1);
+});
+
+test('切换成功但读取历史失败时不关闭原标签', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  ctx.hostData.beforeHistory = () => {
+    ctx.hostData.beforeHistory = undefined;
+    throw Object.assign(new Error('history unavailable'), { code: 'E_INTERNAL' });
+  };
+  await project.receive({ action: 'closeConversation', id: 's2' });
+  assert.equal(ctx.hostData.current, 's1');
+  assert.equal(state().ready, false);
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1', 's2'],
+  );
+  await waitFor(() => state().ready && state().conversationId === 's1', '未重新确认 Host 会话');
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1', 's2'],
+  );
+});
+
+test('启动恢复切换后读取失败时暂停操作并重新确认 Host 会话', async (t) => {
+  const ctx = await harness(t, { workspaceState: memoryState() });
+  const first = await ctx.openProject();
+  await waitFor(() => first.state().ready && first.state().conversationId === 's1', '初始会话未加载');
+  await first.project.receive({ action: 'newConversation' });
+  await first.project.close();
+  ctx.hostData.current = 's1';
+  let release;
+  const retry = new Promise((resolve) => {
+    release = resolve;
+  });
+  let attempts = 0;
+  ctx.hostData.beforeHistory = async (params) => {
+    if (params.session_id !== 's2') return;
+    if (++attempts === 1) throw Object.assign(new Error('history unavailable'), { code: 'E_INTERNAL' });
+    await retry;
+  };
+  const second = await ctx.openProject();
+  await waitFor(() => attempts > 0 && second.state().ready === false, '未暂停不确定的会话');
+  assert.equal(ctx.hostData.current, 's2');
+  await second.project.receive({ action: 'send', text: 'must-wait', mode: 'agent', conversationId: 's1' });
+  assert.equal(ctx.hostData.promptCalls.length, 0);
+  release();
+  await waitFor(
+    () => second.state().ready && second.state().conversationId === 's2',
+    '未重新确认 Host 会话',
+  );
+  assert.equal(second.state().activeConversation, 's2');
+});
+
+test('目标忙时关闭带审批的当前标签，审批和当前会话仍在原处', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  ctx.hostData.sessions.get('s2').approvals.push(approval('a2', 'src/a.ts'));
+  await project.safe(() => project.refresh());
+  await waitFor(() => state().approvals?.some((item) => item.id === 'a2'), '审批未显示');
+  ctx.hostData.sessions.get('s1').locked = true;
+  await project.receive({ action: 'closeConversation', id: 's2' });
+  assert.equal(ctx.hostData.current, 's2');
+  assert.equal(state().activeConversation, 's2');
+  assert.equal(state().conversationId, 's2');
+  assert.ok(state().approvals.some((item) => item.id === 'a2'));
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1', 's2'],
+  );
+});
+
+test('切换成功后审批读取失败时保留原标签并等待重新确认', async (t) => {
+  const ctx = await harness(t, { s1: { approvals: [approval('a1', 'src/a.ts')] } });
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready && state().conversationId === 's1', '初始会话未加载');
+  await project.receive({ action: 'newConversation' });
+  ctx.hostData.beforeApproval = () => {
+    ctx.hostData.beforeApproval = undefined;
+    throw Object.assign(new Error('approval unavailable'), { code: 'E_INTERNAL' });
+  };
+  await project.receive({ action: 'closeConversation', id: 's2' });
+  assert.equal(ctx.hostData.current, 's1');
+  assert.equal(state().ready, false);
+  assert.deepEqual(
+    state().conversationTabs.map((tab) => tab.id),
+    ['s1', 's2'],
+  );
+  await waitFor(() => state().ready && state().conversationId === 's1', '未重新确认 Host 会话');
 });

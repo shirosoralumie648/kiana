@@ -87,9 +87,17 @@ fn spawn_options() -> SpawnOptions {
 fn retain_limit(options: &FindToolOptions, effective_limit: f64) -> usize {
     let output_limit = effective_limit.ceil() as usize;
     match options.sort {
-        FindSortOrder::Mtime => options.max_scan_entries.max(output_limit),
-        FindSortOrder::Path => output_limit,
+        FindSortOrder::Mtime | FindSortOrder::Path => options.max_scan_entries.max(output_limit),
     }
+}
+
+pub(super) fn scan_limit_notice(sort: FindSortOrder, scan_limit: usize) -> String {
+    let action = if sort == FindSortOrder::Mtime {
+        "Skipped modification-time scan and applied the result limit in path order"
+    } else {
+        "Applied path order before the requested result limit"
+    };
+    format!("Find exceeded tools.find.maxScanEntries ({scan_limit}). {action}")
 }
 
 /// 返回 `path` 所在的文件系统根（Unix 为 `/`，Windows 为盘符根）。
@@ -481,10 +489,6 @@ async fn run_fd(
     if filtered {
         args.push("--print0".to_string());
     }
-    if execute.options.sort == FindSortOrder::Path {
-        args.push("--max-results".to_string());
-        args.push(js_number(if filtered { 0.0 } else { effective_limit }));
-    }
     let mut effective_pattern = input.pattern.clone();
     if input.pattern.contains('/') {
         args.push("--full-path".to_string());
@@ -591,4 +595,22 @@ async fn run_rg_fallback(
     )
     .await?;
     finish_collected(execute, "ripgrep", collected, signal, effective_limit).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_sort_retains_scan_cap_or_larger_output_limit() {
+        let options = FindToolOptions {
+            sort: FindSortOrder::Path,
+            max_scan_entries: 4,
+            ..Default::default()
+        };
+
+        assert_eq!(retain_limit(&options, 2.0), 4);
+        assert_eq!(retain_limit(&options, 2.5), 4);
+        assert_eq!(retain_limit(&options, 10.0), 10);
+    }
 }

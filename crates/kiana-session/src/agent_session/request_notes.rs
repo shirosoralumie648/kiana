@@ -182,19 +182,14 @@ impl Core {
     ) {
         preserve_skill_updates(&mut context.messages);
         let owner = self.request_note_owner(scope);
-        let mut plan = self.plan_state_snapshot();
-        if scope.status.is_filtered() && (plan.plan_mode || !plan.steps.is_empty()) {
-            let branch = self.branch();
-            let start = branch
-                .iter()
-                .rposition(|entry| crate::work_context::focus_work_id(entry).is_some())
-                .map_or(0, |i| i + 1);
-            let segment = plan_state::fold(&branch[start..]);
-            if segment.plan_id != plan.plan_id || segment.revision != plan.revision {
-                plan = SessionPlanState::default();
-            }
-        }
+        let branch = crate::work_context::projection::scoped_history(&self.branch(), scope);
+        let plan = if scope.status.is_filtered() && scope.marker_found {
+            plan_state::fold(&branch)
+        } else {
+            self.plan_state_snapshot()
+        };
         let settings = self.settings_manager.get_planning_settings();
+        let relevance = plan_reminder::branch_relevance(&branch, &plan, &scope.messages);
         let mut notes = lock(&self.request_notes);
         notes.reanchor(scope, &owner, context.messages.len(), home.as_deref());
         let (reminder, extra) = {
@@ -204,11 +199,21 @@ impl Core {
                     .as_ref()
                     .is_some_and(|t| t.iter().any(|tool| tool.name == name))
             };
-            let reminder = plan_prompt::reminder(&settings, &plan, declared);
+            let reminder = plan_prompt::reminder(
+                &settings,
+                &plan,
+                &declared,
+                relevance == plan_reminder::Relevance::Active,
+                self.is_unattended(),
+            );
             let user_messages = plan_reminder::human_user_message_count(&scope.messages);
-            let extra = notes
-                .reminder
-                .observe_request(&settings, &plan, declared, user_messages);
+            let extra = notes.reminder.observe_request(
+                &settings,
+                &plan,
+                &declared,
+                user_messages,
+                relevance,
+            );
             (reminder, extra)
         };
         let before_input = self.in_personal_workspace();

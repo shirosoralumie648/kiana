@@ -11,10 +11,18 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+mod changes;
+mod overlays;
+mod persist;
+mod read_access;
+mod reread;
 mod scope;
 
+use changes::{changed_lines, instruction_chunks, truncate_chars};
+use read_access::InstructionRead;
+
 pub(crate) const PROMPT_SNAPSHOT_ENTRY: &str = "kiana.prompt.snapshot";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const MAX_PROMPT_REVISION: u64 = (1 << 53) - 1;
 
 #[derive(Debug, Clone, Default)]
@@ -24,6 +32,21 @@ pub(crate) struct PromptSnapshotState {
     pub(crate) revision: u64,
     pub(crate) snapshot: Option<PromptSnapshot>,
     last_skill_reminder: Option<(u64, String)>,
+    snapshot_guard: Option<scope::BranchGuard>,
+    pending_note: Option<PendingPromptNote>,
+    eligible_note: Option<String>,
+    eligible_reread: Option<reread::RereadConfirmation>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPromptNote {
+    key: String,
+    message: AgentMessage,
+    snapshot: PromptSnapshot,
+    guard: scope::BranchGuard,
+    paths: Vec<String>,
+    reread_paths: Vec<String>,
+    skill_reminder: Option<(u64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +64,10 @@ pub(crate) struct PromptSnapshot {
     pub(crate) instructions: Vec<PromptInstruction>,
     #[serde(default)]
     pub(crate) skills_section: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_instructions: Vec<PendingInstruction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unavailable_instructions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,67 +82,35 @@ pub(crate) struct PromptInstruction {
     pub(crate) content: String,
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let mut out: String = text.chars().take(max).collect();
-        out.push_str("\n...(truncated)");
-        out
-    }
-}
-
-fn line_range(start: usize, end: usize) -> String {
-    if start == end {
-        format!("line {start}")
-    } else {
-        format!("lines {start}-{end}")
-    }
-}
-
-fn changed_lines(old: &str, new: &str) -> String {
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    let mut prefix = 0;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < old_lines.len() - prefix
-        && suffix < new_lines.len() - prefix
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let new_end = new_lines.len() - suffix;
-    let old_end = old_lines.len() - suffix;
-    if new_end > prefix {
-        let range = line_range(prefix + 1, new_end);
-        format!(
-            "{range}:\n{}",
-            truncate_chars(&new_lines[prefix..new_end].join("\n"), 4000)
-        )
-    } else if old_end > prefix {
-        format!("removed {}", line_range(prefix + 1, old_end))
-    } else {
-        String::new()
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingInstruction {
+    path: String,
+    target: Option<String>,
+    chunks: Vec<String>,
+    #[serde(default)]
+    requires_reread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reread_notice_key: Option<String>,
 }
 
 fn split_skill_reminder(text: Option<&str>) -> (String, Option<String>) {
     let Some(text) = text else {
         return (String::new(), None);
     };
-    if let Some(start) = text.find("<skill_change_reminders>") {
-        let base = text[..start].trim_end().to_string();
-        let reminder = text[start..].trim().to_string();
-        (base, (!reminder.is_empty()).then_some(reminder))
-    } else {
-        (text.trim_end().to_string(), None)
-    }
+    const OPEN: &str = "<skill_change_reminders>";
+    const CLOSE: &str = "</skill_change_reminders>";
+    let Some(start) = text.find(OPEN) else {
+        return (text.trim_end().to_string(), None);
+    };
+    let Some(end) = text[start + OPEN.len()..].find(CLOSE) else {
+        return (text.trim_end().to_string(), None);
+    };
+    let end = start + OPEN.len() + end + CLOSE.len();
+    let base = format!("{}{}", text[..start].trim_end(), &text[end..]);
+    (
+        base.trim_end().to_string(),
+        Some(text[start..end].to_string()),
+    )
 }
 
 fn update_git_status_note(
@@ -177,7 +172,7 @@ fn update_sections_notes(
         .collect();
     let mut changed = false;
     for (name, content) in &current.sections {
-        if name == "git_status" || name == "skills" {
+        if name == "git_status" || name == "skills" || name == "project_context" {
             continue;
         }
         match old_sections.get(name) {
@@ -199,7 +194,11 @@ fn update_sections_notes(
         }
     }
     for name in old_sections.keys() {
-        if name != "git_status" && name != "skills" && !current.sections.contains_key(name) {
+        if name != "git_status"
+            && name != "skills"
+            && name != "project_context"
+            && !current.sections.contains_key(name)
+        {
             notes.push(format!("System section {name} removed."));
             changed = true;
         }
@@ -248,86 +247,13 @@ fn update_tool_notes(
 }
 
 impl Core {
-    pub(crate) fn attach_prompt_overlays(&self, context: &mut AgentContext) {
-        let memory_overlays: Vec<AgentMessage> = lock(&self.pending_memory_contexts)
-            .iter()
-            .map(|pending| pending.message.clone())
-            .collect();
-        let instruction_overlays: Vec<PendingMemoryContext> =
-            lock(&self.pending_instruction_overlays)
-                .iter()
-                .cloned()
-                .collect();
-        for overlay in memory_overlays {
-            let key = message_key(&overlay);
-            if !context
-                .messages
-                .iter()
-                .any(|message| message_key(message) == key)
-            {
-                context.messages.push(overlay);
-            }
-        }
-        if !instruction_overlays.is_empty() {
-            self.attach_instruction_overlays(context, instruction_overlays);
-        }
-        lock(&self.rules).clear_pending_visible();
-    }
-
-    fn attach_instruction_overlays(
-        &self,
-        context: &mut AgentContext,
-        overlays: Vec<PendingMemoryContext>,
-    ) {
-        let mut canonical_keys: HashSet<String> =
-            self.projection().messages.iter().map(message_key).collect();
-        for pending in overlays {
-            let key = message_key(&pending.message);
-            let present = context
-                .messages
-                .iter()
-                .any(|message| message_key(message) == key);
-            if !present {
-                context.messages.push(pending.message.clone());
-            }
-            let persist = pending.message_key.starts_with("instruction:")
-                || pending.message_key.starts_with("prompt-note:");
-            if !persist {
-                continue;
-            }
-            if !canonical_keys.contains(&key) {
-                let stored = if pending.message_key.starts_with("prompt-note:") {
-                    let Some(result) = self.persist_prompt_note(&pending.message) else {
-                        continue;
-                    };
-                    result
-                } else {
-                    self.with_session_mut(|manager| manager.append_message(pending.message.clone()))
-                };
-                match stored {
-                    Ok(_) => {
-                        canonical_keys.insert(key.clone());
-                    }
-                    Err(error) => self.record_persistence_error(&error),
-                }
-            }
-            if !present
-                && !self
-                    .agent
-                    .messages()
-                    .iter()
-                    .any(|message| message_key(message) == key)
-            {
-                self.agent.push_message(pending.message.clone());
-            }
-        }
-    }
-
     pub(crate) fn ensure_prompt_snapshot_loaded(&self) {
         if lock(&self.prompt_snapshot).loaded {
             return;
         }
-        let best = scope::select_snapshot(&self.branch());
+        let branch = self.branch();
+        let best = scope::select_snapshot(&branch);
+        let guard = scope::branch_guard(&branch);
         let mut state = lock(&self.prompt_snapshot);
         if state.loaded {
             return;
@@ -336,6 +262,7 @@ impl Core {
         if let Some(snapshot) = best {
             state.revision = snapshot.revision;
             state.snapshot = Some(snapshot);
+            state.snapshot_guard = Some(guard);
             state.frozen = true;
         }
     }
@@ -378,34 +305,24 @@ impl Core {
         ordered
     }
 
-    fn read_instruction_file(&self, path: &str) -> Option<String> {
-        let path = Path::new(path);
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            Path::new(&self.cwd).join(path)
-        };
-        std::fs::read_to_string(resolved).ok()
-    }
-
-    fn instruction_baselines(&self) -> Vec<PromptInstruction> {
-        if self.resource_loader_id.and_then(lookup_loader).is_none() {
+    fn instruction_baselines(
+        &self,
+        options: &NormalizedBuildSystemPromptOptions,
+        current: &LayeredSystemPrompt,
+    ) -> Vec<PromptInstruction> {
+        if !current.sections.contains_key("project_context") {
             return Vec::new();
         }
         let mut seen = HashSet::new();
-        let mut instructions: Vec<PromptInstruction> = Vec::new();
-        for file in self.instruction_snapshot().files {
-            if !seen.insert(file.path.clone()) {
-                continue;
-            }
-            let content = self
-                .read_instruction_file(&file.path)
-                .unwrap_or(file.content);
-            instructions.push(PromptInstruction {
-                path: file.path,
-                content,
-            });
-        }
+        let mut instructions: Vec<PromptInstruction> = options
+            .context_files
+            .iter()
+            .filter(|file| seen.insert(file.path.clone()))
+            .map(|file| PromptInstruction {
+                path: file.path.clone(),
+                content: file.content.clone(),
+            })
+            .collect();
         instructions.sort_by(|left, right| left.path.cmp(&right.path));
         instructions
     }
@@ -414,32 +331,109 @@ impl Core {
         &self,
         snapshot: &mut PromptSnapshot,
         notes: &mut Vec<String>,
+        note_paths: &mut Vec<String>,
     ) -> bool {
-        let old_instructions: HashMap<String, String> = snapshot
-            .instructions
-            .iter()
-            .map(|instruction| (instruction.path.clone(), instruction.content.clone()))
-            .collect();
-        let mut next_instructions = Vec::new();
         let mut changed = false;
-        for instruction in self.instruction_baselines() {
-            match old_instructions.get(&instruction.path) {
-                Some(old) if old == &instruction.content => {}
-                Some(old) => {
-                    let diff = changed_lines(old, &instruction.content);
-                    if !diff.is_empty() {
-                        notes.push(format!(
-                            "Instructions changed in {} ({diff})",
-                            instruction.path
-                        ));
+        let files = self.instruction_snapshot().files;
+        let mut paths: HashSet<String> = files.iter().map(|file| file.path.clone()).collect();
+        paths.extend(snapshot.instructions.iter().map(|file| file.path.clone()));
+        paths.extend(
+            snapshot
+                .pending_instructions
+                .iter()
+                .map(|file| file.path.clone()),
+        );
+        paths.extend(snapshot.unavailable_instructions.iter().cloned());
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort();
+        let mut allowed_paths = HashSet::new();
+        let mut availability_note = false;
+        for path in paths {
+            let origin = files
+                .iter()
+                .find(|file| file.path == path)
+                .map(|file| file.origin);
+            let read = self.read_instruction(&path, origin);
+            if matches!(&read, InstructionRead::Unavailable) {
+                if !availability_note && !snapshot.unavailable_instructions.contains(&path) {
+                    notes.push(format!("Instructions in {path} cannot be verified under the current trust and read policy; do not rely on earlier contents without rechecking."));
+                    snapshot.unavailable_instructions.push(path);
+                    availability_note = true;
+                    changed = true;
+                }
+                continue;
+            }
+            allowed_paths.insert(path.clone());
+            if snapshot.unavailable_instructions.contains(&path) && !availability_note {
+                snapshot
+                    .unavailable_instructions
+                    .retain(|item| item != &path);
+                notes.push(format!(
+                    "Instructions in {path} are accessible again; subsequent updates follow."
+                ));
+                availability_note = true;
+                changed = true;
+            }
+            let current = match read {
+                InstructionRead::Allowed(content) => Some(content),
+                InstructionRead::AllowedMissing => None,
+                InstructionRead::Unavailable => continue,
+            };
+            if let Some(pending) = snapshot
+                .pending_instructions
+                .iter_mut()
+                .find(|pending| pending.path == path)
+            {
+                if pending.target != current {
+                    pending.target = current.clone();
+                    pending.chunks.clear();
+                    if current.is_none() {
+                        pending.requires_reread = false;
+                        pending.chunks = instruction_chunks("file removed");
+                    } else {
+                        pending.requires_reread = true;
+                        pending.reread_notice_key = None;
+                        notes.push(format!("Instructions in {path} changed again before the previous update finished. The earlier update is superseded; read the current file to verify it. Its undelivered content remains pending."));
                     }
                     changed = true;
                 }
-                None => changed = true,
+                continue;
             }
-            next_instructions.push(instruction);
+            let old = snapshot
+                .instructions
+                .iter()
+                .find(|file| file.path == path)
+                .map(|file| file.content.clone());
+            if old == current {
+                continue;
+            }
+            let diff = match (&old, &current) {
+                (Some(old), Some(new)) => changed_lines(old, new),
+                (None, Some(new)) => format!("new file:\n{new}"),
+                (Some(_), None) => "file removed".to_string(),
+                (None, None) => continue,
+            };
+            snapshot.pending_instructions.push(PendingInstruction {
+                path,
+                target: current,
+                chunks: instruction_chunks(&diff),
+                requires_reread: false,
+                reread_notice_key: None,
+            });
+            changed = true;
         }
-        snapshot.instructions = next_instructions;
+        if let Some(pending) = snapshot
+            .pending_instructions
+            .iter_mut()
+            .find(|pending| !pending.chunks.is_empty() && allowed_paths.contains(&pending.path))
+        {
+            note_paths.push(pending.path.clone());
+            let chunk = pending.chunks.remove(0);
+            let remaining = pending.chunks.len();
+            notes.push(format!("Instructions changed in {} (part of an observed update; {remaining} parts remain). Re-read this path to verify current contents:\n{chunk}", pending.path));
+            changed = true;
+        }
+        reread::finish_completed_instructions(snapshot);
         changed
     }
 
@@ -448,7 +442,7 @@ impl Core {
         options: &NormalizedBuildSystemPromptOptions,
         current: &LayeredSystemPrompt,
     ) {
-        let instructions = self.instruction_baselines();
+        let instructions = self.instruction_baselines(options, current);
         let sections: Vec<PromptSection> = current
             .sections
             .iter()
@@ -461,6 +455,7 @@ impl Core {
         let skills_section =
             split_skill_reminder(current.sections.get("skills").map(String::as_str)).0;
         let skills_section = (!skills_section.is_empty()).then_some(skills_section);
+        let guard = scope::branch_guard(&self.branch());
         let snapshot = {
             let mut state = lock(&self.prompt_snapshot);
             let revision = state.revision.saturating_add(1).min(MAX_PROMPT_REVISION);
@@ -472,45 +467,20 @@ impl Core {
                 git_status,
                 instructions,
                 skills_section,
+                pending_instructions: Vec::new(),
+                unavailable_instructions: Vec::new(),
             };
             state.revision = revision;
             state.snapshot = Some(snapshot.clone());
+            state.snapshot_guard = Some(guard);
+            state.pending_note = None;
+            state.eligible_note = None;
+            state.eligible_reread = None;
             state.frozen = true;
             snapshot
         };
         self.persist_prompt_snapshot(&snapshot);
-    }
-
-    fn persist_prompt_snapshot(&self, snapshot: &PromptSnapshot) {
-        let Ok(data) = serde_json::to_value(snapshot) else {
-            kiana_core::tracing::warn!(
-                target: "kiana::prompt_snapshot",
-                "{}: encode failed",
-                PROMPT_SNAPSHOT_ENTRY
-            );
-            return;
-        };
-        let data = match kiana_json::parse(&kiana_json::stringify(&kiana_json::sort_js_keys(&data)))
-        {
-            Ok(data) => data,
-            Err(error) => {
-                kiana_core::tracing::warn!(
-                    target: "kiana::prompt_snapshot",
-                    "{}: encode failed: {error}",
-                    PROMPT_SNAPSHOT_ENTRY
-                );
-                return;
-            }
-        };
-        if let Err(error) = self.with_session_mut(|manager| {
-            manager.append_custom_entry(PROMPT_SNAPSHOT_ENTRY, Some(data))
-        }) {
-            kiana_core::tracing::warn!(
-                target: "kiana::prompt_snapshot",
-                "{}: persist failed: {error}",
-                PROMPT_SNAPSHOT_ENTRY
-            );
-        }
+        self.apply_frozen_prompt_snapshot(options, current);
     }
 
     pub(crate) fn apply_frozen_prompt_snapshot(
@@ -522,42 +492,49 @@ impl Core {
             return;
         };
         let mut notes: Vec<String> = Vec::new();
+        let mut note_paths = Vec::new();
         let mut changed = update_git_status_note(&mut snapshot, current, &mut notes);
         changed |= update_skills_note(&mut snapshot, current, &mut notes);
         {
             let run = self.run_sequence.load(Ordering::SeqCst);
-            let mut state = lock(&self.prompt_snapshot);
+            let state = lock(&self.prompt_snapshot);
             notes.retain(|note| {
-                if !note.starts_with("<skill_change_reminders>") {
-                    return true;
-                }
-                if state.last_skill_reminder.as_ref() == Some(&(run, note.clone())) {
-                    return false;
-                }
-                state.last_skill_reminder = Some((run, note.clone()));
-                true
+                !note.starts_with("<skill_change_reminders>")
+                    || state.last_skill_reminder.as_ref() != Some(&(run, note.clone()))
             });
         }
         changed |= update_sections_notes(&mut snapshot, current, &mut notes);
         if self.resource_loader_id.and_then(lookup_loader).is_some() {
-            changed |= self.update_instruction_notes(&mut snapshot, &mut notes);
+            changed |= self.update_instruction_notes(&mut snapshot, &mut notes, &mut note_paths);
         }
         changed |= update_tool_notes(&mut snapshot, options, &mut notes);
-        if changed {
+        if changed || !notes.is_empty() {
+            snapshot.schema_version = SCHEMA_VERSION;
             snapshot.revision = snapshot.revision.saturating_add(1).min(MAX_PROMPT_REVISION);
-            {
-                let mut state = lock(&self.prompt_snapshot);
-                state.revision = snapshot.revision;
-                state.snapshot = Some(snapshot.clone());
-            }
-            self.persist_prompt_snapshot(&snapshot);
         }
         if !notes.is_empty() {
-            self.queue_prompt_note(notes.join("\n\n"));
+            let run = self.run_sequence.load(Ordering::SeqCst);
+            let skill_reminder = notes
+                .iter()
+                .find(|note| note.starts_with("<skill_change_reminders>"))
+                .map(|note| (run, note.clone()));
+            self.queue_prompt_note(notes.join("\n\n"), snapshot, note_paths, skill_reminder);
+        } else if changed {
+            let mut state = lock(&self.prompt_snapshot);
+            state.revision = snapshot.revision;
+            state.snapshot = Some(snapshot.clone());
+            drop(state);
+            self.persist_prompt_snapshot(&snapshot);
         }
     }
 
-    fn queue_prompt_note(&self, notes: String) {
+    fn queue_prompt_note(
+        &self,
+        notes: String,
+        mut snapshot: PromptSnapshot,
+        paths: Vec<String>,
+        skill_reminder: Option<(u64, String)>,
+    ) {
         let content = format!(
             "Session context changed (the earlier system prompt and messages are unchanged):\n\n{notes}"
         );
@@ -568,7 +545,28 @@ impl Core {
         }));
         let key = message_key(&message);
         let pending_key = format!("prompt-note:{key}");
+        for pending in &mut snapshot.pending_instructions {
+            if pending.requires_reread && pending.reread_notice_key.is_none() {
+                pending.reread_notice_key = Some(key.clone());
+            }
+        }
+        let guard = scope::branch_guard(&self.branch());
+        {
+            let mut state = lock(&self.prompt_snapshot);
+            state.pending_note = Some(PendingPromptNote {
+                key: pending_key.clone(),
+                message: message.clone(),
+                snapshot,
+                guard,
+                paths,
+                reread_paths: Vec::new(),
+                skill_reminder,
+            });
+            state.eligible_note = None;
+            state.eligible_reread = None;
+        }
         let mut overlays = lock(&self.pending_instruction_overlays);
+        overlays.retain(|pending| !pending.message_key.starts_with("prompt-note:"));
         if !overlays
             .iter()
             .any(|pending| pending.message_key == pending_key)

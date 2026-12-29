@@ -75,7 +75,13 @@ impl Ui {
     }
 
     fn cancel_or_quit(&mut self, ctrl_c: bool, previous: Option<PendingKey>) {
-        if !ctrl_c && self.events.active() {
+        if ctrl_c
+            && self.draft.text.is_empty()
+            && self.images.is_empty()
+            && self.rejected_steering.pop_back().is_some()
+        {
+            self.notice = "已放弃一条被拒绝的追加。".into();
+        } else if !ctrl_c && self.events.active() {
             self.queue.pause();
             self.after_abort = None;
             self.interrupt();
@@ -92,6 +98,8 @@ impl Ui {
             } else {
                 self.draft = Editor::default();
                 self.images.clear();
+                self.reclaim_paths = false;
+                self.recovered_steer = false;
                 self.recalled = None
             }
         }
@@ -121,6 +129,26 @@ impl Ui {
     }
 
     fn move_or_recall(&mut self, up: bool) -> Result<(), String> {
+        if up && !self.rejected_steering.is_empty() {
+            if !self.draft.text.is_empty() || !self.images.is_empty() || self.draft.rejected {
+                return Err("已有草稿，请先发送、暂存或清空，再按 ↑ 取回被拒绝的追加。".into());
+            }
+            let item = self
+                .rejected_steering
+                .pop_back()
+                .expect("checked rejected draft");
+            self.draft = Editor::new(item.text);
+            self.images = item.images;
+            self.reclaim_paths = item.path_images;
+            self.recovered_steer = true;
+            self.recalled = None;
+            self.notice = if self.reclaim_paths {
+                "原消息含路径图片，请移除 @ 路径并重新附图。".into()
+            } else {
+                "已取回被拒绝的追加；请检查后自行发送。".into()
+            };
+            return Ok(());
+        }
         if up
             && self.draft.text.is_empty()
             && let Some(item) = self.queue.last()

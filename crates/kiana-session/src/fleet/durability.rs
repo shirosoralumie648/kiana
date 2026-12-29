@@ -11,14 +11,15 @@ use super::authority::agent_authority;
 use super::*;
 
 const NODE: &str = "fleet-state";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const NORMAL_VERSION: u32 = 2;
 const SUPPORTED_VERSION_MIN: u32 = 1;
 
 pub(super) struct Durability {
     store: WorkflowCheckpointStore,
     run_id: String,
     revision: u64,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pub(super) lease: Rc<WorkLease>,
 }
 
@@ -162,16 +163,22 @@ impl Fleet {
             .revision
             .checked_add(1)
             .ok_or_else(|| durable_error("revision overflow"))?;
+        let agents: Vec<SavedAgent> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| SavedAgent::capture(entry, self))
+            .collect();
+        let version = if agents.iter().any(|agent| agent.request.batch_read_required) {
+            VERSION
+        } else {
+            NORMAL_VERSION
+        };
         let checkpoint = Checkpoint {
-            version: VERSION,
+            version,
             workspace: fs::canonicalize(&self.0.workspace)?,
-            agents: self
-                .0
-                .entries
-                .borrow()
-                .values()
-                .map(|entry| SavedAgent::capture(entry, self))
-                .collect(),
+            agents,
             tasks: self.0.tasks.list(),
             audit: self.audit(),
             deliveries: self.0.deliveries.borrow().clone(),

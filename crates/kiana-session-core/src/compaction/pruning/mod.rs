@@ -30,6 +30,7 @@ use crate::session_manager::SessionEntry;
 
 mod active_history;
 mod aggregate_budget;
+mod archive_blocks;
 mod history;
 mod messages;
 mod protection;

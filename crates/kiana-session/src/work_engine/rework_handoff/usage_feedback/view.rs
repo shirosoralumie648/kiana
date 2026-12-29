@@ -4,44 +4,20 @@ use crate::subagent::work_store::WorkHeader;
 use crate::work_engine::WorkEngineError;
 
 use super::{
-    DeliveryUsage, FeedbackCorrespondence, FeedbackHandling, OutcomeStatus, UsageFeedback,
-    UsageFeedbackFile, UsageFeedbackOverview, UsageFeedbackPreview, UsageFeedbackView,
-    UsageIssueKind, delivery_version_for_run, find_target_run, normalize_version, terminal_runs,
+    DeliveryUsage, FeedbackCorrespondence, OutcomeStatus, UsageFeedback, UsageFeedbackFile,
+    UsageFeedbackOverview, UsageFeedbackPreview, UsageFeedbackView, UsageIssueKind,
+    delivery_version_for_run, find_target_run, normalize_version, terminal_runs,
 };
 
 pub(in crate::work_engine::rework_handoff) fn project_feedback(
-    header: &WorkHeader,
+    _header: &WorkHeader,
     record: &UsageFeedback,
-    all: &[UsageFeedback],
+    _all: &[UsageFeedback],
 ) -> UsageFeedbackView {
-    let mut outcome = record.outcome.clone();
-    let mut correspondence = None;
-    if record.handling == FeedbackHandling::RequestRework {
-        let runs = terminal_runs(header);
-        let follow_up = runs
-            .iter()
-            .filter(|run| run.run_seq > record.baseline_tip_run_seq)
-            .min_by_key(|run| run.run_seq)
-            .copied();
-        if let Some(run) = follow_up {
-            let version = delivery_version_for_run(run, all);
-            outcome.status = OutcomeStatus::ReworkCompleted;
-            outcome.follow_up_run_id = Some(run.run_id.0.clone());
-            outcome.follow_up_delivery_version = Some(version.clone());
-            outcome.follow_up_run_seq = Some(run.run_seq);
-            correspondence = Some(FeedbackCorrespondence {
-                original_run_id: record.run_id.clone(),
-                original_delivery_version: record.delivery_version.clone(),
-                follow_up_run_id: run.run_id.0.clone(),
-                follow_up_delivery_version: version.clone(),
-                follow_up_run_seq: run.run_seq,
-                text: format!(
-                    "原问题对应新交付：{}@{} → {}@{}",
-                    record.run_id, record.delivery_version, run.run_id.0, version
-                ),
-            });
-        }
-    }
+    // A later terminal Run alone does not show that this feedback caused it, nor
+    // that the new delivery passed acceptance. Preserve the recorded outcome.
+    let outcome = record.outcome.clone();
+    let correspondence: Option<FeedbackCorrespondence> = None;
     let status_label = outcome.status.label();
     let draft_note = if record.old_draft {
         "；提交时是旧稿，已有更新版"
@@ -83,6 +59,7 @@ pub(in crate::work_engine::rework_handoff) fn project_feedback(
         outcome,
         status_label,
         correspondence,
+        follow_up_evidence: record.follow_up_evidence.clone(),
         text,
     }
 }
@@ -168,6 +145,11 @@ pub(in crate::work_engine::rework_handoff) fn feedback_overview_value(
                 ("rework_completed", "实际使用遇到问题（返工已完成）")
             } else if related
                 .iter()
+                .any(|view| view.outcome.status == OutcomeStatus::ReworkPending)
+            {
+                ("rework_pending", "实际使用遇到问题（返工请求待确认）")
+            } else if related
+                .iter()
                 .any(|view| view.outcome.status == OutcomeStatus::ReworkRequested)
             {
                 ("rework_requested", "实际使用遇到问题（已请求返工）")
@@ -240,7 +222,9 @@ pub(in crate::work_engine::rework_handoff) fn response_text(
     } else {
         "旧稿是否有更新版：没有".to_owned()
     };
-    let prefix = if duplicate {
+    let prefix = if duplicate && rework_requested {
+        "已恢复原反馈的返工请求，未创建新记录。"
+    } else if duplicate {
         "重复提交：未创建新的记录或返工。"
     } else if rework_requested {
         "已记录实际使用遇到问题并请求返工。"

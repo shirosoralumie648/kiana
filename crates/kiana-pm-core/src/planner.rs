@@ -17,6 +17,7 @@ pub struct PlanReview {
 
 pub(super) fn explain(reason: &str) -> &'static str {
     match reason {
+        "choose_time" => "请先明确最早开始或交付截止时间及其时区。",
         "confirm_dispatch" => "请核对目标、权限和验收条件，确认后才会派工。",
         "choose_project" => "有多个项目符合要求，请选择项目和设备。",
         "needs_criteria" => {
@@ -115,6 +116,9 @@ impl Draft {
             access,
             network: self.network || task.network,
             timeout_seconds: self.timeout_seconds,
+            explicit_timeout: self.explicit_timeout,
+            time: self.time.clone(),
+            time_unresolved: self.time_unresolved,
             acceptance_criteria: task.acceptance_criteria.clone(),
         }
     }
@@ -200,6 +204,11 @@ impl Desk {
         let mut out = Vec::new();
         let tasks = match advice {
             Advice::Reply { text: answer } => {
+                let answer = if draft.time_unresolved || draft.time.is_some() {
+                    "尚未建立或派发工单，请先确认时间要求和任务内容。".into()
+                } else {
+                    answer
+                };
                 self.record(now, "pm", answer, None);
                 return Ok(out);
             }
@@ -225,6 +234,9 @@ impl Desk {
         let history = self.outcomes();
         for (index, task) in tasks.into_iter().enumerate() {
             let mut part = draft.subtask(&task);
+            if task.objective != text && !super::timing::plain_untimed(&task.objective) {
+                part.time_unresolved = true;
+            }
             let mut candidates = Vec::new();
             let selected = part.resolve(&task, text, devices, &mut candidates, &history);
             let task_id = format!("pm-{id}-{index}");
@@ -253,21 +265,36 @@ impl Desk {
                     ticket.project = Some(choice.project.clone());
                     review.suggested_device = Some(choice.device.clone());
                     if self.preferences.auto_read
+                        && ticket.time.is_none()
+                        && !ticket.time_unresolved
                         && ticket.access == Access::Read
                         && !ticket.network
                     {
                         let message =
                             format!("已将 {} 的只读工单交给 {}。", choice.project, choice.name);
-                        out.push(ticket.dispatch(choice, now));
+                        out.push(ticket.dispatch(choice, now)?);
                         message
                     } else {
-                        ticket.attention = Some("confirm_dispatch".into());
+                        ticket.attention = Some(
+                            if ticket.time_unresolved {
+                                "choose_time"
+                            } else {
+                                "confirm_dispatch"
+                            }
+                            .into(),
+                        );
                         format!(
                             "{} · {} · {} {}",
                             choice.project,
                             choice.name,
                             ticket.objective,
-                            explain("confirm_dispatch")
+                            if ticket.time_unresolved {
+                                explain("choose_time")
+                            } else if ticket.time.is_some() {
+                                "时间要求已保存；定点自动派发尚不可用，预算和耗时尚未证实，请到时间后手动确认。"
+                            } else {
+                                explain("confirm_dispatch")
+                            }
                         )
                     }
                 }

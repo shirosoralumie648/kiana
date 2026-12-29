@@ -144,10 +144,6 @@ pub fn global_internal_writes() -> &'static InternalWrites {
     INTERNAL_WRITES.get_or_init(InternalWrites::new)
 }
 
-pub fn mark_internal_write(path: &Path) {
-    global_internal_writes().mark(path);
-}
-
 pub fn armed_internal_writes() -> usize {
     global_internal_writes().armed_len()
 }

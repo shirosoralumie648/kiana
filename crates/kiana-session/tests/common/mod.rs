@@ -767,6 +767,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         resource_loader: resource_loader.clone(),
         custom_tools: options.custom_tools.clone(),
         model_runtime: runtime,
+        account_bound: false,
         cache_warmer: None,
         initial_active_tool_names: options.initial_active_tool_names.clone(),
         uses_default_tools: Some(options.initial_active_tool_names.is_none()),

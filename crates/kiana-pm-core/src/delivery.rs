@@ -5,7 +5,9 @@ use super::store::valid_id;
 use super::*;
 use kiana_protocol::mesh_sync::relay::{
     MeshTaskStatus,
-    work::{WorkDecision, WorkMessage, WorkResult, WorkState},
+    work::{
+        WorkApprovalOutcome, WorkDecision, WorkMessage, WorkResult, WorkState, valid_deny_reason,
+    },
 };
 
 impl Ticket {
@@ -40,6 +42,7 @@ impl Ticket {
                 if self.project.as_ref() != Some(&card.project)
                     || !valid_id(&card.request_id)
                     || !valid_id(&card.run_id)
+                    || card.instance_id.as_deref().is_some_and(|id| !valid_id(id))
                     || card.work_id < 1
                     || card.expires_at <= now
                     || !text_ok(&card.tool, 96)
@@ -50,19 +53,30 @@ impl Ticket {
                     return Err(Error::Invalid);
                 }
                 self.bind(&card.ticket_id)?;
-                if self.answered.contains(&card.request_id) {
+                if self.answered.contains(&card.request_id)
+                    || self.uncertain_approvals.contains(&card.request_id)
+                    || self
+                        .pending_approvals
+                        .iter()
+                        .any(|p| p.request_id == card.request_id)
+                {
                     return Ok(None);
                 }
                 if let Some(old) = self
                     .approvals
-                    .iter()
+                    .iter_mut()
                     .find(|a| a.request_id == card.request_id)
                 {
-                    return if old == &card {
-                        Ok(None)
-                    } else {
-                        Err(Error::Conflict)
-                    };
+                    if old == &card {
+                        return Ok(None);
+                    }
+                    let mut upgraded = old.clone();
+                    upgraded.instance_id = card.instance_id.clone();
+                    if old.instance_id.is_none() && card.instance_id.is_some() && upgraded == card {
+                        *old = card;
+                        return Ok(Some("审批身份已更新，请重新核对。".into()));
+                    }
+                    return Err(Error::Conflict);
                 }
                 if self.approvals.len() >= 4 || self.answered.len() >= 64 {
                     return Err(Error::Full);
@@ -72,13 +86,53 @@ impl Ticket {
                 self.approvals.push(card);
                 Ok(Some(text))
             }
-            WorkMessage::ApprovalClosed { request_id } => {
-                if !self.approvals.iter().any(|a| a.request_id == request_id) {
+            WorkMessage::ApprovalResultV2 {
+                request_id,
+                decision_id,
+                outcome,
+            } => {
+                let Some(index) = self
+                    .pending_approvals
+                    .iter()
+                    .position(|p| p.request_id == request_id && p.decision_id == decision_id)
+                else {
+                    return Ok(None);
+                };
+                if outcome == WorkApprovalOutcome::Unknown {
                     return Ok(None);
                 }
-                self.approvals.retain(|a| a.request_id != request_id);
-                self.answered.push(request_id);
-                Ok(Some("审批已由执行设备处理。".into()))
+                if self.approval_receipts.len() >= 64 {
+                    return Err(Error::Full);
+                }
+                self.pending_approvals.remove(index);
+                self.uncertain_approvals.retain(|id| id != &request_id);
+                self.approvals.retain(|card| card.request_id != request_id);
+                if !self.answered.contains(&request_id) {
+                    self.answered.push(request_id.clone());
+                }
+                self.approval_receipts.push(ApprovalReceipt {
+                    request_id,
+                    decision_id,
+                    outcome,
+                });
+                Ok(Some(match outcome {
+                    WorkApprovalOutcome::Applied => "执行设备已应用这项审批决定。".into(),
+                    WorkApprovalOutcome::NotPending => {
+                        "执行设备确认请求已不再待决，本次决定未应用。".into()
+                    }
+                    WorkApprovalOutcome::Unknown => unreachable!(),
+                }))
+            }
+            WorkMessage::ApprovalClosed { request_id } => {
+                if !self.approvals.iter().any(|a| a.request_id == request_id)
+                    || self.uncertain_approvals.contains(&request_id)
+                {
+                    return Ok(None);
+                }
+                // Legacy disappearance may mean a failed local query. Keep the
+                // identity locked until an authoritative status is obtained.
+                self.uncertain_approvals.push(request_id);
+                Ok(Some("审批状态未知，请在执行设备核对。".into()))
             }
             _ => Err(Error::Invalid),
         }
@@ -207,19 +261,107 @@ impl Ticket {
         if verified {
             self.reason_code = None;
             self.reason = None;
-            Ok(format!(
-                "{project} 已完成，{} 项验收通过。",
-                self.acceptance_criteria.len()
-            ))
+            Ok(self.finish_notice(&project, true, None))
         } else {
             let label = reason_code.and_then(super::reasons::label);
             self.reason_code = reason_code.map(str::to_owned);
             self.reason = label.map(str::to_owned);
-            Ok(match label {
+            Ok(self.finish_notice(&project, false, label))
+        }
+    }
+
+    fn finish_notice(&self, project: &str, verified: bool, label: Option<&str>) -> String {
+        let checks = self
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt["checkResults"].as_array());
+        if verified
+            && checks.is_some_and(|rows| rows.len() == 1 && rows[0]["family"] == "run_answered")
+        {
+            let criterion = display_criterion(&self.acceptance_criteria[0]);
+            return format!(
+                "{project} 执行已结束。第 1 项条件摘要“{criterion}”对应回执报告 family=run_answered、status=passed；该回执类型不独立证明条件语义已核实。回答非空，内容和完整性未核实。"
+            );
+        }
+        let base = if verified {
+            format!(
+                "{project} 已完成，{} 项验收通过。",
+                self.acceptance_criteria.len()
+            )
+        } else {
+            match label {
                 Some(label) => format!("{project} 需要复核：{label}。"),
                 None => format!("{project} 需要复核，请在项目中查看未完成的验收或审批。"),
-            })
+            }
+        };
+        let Some(summary) =
+            delivery_check_summary(&self.acceptance_criteria, checks.map(Vec::as_slice))
+        else {
+            return base;
+        };
+        if verified {
+            format!("{project} 已完成，验收结果：{summary}。")
+        } else {
+            format!("{base} 验收回执：{summary}。")
         }
+    }
+}
+
+fn delivery_check_summary(criteria: &[String], rows: Option<&[Value]>) -> Option<String> {
+    let rows = rows?;
+    if rows.len() != criteria.len() {
+        return None;
+    }
+    let labels = rows
+        .iter()
+        .zip(criteria)
+        .enumerate()
+        .map(|(index, (row, criterion))| {
+            let family = row["family"].as_str()?;
+            let check = match family {
+                "run_answered" => "回答非空检查",
+                "file_exists" => "文件存在检查",
+                "file_non_empty" => "文件非空检查",
+                "file_json_valid" => "JSON 格式检查",
+                "file_json_exact" => "JSON 内容检查",
+                "file_csv_columns" => "CSV 列检查",
+                "file_written" => "文件写入检查",
+                "tests_passed" => "测试结果检查",
+                "undecidable" => "自动验收未能判定",
+                _ => "验收检查",
+            };
+            let status = row["status"].as_str()?;
+            let status_label = match status {
+                "passed" => "通过",
+                "failed" => "未通过",
+                "unverified" => "无法核实",
+                _ => return None,
+            };
+            Some(format!(
+                "第 {} 项条件摘要“{}”：{check}{status_label}（回执 family={family}、status={status}）",
+                index + 1,
+                display_criterion(criterion),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!(
+        "按条件原顺序列出回执行；回执类型不证明其与条件语义相符。{}",
+        labels.join("；")
+    ))
+}
+
+fn display_criterion(criterion: &str) -> String {
+    let normalized = criterion
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let excerpt = chars.by_ref().take(160).collect::<String>();
+    if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
     }
 }
 
@@ -238,6 +380,20 @@ impl Desk {
             return Err(Error::Conflict);
         }
         if t.expires_at <= now {
+            return Ok(false);
+        }
+        // A result can arrive after the task terminal frame. It may settle an
+        // existing identity but must not change the terminal task state.
+        if !t.state.active()
+            && let Frame::StreamChunk { content, .. } = frame
+            && let Ok(message @ WorkMessage::ApprovalResultV2 { .. }) = WorkMessage::parse(content)
+        {
+            let text = t.progress(message, now)?;
+            if let Some(reply) = text {
+                t.updated_at = now;
+                self.record(now, "pm", reply, Some(id));
+                return Ok(true);
+            }
             return Ok(false);
         }
         if t.state == State::Cancelled {
@@ -303,13 +459,13 @@ impl Desk {
 
     pub(super) fn decide(
         &mut self,
-        id: &str,
-        request: &str,
+        identity: (&str, &str, &str, Option<&str>),
         decision: WorkDecision,
         reason: Option<String>,
         confirmed: bool,
         now: u64,
     ) -> Result<Outbound, Error> {
+        let (id, request, decision_id, displayed_instance) = identity;
         let ticket = self.active(id, now)?;
         let pos = ticket
             .approvals
@@ -317,18 +473,34 @@ impl Desk {
             .position(|a| a.request_id == request && a.expires_at > now)
             .ok_or(Error::Conflict)?;
         let card = &ticket.approvals[pos];
-        if reason.as_deref().is_some_and(|s| !text_ok(s, 512))
-            || !match decision {
-                WorkDecision::Deny => true,
-                WorkDecision::Once => confirmed && card.allow_once,
-                WorkDecision::Ticket => confirmed && card.allow_ticket,
-            }
+        if ticket.uncertain_approvals.iter().any(|id| id == request)
+            || ticket
+                .pending_approvals
+                .iter()
+                .any(|p| p.request_id == request)
+            || ticket.pending_approvals.len() >= 64
         {
+            return Err(Error::Conflict);
+        }
+        if !match decision {
+            WorkDecision::Deny => reason.as_deref().is_some_and(valid_deny_reason),
+            WorkDecision::Once => reason.is_none() && confirmed && card.allow_once,
+            WorkDecision::Ticket => reason.is_none() && confirmed && card.allow_ticket,
+        } {
             return Err(Error::Invalid);
         }
+        if displayed_instance.is_none() || card.instance_id.as_deref() != displayed_instance {
+            return Err(Error::Conflict);
+        }
         let device = ticket.device.clone().ok_or(Error::Conflict)?;
-        let request_id = ticket.approvals.remove(pos).request_id;
-        ticket.answered.push(request_id.clone());
+        let request_id = card.request_id.clone();
+        ticket.pending_approvals.push(PendingApproval {
+            request_id: request_id.clone(),
+            decision_id: decision_id.to_owned(),
+            instance_id: card.instance_id.clone(),
+            decision,
+            submitted_at: now,
+        });
         ticket.updated_at = now;
         let frame = WorkMessage::ApprovalDecision {
             request_id,
@@ -349,6 +521,13 @@ impl Desk {
     pub(super) fn expire(&mut self, now: u64) -> (bool, Vec<Outbound>) {
         let mut notices = Vec::new();
         let mut out = Vec::new();
+        let mut receipts_expired = false;
+        for ticket in &mut self.tickets {
+            if ticket.expires_at <= now && !ticket.approval_receipts.is_empty() {
+                ticket.approval_receipts.clear();
+                receipts_expired = true;
+            }
+        }
         for t in self.tickets.iter_mut().filter(|t| t.state.active()) {
             if t.expires_at <= now {
                 t.state = State::NeedsReview;
@@ -373,7 +552,7 @@ impl Desk {
                 }
             }
         }
-        let changed = !notices.is_empty();
+        let changed = receipts_expired || !notices.is_empty();
         for (id, text) in notices {
             self.record(now, "pm", text.into(), Some(&id));
         }

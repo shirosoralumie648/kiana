@@ -4,6 +4,9 @@ pub(crate) mod auto;
 pub(crate) mod batch;
 mod current;
 pub(crate) mod portfolio;
+mod schedule_history;
+mod scratch;
+pub(crate) use scratch::ScratchDirectory;
 
 use crate::sessions_cli::headers::{belongs_to, open_regular, read_header};
 use crate::sessions_cli::legacy_work::{self, LEGACY_CONFLICT};
@@ -11,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
@@ -30,7 +32,6 @@ use kiana_session_core::work_protocol::sanitize::sanitize_display;
 use serde_json::{Value, json};
 
 use crate::cli::setup::Output;
-
 const HELP: &str = "Usage: kiana work [command]
 
   work (without a command)        Open the independent Personal PM desk
@@ -56,6 +57,8 @@ const HELP: &str = "Usage: kiana work [command]
   charter <alias> [--json]       Inspect the project's ongoing goal and boundaries
   charter <alias> --revision <n> --goal <goal> [--constraint <rule>] [--must-not <rule>] [--protect <path>]
   charter <alias> --revision <n> --clear
+  schedule-history <root> <job-id> <start> <end>  Compare a past UTC interval (ISO 8601)
+  schedule-policy <root> <job-id> [version skip|once [reason]]  Review or set grid recovery
   portfolio [<alias-or-handoff>] [--json]  Review local handoffs and receipts
   report <alias> [--json]        Compare this checkout with prior accepted versions
   dispatch <alias> <objective> --accept <criterion> [--accept ...] [--after <handoff-id> ...]
@@ -76,41 +79,6 @@ const HELP: &str = "Usage: kiana work [command]
   export --verify <path>         Verify a work run receipt's digest, structure and totals";
 
 type CliError = (i32, String);
-
-pub(crate) struct ScratchDirectory(pub PathBuf);
-
-impl ScratchDirectory {
-    pub(crate) fn new() -> io::Result<Self> {
-        Self::in_directory(&std::env::temp_dir(), "kiana-cli")
-    }
-
-    fn in_directory(parent: &Path, prefix: &str) -> io::Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!("{prefix}-{}-{counter}", std::process::id()));
-            let builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            let builder = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = builder;
-                builder.mode(0o700);
-                builder
-            };
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Drop for ScratchDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Default)]
 struct Options<'a> {

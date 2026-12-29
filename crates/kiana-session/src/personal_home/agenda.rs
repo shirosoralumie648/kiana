@@ -5,6 +5,9 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod capacity;
+mod people;
+mod recurring;
 mod reminders;
 mod reply_wait;
 use reminders::Reminder;
@@ -16,7 +19,7 @@ const FILE: &str = "personal-agenda.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 128;
 const MAX_SHOWN: usize = 8;
-const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off | wait ...]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
+const USAGE: &str = "用法 :work agenda [add <日期> <事项> | change <编号> <日期> <事项> | done <编号> | reopen <编号> | remove <编号> | remind <编号> YYYY-MM-DD HH:MM | remind <编号> off | repeat ... | person ... | capacity ... | wait ...]。日期可用今天、明天、YYYY-MM-DD 或 -（未定）。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +28,10 @@ struct Agenda {
     profile: String,
     version: u32,
     items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    people: Vec<people::Person>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    series: Vec<recurring::Series>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +43,8 @@ struct Item {
     done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder: Option<Reminder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -106,11 +115,15 @@ impl Agenda {
                 profile: owner.profile_id.clone(),
                 version: 0,
                 items: vec![],
+                people: vec![],
+                series: vec![],
             },
             Err(_) => return Err("无法读取个人安排。".into()),
         };
         let mut ids = BTreeSet::new();
-        if !matches!(data.schema_version, 1 | 2)
+        if !matches!(data.schema_version, 1 | 2 | 3 | 4)
+            || !recurring::valid(&data)
+            || !people::valid(&data)
             || data.profile != owner.profile_id
             || data.items.len() > LIMIT
             || data.items.iter().any(|i| {
@@ -120,7 +133,7 @@ impl Agenda {
                     || !valid_text(&i.text)
                     || i.due.as_deref().is_some_and(|d| !absolute(d))
                     || i.reminder.as_ref().is_some_and(|r| {
-                        data.schema_version != 2 || i.done || !r.valid(i.id, data.version)
+                        data.schema_version < 2 || i.done || !r.valid(i.id, data.version)
                     })
             })
         {
@@ -149,6 +162,7 @@ impl Agenda {
         &mut self,
         action: AgendaEdit,
         now: DateTime<Tz>,
+        version_checked: bool,
     ) -> Result<u32, String> {
         let today = now.date_naive();
         let next = self.next_version()?;
@@ -163,12 +177,22 @@ impl Agenda {
                     text: text.trim().to_owned(),
                     done: false,
                     reminder: None,
+                    person: None,
                 });
                 next
             }
             AgendaEdit::Change { id, due, text } => {
-                let row = self.item_mut(id)?;
                 let due = date(due, today)?;
+                if recurring::active(self, id)
+                    && self
+                        .items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .is_some_and(|item| item.due != due)
+                {
+                    return Err("重复事项请先用 repeat preview-move 预览改期。".into());
+                }
+                let row = self.item_mut(id)?;
                 if row.due != due {
                     row.reminder = None;
                 }
@@ -178,12 +202,19 @@ impl Agenda {
             }
             AgendaEdit::Done { id } | AgendaEdit::Reopen { id } => {
                 let done = matches!(action, AgendaEdit::Done { .. });
-                let row = self.item_mut(id)?;
-                if row.done == done {
-                    return Err("状态已更改，请重新核对。".into());
+                if recurring::active(self, id) {
+                    if !done || !version_checked {
+                        return Err("重复事项请使用 repeat show 和本次版本完成或预览撤销。".into());
+                    }
+                    recurring::complete(self, id, now.timestamp(), next)?;
+                } else {
+                    let row = self.item_mut(id)?;
+                    if row.done == done {
+                        return Err("状态已更改，请重新核对。".into());
+                    }
+                    row.done = done;
+                    row.reminder = None;
                 }
-                row.done = done;
-                row.reminder = None;
                 id
             }
             AgendaEdit::SetReminder { id, local_time } => {
@@ -192,7 +223,7 @@ impl Agenda {
                     return Err("只能为待办事项设置提醒。".into());
                 }
                 row.reminder = Some(Reminder::new(next, local_time, &now)?);
-                self.schema_version = 2;
+                self.schema_version = self.schema_version.max(2);
                 id
             }
             AgendaEdit::ClearReminder { id } => {
@@ -200,12 +231,18 @@ impl Agenda {
                 id
             }
             AgendaEdit::Remove { id } => {
+                if let Some(revision) = recurring::active_revision(self, id) {
+                    return Err(format!(
+                        "重复事项仍在进行，请先执行 :work agenda repeat end {id} {revision}。"
+                    ));
+                }
                 let index = self
                     .items
                     .iter()
                     .position(|i| i.id == id)
                     .ok_or("未找到这项安排。")?;
                 self.items.remove(index);
+                self.series.retain(|series| series.id() != id);
                 id
             }
         };
@@ -214,14 +251,18 @@ impl Agenda {
                 return Err("事项限 1 至 512 字节的单行文字。".into());
             }
             if !item.done
-                && self
-                    .items
-                    .iter()
-                    .any(|i| i.id != id && !i.done && i.text == item.text && i.due == item.due)
+                && self.items.iter().any(|i| {
+                    i.id != id
+                        && !i.done
+                        && i.text == item.text
+                        && i.due == item.due
+                        && i.person == item.person
+                })
             {
                 return Err("已有同一天、同内容的待办。".into());
             }
         }
+        recurring::touch(self, id, next);
         self.version = next;
         Ok(id)
     }
@@ -264,7 +305,7 @@ fn edit_at<Tz: TimeZone>(
     if seen.is_some_and(|(owner, version)| owner != data.profile || version != data.version) {
         return Err("个人安排已更新，请重新读取。".into());
     }
-    let id = data.apply(action, now())?;
+    let id = data.apply(action, now(), seen.is_some())?;
     save(root, &data)?;
     Ok(id)
 }
@@ -275,11 +316,20 @@ pub(crate) fn editor(root: &Path, owner: &str) -> Result<Value, String> {
         return Err("工作台档案已变更。".into());
     }
     Ok(
-        json!({"version":data.version,"today":Local::now().date_naive().to_string(),"items":data.items}),
+        json!({"version":data.version,"today":Local::now().date_naive().to_string(),"items":data.items,"people":data.people,"series":data.series}),
     )
 }
 
 pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
+    if args.first() == Some(&"repeat") {
+        return recurring::command(root, &args[1..]);
+    }
+    if args.first() == Some(&"person") {
+        return people::command(root, &args[1..]);
+    }
+    if args.first() == Some(&"capacity") {
+        return capacity::command(root, &args[1..]);
+    }
     if args.first() == Some(&"wait") {
         return reply_wait::command(root, &args[1..]);
     }
@@ -291,7 +341,7 @@ pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
                 "个人安排 · 本机日期 {} · 提醒仅在本机工作台运行时显示",
                 Local::now().date_naive()
             )];
-            for item in data.items {
+            for item in &data.items {
                 let reminder = item
                     .reminder
                     .as_ref()
@@ -302,11 +352,17 @@ pub(crate) fn command(root: &Path, args: &[&str]) -> Result<String, String> {
                     item.id,
                     if item.done { "已完成" } else { "待办" },
                     item.due.as_deref().unwrap_or("日期未定"),
-                    item.text,
+                    people::item_label(&data, item),
                     reminder,
                 ));
             }
-            lines.push(reply_wait::list(root)?);
+            match reply_wait::list(root) {
+                Ok(list) => lines.push(list),
+                Err(error) => lines.push(format!(
+                    "回信等待暂不可用：{error} 文件：{}。普通待办仍可使用；请先保管该文件。",
+                    directory(root).join("personal-reply-waits.json").display()
+                )),
+            }
             lines.push("重新打开工作台时，已到期 5 分钟内补提醒，超过 5 分钟记为错过。改期待办、完成、删除或关闭提醒会撤销该提醒，重开待办后须重新设置。".into());
             lines.push(USAGE.into());
             return Ok(lines.join("\n"));
@@ -366,30 +422,111 @@ fn suffix(query: &str) -> Option<&str> {
         })
 }
 
+fn capacity_requested(query: &str) -> bool {
+    let query = query.trim().trim_end_matches(['？', '?', '。', '.']);
+    query == "这周还能接一件事吗"
+        || suffix(query).is_some_and(|tail| tail == "容量" || tail == "缺口")
+}
+
 pub(crate) fn requested(query: &str) -> bool {
-    suffix(query).is_some()
+    capacity_requested(query) || suffix(query).is_some()
+}
+
+fn ambiguous_range(rest: &str) -> bool {
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "，、：,:".contains(c));
+    let lower = rest.to_lowercase();
+    [
+        "今天",
+        "明天",
+        "后天",
+        "昨天",
+        "本周",
+        "下周",
+        "本月",
+        "下月",
+        "以后",
+        "以前",
+        "之前",
+        "之后",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "next week",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || [
+            "到", "至", "和", "与", "及", "起", "and ", "or ", "through ", "until ", "after ",
+            "before ",
+        ]
+        .iter()
+        .any(|word| lower.starts_with(word))
+        || lower
+            .as_bytes()
+            .windows(5)
+            .any(|window| window[..4].iter().all(u8::is_ascii_digit) && window[4] == b'-')
+}
+
+fn query_date(query: &str, today: NaiveDate) -> Result<(Option<String>, bool), ()> {
+    let tail = suffix(query).unwrap_or_default();
+    for day in ["今天", "明天"] {
+        if let Some(rest) = tail.strip_prefix(day) {
+            let after =
+                rest.trim_start_matches(|c: char| c.is_whitespace() || "，、：,:".contains(c));
+            if ambiguous_range(after) {
+                return Ok((None, true));
+            }
+            let phrase =
+                after.trim_end_matches(|c: char| c.is_whitespace() || "。？！,.?!".contains(c));
+            let separated = rest
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || "。？、！：，,.?!:".contains(c));
+            if separated || matches!(phrase, "有什么事" | "要办什么" | "有什么安排" | "有哪些事")
+            {
+                return date(Some(day.into()), today)
+                    .map(|day| (day, false))
+                    .map_err(|_| ());
+            }
+            return Ok((None, true));
+        }
+    }
+    let first = tail
+        .split(|c: char| c.is_whitespace() || "。？、！：，,.?!:".contains(c))
+        .next();
+    match first {
+        Some(s) if matches!(s, "today" | "tomorrow") || s.as_bytes().get(4) == Some(&b'-') => {
+            if ambiguous_range(&tail[s.len()..]) {
+                return Ok((None, true));
+            }
+            date(Some(s.into()), today)
+                .map(|day| (day, false))
+                .map_err(|_| ())
+        }
+        _ => Ok((None, false)),
+    }
 }
 
 pub(crate) fn attachment(root: &Path, query: &str) -> String {
+    attachment_at(root, query, Local::now().date_naive())
+}
+
+pub(crate) fn attachment_at(root: &Path, query: &str, today: NaiveDate) -> String {
+    if capacity_requested(query) {
+        return capacity::attachment(root);
+    }
     let Ok(data) = Agenda::read(root) else {
         return "<personal-agenda unavailable=\"true\"/>".to_owned();
     };
-    let today = Local::now().date_naive();
-    let first = suffix(query)
-        .unwrap_or_default()
-        .split(|c: char| c.is_whitespace() || "。？、！：，,.?!:".contains(c))
-        .next();
-    let filter = match first {
-        Some(s)
-            if matches!(s, "今天" | "明天" | "today" | "tomorrow")
-                || s.as_bytes().get(4) == Some(&b'-') =>
-        {
-            let Ok(filter) = date(Some(s.into()), today) else {
-                return "<personal-agenda unavailable=\"invalid_date\"/>".into();
-            };
-            filter
-        }
-        _ => None,
+    if let Some(label) = suffix(query)
+        .and_then(|tail| tail.strip_prefix("人物 "))
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+    {
+        return people::attachment(&data, label);
+    }
+    let Ok((filter, ambiguous)) = query_date(query, today) else {
+        return "<personal-agenda unavailable=\"invalid_date\"/>".into();
     };
     let mut all = data.items.iter().filter(|row| {
         !row.done
@@ -402,8 +539,17 @@ pub(crate) fn attachment(root: &Path, query: &str) -> String {
         .take(MAX_SHOWN)
         .map(|item| json!({"id":item.id,"due":item.due,"text":item.text,"done":item.done}))
         .collect::<Vec<_>>();
-    let value =
-        json!({"today":today.to_string(),"date":filter,"pending":items,"omitted":all.count()});
+    let (scope, note) = if ambiguous {
+        (
+            "ambiguous_recent",
+            "日期范围或名称不明确；实际展示近期待办，请用户明确查询日期。",
+        )
+    } else if filter.is_some() {
+        ("single_day", "只查指定日期；未展开数量见 omitted。")
+    } else {
+        ("recent", "未指定日期；展示近期待办，未展开数量见 omitted。")
+    };
+    let value = json!({"today":today.to_string(),"date":filter,"pending":items,"omitted":all.count(), "scope":scope, "scope_note":note});
     let safe = kiana_json::stringify_native(&value)
         .replace('&', "&amp;")
         .replace('<', "&lt;")

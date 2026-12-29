@@ -76,7 +76,8 @@ class WorkspaceCoverageTests(unittest.TestCase):
         # Once as a step and once in the certified record. A pull request also runs it in an earlier job.
         verify = commands.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
         clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", verify, re.S)
-        self.assertEqual(len(clippy_runs), 2)
+        self.assertEqual(len(clippy_runs), 3)
+        self.assertIn("cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings", verify)
         for run in clippy_runs:
             if "--workspace" in run:
                 continue
@@ -119,6 +120,40 @@ class WorkspaceCoverageTests(unittest.TestCase):
         self.assertIn("python3 scripts/check_cpo_redlines.py --strict", workflow)
         self.assertIn("cargo deny check advisories licenses bans sources", workflow)
         self.assertIn("run: cargo audit", workflow)
+
+    def test_one_round_reports_every_problem_but_certifies_only_a_clean_run(self):
+        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - (?:name: )?", verify)[1:]}
+        checks = [name for name, step in steps.items() if "| tee artifacts/gates/kiana-v1/evidence" in step.replace("\\\n", " ")
+                  or "cargo " in step.split("VERIFY_COMMAND", 1)[0]]
+        self.assertGreater(len(checks), 8)
+        for name in checks:
+            if name != "Format check":
+                self.assertIn("if: ${{ !cancelled() && ", steps[name], f"前一步失败时“{name}”不会跑")
+        for name in ("Write a CI-bound gate record (G0)", "Verify the G0 certification and recompute results as the tag workflow will"):
+            self.assertNotIn("        if: ", steps[name], f"有检查没过时也会写“{name}”")
+
+    def test_failed_compile_or_build_blocks_tests_and_preserves_evidence(self):
+        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - name: ", verify)[1:]}
+        for name in ("Workspace unit tests (all 29 crates)", "Workspace integration tests (all 29 crates)",
+                     "Product smoke E2E (real binary + local mock provider)"):
+            self.assertIn("steps.compile.outcome == 'success'", steps[name])
+            self.assertIn("steps.test_programs.outcome == 'success'", steps[name])
+            self.assertIn("!cancelled()", steps[name])
+        integration = steps["Workspace integration tests (all 29 crates)"]
+        self.assertIn("steps.workspace_lib.outcome == 'failure'", integration)
+        self.assertIn("nextest-lib.xml", integration)
+        self.assertIn("nextest.xml", integration)
+        diagnostic = steps["Collect pending protocol snapshots after a protocol test failure"]
+        self.assertIn("steps.workspace.outcome == 'failure'", diagnostic)
+        self.assertIn("exit \"$snapshot_status\"", diagnostic)
+        clippy = steps["Clippy check (workspace libraries and binaries)"]
+        self.assertIn("-- -D warnings", clippy)
+        self.assertIn('exit "$clippy_status"', clippy)
+        self.assertNotIn("continue-on-error", verify)
 
     def test_ci_and_release_verify_the_packaged_extension(self):
         for file in ("gate-check.yml", "release.yml"):

@@ -132,7 +132,8 @@ mod commands;
 mod guidance;
 mod result;
 use self::result::{
-    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
+    InvocationBaseline, InvocationBoundary, InvocationTerminal, ResultContext,
+    is_loop_guard_stop_message, is_retained_failure, panel_result, standard_assistant_exit_code,
 };
 pub use guidance::{
     MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
@@ -265,6 +266,14 @@ pub trait PrintSession: Send + Sync {
             .collect();
         let trimmed = kiana_json::js_trim(&text);
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+    /// Whether this host tracks completed assistants within each invocation.
+    fn has_invocation_assistant_tracking(&self) -> bool {
+        false
+    }
+    /// Returns the assistant completed during this invocation, if any.
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        None
     }
     /// Returns the reason the most recent assistant turn stopped.
     fn last_stop_reason(&self) -> Option<StopReason> {
@@ -665,6 +674,14 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn last_assistant_text(&self) -> Option<String> {
         self.0.get_last_assistant_text()
+    }
+
+    fn has_invocation_assistant_tracking(&self) -> bool {
+        true
+    }
+
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        self.0.last_invocation_assistant()
     }
 
     fn last_stop_reason(&self) -> Option<StopReason> {
@@ -1473,6 +1490,7 @@ impl PrintRun {
             text.push_str("\n\nRespond with valid JSON matching this JSON Schema:\n");
             text.push_str(&kiana_json::js_object::stringify(schema));
         }
+        let invocation = InvocationBoundary::capture(&*session);
         let baseline = (self.mode != PrintOutputMode::Text || last_message.is_some())
             .then(|| InvocationBaseline(session.session_stats()));
         let prompt_options = PromptOptions {
@@ -1491,11 +1509,7 @@ impl PrintRun {
         }
 
         let mut reminders = 0;
-        let reminder_text = if session_structured {
-            STRUCTURED_OUTPUT_REMINDER
-        } else {
-            "Respond with valid JSON matching the requested JSON Schema."
-        };
+        let reminder_text = structured_reminder(session_structured);
         let (session, terminal) = loop {
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
                 return Ok(0);
@@ -1507,6 +1521,7 @@ impl PrintRun {
                 reminders,
                 prompt_error.is_some(),
                 per_turn_schema.as_ref(),
+                &invocation,
             );
             if !structured || prompt_error.is_some() || terminal.stops_reminders() {
                 break (session, terminal);
@@ -1622,7 +1637,7 @@ fn text_exit_code(
             .iter()
             .rev()
             .find(|message| message.role() == "assistant")
-            .filter(|message| is_loop_guard_stop_message(message))
+            .filter(|message| is_retained_failure(message))
             .or_else(|| {
                 messages
                     .last()
@@ -1671,84 +1686,6 @@ fn budget_stop_exit_code(
         "Request stopped: the {kind} budget was exhausted."
     ));
     1
-}
-
-/// 标准 assistant 消息的文本分支（TS `assistantMsg.stopReason` 等）。
-///
-/// 返回退出码：`error`/`aborted` 与 `length` 都是 1（错误/警告写 stderr），正常结束写
-/// text 块后返回 0。text 块逐个写出（每块尾随一个 `\n`），非 text 块（如图片）跳过。
-fn standard_assistant_exit_code(
-    assistant: &kiana_ai::types::AssistantMessage,
-    io: &Arc<dyn RawStdout>,
-    errors: &Arc<dyn PrintErrorSink>,
-) -> i32 {
-    if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
-        errors.write_line(&kiana_core::content_retry::no_answer_failure_message(0));
-        return 1;
-    }
-    match assistant.stop_reason {
-        StopReason::Error | StopReason::Aborted => {
-            // TS: `errorMessage || `Request ${stopReason}``；空串是 falsy。
-            let fallback = if assistant.stop_reason == StopReason::Error {
-                "Request error"
-            } else {
-                "Request aborted"
-            };
-            let message = match assistant.error_message.as_deref() {
-                Some(error_message) if !error_message.is_empty() => error_message,
-                _ => fallback,
-            };
-            use kiana_core::provider_diagnostic as diagnostic;
-            if let Some(quota) = diagnostic::kiana_quota_hint(message) {
-                errors.write_line(&quota);
-            } else if let Some(network) = diagnostic::endpoint_network_hint(message) {
-                errors.write_line(&network);
-            } else if let Some(mut explained) = diagnostic::classified_request_failure(message) {
-                // 上游自己说的原因才能区分“没开通这个模型”和“密钥错了”。仍写成一行，脚本好处理。
-                if diagnostic::status_code(message).is_some() {
-                    let detail = diagnostic::safe_detail(message);
-                    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-                    explained.push_str(&format!("上游原话：{detail}"));
-                }
-                errors.write_line(&explained);
-            } else {
-                if let Some(hint) = diagnostic::hint(message) {
-                    errors.write_line(&hint);
-                }
-                errors.write_line(message);
-            }
-            1
-        }
-        _ => {
-            for content in &assistant.content {
-                if let AssistantContentBlock::Text(text) = content {
-                    io.write_raw(&format!("{}\n", text.text));
-                }
-            }
-            if assistant.stop_reason == StopReason::Length {
-                errors.write_line(
-                    "Response was truncated: the model reached its output token limit.",
-                );
-                return 1;
-            }
-            // 本地预算 cap 是异常终止（不是模型自然结束）；文本仍照常写出，但退出码
-            // 与 `length` 一样为 1，并通过 raw_stop_reason 给出精确预算种类。
-            let budget_kind = match assistant.stop_reason {
-                StopReason::TurnCapped => Some("turn"),
-                StopReason::TokenCapped => Some("token"),
-                StopReason::CostCapped => Some("cost"),
-                StopReason::TimeCapped => Some("wall-clock"),
-                _ => None,
-            };
-            if let Some(kind) = budget_kind {
-                errors.write_line(&format!(
-                    "Request stopped: the {kind} budget was exhausted."
-                ));
-                return 1;
-            }
-            0
-        }
-    }
 }
 
 /// 自定义 `role: "assistant"` JSON 消息的文本分支。
@@ -2258,6 +2195,14 @@ async fn dispose_runtime(host: &Arc<dyn PrintRuntimeHost>, shared: &Arc<SharedSt
     }
     host.dispose().await;
     true
+}
+
+fn structured_reminder(session_structured: bool) -> &'static str {
+    if session_structured {
+        STRUCTURED_OUTPUT_REMINDER
+    } else {
+        "Respond with valid JSON matching the requested JSON Schema."
+    }
 }
 
 #[cfg(test)]

@@ -5,9 +5,34 @@ pub(in crate::read) struct DigestMeta {
     pub(in crate::read) selection: Option<ReadSelection>,
     pub(in crate::read) baseline: Option<String>,
     pub(in crate::read) encoding: Option<DetectedEncoding>,
+    pub(in crate::read) excerpt_safe: bool,
 }
 
 impl ReadScope {
+    /// Paths recorded in this scope, without excerpts or historical content.
+    pub(crate) fn observed_paths(&self) -> Vec<PathBuf> {
+        if self.remote {
+            return Vec::new();
+        }
+        let state = self.lock_state();
+        state
+            .recency
+            .iter()
+            .rev()
+            .filter(|path| state.by_path.contains_key(*path))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn claim_comparison_warning(&self) -> bool {
+        let mut state = self.lock_state();
+        if state.comparison_warned {
+            return false;
+        }
+        state.comparison_warned = true;
+        true
+    }
+
     pub(crate) fn check_remote_read(&self, path: &Path, contents: &[u8]) -> PriorReadStatus {
         let state = self.lock_state();
         let Some(entry) = state.remote.get(path) else {
@@ -53,6 +78,7 @@ impl ReadScope {
             ReadStateEntry {
                 record: record.clone(),
                 selection,
+                excerpt_range: None,
                 baseline: kept_baseline,
                 encoding: kept_encoding,
             },
@@ -83,6 +109,7 @@ impl ReadScope {
                 selection,
                 baseline: None,
                 encoding: None,
+                excerpt_safe: false,
             },
         )
     }
@@ -126,6 +153,7 @@ impl ReadScope {
             selection,
             baseline,
             encoding,
+            excerpt_safe,
         } = meta;
         if self.remote {
             let record = ReadRecord {
@@ -155,6 +183,7 @@ impl ReadScope {
         let mtime = metadata.modified().ok();
         let size = metadata.len();
         let ranges = normalize_ranges(ranges, line_count);
+        let excerpt_range = excerpt_range(excerpt_safe, selection, &baseline, &ranges);
 
         let mut map = self.lock_state();
         // 同一路径现在指向不同 inode：旧快照已经失效（文件被替换）。
@@ -212,21 +241,16 @@ impl ReadScope {
             },
         };
 
-        if map.by_identity.len() >= MAX_READ_RECORDS
-            && !map.by_identity.contains_key(&identity)
-            && let Some(oldest) = map.by_identity.keys().next().copied()
-        {
-            map.by_identity.remove(&oldest);
-            // `by_path` 只做路径 → 身份的索引；身份被淘汰后必须同步清除，否则下次读取
-            // 该路径会命中指向已删除记录的索引（或被误判为同一文件）。
-            map.by_path.retain(|_, identity| *identity != oldest);
-        }
+        evict_oldest_if_full(&mut map, identity);
+        map.recency.retain(|path| path != &real_path);
+        map.recency.push(real_path.clone());
         map.by_path.insert(real_path, identity);
         map.by_identity.insert(
             identity,
             ReadStateEntry {
                 record: record.clone(),
                 selection,
+                excerpt_range,
                 baseline: kept_baseline,
                 encoding: kept_encoding,
             },
@@ -246,5 +270,30 @@ fn keep_existing_meta(
     }
     if encoding.is_none() {
         *encoding = entry.encoding;
+    }
+}
+
+fn excerpt_range(
+    safe: bool,
+    selection: Option<ReadSelection>,
+    baseline: &Option<String>,
+    ranges: &[LineRange],
+) -> Option<LineRange> {
+    (safe && selection.is_some() && baseline.is_some() && ranges.len() == 1).then(|| ranges[0])
+}
+
+fn evict_oldest_if_full(map: &mut ReadStateMap, identity: FileIdentity) {
+    if map.by_identity.len() >= MAX_READ_RECORDS
+        && !map.by_identity.contains_key(&identity)
+        && let Some(oldest) = map.recency.iter().find_map(|path| {
+            let identity = map.by_path.get(path)?;
+            let entry = map.by_identity.get(identity)?;
+            (entry.record.real_path == *path).then_some(*identity)
+        })
+    {
+        map.by_identity.remove(&oldest);
+        map.by_path.retain(|_, identity| *identity != oldest);
+        let paths = &map.by_path;
+        map.recency.retain(|path| paths.contains_key(path));
     }
 }

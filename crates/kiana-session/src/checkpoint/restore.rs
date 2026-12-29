@@ -6,6 +6,13 @@ use std::process::{Output, Stdio};
 
 use super::*;
 
+mod batch;
+mod history_plan;
+mod merge;
+mod operation;
+use batch::{BatchReader, TreeEntry, snapshot_tree};
+use history_plan::classify_history;
+
 /// One skipped file with a user-facing reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedFileDetail {
@@ -16,17 +23,18 @@ pub struct SkippedFileDetail {
 pub(super) struct RestorePlan {
     pub to_restore: Vec<String>,
     pub expected_disk_sha: HashMap<String, Option<String>>,
+    pub history_contents: HashMap<String, Option<Vec<u8>>>,
+    pub retain_in: HashMap<String, PathBuf>,
 }
 
 pub(super) fn classify(
     git: &GitRunner<'_>,
-    commit: &str,
+    snapshot: &BTreeMap<String, String>,
     workdir: &Path,
     ledger: &AgentWriteLedger,
     changed: Vec<String>,
     report: &mut RestoreReport,
 ) -> Result<RestorePlan, CheckpointError> {
-    let snapshot = snapshot_blobs(git, commit)?;
     let ignored = ignored_paths(
         git,
         &changed
@@ -34,21 +42,21 @@ pub(super) fn classify(
             .cloned()
             .chain(ledger.entries().keys().cloned())
             .collect::<Vec<_>>(),
-    );
+    )?;
     let mut plan = RestorePlan {
         to_restore: Vec::new(),
         expected_disk_sha: HashMap::new(),
+        history_contents: HashMap::new(),
+        retain_in: HashMap::new(),
     };
     let (present, missing) = classify_changed(git, workdir, ledger, &changed, &mut plan, report)?;
-    pair_unledgered_renames(
-        git, commit, workdir, &snapshot, &present, &missing, &mut plan,
-    );
+    block_unproven_move_halves(snapshot, &present, &missing, &mut plan, report);
     for relative in &present {
         if !plan.expected_disk_sha.contains_key(relative) {
             let reason = if ignored.contains(relative) {
                 "被 Git 忽略，没有快照"
             } else {
-                "没有写入记录或改名后又被修改，保留现状"
+                "没有写入记录，来源未确认，保留现状"
             };
             skip(report, relative, "no_ledger", reason);
         }
@@ -59,13 +67,11 @@ pub(super) fn classify(
                 report,
                 relative,
                 "no_ledger",
-                "改名的一端已被修改或未找到，两端都保持不动",
+                "没有删除记录，来源未确认，保持不动",
             );
         }
     }
-    report_unsnapshot_ledger(
-        workdir, ledger, &changed, &ignored, &snapshot, &plan, report,
-    );
+    report_unsnapshot_ledger(workdir, ledger, &changed, &ignored, snapshot, &plan, report);
     block_partial_moves(ledger, &mut plan, report);
 
     report.skipped_user_edits.sort();
@@ -76,6 +82,42 @@ pub(super) fn classify(
 }
 
 type Unledgered = (Vec<String>, Vec<String>);
+
+// With incomplete records an eligible create or deletion may be one half of an
+// unrecorded move. Without a trusted link, preserve every possible opposite half.
+fn block_unproven_move_halves(
+    snapshot: &BTreeMap<String, String>,
+    present: &[String],
+    missing: &[String],
+    plan: &mut RestorePlan,
+    report: &mut RestoreReport,
+) {
+    plan.to_restore.retain(|path| {
+        let recorded_creation = !snapshot.contains_key(path)
+            && plan
+                .expected_disk_sha
+                .get(path)
+                .is_some_and(Option::is_some);
+        let recorded_deletion = snapshot.contains_key(path)
+            && plan
+                .expected_disk_sha
+                .get(path)
+                .is_some_and(Option::is_none);
+        if (recorded_creation && !missing.is_empty()) || (recorded_deletion && !present.is_empty())
+        {
+            plan.expected_disk_sha.remove(path);
+            skip(
+                report,
+                path,
+                "no_ledger",
+                "可能与未记录的路径有关，保留现状",
+            );
+            false
+        } else {
+            true
+        }
+    });
+}
 
 fn classify_changed(
     _git: &GitRunner<'_>,
@@ -151,55 +193,6 @@ fn classify_changed(
         }
     }
     Ok((present, missing))
-}
-
-/// Fallback for incomplete ledger records: an unledgered new file whose bytes equal
-/// a snapshot file missing from disk is the other half of a rename. Pair both ends
-/// together so restore handles them as one move.
-fn pair_unledgered_renames(
-    git: &GitRunner<'_>,
-    commit: &str,
-    workdir: &Path,
-    snapshot: &BTreeMap<String, String>,
-    present: &[String],
-    missing: &[String],
-    plan: &mut RestorePlan,
-) {
-    let mut missing_blobs = Vec::new();
-    for source in missing {
-        if !snapshot.contains_key(source) {
-            continue;
-        }
-        let spec = format!("{commit}:{source}");
-        if let Ok(blob) = git.run(&["cat-file", "blob", &spec]) {
-            missing_blobs.push((source.clone(), sha256_hex(&blob.stdout)));
-        }
-    }
-    let dest_shas: Vec<(String, String)> = present
-        .iter()
-        .filter_map(|dest| {
-            fs::read(workdir.join(dest))
-                .ok()
-                .map(|bytes| (dest.clone(), sha256_hex(&bytes)))
-        })
-        .collect();
-    for (source, blob_sha) in &missing_blobs {
-        // Only a path that did not exist in the snapshot can be the new name of an
-        // unledgered rename. A snapshot file that now happens to hold the same bytes
-        // was edited, not created by the move.
-        let candidate = dest_shas.iter().find(|(dest, sha)| {
-            sha == blob_sha
-                && !snapshot.contains_key(dest)
-                && !plan.expected_disk_sha.contains_key(dest)
-        });
-        if let Some((dest, disk_sha)) = candidate {
-            plan.expected_disk_sha.insert(source.clone(), None);
-            plan.expected_disk_sha
-                .insert(dest.clone(), Some(disk_sha.clone()));
-            plan.to_restore.push(source.clone());
-            plan.to_restore.push(dest.clone());
-        }
-    }
 }
 
 fn report_unsnapshot_ledger(
@@ -294,28 +287,10 @@ fn skip(report: &mut RestoreReport, path: &str, category: &str, reason: &str) {
     }
 }
 
-fn snapshot_blobs(
+pub(super) fn ignored_paths(
     git: &GitRunner<'_>,
-    commit: &str,
-) -> Result<BTreeMap<String, String>, CheckpointError> {
-    let out = git.run(&["ls-tree", "-r", "-z", commit])?;
-    let mut map = BTreeMap::new();
-    for field in split_nul(&out.stdout) {
-        let Some((meta, path)) = field.split_once('\t') else {
-            continue;
-        };
-        let mut parts = meta.split_whitespace();
-        let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        if kind == "blob" && mode != "120000" {
-            map.insert(path.to_string(), oid.to_string());
-        }
-    }
-    Ok(map)
-}
-
-fn ignored_paths(git: &GitRunner<'_>, candidates: &[String]) -> HashSet<String> {
+    candidates: &[String],
+) -> Result<HashSet<String>, CheckpointError> {
     let mut result = HashSet::new();
     for batch in candidates.chunks(128) {
         // `-z` only works together with `--stdin`; passing paths as arguments fails
@@ -325,19 +300,17 @@ fn ignored_paths(git: &GitRunner<'_>, candidates: &[String]) -> HashSet<String> 
             input.extend_from_slice(candidate.as_bytes());
             input.push(0);
         }
-        let Ok(out) = run_allow_status_with_stdin(
+        let out = run_allow_status_with_stdin(
             git,
             &["check-ignore", "--no-index", "-z", "--stdin"],
             &input,
             &[0, 1],
-        ) else {
-            continue;
-        };
+        )?;
         if out.status.success() {
             result.extend(split_nul(&out.stdout));
         }
     }
-    result
+    Ok(result)
 }
 
 fn run_allow_status_with_stdin(
@@ -382,56 +355,75 @@ pub(super) fn remove_empty_ancestors(workdir: &Path, mut dir: Option<&Path>) {
     }
 }
 
-impl CheckpointManager {
-    pub(super) fn restore_one_with_sync(
-        &self,
-        git: &GitRunner<'_>,
-        commit: &str,
-        workdir: &Path,
-        relative: &str,
-        report: &mut RestoreReport,
-        sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
-    ) -> Result<(), CheckpointError> {
-        let in_commit = git.run_allow_status(
-            &["cat-file", "-e", &format!("{commit}:{relative}")],
-            &[0, 1, 128],
-        )?;
-        let absolute = workdir.join(relative);
-        let installed = if in_commit.status.success() {
-            let blob = git.run(&["cat-file", "blob", &format!("{commit}:{relative}")])?;
-            let mode = git.file_mode(commit, relative)?;
-            ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
-            let new_mode = if mode == Some(0o100755) { 0o755 } else { 0o644 };
-            kiana_core::atomic_file::write_atomic_with(
-                &absolute,
-                &blob.stdout,
-                kiana_core::atomic_file::WritePolicy::PreserveOr(new_mode),
-                sync_file,
-            )?;
-            Some(super::RestoredFileRevision {
-                sha256: super::sha256_hex(&blob.stdout),
-                size: blob.stdout.len() as u64,
-                mode: super::file_mode(&absolute).map(|mode| mode & 0o7777),
-            })
-        } else {
-            // checkpoint 里没有这个文件：agent 在 checkpoint 之后创建了它，删除即恢复。
-            match fs::remove_file(&absolute) {
-                Ok(()) => remove_empty_ancestors(workdir, absolute.parent()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(CheckpointError::Io(error)),
+fn restore_one_with_sync(
+    git: &GitRunner<'_>,
+    entry: Option<&TreeEntry>,
+    batch: &mut Option<BatchReader>,
+    relative: &str,
+    contents: Option<Option<Vec<u8>>>,
+    retain_in: Option<&Path>,
+    report: &mut RestoreReport,
+    sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<(), CheckpointError> {
+    let workdir = git.workdir;
+    let bytes = match contents {
+        Some(bytes) => bytes,
+        None => match entry {
+            Some(entry) => {
+                if batch.is_none() {
+                    *batch = Some(BatchReader::start(git)?);
+                }
+                Some(batch.as_mut().expect("batch initialized").read(entry)?)
             }
-            None
-        };
-        if let Some(backup) = report
-            .transaction
-            .backups
-            .iter_mut()
-            .find(|backup| backup.relative == relative)
-        {
-            backup.installed = installed;
-        }
-        Ok(())
+            None => None,
+        },
+    };
+    let absolute = undo::undo_target(workdir, relative)?;
+    let backup = report
+        .transaction
+        .backups
+        .iter_mut()
+        .find(|backup| backup.relative == relative)
+        .ok_or_else(|| CheckpointError::Metadata(format!("missing backup: {relative}")))?;
+    let expected = backup.bytes.as_ref().map(|previous| RestoredFileRevision {
+        sha256: sha256_hex(previous),
+        size: previous.len() as u64,
+        mode: backup.mode.map(|mode| mode & 0o7777),
+    });
+    let mode = if entry.is_some_and(|entry| entry.mode == 0o100755) {
+        0o755
+    } else {
+        0o644
+    };
+    let new_mode = expected
+        .as_ref()
+        .and_then(|revision| revision.mode)
+        .unwrap_or(mode);
+    if bytes.is_some() {
+        ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
     }
+    let output = bytes
+        .as_deref()
+        .map(|bytes| (bytes, WritePolicy::Exact(new_mode)));
+    let result = guarded::publish(&absolute, expected.as_ref(), output, retain_in, sync_file)?;
+    if let Some(recovery_path) = result.retained {
+        backup.retained_original = Some(recovery_path.clone());
+        report.retained_originals.push(RetainedOriginal {
+            path: relative.to_owned(),
+            recovery_path,
+        });
+    }
+    backup.installed = bytes.as_deref().map(|bytes| RestoredFileRevision {
+        sha256: sha256_hex(bytes),
+        size: bytes.len() as u64,
+        mode: if cfg!(unix) { Some(new_mode) } else { None },
+    });
+    backup.applied = true;
+    if bytes.is_none() {
+        remove_empty_ancestors(workdir, absolute.parent());
+    }
+    result.durability?;
+    Ok(())
 }
 
 #[cfg(test)]

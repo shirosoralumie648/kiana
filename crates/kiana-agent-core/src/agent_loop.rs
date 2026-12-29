@@ -8,6 +8,9 @@
 //! 前后两组。结束事件随执行完成而发，历史结果始终按模型的调用顺序排列。
 //! 嵌套调用通过 [`run_tool_call`] 复用同一条工具处理路径。
 
+mod display_projection;
+use display_projection::{apply_user_denial, emit_skipped_tool_result_with_details};
+
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +60,7 @@ use argument_repair::{
 };
 use tool_scheduler::{execute_tool_calls, wait_or_cancel, wait_or_cancel_with_grace};
 use tool_scope::PrepaidToolUsage;
+use tool_scope::drain_tool_updates;
 pub use tool_scope::{ToolExecutionScope, ToolHookLease};
 use tool_suggestions::unknown_tool_message;
 
@@ -1422,7 +1426,7 @@ async fn prepare_tool_call(
                 Some(_) => (true, "Tool execution was blocked".to_string()),
                 None => (false, reason),
             };
-            let mut result = Box::new(create_error_tool_result(reason));
+            let mut result = Box::new(apply_user_denial(reason));
             if before_result.terminate == Some(true) {
                 result.terminate = Some(true);
             }
@@ -1525,28 +1529,6 @@ impl Drop for ToolUpdateCallGuard {
     }
 }
 
-/// 在工具执行期间持续把 `onUpdate` 事件按提交顺序 await 掉。
-///
-/// 与 `execute()` 通过 `tokio::join!` 并发推进：长耗时工具（bash、编辑）的进度事件在
-/// 运行中就送达宿主，而不是等工具 settle 后一次性补发。事件之间仍保持提交顺序。
-async fn drain_tool_updates(updates: Arc<Mutex<ToolUpdateCollection>>) {
-    loop {
-        let (pending, done, notify) = {
-            let mut state = lock(&updates);
-            let pending = std::mem::take(&mut state.events);
-            let done = !state.accepting && state.in_flight == 0;
-            (pending, done, Arc::clone(&state.notify))
-        };
-        for event in pending {
-            event.await;
-        }
-        if done {
-            return;
-        }
-        notify.notified().await;
-    }
-}
-
 /// `executePreparedToolCall`：计时并执行工具，同时派发 `onUpdate` 回报。
 ///
 /// `durationMs` 只围绕 `execute()` 本身；工具抛错时同样保留（因此 `tool_execution_end`
@@ -1572,6 +1554,7 @@ async fn execute_prepared_tool_call(
         tool,
         args,
         repair_note,
+        lease,
         ..
     } = prepared
     else {
@@ -1631,7 +1614,8 @@ async fn execute_prepared_tool_call(
                 .await
         })
         .catch_unwind();
-        let result = match wait_or_cancel_with_grace(execution, signal.as_ref()).await {
+        let result = match wait_or_cancel_with_grace(lease.scope(execution), signal.as_ref()).await
+        {
             Some(Ok(result)) => result.map_err(|error| error.message),
             Some(Err(_)) => Err("Tool execution panicked".to_owned()),
             None => Err("Operation aborted".to_owned()),
@@ -1887,27 +1871,7 @@ async fn emit_skipped_tool_result(
     emit_execution_events: bool,
     emit: &AgentEventSink,
 ) -> ToolResultMessage {
-    if emit_execution_events {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: arguments_to_json(&tool_call.arguments),
-        })
-        .await;
-    }
-    let finalized = FinalizedToolCallOutcome {
-        tool_call,
-        result: create_error_tool_result(error),
-        is_error: true,
-        duration_ms: None,
-        stop_turn: false,
-    };
-    if emit_execution_events {
-        emit_tool_execution_end(&finalized, emit).await;
-    }
-    let result = create_tool_result_message(&finalized);
-    emit_tool_result_message(&result, emit).await;
-    result
+    emit_skipped_tool_result_with_details(tool_call, error, emit_execution_events, emit, None).await
 }
 
 /// 是否已取消：`None` 视为未取消；`Some` 时读取共享令牌（可能被其它任务取消）。

@@ -1,7 +1,7 @@
 //! The native terminal shares its initial language across both views.
 use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_policy::PermissionMode;
-use kiana_selectors::render_core::i18n::{Translator, builtin_pack, resolve_supported_locale};
+use kiana_selectors::render_core::i18n::{Translator, builtin_pack};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -13,23 +13,10 @@ pub(crate) enum Locale {
 
 impl Locale {
     pub(crate) fn from_session(session: &kiana_session::AgentSession) -> Self {
-        let settings = session.settings_manager().get_settings();
-        let raw_ui = settings.raw("ui");
-        let legacy = settings.raw("language");
-        let environment = std::env::var("KIANA_LANG").ok();
-        let preferences = [
-            settings.ui.as_ref().and_then(|ui| ui.locale.as_deref()),
-            raw_ui.as_ref().and_then(|ui| ui["locale"].as_str()),
-            legacy.as_ref().and_then(|value| value.as_str()),
-            environment.as_deref(),
-        ];
-        match preferences
-            .into_iter()
-            .flatten()
-            .find_map(resolve_supported_locale)
-        {
-            Some("en") => Self::English,
-            _ => Self::Chinese,
+        if session.ui_uses_english() {
+            Self::English
+        } else {
+            Self::Chinese
         }
     }
 

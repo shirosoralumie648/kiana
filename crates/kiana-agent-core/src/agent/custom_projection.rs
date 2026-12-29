@@ -158,6 +158,9 @@ fn lenient_usage(value: &Value) -> Usage {
                 .and_then(|c| c.get("totalFromProvider"))
                 .and_then(Value::as_bool),
         },
+        cache_read_evidence: obj
+            .and_then(|object| object.get("cacheReadEvidence"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
         web_search_requests: 0,
     }
 }

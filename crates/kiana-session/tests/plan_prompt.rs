@@ -11,7 +11,9 @@ use indexmap::IndexMap;
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
-use kiana_ai::types::{AssistantContentBlock, Message, StopReason, SystemMessage, UserContent};
+use kiana_ai::types::{
+    AssistantContentBlock, Message, StopReason, SystemMessage, UserContent, UserContentBlock,
+};
 use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
 use kiana_policy::PermissionMode;
@@ -71,7 +73,7 @@ async fn next_plan_request(harness: &Harness) -> (SystemMessage, String) {
     })]);
     harness
         .session
-        .prompt("Show the current plan".into(), PromptOptions::default())
+        .prompt("Continue the plan".into(), PromptOptions::default())
         .await
         .unwrap();
     captured
@@ -661,6 +663,273 @@ async fn topic_change_resets_stale_plan_state() {
         harness.cleanup();
     })
     .await;
+}
+
+#[tokio::test]
+async fn plan_relevance_controls_reminders_at_each_tool_count() {
+    run(async {
+        for (text, should_remind, completed) in [
+            ("继续原计划", true, false),
+            ("继续那个方案", true, false),
+            ("Continue that plan", true, false),
+            ("下一步怎样？", true, false),
+            ("请先只处理第一个文件", true, false),
+            ("请详细解释第二步", true, false),
+            ("原计划补充条件：只读", true, false),
+            ("补充条件：只读，不要修改文件", true, false),
+            ("What is the next step?", true, false),
+            ("原计划取消，不再替换或核对测试资料。现在只查会议室。", false, false),
+            ("暂时搁置原计划", false, false),
+            ("先放下之前的安排，晚点再做", false, false),
+            ("Put the previous arrangement on hold, do it later", false, false),
+            ("下一步改查会议室？", false, false),
+            ("继续那个方案，不要继续那个方案", false, false),
+            ("Continue that plan, do not continue that plan", false, false),
+            ("继续那个方案，那个方案不要继续", false, false),
+            ("Continue that plan, that plan should not continue", false, false),
+            ("能不能把原计划第一步换成只读？", false, false),
+            ("Could we make the first step read-only?", false, false),
+            ("不同的话题", false, false),
+            ("Continue the original plan", false, true),
+        ] {
+            for count in [0, 1, 2, 3, 8] {
+                let harness = ping_harness().await;
+                harness.session.set_plan_state(if completed { completed_plan() } else { plan(true) });
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                harness.set_responses(vec![captured_step(&captured, true, 0), captured_step(&captured, false, 0)]);
+                harness.session.prompt("Start the plan".into(), PromptOptions::default()).await.unwrap();
+                let first_count = captured.lock().unwrap().len();
+                let mut responses = (0..count).map(|i| captured_step(&captured, true, i)).collect::<Vec<_>>();
+                responses.extend((0..2).map(|_| captured_step(&captured, false, 0)));
+                harness.set_responses(responses);
+                harness.session.prompt(text.into(), PromptOptions::default()).await.unwrap();
+                let requests = captured.lock().unwrap().clone();
+                let second = &requests[first_count..];
+                assert_eq!(second.len(), count + 1 + usize::from(should_remind && count >= 2), "{text}, {count}");
+                let reminders = reminder_texts(second.last().unwrap());
+                assert_eq!(reminders.iter().any(|s| s.contains("kind=\"wrap-up\"")), should_remind && count >= 2, "{text}, {count}");
+                assert_eq!(reminders.iter().any(|s| s.contains("kind=\"stale\"")), should_remind && count >= 8, "{text}, {count}");
+                for reminder in reminders {
+                    assert!(!reminder.contains("Gather test fixtures"));
+                }
+                let notices = harness.events_of_type("hook_notification");
+                if !completed {
+                    let notice = notices.last().expect("unfinished plan notice");
+                    assert!(matches!(notice, AgentSessionEvent::HookNotification { message, .. }
+                        if if should_remind { message.contains("没完成") } else { message.contains("继续原计划") }));
+                } else {
+                    assert!(notices.is_empty());
+                }
+                harness.cleanup();
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn paused_plan_mode_replaces_execution_instructions_with_reference_context() {
+    run(async {
+        let harness = ping_harness().await;
+        harness.session.set_plan_state(plan(true));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![captured_step(&captured, false, 0)]);
+        harness
+            .session
+            .prompt("Start the plan".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        harness.set_responses(vec![captured_step(&captured, false, 0)]);
+        harness
+            .session
+            .prompt("原计划取消，现在查询日程".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let requests = captured.lock().unwrap().clone();
+        let request = requests.last().unwrap();
+        let previous = request.iter().position(|message| matches!(message,
+            Message::User(user) if matches!(&user.content, UserContent::Text(text)
+                if text.starts_with("<plan-state ") && text.contains("implement the plan as written"))
+        )).expect("original plan guidance remains in the prefix");
+        let changed = request.iter().position(|message| matches!(message,
+            Message::User(user) if matches!(&user.content, UserContent::Blocks(blocks)
+                if blocks.iter().any(|block| matches!(block, UserContentBlock::Text(text) if text.text.contains("原计划取消"))))
+        )).expect("new user instruction");
+        let (latest_index, latest) = request
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| match message {
+                Message::User(user) => match &user.content {
+                    UserContent::Text(text) if text.starts_with("<plan-state ") => Some((index, text)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .last()
+            .expect("replacement plan context");
+        assert!(previous < changed && changed < latest_index);
+        assert!(latest.contains("reference data"));
+        assert!(!latest.contains("implement the plan as written"));
+        assert!(latest.contains("Stored plan steps (reference only)"));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paused_plan_requires_explicit_resume_before_reminders() {
+    run(async {
+        let harness = ping_harness().await;
+        harness.session.set_plan_state(plan(true));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        for text in [
+            "Start the plan",
+            "暂时搁置原计划",
+            "原计划下一步是什么？",
+            "继续原计划",
+        ] {
+            let start = captured.lock().unwrap().len();
+            harness.set_responses(vec![
+                captured_step(&captured, true, 0),
+                captured_step(&captured, true, 1),
+                captured_step(&captured, false, 0),
+                captured_step(&captured, false, 0),
+            ]);
+            harness
+                .session
+                .prompt(text.into(), PromptOptions::default())
+                .await
+                .unwrap();
+            let requests = captured.lock().unwrap().clone();
+            let reminders = reminder_texts(requests.last().unwrap());
+            let expected = text == "Start the plan" || text == "继续原计划";
+            assert_eq!(
+                requests.len() - start,
+                if expected { 4 } else { 3 },
+                "{text}"
+            );
+            if expected {
+                assert!(reminders.last().unwrap().contains("Verify test fixtures"));
+                assert!(!reminders.last().unwrap().contains("Gather test fixtures"));
+            }
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn referenced_plan_resumes_only_after_an_explicit_directive() {
+    run(async {
+        for (pause, question, contradiction, object_first, resume) in [
+            (
+                "先放下之前的安排，晚点再做",
+                "能不能把原计划第一步换成只读？",
+                "继续那个方案，不要继续那个方案",
+                "继续那个方案，那个方案不要继续",
+                "继续那个方案",
+            ),
+            (
+                "Put the previous arrangement on hold, do it later",
+                "Could we make the first step read-only?",
+                "Continue that plan, do not continue that plan",
+                "Continue that plan, that plan should not continue",
+                "Continue that plan",
+            ),
+        ] {
+            let harness = ping_harness().await;
+            harness.session.set_plan_state(plan(true));
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            for (text, should_wrap) in [
+                ("Start the plan", true),
+                (pause, false),
+                (question, false),
+                (contradiction, false),
+                (object_first, false),
+                (resume, true),
+            ] {
+                let start = captured.lock().unwrap().len();
+                harness.set_responses(vec![
+                    captured_step(&captured, true, 0),
+                    captured_step(&captured, true, 1),
+                    captured_step(&captured, false, 0),
+                    captured_step(&captured, false, 0),
+                ]);
+                harness
+                    .session
+                    .prompt(text.into(), PromptOptions::default())
+                    .await
+                    .unwrap();
+                let requests = captured.lock().unwrap().clone();
+                assert_eq!(
+                    requests.len() - start,
+                    if should_wrap { 4 } else { 3 },
+                    "{text}"
+                );
+                assert_eq!(
+                    harness.session.plan_state().steps,
+                    plan(true).steps,
+                    "recognition must not modify the plan"
+                );
+            }
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scoped_checkpoint_does_not_restore_another_works_plan_or_resume_a_pause() {
+    use kiana_session::subagent::WorkId;
+    use kiana_session::work_context::{
+        WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE, WorkContextCheckpoint, bind_work_checkpoint,
+        checkpoint_v3_data,
+    };
+    use kiana_session_core::session_manager::SessionEntry;
+    run(async {
+        let harness = ping_harness().await;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.session.set_active_work(Some(WorkId(1)));
+        harness.session.with_session_manager_mut(|manager| {
+            manager.append_custom_entry("kiana.plan.state", Some(json!({
+                "schemaVersion": 1, "planId": "scoped-plan-a", "revision": 1,
+                "steps": [{"step":"Work A task", "status":"pending"}],
+                "planMode":"approval", "approved":false, "path":null, "content":null,
+                "prePlanMode":null, "updatedAt":1, "explanation":null
+            }))).unwrap();
+        });
+        harness.set_responses(vec![captured_step(&captured, false, 0)]);
+        harness.session.prompt("暂时搁置原计划".into(), PromptOptions::default()).await.unwrap();
+        harness.session.with_session_manager_mut(|manager| {
+            let entries = manager.get_branch(None);
+            let paused = entries.iter().rev().find_map(|entry| match entry {
+                SessionEntry::Message(entry) if matches!(&entry.message,
+                    kiana_agent_core::types::AgentMessage::Standard(Message::User(_))) => Some(entry.id.clone()),
+                _ => None,
+            }).expect("pause user entry");
+            let checkpoint = WorkContextCheckpoint {
+                work_uid: Some(format!("focus:{}:1", manager.get_session_id())),
+                work_id: "1".into(), summary: "A checkpoint".into(), covered_entry_ids: vec![paused],
+                created_at_ms: 1, policy_version: 2,
+            };
+            let bound = bind_work_checkpoint(&checkpoint, None, &entries).unwrap();
+            manager.append_custom_entry(WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE, Some(checkpoint_v3_data(&bound))).unwrap();
+        });
+        let notices_before = harness.events_of_type("hook_notification").len();
+        harness.session.set_active_work(Some(WorkId(2)));
+        harness.set_responses(vec![captured_step(&captured, false, 0)]);
+        harness.session.prompt("unrelated task".into(), PromptOptions::default()).await.unwrap();
+        assert_eq!(harness.events_of_type("hook_notification").len(), notices_before);
+        harness.session.set_active_work(Some(WorkId(1)));
+        let start = captured.lock().unwrap().len();
+        harness.set_responses(vec![captured_step(&captured, true, 0), captured_step(&captured, true, 1), captured_step(&captured, false, 0), captured_step(&captured, false, 0)]);
+        harness.session.prompt("下一步怎样？".into(), PromptOptions::default()).await.unwrap();
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len() - start, 3);
+        assert!(reminder_texts(requests.last().unwrap()).is_empty());
+        let notices = harness.events_of_type("hook_notification");
+        assert!(matches!(notices.last(), Some(AgentSessionEvent::HookNotification { message, .. }) if message.contains("计划提醒已搁置")));
+        harness.cleanup();
+    }).await;
 }
 
 #[tokio::test]

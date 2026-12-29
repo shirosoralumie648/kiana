@@ -133,9 +133,15 @@ impl PrintSession for RecordingSession {
 
     fn messages(&self) -> Vec<AgentMessage> {
         // A handled command must never print the previous assistant response.
-        vec![AgentMessage::Standard(Message::Assistant(
-            faux_assistant_message("Assistant response", Default::default()),
-        ))]
+        let mut previous = faux_assistant_message("Assistant response", Default::default());
+        previous.timestamp = 0;
+        let mut messages = vec![AgentMessage::Standard(Message::Assistant(previous))];
+        if !self.prompts.lock().unwrap().is_empty() {
+            messages.push(AgentMessage::Standard(Message::Assistant(
+                faux_assistant_message("Current response", Default::default()),
+            )));
+        }
+        messages
     }
 
     async fn prompt(&self, text: String, _: PromptOptions) -> Result<(), AgentSessionError> {
@@ -606,6 +612,11 @@ async fn json_modes_do_not_intercept_wp15_builtin_commands() {
                     let outcome = invoke(&session, mode, input, None).await;
                     assert_eq!(outcome.exit, 0, "{outcome:?}");
                     assert_eq!(outcome.prompts, [input]);
+                    assert!(outcome.stdout.contains("Current response"), "{outcome:?}");
+                    assert!(
+                        !outcome.stdout.contains("Assistant response"),
+                        "{outcome:?}"
+                    );
                     assert!(outcome.doctor_args.is_empty());
                     assert!(outcome.stderr.is_empty());
                 }

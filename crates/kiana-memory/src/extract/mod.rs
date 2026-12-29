@@ -89,6 +89,15 @@ pub struct SessionTranscript {
     pub is_subagent: bool,
 }
 
+/// Session transcript with per-message source times. Missing or invalid times stay unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimedTranscript {
+    /// Original transcript, preserving its existing indices.
+    pub transcript: SessionTranscript,
+    /// Times aligned to `transcript.messages`; absent elements mean unknown.
+    pub spoken_at: Vec<Option<String>>,
+}
+
 /// persisted session 来源。wire 层用 `kiana-session-core` 的 `SessionManager` 实现。
 ///
 /// 方法声明为 async：实现可以在 `spawn_blocking` 里做文件 IO，避免大批量会话扫描
@@ -102,6 +111,13 @@ pub trait SessionSource: Send + Sync {
     async fn scan_sessions(&self) -> MemoryResult<Vec<SessionCandidate>>;
     /// 读取一个会话的转录。
     async fn load_session(&self, session_id: &str) -> MemoryResult<SessionTranscript>;
+    /// Extended source for providers that preserve original timestamps.
+    async fn load_timed_session(&self, session_id: &str) -> MemoryResult<TimedTranscript> {
+        Ok(TimedTranscript {
+            transcript: self.load_session(session_id).await?,
+            spoken_at: Vec::new(),
+        })
+    }
 }
 
 /// Phase 1 抽取出的原始记忆。
@@ -174,6 +190,10 @@ pub struct ConsolidationPlan {
 pub trait Phase1Extractor: Send + Sync {
     /// 执行抽取。
     async fn extract(&self, transcript: &SessionTranscript) -> MemoryResult<ExtractionDraft>;
+    /// Extended entry point; legacy extractors receive the unchanged transcript.
+    async fn extract_timed(&self, timed: &TimedTranscript) -> MemoryResult<ExtractionDraft> {
+        self.extract(&timed.transcript).await
+    }
 }
 
 /// Phase 2：结合现有 manifest 合并 draft。

@@ -12,7 +12,8 @@ use super::listing_info::build_session_info;
 use super::paths::path_join;
 use super::{
     CURRENT_SESSION_LIST_PUBLISH_INTERVAL, MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
-    MAX_CONCURRENT_SESSION_INFO_LOADS, SessionInfo, SessionListError, throw_if_aborted,
+    MAX_CONCURRENT_SESSION_INFO_LOADS, SessionInfo, SessionListError, SessionSelection,
+    throw_if_aborted,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,21 +39,26 @@ pub(super) struct SessionFileCandidate {
     pub(super) mtime: Option<f64>,
 }
 
-/// `sortSessionInfos(sessions)`：`modified` 降序（NaN 视为相等，稳定排序）。
-///
-/// 使用稳定排序：`NaN` 或相同的 `modified` 保留输入顺序（通常来自文件名的 locale 排序），
-/// 因此同一目录的列表输出是可复现的。
+/// 按有效活动时间降序，无效时间排最后；并列按路径倒序稳定区分。
 pub(super) fn sort_session_infos(mut sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
-    sessions.sort_by(|a, b| {
-        let delta = b.modified - a.modified;
-        if delta.is_nan() || delta == 0.0 {
-            std::cmp::Ordering::Equal
-        } else if delta < 0.0 {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        }
-    });
+    sessions.sort_by(compare_session_infos);
+    sessions
+}
+
+fn compare_session_infos(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
+    match (a.modified.is_finite(), b.modified.is_finite()) {
+        (true, true) => b.modified.total_cmp(&a.modified),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| kiana_ai::model_catalog::locale_compare(&b.path, &a.path))
+    .then_with(|| b.path.cmp(&a.path))
+}
+pub(super) fn sort_session_selections(
+    mut sessions: Vec<SessionSelection>,
+) -> Vec<SessionSelection> {
+    sessions.sort_by(|a, b| compare_session_infos(a, b));
     sessions
 }
 
@@ -154,7 +160,7 @@ pub(super) async fn list_sessions_from_dir(
     dir: &str,
     on_progress: Option<SessionListProgress>,
     signal: Option<&AbortScope>,
-) -> Result<Vec<SessionInfo>, SessionListError> {
+) -> Result<Vec<SessionSelection>, SessionListError> {
     throw_if_aborted(signal)?;
     // 目录可能挂在慢盘/网络盘上：`exists` + `read_dir` + 收集文件名一起放进阻塞线程池。
     // 闭包拥有目录路径和 signal，遍历每个条目时检查取消。
@@ -220,7 +226,7 @@ pub(super) async fn list_sessions_from_dir(
     let progress = on_progress.clone();
     let signal_owned = signal.cloned();
 
-    let map: Arc<dyn Fn(String, usize) -> MapFuture<Option<SessionInfo>> + Send + Sync> =
+    let map: Arc<dyn Fn(String, usize) -> MapFuture<Option<SessionSelection>> + Send + Sync> =
         Arc::new(move |path: String, _index: usize| {
             let progress_loaded = Arc::clone(&progress_loaded);
             let progress_partial = Arc::clone(&progress_partial);
@@ -232,7 +238,7 @@ pub(super) async fn list_sessions_from_dir(
                 let partial_snapshot = {
                     let mut partial = progress_partial.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(info) = &info {
-                        partial.push(info.clone());
+                        partial.push(info.info.clone());
                     }
                     let publish = loaded_now == 1
                         || loaded_now.is_multiple_of(CURRENT_SESSION_LIST_PUBLISH_INTERVAL)
@@ -264,16 +270,16 @@ pub(super) async fn build_session_infos_with_concurrency(
     files: Vec<SessionFileCandidate>,
     on_loaded: Arc<dyn Fn(Option<SessionInfo>, usize) + Send + Sync>,
     signal: Option<&AbortScope>,
-) -> Result<Vec<Option<SessionInfo>>, SessionListError> {
+) -> Result<Vec<Option<SessionSelection>>, SessionListError> {
     let signal_owned = signal.cloned();
     let map: Arc<
-        dyn Fn(SessionFileCandidate, usize) -> MapFuture<Option<SessionInfo>> + Send + Sync,
+        dyn Fn(SessionFileCandidate, usize) -> MapFuture<Option<SessionSelection>> + Send + Sync,
     > = Arc::new(move |file: SessionFileCandidate, index: usize| {
         let on_loaded = Arc::clone(&on_loaded);
         let signal = signal_owned.clone();
         Box::pin(async move {
             let info = build_session_info(&file.path, signal.as_ref(), file.mtime).await?;
-            on_loaded(info.clone(), index);
+            on_loaded(info.as_ref().map(|selected| selected.info.clone()), index);
             Ok(info)
         })
     });

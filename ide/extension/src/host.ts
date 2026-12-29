@@ -841,6 +841,8 @@ export class Host {
   private link: Endpoint | undefined;
   private space = '';
   private synced = false;
+  private initializing = false;
+  private syncEpoch = 0;
   private resyncController: AbortController | undefined;
   constructor(
     readonly bin: string,
@@ -849,8 +851,14 @@ export class Host {
     this.native = require(join(bin, 'desktop.node')) as Native;
     this.supervisor = new this.native.DesktopHost();
   }
-  get ready() {
+  get readable() {
     return this.synced && !this.lifetime.signal.aborted;
+  }
+  get ready() {
+    return this.readable && !this.initializing;
+  }
+  get syncVersion() {
+    return this.syncEpoch;
   }
   get location() {
     return this.native.pmLocation();
@@ -1205,6 +1213,7 @@ export class Host {
   // always come from the latest snapshot, never inferred from cached text.
   /** 切换会话后重新订阅，让事件流跟上新的 session_id。 */
   resync() {
+    this.syncEpoch++;
     this.resyncController?.abort();
   }
 
@@ -1213,21 +1222,27 @@ export class Host {
     connected: (view: Snapshot) => Promise<void>,
     frame: (event: Frame, cursor: Cursor) => void,
     lost: () => void,
+    health: (checking: boolean, lastSync: number) => void,
   ) {
     const { signal } = this.lifetime;
     let delay = 250;
     while (!signal.aborted) {
+      this.syncEpoch++;
       const resync = new AbortController();
       this.resyncController = resync;
       const streamSignal = AbortSignal.any([signal, resync.signal]);
       let interrupted = false;
+      let healthRecovery = false;
       try {
         this.link = validatedEndpoint(await this.supervisor.endpoint());
-        const hello = await this.rpc<{ protocol: number }>('hello', {
-          protocol: { min: 1, max: 1 },
-          protocol_schema: { min: 3, max: 3 },
-          client: { purpose: 'daemon-rpc' },
-        });
+        const hello = await this.rpc<{ protocol: number; effective_limits?: { heartbeat_ms: number } }>(
+          'hello',
+          {
+            protocol: { min: 1, max: 1 },
+            protocol_schema: { min: 3, max: 3 },
+            client: { purpose: 'daemon-rpc' },
+          },
+        );
         if (hello.protocol !== 1) throw new HostError('E_UNAVAILABLE');
         const spaces = (await (await this.request('/api/v1/spaces')).json()) as {
           space_id: string;
@@ -1255,40 +1270,155 @@ export class Host {
         );
         if (!response.body) throw new HostError('E_UNAVAILABLE');
         const reader = response.body.getReader();
+        const advertised = hello.effective_limits?.heartbeat_ms;
+        const heartbeat =
+          typeof advertised === 'number' && Number.isFinite(advertised) && advertised > 0
+            ? advertised
+            : 15000;
+        let lastSync = Date.now();
+        let streamWatermark = view.watermark_seq;
+        let checking = false;
+        let checkGeneration = 0;
+        let seenActivity = false;
+        let seenUpdate = false;
+        let checkWatermark = streamWatermark;
+        let checkedView: Snapshot | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let closed = false;
+        const finishCheck = () => {
+          if (!checking || !seenActivity || !checkedView) return;
+          if (checkedView.session_id !== view.session_id || checkedView.watermark_seq > streamWatermark)
+            return;
+          // Updates observed while the panel was paused need a fresh Project
+          // snapshot. Reuse the existing single reconnect path to install it.
+          if (seenUpdate || checkedView.watermark_seq > checkWatermark) {
+            healthRecovery = true;
+            resync.abort();
+            return;
+          }
+          checking = false;
+          this.synced = true;
+          health(false, lastSync);
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(check, heartbeat * 3);
+        };
+        const activity = (update = false) => {
+          lastSync = Date.now();
+          this.initializing = false;
+          if (checking) {
+            seenActivity = true;
+            seenUpdate ||= update;
+            finishCheck();
+            return;
+          }
+          health(false, lastSync);
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(check, heartbeat * 3);
+        };
+        const check = () => {
+          if (closed || streamSignal.aborted) return;
+          checking = true;
+          this.syncEpoch++;
+          seenActivity = false;
+          seenUpdate = false;
+          checkWatermark = streamWatermark;
+          checkedView = undefined;
+          const generation = ++checkGeneration;
+          this.synced = false;
+          health(true, lastSync);
+          // A successful HTTP snapshot alone does not establish stream health.
+          // Wait for stream activity and compare its cursor to the snapshot.
+          void this.snapshot()
+            .then((current) => {
+              if (!closed && checking && generation === checkGeneration) {
+                checkedView = current;
+                finishCheck();
+              }
+            })
+            .catch(() => {});
+          timer = setTimeout(() => {
+            if (checking) {
+              healthRecovery = true;
+              resync.abort();
+            }
+          }, heartbeat);
+        };
         try {
           this.synced = true;
-          await connected(view);
+          this.initializing = true;
+          let initialTimer: ReturnType<typeof setTimeout> | undefined;
+          let onAbort: (() => void) | undefined;
+          try {
+            await Promise.race([
+              connected(view),
+              new Promise<never>((_, reject) => {
+                onAbort = () => reject(new HostError('E_UNAVAILABLE'));
+                streamSignal.addEventListener('abort', onAbort, { once: true });
+                initialTimer = setTimeout(() => {
+                  healthRecovery = true;
+                  this.syncEpoch++;
+                  this.synced = false;
+                  resync.abort();
+                }, heartbeat * 3);
+                if (streamSignal.aborted) onAbort();
+              }),
+            ]);
+          } finally {
+            if (initialTimer) clearTimeout(initialTimer);
+            if (onAbort) streamSignal.removeEventListener('abort', onAbort);
+          }
+          if (streamSignal.aborted) throw new HostError('E_UNAVAILABLE');
+          // A successful subscription response is not stream activity. Wait
+          // for a valid frame before exposing the snapshot as live.
+          timer = setTimeout(() => {
+            healthRecovery = true;
+            this.syncEpoch++;
+            this.synced = false;
+            resync.abort();
+          }, heartbeat * 3);
           delay = 250;
           const decoder = new TextDecoder();
           let carry = '';
           for (;;) {
             const part = await reader.read();
-            if (part.done) break;
+            if (part.done || streamSignal.aborted) break;
             carry += decoder.decode(part.value, { stream: true });
             const lines = carry.split('\n');
             carry = lines.pop()!;
             if (carry.length > 8_388_608) throw new HostError('E_UNAVAILABLE');
             for (const line of lines) {
+              if (streamSignal.aborted) break;
               if (!line.startsWith('data: ')) continue;
               const raw = line.slice(6);
-              const event = JSON.parse(raw) as Frame & { error?: unknown; kind?: string };
+              const event = JSON.parse(raw) as Frame & {
+                error?: unknown;
+                kind?: string;
+                watermark?: number;
+              };
               if (event.error) throw new HostError('E_CONFLICT');
               if (event.kind !== 'event') continue;
               state.receive(raw + '\n', Date.now());
+              if (typeof event.watermark === 'number')
+                streamWatermark = Math.max(streamWatermark, event.watermark);
               const watermark = JSON.parse(state.snapshot()) as Snapshot;
-              if (event.type === 'server.heartbeat' || event.seq <= view.watermark_seq) continue;
-              cursor = { session: view.session_id, seq: watermark.watermark_seq };
-              frame(event, cursor);
+              if (!checking && event.type !== 'server.heartbeat' && event.seq > view.watermark_seq) {
+                cursor = { session: view.session_id, seq: watermark.watermark_seq };
+                frame(event, cursor);
+              }
+              activity(event.type !== 'server.heartbeat');
             }
           }
         } finally {
+          this.initializing = false;
+          closed = true;
+          if (timer) clearTimeout(timer);
           await reader.cancel().catch(() => {});
         }
       } catch {
         // Reconnect with a full snapshot on gaps, a changed endpoint, a
         // malformed stream, or a stale cursor. Never retry a mutation.
         cursor = undefined;
-        interrupted = resync.signal.aborted && !signal.aborted;
+        interrupted = resync.signal.aborted && !signal.aborted && !healthRecovery;
       } finally {
         if (this.resyncController === resync) this.resyncController = undefined;
       }
@@ -1298,6 +1428,7 @@ export class Host {
         continue;
       }
       this.synced = false;
+      this.syncEpoch++;
       this.link = undefined;
       if (signal.aborted) break;
       lost();
@@ -1307,12 +1438,14 @@ export class Host {
   }
 
   async restart() {
+    this.syncEpoch++;
     this.synced = false;
     await this.supervisor.stop();
     if (!this.lifetime.signal.aborted) await this.start();
   }
 
   async stop() {
+    this.syncEpoch++;
     this.lifetime.abort();
     this.synced = false;
     await this.supervisor.stop();

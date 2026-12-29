@@ -178,6 +178,7 @@ kiana --export session.jsonl output.html
 | `--provider <name>` | provider id | 与 `--model` 配合，缩小模型搜索范围；单独使用会报 `--provider requires --model` |
 | `--model <pattern>` | 模型 pattern 或 ID | 支持 `provider/id` 与可选 `:<thinking>`，例如 `sonnet:high`、`openai/gpt-4o` |
 | `--fallback-model <provider/model>` | 完整模型引用 | 可重复，按声明顺序完整覆盖 settings 的 `fallbackModels` |
+| `--account <alias>` | 字符串 | 为 Agent 文本请求选择已经保存的 OpenRouter 账号。见[账号绑定](accounts.md#在-agent-文本命令中固定-openrouter-账号) |
 | `--api-key <key>` | 字符串 | 本次运行的 API key；默认从 provider 环境变量读取，不写入磁盘 |
 | `--api-key-stdin` | 无 | 从 stdin 读本次 API key。用参数提供提示内容，不能与 `--api-key`、RPC、ACP、`--input-format stream-json` 或 `--settings -` 一起使用 |
 | `--thinking <level>` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 设置思考级别；非法值只打印 `Warning`，不中止启动 |
@@ -911,6 +912,7 @@ kiana auth logout [--provider <provider> | <provider>]
 | --- | --- |
 | `status` | 默认显示渠道、当前认证类型、凭据存储、登录方式，有账号和到期时间时一并显示。`--json` 输出单行 JSON。已就绪退出 `0`，未就绪或检查失败退出 `1`。`--offline` 跳过续期。 |
 | `login` | 按渠道选择授权方式。`--api-key-stdin` 从 stdin 读取密钥并去除首尾空白。成功退出 `0`，无交互终端、空密钥或存储失败退出 `1`，未知渠道及已移除的 `--console`、`--claudeai` 选项退出 `2`。 |
+| `switch-account` | 用 `--session-id` 和 `--account` 切换已绑定的 OpenRouter Agent 会话，下一次请求生效。 |
 | `logout` | 删除所选 provider 的存储凭据。已登出时输出 `Not logged in`，退出 `0`。损坏或不可读的 `auth.json`、无法使用显式配置的 keyring 均退出 `1`。未知 provider 退出 `2` |
 
 JSON 状态始终包含 `loggedIn`、`authMethod`、`apiProvider`、`loginMethod` 和 `credentialStore`。`authMethod`

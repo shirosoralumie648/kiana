@@ -548,11 +548,10 @@ async fn search_and_load(
         .iter()
         .map(|tool| create_tool_search_document(*tool, tool.namespace.as_ref()))
         .collect();
-    let mut matches = Bm25Ranker::new().rank(query, &documents, limit);
+    let (ranked, mut matches) = super::diversity::rank(query, &documents, &candidates, limit);
     if !matches.is_empty()
         && let Some(context) = tools.trusted_search_context().await
     {
-        let ranked = Bm25Ranker::new().rank(query, &documents, documents.len() as f64);
         planning::preserve_prerequisite(&mut matches, &ranked, &all, &active, &context);
     }
     if !matches.is_empty() {

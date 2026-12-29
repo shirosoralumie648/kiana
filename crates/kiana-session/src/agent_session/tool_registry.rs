@@ -5,10 +5,10 @@ use kiana_resources::system_prompt::OutputLanguage;
 
 use super::*;
 
+mod background;
 mod environment_prompt;
 mod environment_scope;
 mod prompt;
-mod prompt_note;
 pub(super) mod prompt_snapshot;
 
 impl Core {
@@ -336,37 +336,7 @@ impl Core {
                     apply_output_budget(tool, builtin)
                 })
                 .collect();
-        // `bash background=true`：工具层不依赖会话，由这里注入后台任务能力。continuity
-        // 关闭时仍包装，让 `background=true` 得到明确错误而不是静默前台执行。
-        let background_manager = self
-            .continuity
-            .as_ref()
-            .and_then(|continuity| continuity.background_manager())
-            .cloned();
-        let parent_session_id = self.session_id();
-        let scope_core = Arc::clone(&self.self_ref);
-        let scope_provider: crate::background::tool::BackgroundScopeProvider =
-            Arc::new(move || {
-                lock(&scope_core)
-                    .upgrade()
-                    .map(|core| core.active_notification_scope())
-                    .unwrap_or((None, None))
-            });
-        let timeout_policy = kiana_tools::bash::TimeoutPolicy::from_shell_settings(
-            &self.settings_manager.get_shell_settings(),
-        );
-        for tool in &mut wrapped_builtin_tools {
-            if tool.name == "bash" {
-                let wrapped = crate::background::wrap_bash_background_scoped_with_timeout_policy(
-                    tool.clone(),
-                    background_manager.clone(),
-                    parent_session_id.clone(),
-                    Some(Arc::clone(&scope_provider)),
-                    timeout_policy,
-                );
-                *tool = wrapped;
-            }
-        }
+        self.wrap_background_bash(&mut wrapped_builtin_tools);
         let mut custom_names: HashSet<String> = wrapped_extension_tools
             .iter()
             .map(|tool| tool.name.clone())

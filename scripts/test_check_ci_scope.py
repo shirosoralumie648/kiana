@@ -211,12 +211,35 @@ class Workflows(unittest.TestCase):
         compile_step = next(step for step in steps if "cargo check" in step)
         only = "if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'"
         self.assertIn(only, compile_step)
-        # The same commands as verify, so what passes here does not fail there for style.
-        commands = [line.strip() for line in compile_step.splitlines() if line.lstrip().startswith("cargo ")]
-        for command in commands:
-            self.assertIn(command.removesuffix(" || {"), jobs["verify"])
-        self.assertEqual(len(commands), 3)
+        # Only code that does not compile stops the other jobs. verify reports format and clippy findings
+        # next to the test results, so one round shows them all.
+        self.assertEqual(re.findall(r"cargo (\w+)", compile_step.split("run:", 1)[1]), ["check"])
+        for command in re.findall(r"run: (cargo check .+)", compile_step):
+            self.assertIn(command, jobs["verify"])
+        for command in ("cargo fmt --all --check", "cargo clippy --locked --workspace"):
+            self.assertIn(command, jobs["verify"])
         self.assertEqual(steps.index(compile_step), len(steps) - 1)
+
+    def test_platform_tests_follow_compile_even_after_clippy_failure(self):
+        jobs = self.jobs("gate-check.yml")
+        for job, prefix, first_test in (("check-windows", "windows", "Build kiana-env daemon"),
+                                        ("verify-seatbelt-macos", "macos", "Run live Seatbelt tests")):
+            steps = jobs[job].split("\n      - ")
+            compile_step = next(step for step in steps if "name: Compile workspace binaries" in step)
+            clippy = next(step for step in steps if "name: Run workspace clippy" in step)
+            first = next(step for step in steps if "name: " + first_test in step)
+            self.assertLess(steps.index(compile_step), steps.index(clippy))
+            self.assertIn("-- -D warnings", clippy)
+            for step in (clippy, first):
+                self.assertIn(f"steps.{prefix}_compile.outcome == 'success'", step)
+                self.assertIn("!cancelled()", step)
+                self.assertNotIn("continue-on-error", step)
+        sdk = jobs["sdk-real-binary"]
+        self.assertIn("-r scripts/ssh_fixture_requirements.txt", sdk)
+        self.assertIn("python3 -c 'import paramiko'", sdk)
+        self.assertIn("command -v ssh-keygen", sdk)
+        self.assertLess(sdk.index("Install the Linux SSH fixture dependencies"),
+                        sdk.index("Build the Kiana CLI for SDK tests"))
 
     def test_workspace_integration_reports_after_unit_failure_without_certification(self):
         verify = self.jobs("gate-check.yml")["verify"]
@@ -226,10 +249,12 @@ class Workflows(unittest.TestCase):
         certification = next(step for step in steps if 'name: Write a CI-bound gate record' in step)
         self.assertIn("id: workspace_lib", unit)
         when = (
-            "if: ${{ !cancelled() && (steps.workspace_lib.outcome == 'success' "
+            "if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.compile.outcome == 'success' "
+            "&& steps.test_programs.outcome == 'success' && (steps.workspace_lib.outcome == 'success' "
             "|| steps.workspace_lib.outcome == 'failure') }}"
         )
         self.assertIn(when, integration)
+        self.assertEqual(len(re.findall(r"^        if:", integration, re.M)), 1)
         self.assertIn("evidence/CI/nextest-lib.xml", integration)
         self.assertNotIn("continue-on-error:", unit + integration + certification)
         self.assertNotIn("\n        if:", certification)

@@ -7,11 +7,87 @@ use kiana_config::settings::effective_default_thinking_level;
 mod codemode_policy;
 
 impl SessionStatsTokens {
-    /// Input in Kiana excludes cached reads and cache writes. Include all
-    /// three in the denominator and never count output tokens as a prompt.
+    /// Rate over requests that explicitly reported cache reads.
     pub fn cache_hit_rate(&self) -> Option<f64> {
-        let prompt = self.input + self.cache_read + self.cache_write;
-        (prompt > 0.0).then(|| 100.0 * self.cache_read / prompt)
+        let evidence = self.cache_read_evidence?;
+        (evidence.reported_prompt > 0)
+            .then(|| 100.0 * evidence.reported_read as f64 / evidence.reported_prompt as f64)
+    }
+
+    /// English explanation of the available cache evidence.
+    pub fn cache_hit_summary_en(&self) -> String {
+        let Some(evidence) = self.cache_read_evidence else {
+            return "No data".to_owned();
+        };
+        let mut parts = Vec::new();
+        if evidence.reported_requests > 0 {
+            parts.push(self.cache_hit_rate().map_or_else(
+                || "Reported requests have zero prompt tokens; rate unavailable".to_owned(),
+                |rate| {
+                    format!(
+                        "{rate:.0}% across {} reported requests",
+                        evidence.reported_requests
+                    )
+                },
+            ));
+        }
+        if evidence.unreported_requests > 0 {
+            parts.push(format!(
+                "{} requests unreported",
+                evidence.unreported_requests
+            ));
+        }
+        if evidence.legacy_unknown {
+            parts.push("Historical or incomplete usage".to_owned());
+        }
+        if parts.is_empty() {
+            "No data".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// Show only cache reads supported by a provider receipt.
+    pub fn cache_read_summary(&self) -> String {
+        match self.cache_read_evidence {
+            Some(evidence) if evidence.reported_requests > 0 => {
+                format!("已报告 {}", evidence.reported_read)
+            }
+            Some(evidence) if evidence.unreported_requests > 0 => "未报告".to_owned(),
+            Some(_) => "未知".to_owned(),
+            None => "暂无数据".to_owned(),
+        }
+    }
+
+    /// Explain the scope of the reported rate, including missing evidence.
+    pub fn cache_hit_summary(&self) -> String {
+        let Some(evidence) = self.cache_read_evidence else {
+            return "暂无数据".to_owned();
+        };
+        let mut parts = Vec::new();
+        if evidence.reported_requests > 0 {
+            let rate = self.cache_hit_rate().map_or_else(
+                || "已报告请求的输入总量为 0，无法计算命中率".to_owned(),
+                |rate| {
+                    format!(
+                        "已报告的 {} 次请求命中 {rate:.0}%",
+                        evidence.reported_requests
+                    )
+                },
+            );
+            parts.push(rate);
+        }
+        if evidence.unreported_requests > 0 {
+            parts.push(format!("{} 次请求未报告", evidence.unreported_requests));
+        }
+        if evidence.legacy_unknown {
+            parts.push("历史记录或请求用量不完整".to_owned());
+        }
+        if parts.is_empty() {
+            "暂无数据".to_owned()
+        } else {
+            parts.join(" · ")
+        }
     }
 }
 
@@ -129,18 +205,6 @@ impl Core {
         })
     }
 
-    /// `setModel(model, options)`。
-    pub(super) async fn set_model_impl(
-        &self,
-        model: Model,
-        explicit_thinking: Option<ModelThinkingLevel>,
-        options: ModelMutationOptions,
-    ) -> Result<(), AgentSessionError> {
-        self.update_model(model, explicit_thinking, options, false)
-            .await
-            .map(drop)
-    }
-
     pub(super) async fn update_model(
         &self,
         model: Model,
@@ -148,6 +212,8 @@ impl Core {
         options: ModelMutationOptions,
         unconfigured_only: bool,
     ) -> Result<bool, AgentSessionError> {
+        let _activity = self.follower_activity();
+        self.prepare_takeover_tools().await?;
         let check = self
             .model_runtime
             .check_auth(&model.provider, Default::default())
@@ -165,6 +231,11 @@ impl Core {
                 "No API key for {}/{}",
                 model.provider, model.id
             )));
+        }
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "只读跟随时不能更改模型，请先接手。",
+            ));
         }
         let previous_model = self.current_model();
         let thinking_level = self.thinking_level_for_model_switch(Some(&model), explicit_thinking);
@@ -293,6 +364,12 @@ impl Core {
         level: ModelThinkingLevel,
         options: ModelMutationOptions,
     ) -> Result<(), AgentSessionError> {
+        let _activity = self.follower_activity();
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "只读跟随时不能更改思考强度，请先接手。",
+            ));
+        }
         let available = self.available_thinking_levels();
         let effective = if available.contains(&level) {
             level
@@ -403,17 +480,27 @@ impl Core {
         let mut total_messages = 0u64;
         let mut tool_calls = 0u64;
         let mut usage_totals = create_usage_totals();
+        let mut cache_read_evidence: Option<kiana_ai::types::CacheReadEvidence> = None;
+        let mut add_usage = |usage: &kiana_ai::types::Usage| {
+            add_usage_to_totals(&mut usage_totals, usage);
+            let evidence = cache_read_evidence.get_or_insert_with(Default::default);
+            if let Some(incoming) = &usage.cache_read_evidence {
+                *evidence = evidence.combine(incoming);
+            } else {
+                evidence.legacy_unknown = true;
+            }
+        };
         for entry in self.with_session(SessionManager::get_entries) {
             match &entry {
-                SessionEntry::Usage(usage) => add_usage_to_totals(&mut usage_totals, &usage.usage),
+                SessionEntry::Usage(usage) => add_usage(&usage.usage),
                 SessionEntry::BranchSummary(summary) => {
                     if let Some(usage) = &summary.usage {
-                        add_usage_to_totals(&mut usage_totals, usage);
+                        add_usage(usage);
                     }
                 }
                 SessionEntry::Compaction(compaction) => {
                     if let Some(usage) = &compaction.usage {
-                        add_usage_to_totals(&mut usage_totals, usage);
+                        add_usage(usage);
                     }
                 }
                 _ => {}
@@ -427,7 +514,7 @@ impl Core {
                 AgentMessage::Standard(Message::ToolResult(result)) => {
                     tool_results += 1;
                     if let Some(usage) = &result.usage {
-                        add_usage_to_totals(&mut usage_totals, usage);
+                        add_usage(usage);
                     }
                 }
                 AgentMessage::Standard(Message::Assistant(assistant)) => {
@@ -437,7 +524,7 @@ impl Core {
                         .iter()
                         .filter(|block| matches!(block, AssistantContentBlock::ToolCall(_)))
                         .count() as u64;
-                    add_usage_to_totals(&mut usage_totals, &assistant.usage);
+                    add_usage(&assistant.usage);
                 }
                 _ => {}
             }
@@ -459,6 +546,7 @@ impl Core {
                     + usage_totals.output
                     + usage_totals.cache_read
                     + usage_totals.cache_write) as f64,
+                cache_read_evidence,
             },
             cost: usage_totals.cost,
             context_usage: self.get_context_usage_inner(),

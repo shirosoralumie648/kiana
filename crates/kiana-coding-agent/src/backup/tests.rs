@@ -791,3 +791,345 @@ async fn trial_reports_missing_archives_and_accepts_included_ones() {
     assert!(report.text().contains("缺失"));
     assert!(report.hints.join("\n").contains("backup.content 设为 full"));
 }
+
+#[tokio::test]
+async fn restore_plans_before_writing_and_keeps_distinct_sources() {
+    let keys_dir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keys_dir.path(), "account", true).unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+    let first = roots.path().join("one/project");
+    let second = roots.path().join("two/project");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let first = fs::canonicalize(first).unwrap();
+    let second = fs::canonicalize(second).unwrap();
+    let a = session_data("project", "session-a", &user_body());
+    let b = session_data("project", "session-b", &user_body());
+    let ha = head(&keys, "source-a", "project", 200);
+    let hb = head(&keys, "source-b", "project", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, ha.clone(), a.clone(), Ok(a));
+    reader.add(&keys, hb.clone(), b.clone(), Ok(b));
+    let output = crate::Output::capture();
+    let scratch = tempfile::tempdir().unwrap();
+    let preview = restore::trial_in(agent.path(), &first, &reader, &keys, None, scratch.path())
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_str(&preview.json()).unwrap();
+    assert_eq!(json["destinations"].as_array().unwrap().len(), 2);
+    assert_eq!(json["destinations"][0]["stream"], ha.stream);
+    assert_eq!(
+        json["destinations"][0]["directory"],
+        first.to_str().unwrap()
+    );
+    assert_eq!(json["destinations"][0]["sessions"], 1);
+    assert!(
+        restore::run_in(
+            agent.path(),
+            &first,
+            &reader,
+            &keys,
+            &["--skip-existing"],
+            &output,
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(!agent.path().join("sessions").exists());
+
+    let ma = format!("--map={}={}", ha.stream, first.display());
+    let mb = format!("--map={}={}", hb.stream, second.display());
+    assert!(
+        restore::run_in(
+            agent.path(),
+            &first,
+            &reader,
+            &keys,
+            &[&ma, "--skip-existing"],
+            &output,
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(!agent.path().join("sessions").exists());
+    let (files, plan) = restore::run_in(
+        agent.path(),
+        &first,
+        &reader,
+        &keys,
+        &[&ma, &mb, "--skip-existing"],
+        &output,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(plan.len(), 2);
+    for (file, stream) in files.iter().zip([&ha.stream, &hb.stream]) {
+        let text = fs::read_to_string(file).unwrap();
+        assert!(text.contains("kiana.backup.source.v1"));
+        assert!(text.contains(stream));
+    }
+    for (cwd, expected) in [(&first, "session-a"), (&second, "session-b")] {
+        let bucket = session_bucket(agent.path(), cwd);
+        let list = kiana_session_core::session_manager::SessionManager::list(
+            &cwd.to_string_lossy(),
+            Some(&bucket.to_string_lossy()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, expected);
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("restore_global_listing_child")
+        .arg("--nocapture")
+        .env(kiana_core::config::ENV_AGENT_DIR, agent.path())
+        .env(
+            kiana_core::config::ENV_SESSION_DIR,
+            agent.path().join("sessions"),
+        )
+        .env("Z778_GLOBAL_LIST_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "global listing failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(String::from_utf8_lossy(&child.stdout).contains("z778 global listing checked"));
+    let merged_agent = tempfile::tempdir().unwrap();
+    let (files, _) = restore::run_in(
+        merged_agent.path(),
+        &first,
+        &reader,
+        &keys,
+        &["--merge", "--skip-existing"],
+        &output,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 2);
+    let bucket = session_bucket(merged_agent.path(), &first);
+    let list = kiana_session_core::session_manager::SessionManager::list(
+        &first.to_string_lossy(),
+        Some(&bucket.to_string_lossy()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list.len(), 2);
+    for (file, stream) in files.iter().zip([&ha.stream, &hb.stream]) {
+        assert!(fs::read_to_string(file).unwrap().contains(stream));
+    }
+}
+
+#[tokio::test]
+async fn restore_does_not_collapse_different_projects_with_the_same_session_id() {
+    let keys_dir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(keys_dir.path(), "account", true).unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let a_dir = root.path().join("atlas");
+    let b_dir = root.path().join("garden");
+    fs::create_dir_all(&a_dir).unwrap();
+    fs::create_dir_all(&b_dir).unwrap();
+    let a = session_data("atlas", "same-id", &user_body());
+    let b = session_data("garden", "same-id", &user_body());
+    let ha = head(&keys, "atlas", "atlas", 200);
+    let hb = head(&keys, "garden", "garden", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, ha.clone(), a.clone(), Ok(a));
+    reader.add(&keys, hb.clone(), b.clone(), Ok(b));
+    let ma = format!("--map={}={}", ha.stream, a_dir.display());
+    let mb = format!("--map={}={}", hb.stream, b_dir.display());
+    let output = crate::Output::capture();
+    let (files, plan) = restore::run_in(
+        agent.path(),
+        &a_dir,
+        &reader,
+        &keys,
+        &[&ma, &mb, "--skip-existing"],
+        &output,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        plan.iter()
+            .map(|row| row.project.as_str())
+            .collect::<Vec<_>>(),
+        ["atlas", "garden"]
+    );
+    assert_ne!(files[0].parent(), files[1].parent());
+}
+
+#[tokio::test]
+async fn restore_global_listing_child() {
+    if std::env::var_os("Z778_GLOBAL_LIST_CHILD").is_none() {
+        return;
+    }
+    let list = kiana_session_core::session_manager::SessionManager::list_all(None, None)
+        .await
+        .unwrap();
+    let ids = list
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        ids,
+        std::collections::BTreeSet::from(["session-a", "session-b"])
+    );
+    println!("z778 global listing checked");
+}
+
+#[test]
+fn restore_interactive_cancel_before_writing() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("restore_interactive_cancel_child")
+        .arg("--nocapture")
+        .env("Z778_CANCEL_CHILD", root.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"q\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "cancel child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("z778 cancellation checked"));
+}
+
+#[tokio::test]
+async fn restore_interactive_cancel_child() {
+    let Some(root) = std::env::var_os("Z778_CANCEL_CHILD") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let key_dir = root.join("keys");
+    let agent = root.join("agent");
+    let project = root.join("project");
+    fs::create_dir_all(&key_dir).unwrap();
+    fs::create_dir_all(&agent).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let keys = Keys::load(&key_dir, "account", true).unwrap();
+    let mut reader = FakeReader::new();
+    for (name, project) in [("a", "atlas"), ("b", "garden")] {
+        let data = session_data(project, name, &user_body());
+        let head = head(&keys, name, project, 1);
+        reader.add(&keys, head, data.clone(), Ok(data));
+    }
+    let output = crate::Output::capture();
+    assert!(
+        restore::run_in(&agent, &project, &reader, &keys, &[], &output, true)
+            .await
+            .is_err()
+    );
+    assert!(!agent.join("sessions").exists());
+    assert_eq!(reader.rest_calls.load(Ordering::SeqCst), 0);
+    println!("z778 cancellation checked");
+}
+
+#[tokio::test]
+async fn restore_selected_stream_ignores_unrelated_unreadable_backup() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(key_dir.path(), "account", true).unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let good = session_data("atlas", "good-session", &user_body());
+    let a = head(&keys, "good", "atlas", 200);
+    let b = head(&keys, "broken", "garden", 100);
+    let mut reader = FakeReader::new();
+    reader.add(&keys, a.clone(), good.clone(), Ok(good));
+    reader.heads.push(b.clone());
+    reader
+        .first
+        .insert(b.stream.clone(), Err("首片损坏".into()));
+    let output = crate::Output::capture();
+    let (files, plan) = restore::run_in(
+        agent.path(),
+        project.path(),
+        &reader,
+        &keys,
+        &[&a.stream, "--skip-existing"],
+        &output,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(plan[0].stream, a.stream);
+    assert_eq!(reader.first_calls.load(Ordering::SeqCst), 2);
+
+    let empty_agent = tempfile::tempdir().unwrap();
+    let error = restore::run_in(
+        empty_agent.path(),
+        project.path(),
+        &reader,
+        &keys,
+        &["atlas", "--skip-existing"],
+        &output,
+        false,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.contains("无法识别备份"));
+    assert!(error.contains("不能确认"));
+    assert!(error.contains(&b.stream));
+    assert!(!empty_agent.path().join("sessions").exists());
+}
+
+#[tokio::test]
+async fn restore_later_read_failure_reports_previously_saved_file() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let keys = Keys::load(key_dir.path(), "account", true).unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let a = session_data("atlas", "good-session", &user_body());
+    let b = session_data("garden", "bad-session", &user_body());
+    let mut reader = FakeReader::new();
+    reader.add(&keys, head(&keys, "good", "atlas", 200), a.clone(), Ok(a));
+    reader.add(
+        &keys,
+        head(&keys, "bad", "garden", 100),
+        b,
+        Err("后续分片损坏".into()),
+    );
+    let error = restore::run_in(
+        agent.path(),
+        project.path(),
+        &reader,
+        &keys,
+        &["--merge", "--skip-existing"],
+        &crate::Output::capture(),
+        false,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.contains("此前已恢复 1 项"));
+    assert!(error.contains("good-session.jsonl"));
+    assert!(error.contains("后续分片损坏"));
+    assert_eq!(
+        fs::read_dir(session_bucket(agent.path(), project.path()))
+            .unwrap()
+            .count(),
+        1
+    );
+}

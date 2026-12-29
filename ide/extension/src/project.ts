@@ -1,4 +1,4 @@
-import { workProjection } from './work_projection';
+import { hasUnreadFailure, workProjection } from './work_projection';
 import { buildRecordView, emptyRecord, lastAssistantText, type RecordView } from './record';
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
@@ -117,6 +117,7 @@ const reason = (err: unknown) =>
   err instanceof HostError ? err.message : '操作未完成，请核对当前项目和 Host 状态。';
 
 export class Project {
+  private static readonly cursorWrites = new Map<string, Promise<void>>();
   readonly scope = randomBytes(12).toString('hex');
   readonly storageKey: string;
   private disposables: vscode.Disposable[] = [];
@@ -211,6 +212,7 @@ export class Project {
   private recordPendingSeq = -1;
   private compacting = false;
   private switching = false;
+  private sessionUncertain = false;
   private restoreChecked = false;
   // 每次主动切会话递增；旧的 watch 回调看到 generation 变了就不再用过期快照覆盖。
   private sessionGeneration = 0;
@@ -346,14 +348,23 @@ export class Project {
       this.cursor,
       async (view) => {
         const generation = this.sessionGeneration;
+        const version = host.syncVersion;
+        const current = () =>
+          this.host === host &&
+          host.readable &&
+          host.syncVersion === version &&
+          this.sessionGeneration === generation &&
+          !this.disposed;
         this.error = '';
-        this.status = '已连接';
-        this.settings = await host.settings();
-        this.active = await host.active().catch(() => undefined);
-        if (generation !== this.sessionGeneration) return;
+        this.status = '正在同步';
+        const settings = await host.settings();
+        if (!current()) return;
+        const active = await host.active().catch(() => undefined);
+        if (!current()) return;
+        this.settings = settings;
+        this.active = active;
         await this.refresh(view);
-        await this.restoreActive();
-        void this.refreshEnvironment();
+        if (!current()) return;
       },
       (frame, cursor) => this.event(frame, cursor),
       () => {
@@ -367,6 +378,20 @@ export class Project {
         this.environment = undefined;
         this.terminal?.refresh();
         this.render();
+      },
+      (checking, lastSync) => {
+        const initialized = this.status === '正在同步' && !checking;
+        this.status = `${checking ? '正在核对' : '已连接'}，最后同步于 ${new Date(lastSync).toLocaleTimeString()}`;
+        this.render();
+        if (initialized) {
+          const version = host.syncVersion;
+          void this.restoreActive().then(() => {
+            if (this.host !== host || !host.ready || host.syncVersion !== version || this.disposed) return;
+            void this.pollPlanning();
+            void this.refreshEnvironment();
+            if (!this.busy && !this.failure && !this.snapshot?.interruption) void this.advanceQueue();
+          });
+        }
       },
     );
   }
@@ -385,6 +410,27 @@ export class Project {
     this.active = undefined;
     this.render();
     await this.host.restart();
+  }
+
+  private async persistCursor(view: Snapshot, current: () => boolean): Promise<void> {
+    const previous = Project.cursorWrites.get(this.storageKey) ?? Promise.resolve();
+    const write = previous
+      .catch(() => {})
+      .then(() => {
+        if (!current()) return Promise.resolve();
+        return Promise.resolve(
+          this.context.workspaceState.update(this.storageKey, {
+            session: view.session_id,
+            seq: view.watermark_seq,
+          }),
+        );
+      });
+    Project.cursorWrites.set(this.storageKey, write);
+    try {
+      await write;
+    } finally {
+      if (Project.cursorWrites.get(this.storageKey) === write) Project.cursorWrites.delete(this.storageKey);
+    }
   }
 
   private persistStore(): Promise<void> {
@@ -531,32 +577,26 @@ export class Project {
     const host = this.host;
     const active = this.store.active;
     if (!host?.ready || !active || active === this.snapshot?.session_id) return;
-    const record = findConversation(this.store, active);
-    if (!record) return;
-    try {
-      this.sessionGeneration++;
-      await host.switchSession(record.sessionPath || record.id);
-      const view = await host.snapshot();
-      await this.refresh(view);
-      host.resync();
-    } catch {
-      // Host 没有这个会话，或它正在终端里被占用：保留当前会话，标签列表照常恢复。
-      if (this.snapshot?.session_id) {
-        this.store.active = this.snapshot.session_id;
-        await this.persistStore();
-        this.render();
-      }
+    if (!findConversation(this.store, active)) return;
+    const switched = await this.selectConversation(active);
+    if (!switched && this.snapshot?.session_id) {
+      this.store.active = this.snapshot.session_id;
+      await this.persistStore();
+      this.render();
     }
   }
 
   /** 新开一个空白对话；当前任务在跑时也允许，旧对话的状态先保存。 */
   async newConversation() {
+    if (this.switching) return;
     const host = this.host;
     if (!host?.ready) {
       this.error = '还没连上 Host，无法新开对话。';
       this.render();
       return;
     }
+    this.switching = true;
+    this.render();
     try {
       this.error = '';
       this.failure = '';
@@ -569,19 +609,24 @@ export class Project {
       this.editor?.changed();
       this.render();
     } catch (err) {
-      this.error = '无法新开对话：' + reason(err);
+      this.sessionUncertain = true;
+      this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
+      this.schedule();
+    } finally {
+      this.switching = false;
       this.render();
     }
   }
 
-  private async selectConversation(id: string) {
+  private async selectConversation(id: string): Promise<boolean> {
+    if (this.switching) return false;
     const record = findConversation(this.store, id);
-    if (!record) return;
+    if (!record) return false;
     const host = this.host;
     if (!host?.ready) {
       this.error = '还没连上 Host，无法切换对话。';
       this.render();
-      return;
+      return false;
     }
     if (record.archived) {
       record.archived = false;
@@ -593,46 +638,55 @@ export class Project {
       this.store.active = id;
       await this.persistStore();
       this.render();
-      return;
+      return true;
     }
-    if (this.switching) return;
     this.switching = true;
+    this.render();
+    let switched = false;
     try {
       this.error = '';
       this.sessionGeneration++;
       await host.switchSession(record.sessionPath || record.id);
+      switched = true;
       const view = await host.snapshot();
       await this.refresh(view);
       host.resync();
       addTab(this.store, id);
       await this.persistStore();
       this.render();
+      return true;
     } catch (err) {
-      if (err instanceof HostError && ['E_SESSION_BUSY', 'E_CONFLICT', 'E_BUSY'].includes(err.code)) {
+      if (
+        !switched &&
+        err instanceof HostError &&
+        ['E_SESSION_BUSY', 'E_CONFLICT', 'E_BUSY'].includes(err.code)
+      ) {
         this.error = '这个对话正在终端或其他窗口打开，不能在这里切换；当前对话没有改动。';
       } else {
-        this.error = '无法切换对话：' + reason(err);
+        this.sessionUncertain = true;
+        this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
+        this.schedule();
       }
-      this.render();
+      return false;
     } finally {
       this.switching = false;
+      this.render();
     }
   }
 
   private async closeConversation(id: string) {
-    const wasActive = this.store.active === id;
+    const index = this.store.tabs.indexOf(id);
+    if (index < 0 || this.switching) return;
+    if (this.store.active === id && this.store.tabs.length > 1) {
+      const remaining = this.store.tabs.filter((tab) => tab !== id);
+      const target = remaining[Math.min(index, remaining.length - 1)];
+      const switched = await this.selectConversation(target);
+      // A failed or superseded switch must leave the old tab and its state intact.
+      if (!switched || this.snapshot?.session_id !== target || this.store.active !== target) return;
+    }
     closeTab(this.store, id);
     await this.persistStore();
-    if (
-      wasActive &&
-      this.store.active &&
-      this.store.active !== id &&
-      this.store.active !== this.snapshot?.session_id
-    ) {
-      await this.selectConversation(this.store.active);
-    } else {
-      this.render();
-    }
+    this.render();
   }
 
   private async renameConversation(id: string, name: string) {
@@ -891,8 +945,21 @@ export class Project {
     this.render();
   }
 
-  private giveBack(text: string, mode: 'agent' | 'work', tags?: ComposerTag[]) {
-    this.unsent = { id: ++this.unsentCount, mode, text, ...(tags?.length ? { tags } : {}) };
+  private giveBack(text: string, mode: 'agent' | 'work', tags?: ComposerTag[], sessionId?: string) {
+    const returned = { id: ++this.unsentCount, mode, text, ...(tags?.length ? { tags } : {}) };
+    if (mode === 'agent' && sessionId && sessionId !== this.snapshot?.session_id) {
+      const saved = this.states.get(sessionId);
+      if (saved) saved.unsent = returned;
+      else {
+        // The panel can retain a return for an inactive conversation without changing its visible draft.
+        void this.view?.webview.postMessage({
+          action: 'returnDraft',
+          scope: this.scope,
+          conversationId: sessionId,
+          ...returned,
+        });
+      }
+    } else this.unsent = returned;
     this.render();
   }
 
@@ -992,14 +1059,19 @@ export class Project {
   }
 
   // The panel empties its input box as soon as the user presses send.
-  private async submit(text: string, tags: ComposerTag[] = [], confirmSensitive = false): Promise<boolean> {
+  private async submit(
+    text: string,
+    tags: ComposerTag[] = [],
+    confirmSensitive = false,
+    originMode = this.mode,
+    sessionId = this.snapshot?.session_id,
+  ): Promise<boolean> {
     if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
-    const mode = this.mode;
     let taken = false;
     try {
-      taken = await this.send(text, tags, confirmSensitive);
+      taken = await this.send(text, tags, confirmSensitive, originMode, sessionId);
     } finally {
-      if (!taken) this.giveBack(text, mode, tags);
+      if (!taken) this.giveBack(text, originMode, tags, sessionId);
     }
     return taken;
   }
@@ -1012,7 +1084,7 @@ export class Project {
 
   private refresh(initial?: Snapshot): Promise<void> {
     const host = this.host;
-    if (!host?.ready || this.disposed) return Promise.resolve();
+    if (!host?.readable || this.disposed) return Promise.resolve();
     if (this.refreshing) {
       this.requested = true;
       if (initial) this.pendingView = initial;
@@ -1048,20 +1120,24 @@ export class Project {
 
   private async refreshOnce(initial?: Snapshot) {
     const host = this.host;
-    if (!host?.ready || this.disposed) return;
+    if (!host?.readable || this.disposed) return;
+    const version = host.syncVersion;
+    const current = () =>
+      this.host === host && host.readable && host.syncVersion === version && !this.disposed;
     const view = initial ?? (await host.snapshot());
+    if (!current()) return;
     const previousSession = this.snapshot?.session_id;
     const keepActive = this.adoptSession(view);
     const switched = previousSession !== undefined && previousSession !== view.session_id;
     const cards = await host.approvals(view);
     const history = await host.history(view.session_id);
-    if (this.snapshot?.session_id !== view.session_id) {
+    if (!current() || this.snapshot?.session_id !== view.session_id) {
       this.requested = true;
       return;
     }
     const headers = await host.sessions().catch(() => []);
     const stats = await host.sessionStats();
-    if (this.snapshot?.session_id !== view.session_id) {
+    if (!current() || this.snapshot?.session_id !== view.session_id) {
       this.requested = true;
       return;
     }
@@ -1072,6 +1148,7 @@ export class Project {
     this.syncSessionModel();
     this.updateActiveFile();
     await this.pollPlanning();
+    if (!current()) return;
     this.checkQueueDestination();
     this.approvals = cards;
     this.terminal?.refresh();
@@ -1091,6 +1168,7 @@ export class Project {
         this.pending = undefined;
         if (start.session === view.session_id) {
           const result = await review.collect(start).catch(() => undefined);
+          if (!current()) return;
           if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
           if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
           if (result?.open) this.reviewPath = result.open;
@@ -1100,11 +1178,12 @@ export class Project {
     }
     this.updateActiveRecord(view, history, !keepActive);
     if (this.recordOpen) await this.loadRecord();
+    if (!current()) return;
     await this.persistStore();
-    await this.context.workspaceState.update(this.storageKey, {
-      session: view.session_id,
-      seq: view.watermark_seq,
-    });
+    if (!current()) return;
+    await this.persistCursor(view, current);
+    if (!current()) return;
+    this.sessionUncertain = false;
     this.render();
     this.notifyInterruption(view);
     if (wasBusy && !this.busy) {
@@ -1134,9 +1213,19 @@ export class Project {
     const host = this.host;
     const view = this.snapshot;
     if (!host?.ready || !view?.planning || this.disposed) return;
+    const version = host.syncVersion;
+    const generation = this.sessionGeneration;
     try {
       const dialogs = await host.planningDialogs(view.session_id);
-      if (this.snapshot !== view || !host.ready || this.disposed) return;
+      if (
+        this.host !== host ||
+        host.syncVersion !== version ||
+        this.sessionGeneration !== generation ||
+        this.snapshot !== view ||
+        !host.ready ||
+        this.disposed
+      )
+        return;
       if (JSON.stringify(dialogs) !== JSON.stringify(this.planningDialogs)) {
         this.planningDialogs = dialogs;
         this.terminal?.refresh();
@@ -1173,9 +1262,21 @@ export class Project {
   }
 
   /** True once the Host, or the assistant in Work mode, has the message. */
-  private async send(text: string, tags: ComposerTag[] = [], confirmSensitive = false): Promise<boolean> {
+  private async send(
+    text: string,
+    tags: ComposerTag[] = [],
+    confirmSensitive = false,
+    originMode = this.mode,
+    sessionId = this.snapshot?.session_id,
+  ): Promise<boolean> {
     const host = this.host;
     if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
+    if (this.switching || this.sessionUncertain) return this.refuse('正在确认当前对话，消息没有发出。');
+    if (
+      originMode !== this.mode ||
+      (originMode === 'agent' && (!sessionId || this.snapshot?.session_id !== sessionId))
+    )
+      return this.refuse('对话已切换，消息没有发出；请回到原对话核对草稿。');
     this.error = '';
     this.failure = '';
     this.fallbackNotice = '';
@@ -1210,23 +1311,44 @@ export class Project {
     let sent: Waiting | undefined;
     try {
       const view = await host.snapshot();
+      if (
+        this.switching ||
+        this.sessionUncertain ||
+        view.session_id !== sessionId ||
+        this.snapshot?.session_id !== sessionId
+      )
+        return this.refuse('对话已切换，消息没有发出；请回到原对话核对草稿。');
       const start = await this.captureBaseline(host, view.session_id);
+      if (this.switching || this.sessionUncertain || this.snapshot?.session_id !== sessionId)
+        return this.refuse('对话已切换，消息没有发出；请回到原对话核对草稿。');
       this.pending = start;
       // The turn can start or fail before this request returns.
       this.waiting = sent = { text: text.trim(), entry: this.lastEntry, ...(tags.length ? { tags } : {}) };
       sent.seq = (await host.prompt(view, composed.text, composed.attachments)).accepted_seq;
-      this.busy = true;
+      if (this.snapshot?.session_id === sessionId) this.busy = true;
+      else {
+        const saved = sessionId ? this.states.get(sessionId) : undefined;
+        if (saved) saved.busy = true;
+      }
       this.recordSent(view.session_id, text.trim());
       if (!start) this.error = '当前无法记录轮前文件状态，请手动审查改动。';
       return true;
     } catch (err) {
       // Only the reply was lost. The turn's events already told what became of it.
-      if (sent && this.waiting !== sent && !(err instanceof HostError)) {
-        this.busy = true;
+      const saved = sessionId ? this.states.get(sessionId) : undefined;
+      const current = this.snapshot?.session_id === sessionId;
+      if (sent && (current ? this.waiting : saved?.waiting) !== sent && !(err instanceof HostError)) {
+        if (current) this.busy = true;
+        else if (saved) saved.busy = true;
         return true;
       }
-      this.pending = undefined;
-      this.waiting = undefined;
+      if (current) {
+        this.pending = undefined;
+        this.waiting = undefined;
+      } else if (saved) {
+        saved.pending = undefined;
+        saved.waiting = undefined;
+      }
       return this.refuse(
         err instanceof HostError
           ? '消息没有发出。' + err.message
@@ -1398,7 +1520,7 @@ export class Project {
   }
 
   private async advanceQueue(): Promise<void> {
-    if (this.queueAdvancing || this.disposed || this.mode !== 'agent') return;
+    if (this.queueAdvancing || this.disposed || this.mode !== 'agent' || !this.host?.ready) return;
     const key = this.queueKey();
     const list = this.queues.get(key);
     if (!list?.length || this.queuePaused.has(key)) return;
@@ -1576,6 +1698,59 @@ export class Project {
     return paths;
   }
 
+  async gitStatus() {
+    const host = this.host;
+    if (!host?.ready || !this.selected) return;
+    const selection = this.panel.selectionRevision;
+    const version = host.syncVersion;
+    const live = () =>
+      this.selected &&
+      this.host === host &&
+      host.ready &&
+      host.syncVersion === version &&
+      this.panel.selectionRevision === selection;
+    const status = await host.project<{
+      changelists: { label: string; files: { path: string; status: string }[] }[];
+      submodules?: {
+        path: string;
+        pointer_changed: boolean;
+        tracked_modified: boolean;
+        untracked: boolean;
+        scope: string;
+      }[];
+    }>('git/status?submodules=1');
+    if (!live()) return;
+    const subpaths = new Set((status.submodules ?? []).map((sub) => sub.path));
+    const items = status.changelists.flatMap((group) =>
+      group.files.map((file) => ({
+        label: file.path,
+        description: `${group.label} · ${file.status}`,
+        path: file.path,
+      })),
+    );
+    for (const sub of status.submodules ?? []) {
+      const flags = [
+        sub.pointer_changed && '指针变更',
+        sub.tracked_modified && '内部修改',
+        sub.untracked && '内部未跟踪',
+      ].filter(Boolean);
+      const contents = flags.join('、') || (sub.scope === 'checked' ? '内部干净' : '无已报告变更');
+      const scope = sub.scope === 'checked' ? '已检查' : '内部检查范围未知';
+      items.push({ label: sub.path, description: `子模块 · ${contents} · ${scope}`, path: sub.path });
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title: `Git 状态（只读） · ${this.name}`,
+      placeHolder: items.length ? '选择文件或打开子模块' : '没有已报告的变更',
+    });
+    if (!picked || !live()) return;
+    const target = vscode.Uri.file(join(this.root, picked.path));
+    await vscode.commands.executeCommand(
+      subpaths.has(picked.path) ? 'vscode.openFolder' : 'vscode.open',
+      target,
+      ...(subpaths.has(picked.path) ? [true] : []),
+    );
+  }
+
   private async candidates(m: Record<string, unknown>): Promise<void> {
     if (this.mode !== 'agent') return;
     const seq = typeof m.seq === 'number' ? m.seq : 0;
@@ -1718,7 +1893,8 @@ export class Project {
 
   private async decide(card: Approval, allow: boolean) {
     try {
-      if (!this.host || !this.approvals.includes(card)) throw new HostError('E_CONFLICT');
+      if (!this.host || this.switching || this.sessionUncertain || !this.approvals.includes(card))
+        throw new HostError('E_CONFLICT');
       await this.host.decide(card, allow);
       this.error = '';
       return true;
@@ -1743,6 +1919,21 @@ export class Project {
       '确认',
     );
     if (this.selected && ok === '确认') await work.decide(choice);
+  }
+
+  focusWorkTicket(taskId: string) {
+    const ticket = this.work?.tickets.find((item) => item.taskId === taskId);
+    if (!ticket) return;
+    this.mode = 'work';
+    this.recordOpen = false;
+    this.view?.show?.(true);
+    this.work?.show(true);
+    this.render();
+    void this.view?.webview.postMessage({
+      action: 'focusWorkTicket',
+      scope: this.scope,
+      id: taskId,
+    });
   }
 
   private async chooseModel(level = false) {
@@ -2609,7 +2800,13 @@ export class Project {
         );
       case 'send':
         if (isText(m.text) || Array.isArray(m.tags))
-          await this.submit(isText(m.text) ? m.text : '', parseTags(m.tags), m.confirmSensitive === true);
+          await this.submit(
+            isText(m.text) ? m.text : '',
+            parseTags(m.tags),
+            m.confirmSensitive === true,
+            m.mode === 'agent' || m.mode === 'work' ? m.mode : this.mode,
+            isText(m.conversationId) ? m.conversationId : this.snapshot?.session_id,
+          );
         return;
       case 'steer':
         if (isText(m.text)) await this.steer(m.text, parseTags(m.tags), m.confirmSensitive === true);
@@ -2848,11 +3045,21 @@ export class Project {
       ...(work?.busy ? [{ icon: 'sync~spin', label: 'Work', detail: '管家正在处理' }] : []),
       ...(work?.activity ?? []).map((t) => {
         const info = workProjection(t);
+        const unreadFailure = hasUnreadFailure(t);
         return {
           icon: 'tasklist',
-          label: t.objective,
-          detail: `${t.state} · ${info.route} · ${info.result}`,
+          label: unreadFailure ? `失败 · ${t.objective}` : t.objective,
+          detail: `${unreadFailure ? '查看工单 · ' : ''}${t.state} · ${info.route} · ${info.result}`,
           tooltip: `${info.routeDetail}\n${info.resultDetail}`,
+          ...(unreadFailure
+            ? {
+                command: {
+                  title: '在 Work 中查看失败工单',
+                  command: 'kiana.workTicket',
+                  arguments: [t.taskId],
+                },
+              }
+            : {}),
         };
       }),
       ...(work && !work.activity.length
@@ -2873,7 +3080,7 @@ export class Project {
     void this.view?.webview.postMessage({
       action: 'state',
       mode: this.mode,
-      ready: this.host?.ready === true,
+      ready: this.host?.ready === true && !this.switching && !this.sessionUncertain,
       status: this.status,
       canConnect: !!this.host,
       trusted: vscode.workspace.isTrusted,

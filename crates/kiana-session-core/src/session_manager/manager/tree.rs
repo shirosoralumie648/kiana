@@ -1,5 +1,7 @@
 //! Constructs branch tree views from indexed session entries.
 
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 
 use crate::messages::js_date_time;
@@ -7,6 +9,7 @@ use crate::messages::js_date_time;
 use super::super::stored_entry::{ParentIdRef, StoredFileEntry};
 use super::super::{FileEntry, SessionTreeNode, js_to_string};
 use super::SessionManager;
+use super::branch::is_branch_selection;
 
 impl SessionManager {
     /// `getTree()`。
@@ -23,10 +26,25 @@ impl SessionManager {
     pub fn get_tree(&self) -> Vec<SessionTreeNode> {
         // TS 遍历 `getEntries()`（含非对象值）；Rust 的 [`SessionEntry`] 无法表示非对象值，
         // 因此只为对象条目建节点（非对象值生成的 `undefined` 键节点会丢失，见模块文档）。
+        // A legacy reader may have appended dialogue under a selection marker.
+        // Keep such ancestors to preserve their real parent chains.
+        let parent_ids: HashSet<_> = self
+            .file_entries
+            .iter()
+            .filter_map(|stored| match stored.parent_id_ref() {
+                ParentIdRef::Str(id) => Some(id),
+                _ => None,
+            })
+            .collect();
         let entries: Vec<&StoredFileEntry> = self
             .file_entries
             .iter()
-            .filter(|stored| matches!(stored.entry, FileEntry::Entry(_)))
+            .filter(|stored| match &stored.entry {
+                FileEntry::Entry(entry) => {
+                    !is_branch_selection(entry) || parent_ids.contains(entry.id())
+                }
+                _ => false,
+            })
             // `getEntries()` 过滤 `e.type !== "session"`（包括解析失败的 session 条目）。
             .filter(|stored| stored.kind() != "session")
             .collect();

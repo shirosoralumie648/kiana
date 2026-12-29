@@ -91,7 +91,7 @@ git push origin origin/dev:refs/heads/master
 
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
-`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
+`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。认领前必须确认当前分支仍为红，且唯一未关闭的 `gate-red` issue 同时匹配分支和最近一次红灯提交；状态未知、已变绿、记录过期或匹配多条时不写评论。
 
 钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
 
@@ -373,10 +373,11 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
 - 工作流文件由 `gate-contract` 里的 actionlint、zizmor 和推送前的 `scripts/check_workflows.py` 检查，工具固定版本；规则见[规则表](maintainer/rules.md) R30。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。Windows 和 macOS 的检查也跑与 Linux 相同的 workspace clippy（`cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings`）。
+- Linux 检查在编译和测试程序构建成功后继续收集独立测试结果；严格 Clippy 失败后补采分组诊断，保留失败状态。只有全部通过才写 G0 记录。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
 
-每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。两个系统各跑各的，结果摘要会写明各跑了多少条、跳过多少条。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
+每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
 
 每晚 [`perf.yml`](../../.github/workflows/perf.yml) 在固定 `ubuntu-24.04` 上用正式版编译设置测 `--help` 冷启动、第一屏、2,000 行一帧、流式一帧，写进 `perf-trend` issue 的最近 30 天表；连续两晚比前 7 晚中位数慢 20% 以上才开 `perf-regression` issue。PR 的 `perf-smoke` 只跑两个 bench 的 `--smoke` 确认没坏，不看快慢。汇总和判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)。手动触发用 `workflow_dispatch`。
 
@@ -409,7 +410,7 @@ python3 -m unittest discover -s evals/tools -p 'test_*.py'
 
 PR 上还有两条，让 Agent 开很多 PR 时也不用排半天队（2026-12-26 用户同意）：
 
-- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着查格式、跑 clippy、编译全部代码和测试。有一步不过，后面的测试、Windows、Mac 和安装包任务都不启动。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
+- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着编译全部代码和测试。编不过，后面的测试、Windows、Mac 和安装包任务都不启动。格式和 clippy 不过不拦测试，和测试结果在同一轮里报出来。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
 - **Mac 和 Windows 安装包看改动再跑**：账号同时只能用 5 台 Mac，一个 PR 全跑要占 78 分钟。
 
 | 任务 | PR 改到什么才跑 |

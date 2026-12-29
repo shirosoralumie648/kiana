@@ -61,6 +61,7 @@ pub(super) struct InvocationState {
     pub(super) permission_denials: Vec<PermissionDenial>,
     pub(super) permission_interrupted: bool,
     pub(super) last_stop_reason: Option<StopReason>,
+    pub(super) last_assistant: Option<kiana_ai::types::AssistantMessage>,
     pub(super) structured_output: Option<JsonValue>,
     pub(super) invalid_attempts: u32,
     /// 最近一次进入 `before_tool_call` 时看到的工具批次。

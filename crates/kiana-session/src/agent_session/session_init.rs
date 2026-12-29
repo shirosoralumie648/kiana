@@ -2,6 +2,7 @@
 //! 会话构造入口与扩展绑定、重载流程使用这里的装配方法。
 
 pub(super) mod tool_permission;
+mod wiring;
 
 use super::*;
 use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};
@@ -16,15 +17,6 @@ use nested_host::{
 use provider_config::provider_config_to_input;
 use tool_bridge::SessionTaskDelegator;
 
-fn bind_tool_output_schema_lookup(
-    runner: &kiana_extensions::runner::ExtensionRunner,
-    session_id: usize,
-) {
-    runner.set_tool_output_schema_lookup(Arc::new(move |name| {
-        lookup_core(session_id).and_then(|core| core.get_tool_output_schema(&name))
-    }));
-}
-
 impl AgentSession {
     /// `new AgentSession(config)`。
     ///
@@ -35,7 +27,7 @@ impl AgentSession {
         if let Some(schema) = &config.structured_output_schema {
             validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self::new_with_env(config, None, false, None, false)
+        Self::new_with_env(config, None, false, None, false, (true, true))
             .now_or_never()
             .expect("synchronous session initialization")
             .unwrap_or_else(|error| panic!("{error}"))
@@ -47,6 +39,7 @@ impl AgentSession {
         warn_prebuilt_runtime: bool,
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
         background_probe: bool,
+        takeover_overrides: (bool, bool),
     ) -> Result<Self, String> {
         let thread_bridge = SessionThreadBridge::bind();
         if let Some(excluded) = &mut config.excluded_tool_names
@@ -64,7 +57,7 @@ impl AgentSession {
             )
             .await?,
         );
-        let resource_loader_id = core.resource_loader_id.expect("registered resource loader");
+        let resource_loader_id = wiring::configure_core(&core, takeover_overrides);
         core.install_structured_output_finish_turn();
         core.install_agent_hooks();
         core.bind_prompt_executor();
@@ -405,15 +398,7 @@ impl AgentSession {
                     .map(|core| core.agent.thinking_level())
                     .unwrap_or(ModelThinkingLevel::Off)
             });
-        let set_thinking_id = session_id;
-        let set_thinking_level: kiana_ext_api::types::SetThinkingLevelHandler =
-            Arc::new(move |level| {
-                if let Some(core) = lookup_core(set_thinking_id) {
-                    // TS 的 setThinkingLevel 在 appendThinkingLevelChange 失败时同步抛出；
-                    // `kiana-ext-api` 的这个动作签名没有错误通道（冻结契约），因此只能忽略。
-                    let _ = core.set_thinking_level_impl(level, ModelMutationOptions::default());
-                }
-            });
+        let set_thinking_level = wiring::set_thinking_handler(session_id);
 
         let actions = kiana_ext_api::types::ExtensionActions {
             send_message,
@@ -690,7 +675,7 @@ impl AgentSession {
             register_virtual_model,
             unregister_virtual_model,
         };
-        bind_tool_output_schema_lookup(runner, session_id);
+        wiring::bind_tool_output_schema_lookup(runner, session_id);
         runner.set_mcp_settings_env(self.core.effective_env.child_env());
         runner.bind_core(actions, context_actions, Some(provider_actions));
     }

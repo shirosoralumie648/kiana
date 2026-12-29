@@ -173,6 +173,8 @@ impl Core {
         if let Some(suffix) = with_hook.strip_prefix(&base) {
             message.push_str(suffix);
         }
+        message =
+            read_prompt::mark_user_denial(message, step, reason, stop_turn, tool_call_id.is_some());
         if stop_turn {
             read_prompt::mark_stop_turn(message)
         } else {

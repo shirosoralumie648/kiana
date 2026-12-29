@@ -1,6 +1,53 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[test]
+fn work_receipt_must_match_every_identity_before_merging_results() {
+    let ticket = example();
+    let matches =
+        |t: &Value| receipt_matches(t, 1, "work-uid-12345678", 3, "submitted", "run-12345678");
+    assert!(matches(&ticket));
+    for (path, replacement) in [
+        ("workId", json!(2)),
+        ("workUid", json!("other-work")),
+        ("runId", json!("other-run")),
+        ("lifecycle", json!("accepted")),
+    ] {
+        let mut changed = ticket.clone();
+        changed["receipt"][path] = replacement;
+        assert!(!matches(&changed), "{path}");
+    }
+    let mut changed = ticket.clone();
+    changed["receipt"]["progress"]["revision"] = json!(4);
+    assert!(!matches(&changed));
+    changed = ticket.clone();
+    changed["outdated"] = json!(true);
+    assert!(!matches(&changed));
+    let checks = vec!["README 标题改成 Hi".to_owned()];
+    assert!(brief_matches(
+        &ticket,
+        "把 README 标题改成 Hi 并跑测试",
+        &checks
+    ));
+    assert!(!brief_matches(&ticket, "另一个目标", &checks));
+    assert!(!brief_matches(
+        &ticket,
+        "把 README 标题改成 Hi 并跑测试",
+        &["其他检查".into()]
+    ));
+}
+
+#[test]
+fn opinions_do_not_turn_an_assistant_claim_into_evidence() {
+    let mut ticket = accepted();
+    assert!(!card(&ticket, None, false).contains("你提过的意见"));
+    ticket["opinions"] = json!([{"before":"迁移","after":"复用","note":"先复用"}]);
+    let output = card(&ticket, None, false);
+    assert!(output.contains("迁移 → 复用"));
+    assert!(output.contains("待核：没有对应依据"));
+    assert!(!output.contains("已采纳"));
+}
+
 fn example() -> Value {
     json!({
         "id": "01a2a67c-1111-2222-3333-444455556666",
@@ -238,4 +285,42 @@ fn timeout_card_says_where_it_stopped_and_what_was_saved() {
     assert!(screen.contains("结论\n没做成：助手超时了，没能在规定时间内做完。"));
     assert!(screen.contains("做到了哪一步，已保存：共 2 步（写入文件 1 次、运行命令 1 次）。"));
     assert!(!screen.contains("args-hash"));
+}
+
+#[test]
+fn feedback_hint_requires_a_complete_safe_current_receipt() {
+    let mut ticket = accepted();
+    ticket["receipt"]["lifecycle"] = json!("accepted");
+    let collapsed = card(&ticket, None, false);
+    assert!(collapsed.contains("实际使用遇到问题？按 B"));
+    let expanded = card(&ticket, None, true);
+    assert!(expanded.contains("原 Work 所属会话"));
+    assert!(!expanded.contains("/work run-annotate"));
+    assert!(!expanded.contains("填写预期"));
+    for (field, value) in [
+        ("workUid", json!(null)),
+        ("workUid", json!("123")),
+        ("runId", json!(null)),
+        ("runId", json!("run-1\n/work clear")),
+    ] {
+        let mut bad = ticket.clone();
+        bad["receipt"][field] = value;
+        assert!(!card(&bad, None, true).contains("实际使用遇到问题"));
+    }
+    let mut missing_revision = ticket.clone();
+    missing_revision["receipt"]["progress"]["revision"] = json!(null);
+    assert!(!card(&missing_revision, None, true).contains("实际使用遇到问题"));
+    let mut unknown_outdated = ticket.clone();
+    unknown_outdated["outdated"] = json!(null);
+    assert!(!card(&unknown_outdated, None, true).contains("实际使用遇到问题"));
+    let mut invalid_work = ticket.clone();
+    invalid_work["receipt"]["workId"] = json!(0);
+    assert!(!card(&invalid_work, None, true).contains("实际使用遇到问题"));
+    let mut mismatch = ticket.clone();
+    mismatch["receipt"]["lifecycle"] = json!("submitted");
+    assert!(!card(&mismatch, None, true).contains("实际使用遇到问题"));
+    let mut outdated = ticket.clone();
+    outdated["outdated"] = json!(true);
+    assert!(!card(&outdated, None, true).contains("实际使用遇到问题"));
+    assert!(!card(&example(), None, true).contains("实际使用遇到问题"));
 }

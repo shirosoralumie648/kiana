@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_session::{AgentSession, ExecuteBashOptions};
-use crate::fleet::{AgentId, AgentStatus, CancelPolicy, Fleet, SpawnRequest};
+use crate::fleet::{AgentId, AgentStatus, CancelPolicy, Fleet, SpawnRequest, WorkflowOutputRetry};
 
 use super::host::{
-    AgentInvocation, CANCEL_DRAIN_TIMEOUT, CANCELLED_MESSAGE, CommandInvocation, CommandOutput,
-    WorkflowHost, check_schema, with_timeout_and_cancel,
+    AgentInvocation, AgentRecovery, CANCEL_DRAIN_TIMEOUT, CANCELLED_MESSAGE, CommandInvocation,
+    CommandOutput, WorkflowHost, check_schema, mark_workflow_may_write, with_timeout_and_cancel,
 };
 
 type CommandAuthorization = dyn Fn(&CommandInvocation) -> Result<PathBuf, String>;
@@ -95,6 +95,10 @@ impl FleetWorkflowHost {
         request.overrides.thinking.clone_from(&invocation.thinking);
         request.overrides.write_scope = Some(invocation.write_scope.clone());
         request.isolation = invocation.isolation;
+        request.workflow_output = Some(WorkflowOutputRetry {
+            schema: invocation.output_schema.clone(),
+            remaining: invocation.retries,
+        });
         if let CommandHost::Session { session, owner, .. } = &self.commands {
             check_owner(session, owner)?;
             session
@@ -102,6 +106,39 @@ impl FleetWorkflowHost {
                 .prepare_agent_workflow_node(&mut request)?;
         }
         Ok(request)
+    }
+
+    /// Approximate retry eligibility without launching an agent. Live admission
+    /// repeats the checks with the resolved request and actual Fleet.
+    pub(crate) fn preview_agent_retry(
+        &self,
+        role: &str,
+        isolation: Option<crate::subagent::IsolationMode>,
+        write_scope: &[String],
+    ) -> Option<bool> {
+        let invocation = AgentInvocation {
+            role: role.into(),
+            isolation,
+            write_scope: write_scope.to_vec(),
+            model: None,
+            thinking: None,
+            inputs: Value::Null,
+            output_schema: Value::Null,
+            prompt: String::new(),
+            timeout_ms: None,
+            retries: 0,
+        };
+        self.fleet
+            .preview_workflow_read_only(self.request(&invocation).ok()?)
+    }
+
+    fn record_effects(&self, ids: &[AgentId]) {
+        if ids
+            .iter()
+            .any(|id| !self.fleet.workflow_agent_is_read_only(*id))
+        {
+            mark_workflow_may_write();
+        }
     }
 
     async fn finish(&self, id: AgentId) -> Result<Value, String> {
@@ -124,47 +161,54 @@ impl FleetWorkflowHost {
     async fn finish_member(
         &self,
         active: &ActiveAgents<'_>,
-        mut id: AgentId,
+        id: AgentId,
         member: AgentInvocation,
         cancel: &CancellationToken,
     ) -> Result<Value, String> {
-        let mut remaining = member.retries;
-        loop {
-            match with_timeout_and_cancel(member.timeout_ms, cancel, self.finish(id))
-                .await
-                .and_then(|value| check_schema(&member.output_schema, value))
-            {
-                Ok(value) => {
-                    active.remove(id);
-                    return Ok(value);
-                }
-                Err(error) => {
-                    active.cancel(id).await;
-                    if cancel.is_cancelled() {
-                        return Err(CANCELLED_MESSAGE.into());
-                    }
-                    if remaining == 0 {
-                        return Err(error);
-                    }
-                }
-            }
-            remaining -= 1;
-            id = self
-                .fleet
-                .spawn(self.request(&member)?)
-                .await
-                .map_err(|error| error.to_string())?;
-            active.insert(id);
-            if cancel.is_cancelled() {
-                active.cancel(id).await;
-                return Err(CANCELLED_MESSAGE.into());
-            }
+        let result = with_timeout_and_cancel(member.timeout_ms, cancel, self.finish(id))
+            .await
+            .and_then(|value| check_schema(&member.output_schema, value));
+        if result.is_ok() {
+            active.remove(id);
+        } else {
+            active.cancel(id).await;
         }
+        result
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl WorkflowHost for FleetWorkflowHost {
+    fn tracks_agent_effects(&self) -> bool {
+        true
+    }
+
+    fn workflow_uses_english(&self) -> bool {
+        match &self.commands {
+            CommandHost::Session { session, .. } => session.ui_uses_english(),
+            CommandHost::Authorized(_) => true,
+        }
+    }
+
+    async fn recover_agent(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        operation_id: &str,
+    ) -> Result<AgentRecovery, String> {
+        if let CommandHost::Session { session, owner, .. } = &self.commands {
+            check_owner(session, owner)?;
+        }
+        let Some(id) = self
+            .fleet
+            .completed_workflow_agent(run_id, node_id, operation_id, None)
+        else {
+            return Ok(AgentRecovery::Unknown);
+        };
+        let read = self.fleet.read(id).map_err(|error| error.to_string())?;
+        Ok(AgentRecovery::Completed(read.output.unwrap_or(Value::Null)))
+    }
+
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String> {
         self.agent_with_cancel(invocation, &CancellationToken::new())
             .await
@@ -192,11 +236,13 @@ impl WorkflowHost for FleetWorkflowHost {
         if cancel.is_cancelled() {
             return Err(CANCELLED_MESSAGE.into());
         }
-        let id = self
+        let mut ids = self
             .fleet
-            .spawn(self.request(&invocation)?)
+            .spawn_workflow(vec![self.request(&invocation)?], invocation.retries, cancel)
             .await
             .map_err(|error| error.to_string())?;
+        self.record_effects(&ids);
+        let id = ids.remove(0);
         let active = ActiveAgents::new(&self.fleet, [id]);
         let result = with_timeout_and_cancel(invocation.timeout_ms, cancel, self.finish(id)).await;
         if result.is_err() {
@@ -242,11 +288,17 @@ impl WorkflowHost for FleetWorkflowHost {
             .iter()
             .map(|member| self.request(member))
             .collect::<Result<_, _>>()?;
+        let retries = members
+            .iter()
+            .map(|member| member.retries)
+            .min()
+            .unwrap_or(0);
         let ids = self
             .fleet
-            .spawn_many(requests)
+            .spawn_workflow(requests, retries, cancel)
             .await
             .map_err(|error| error.to_string())?;
+        self.record_effects(&ids);
         let active = ActiveAgents::new(&self.fleet, ids.iter().copied());
         if cancel.is_cancelled() {
             active.cancel_remaining().await;
@@ -414,10 +466,6 @@ impl<'a> ActiveAgents<'a> {
             fleet,
             ids: RefCell::new(ids.into_iter().collect()),
         }
-    }
-
-    fn insert(&self, id: AgentId) {
-        self.ids.borrow_mut().insert(id);
     }
 
     fn remove(&self, id: AgentId) {

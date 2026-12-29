@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use crate::truncate::{DEFAULT_MAX_LINES, TruncationResult};
+use crate::truncate::{
+    DEFAULT_MAX_LINES, TruncationOptions, TruncationResult, format_size, truncate_head,
+};
 
 use super::*;
 
@@ -370,7 +372,7 @@ fn byte_truncated_output(
 }
 
 impl ReadTextSettings {
-    fn output_bytes(self) -> usize {
+    pub(crate) fn output_bytes(self) -> usize {
         self.max_output_bytes
             .min(self.output_token_limit().saturating_mul(4))
     }

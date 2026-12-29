@@ -39,6 +39,7 @@ pub enum SessionWriterLeaseError {
     },
 }
 
+pub(crate) mod bound;
 mod owner;
 pub use owner::{
     DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, TakeoverRequest, is_busy_with_owner, read_owner,
@@ -147,7 +148,7 @@ impl SessionWriterLease {
         }
     }
 
-    /// 请求接手：写接手标记，轮询等旧持有者释放，超时返回 Busy。
+    /// 旧版租约接手：写接手标记并等旧持有者释放，不绑定模型或分支选择。
     ///
     /// 协调锁下原子判断 sidecar 锁是否空闲；不会覆盖已由另一个新写者取得的锁。
     pub fn try_acquire_takeover(
@@ -197,7 +198,15 @@ impl SessionWriterLease {
     }
 
     /// 获取独占的新 lease：若同进程已有 lease（或正在释放），返回 Busy 而不共享。
-    fn acquire_fresh_for_session(
+    pub(crate) fn acquire_fresh_for_session(
+        session_file: &Path,
+        session_id: Option<&str>,
+        shareable: bool,
+    ) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_fresh_inner(session_file, session_id, shareable)
+    }
+
+    fn acquire_fresh_inner(
         session_file: &Path,
         session_id: Option<&str>,
         shareable: bool,
@@ -238,6 +247,10 @@ impl SessionWriterLease {
         }
     }
 
+    pub(crate) fn acquire_for_open(path: &Path) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_fresh_inner(path, None, false)
+    }
+
     /// 初始化完成后允许既有的进程内克隆共享写锁。
     pub(crate) fn enable_sharing(&self) {
         self.inner
@@ -263,6 +276,27 @@ impl SessionWriterLease {
         &self.inner.lock_path
     }
 
+    /// Temporarily prevent any new shared handle from joining this lease.
+    pub(crate) fn isolate_if_unique(&self) -> Option<LeaseIsolation> {
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let weak = Arc::downgrade(&self.inner);
+        if Arc::strong_count(&self.inner) != 1
+            || !registry
+                .get(&self.inner.key)
+                .is_some_and(|entry| Weak::ptr_eq(entry, &weak))
+        {
+            return None;
+        }
+        registry.remove(&self.inner.key);
+        Some(LeaseIsolation {
+            key: self.inner.key.clone(),
+            inner: weak,
+            restore: true,
+        })
+    }
+
     /// 当前是否有另一个存活窗口请求接手本会话。
     pub fn takeover_requested(&self) -> bool {
         takeover_requested_path(&self.inner.key)
@@ -271,6 +305,33 @@ impl SessionWriterLease {
     /// 旧持有者降级完成后确认接手，清除请求标记。
     pub fn acknowledge_takeover(&self) {
         let _ = std::fs::remove_file(takeover_path_for(&self.inner.key));
+    }
+}
+
+/// Restores registry visibility on rejection or unwinding; commit before dropping the lease.
+pub(crate) struct LeaseIsolation {
+    key: PathBuf,
+    inner: Weak<LeaseInner>,
+    restore: bool,
+}
+
+impl LeaseIsolation {
+    pub(crate) fn commit(mut self) {
+        self.restore = false;
+    }
+}
+
+impl Drop for LeaseIsolation {
+    fn drop(&mut self) {
+        if !self.restore {
+            return;
+        }
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.inner.strong_count() != 0 {
+            registry.insert(self.key.clone(), self.inner.clone());
+        }
     }
 }
 
@@ -418,6 +479,40 @@ mod tests {
             }
             assert!(results.into_iter().all(|result| result.is_ok()));
         });
+    }
+
+    #[test]
+    fn isolation_refuses_shared_lease_and_restores_registry_on_rejection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let lease = SessionWriterLease::acquire(&path).unwrap();
+        let shared = lease.clone();
+        assert!(lease.isolate_if_unique().is_none());
+        drop(shared);
+        let isolation = lease.isolate_if_unique().expect("unique lease");
+        assert!(SessionWriterLease::acquire(&path).is_err());
+        drop(isolation);
+        let shared = SessionWriterLease::acquire(&path).expect("registry restored");
+        drop(shared);
+        let isolation = lease.isolate_if_unique().expect("unique again");
+        isolation.commit();
+        drop(lease);
+        assert!(SessionWriterLease::acquire_fresh_for_session(&path, None, true).is_ok());
+    }
+
+    #[test]
+    fn fresh_lease_is_not_shared_until_initialization_finishes() {
+        let directory =
+            std::env::temp_dir().join(format!("kiana-lease-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("session.jsonl");
+        let lease = SessionWriterLease::try_acquire_fresh(&path).unwrap();
+        assert!(matches!(
+            SessionWriterLease::acquire(&path),
+            Err(SessionWriterLeaseError::Busy { .. })
+        ));
+        lease.enable_sharing();
+        assert!(SessionWriterLease::acquire(&path).is_ok());
     }
 
     #[test]

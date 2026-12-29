@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 mod format;
 use format::*;
 
-const USAGE: &str = "用法：/flow list | preview <name> | run <name> [key=value ...] | run --yes <name> [key=value ...] | status [run] | resume <run> | approve <run> | stop <run>";
+const USAGE: &str = "用法：/flow list | preview <name> | run <name> [key=value ...] | run --yes <name> [key=value ...] | status [run] | resume <run> [--pause-id ID] [--retry] | approve <run> | stop <run>";
 
 /// 执行一条 `/flow` 子命令，返回要展示给用户的文本；`/flow run` 执行到一半时可以被取消令牌中断。
 pub(crate) async fn execute_with_cancel(
@@ -24,7 +24,7 @@ pub(crate) async fn execute_with_cancel(
     };
     let result = match command {
         "" | "list" => list(&engine),
-        "preview" => preview(&engine, rest),
+        "preview" => preview(session, &engine, rest),
         "run" => run(session, &engine, rest, cancel).await,
         "status" => status(&engine, rest),
         "resume" => resume(session, &engine, rest, cancel).await,
@@ -134,13 +134,29 @@ fn list(engine: &WorkEngine) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn preview(engine: &WorkEngine, rest: &str) -> Result<String, String> {
+fn preview(
+    session: &crate::AgentSession,
+    engine: &WorkEngine,
+    rest: &str,
+) -> Result<String, String> {
     let name = first_word(rest);
     if name.is_empty() {
         return Err(format!("/flow preview 需要一个流程名\n{USAGE}"));
     }
     let definition = lookup_definition(engine, name)?;
-    Ok(preview_text(&definition))
+    Ok(preview_for_session(session, engine, &definition))
+}
+
+fn preview_for_session(
+    session: &crate::AgentSession,
+    engine: &WorkEngine,
+    definition: &WorkflowDefinition,
+) -> String {
+    // An unattached Fleet avoids opening the durable Fleet or acquiring its lease.
+    // This is an estimate; actual admission can differ and must recheck authority.
+    let fleet = session.work_fleet(engine.authority());
+    let host = engine.workflow_host(&fleet).ok();
+    preview_text_with_host(definition, host.as_ref())
 }
 
 async fn run(
@@ -174,11 +190,11 @@ async fn run(
         return Err(format!(
             "缺少必填输入：{}\n{}\n{USAGE}\n例如：/flow run --yes {name} {example}",
             missing.join("、"),
-            preview_text(&definition)
+            preview_for_session(session, engine, &definition)
         ));
     }
     check_input_types(&definition, &inputs)?;
-    let preview = preview_text(&definition);
+    let preview = preview_for_session(session, engine, &definition);
     if !confirmed {
         return Ok(format!(
             "{preview}\n\n还没开始。确认后运行：/flow run --yes {name}{}",
@@ -242,29 +258,47 @@ async fn resume(
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     let id = require_run_arg(rest, "resume")?;
+    let mut args = rest.split_whitespace().skip(1);
+    let mut retry = false;
+    let mut pause_id = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--retry" if !retry => retry = true,
+            "--pause-id" if pause_id.is_none() => {
+                pause_id = Some(args.next().ok_or_else(|| USAGE.to_string())?);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
     require_trusted(session)?;
     let fleet = engine.fleet().map_err(error_text)?;
-    let run = engine
-        .resume_workflow_checked(&fleet, id)
+    let run = match pause_id {
+        Some(pause_id) => {
+            engine
+                .resume_workflow_checked_at(&fleet, id, Some(pause_id))
+                .await
+        }
+        None => engine.resume_workflow_checked(&fleet, id).await,
+    }
+    .map_err(error_text)?;
+    let retry_target = match run.status() {
+        WorkflowStatus::Finished { .. } => return Err(format!("流程 {id} 已经结束，不能继续。")),
+        WorkflowStatus::Failed { node_id, .. } if retry => Some(node_id),
+        _ => None,
+    };
+    let mut status = engine
+        .advance_workflow_with_cancel(&run, cancel)
         .await
         .map_err(error_text)?;
-    let status = match run.status() {
-        WorkflowStatus::Failed { node_id, .. } => {
-            run.replay_node_async(&node_id).await.map_err(error_text)?;
-            engine
-                .advance_workflow_with_cancel(&run, cancel)
-                .await
-                .map_err(error_text)?
-        }
-        WorkflowStatus::Finished { .. } => {
-            return Err(format!("流程 {id} 已经结束，不能继续。"));
-        }
-        WorkflowStatus::AwaitingHuman(_) => run.status(),
-        _ => engine
+    if let WorkflowStatus::Failed { node_id, .. } = &status
+        && retry_target.as_ref() == Some(node_id)
+    {
+        run.replay_node_async(node_id).await.map_err(error_text)?;
+        status = engine
             .advance_workflow_with_cancel(&run, cancel)
             .await
-            .map_err(error_text)?,
-    };
+            .map_err(error_text)?;
+    }
     Ok(describe_run(id, &status))
 }
 

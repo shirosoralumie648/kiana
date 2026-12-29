@@ -15,6 +15,8 @@ mod native;
 mod report;
 use report::Report;
 
+pub(super) const WORK_COMPILE_ENTRY: &str = "kiana.work.compile";
+
 pub(super) struct Pending {
     pub attestation: RequestAttestation,
     pub binding: Option<Binding>,

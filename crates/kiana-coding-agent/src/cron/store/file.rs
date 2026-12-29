@@ -38,6 +38,113 @@ impl FileCronStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn save_job_at(&self, job: &CronJob, now: i64) -> Result<(), CronStoreError> {
+        self.save_job_with_clock(job, Some(now))
+    }
+
+    fn save_job_with_clock(&self, job: &CronJob, fixed: Option<i64>) -> Result<(), CronStoreError> {
+        let mut invalid_schedule = None;
+        let written = self
+            .records
+            .upsert("jobs", &job.id, |previous: Option<CronJob>| {
+                if previous.as_ref().is_some_and(|old| {
+                    old.version != job.version
+                        || (old.pending_slot.is_some() && schedule_changed(job, Some(old)))
+                }) {
+                    return None;
+                }
+                if schedule_needs_validation(job, previous.as_ref())
+                    && let Err(error) = validate_schedule_for_store(job)
+                {
+                    invalid_schedule = Some(error);
+                    return None;
+                }
+                prepare_saved_job(job, previous.as_ref(), fixed.unwrap_or_else(now_secs))
+            })?;
+        if let Some(error) = invalid_schedule {
+            return Err(error);
+        }
+        if !written {
+            return Err(stale_job_error(&job.id));
+        }
+        self.confirm_after_write(&job.id, fixed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compare_and_swap_job_at(
+        &self,
+        expected: u64,
+        job: &CronJob,
+        now: i64,
+    ) -> Result<bool, CronStoreError> {
+        self.compare_and_swap_with_clock(expected, job, Some(now))
+    }
+
+    fn compare_and_swap_with_clock(
+        &self,
+        expected: u64,
+        job: &CronJob,
+        fixed: Option<i64>,
+    ) -> Result<bool, CronStoreError> {
+        let mut candidate = job.clone();
+        candidate.version = expected;
+        let mut invalid_schedule = None;
+        let written = self
+            .records
+            .upsert("jobs", &job.id, |previous: Option<CronJob>| {
+                let previous = previous?;
+                if previous.version != expected
+                    || (previous.pending_slot.is_some()
+                        && schedule_changed(&candidate, Some(&previous)))
+                {
+                    return None;
+                }
+                if schedule_needs_validation(&candidate, Some(&previous))
+                    && let Err(error) = validate_schedule_for_store(&candidate)
+                {
+                    invalid_schedule = Some(error);
+                    return None;
+                }
+                prepare_saved_job(&candidate, Some(&previous), fixed.unwrap_or_else(now_secs))
+            })?;
+        if let Some(error) = invalid_schedule {
+            return Err(error);
+        }
+        if written {
+            self.confirm_after_write(&job.id, fixed);
+        }
+        Ok(written)
+    }
+
+    // The first write has already committed. A failed confirmation leaves the
+    // revision unknown and is safe to retry on a subsequent successful write.
+    fn confirm_after_write(&self, id: &str, fixed: Option<i64>) {
+        let result = self
+            .records
+            .upsert("jobs", id, |previous: Option<CronJob>| {
+                let mut job = previous?;
+                history::confirm_revisions(&mut job, fixed.unwrap_or_else(now_secs)).then_some(job)
+            });
+        if let Err(error) = result {
+            kiana_core::tracing::warn!(job_id = id, %error, "could not confirm schedule history; interval remains unknown");
+        }
+    }
+
+    /// Read a job and executions from an existing ledger without preparing it.
+    pub fn read_history_snapshot(
+        root: impl Into<PathBuf>,
+        id: &str,
+    ) -> Result<(Option<CronJob>, Vec<CronExecution>), CronStoreError> {
+        Ok(JsonRecordStore::read_existing_pair(
+            root,
+            "jobs",
+            id,
+            "executions",
+        )?)
+    }
+
     /// 根目录。
     pub fn root(&self) -> &Path {
         &self.root
@@ -72,23 +179,49 @@ impl CronStore for FileCronStore {
     }
 
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
-        Ok(self.records.put("jobs", &job.id, job)?)
+        self.save_job_with_clock(job, None)
     }
 
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
-        let mut candidate = job.clone();
-        candidate.version = expected;
-        let value = serde_json::to_value(&candidate).map_err(|error| CronStoreError::Json {
-            path: self.root.join("jobs").join(format!("{}.json", job.id)),
-            source: error,
-        })?;
-        Ok(self
-            .records
-            .compare_and_swap("jobs", &job.id, expected, &value)?)
+        self.compare_and_swap_with_clock(expected, job, None)
+    }
+
+    fn supports_fenced_execution_start(&self) -> bool {
+        true
+    }
+
+    fn start_execution_if_current(
+        &self,
+        job: &CronJob,
+        execution: &CronExecution,
+    ) -> Result<bool, CronStoreError> {
+        Ok(self.records.insert_if(
+            ("jobs", &job.id),
+            ("executions", &execution.id),
+            |current: &CronJob| {
+                execution.job_id == job.id
+                    && current.enabled
+                    && current.version == job.version
+                    && current.pending_slot == Some(execution.slot)
+                    && current.pending_owner.as_ref() == Some(&execution.owner)
+            },
+            execution,
+        )?)
     }
 
     fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError> {
         Ok(self.records.put("executions", &execution.id, execution)?)
+    }
+
+    fn supports_atomic_execution_updates(&self) -> bool {
+        true
+    }
+
+    fn update_execution<R, F>(&self, id: &str, update: F) -> Result<Option<R>, CronStoreError>
+    where
+        F: FnOnce(&mut CronExecution) -> Option<R>,
+    {
+        Ok(self.records.update("executions", id, update)?)
     }
 
     fn get_execution(&self, id: &str) -> Result<Option<CronExecution>, CronStoreError> {

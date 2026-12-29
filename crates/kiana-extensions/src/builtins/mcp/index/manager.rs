@@ -1,30 +1,19 @@
 //! 运行 `/mcp` 管理器与后台操作。
 //! 处理项目服务器审批、菜单动作和状态刷新。
 
+#[cfg(feature = "tui")]
 use std::rc::Rc;
 #[cfg(feature = "tui")]
 use std::sync::Arc;
 
-use futures::future::join_all;
-use kiana_config::{McpGovernance, McpGovernancePaths};
 #[cfg(feature = "tui")]
 use kiana_ext_api::LocalBoxFuture;
 #[cfg(feature = "tui")]
 use kiana_ext_api::types::ExtensionCommandContextApi;
-use kiana_ext_api::types::ExtensionContextApi;
-#[cfg(feature = "tui")]
-use kiana_tui::components::select_list::SelectItem;
 
 #[cfg(feature = "tui")]
-use crate::builtins::mcp::approval::{APPROVAL_OPTIONS, ProjectApprovalChoice, approval_choice};
-use crate::builtins::mcp::approval::{
-    ApprovalPrompt, ProjectApprovalStatus, run_project_approvals,
-};
-#[cfg(feature = "tui")]
-use crate::builtins::mcp::ui::{McpManagerView, McpMenu, McpMenuBuilder, McpUi, show_mcp_manager};
-use crate::builtins::mcp::write_stderr_line;
+use crate::builtins::mcp::ui::{McpManagerView, McpMenuBuilder, McpUi, show_mcp_manager};
 
-use super::connection::start_connection;
 #[cfg(feature = "tui")]
 use super::login_ui::sign_in_with_ui;
 #[cfg(feature = "tui")]
@@ -33,10 +22,13 @@ use super::lookup_local;
 use super::manager_menu::{choose_exposure, server_menu, servers_menu, show_tools};
 #[cfg(feature = "tui")]
 use super::server_actions::{reconnect, set_enabled, sign_out};
+#[cfg(feature = "tui")]
 use super::state_helpers::{emit_change, track};
 #[cfg(feature = "tui")]
 use super::state_helpers::{find_server, menu_subscribe};
+#[cfg(feature = "tui")]
 use super::tool_registration::ensure_discovery_active;
+#[cfg(feature = "tui")]
 use super::{LocalOnly, McpExtensionOptions, SharedState, lock};
 
 /// 在后台运行管理器动作，完成后更新消息并重建菜单。TS: `runInBackground`。
@@ -90,108 +82,6 @@ fn run_in_background(
     drop(track(&local, work));
 }
 
-#[cfg(feature = "tui")]
-struct ManagerApprovalPrompt<'a> {
-    ui: &'a McpManagerView,
-    ctx: &'a dyn ExtensionContextApi,
-}
-
-#[cfg(feature = "tui")]
-impl ApprovalPrompt for ManagerApprovalPrompt<'_> {
-    fn has_ui(&self) -> bool {
-        self.ctx.has_ui()
-    }
-
-    fn ask(&mut self, server: &str) -> LocalBoxFuture<'_, ProjectApprovalChoice> {
-        let title = format!("Allow project MCP server \"{server}\" to connect?");
-        let ui = self.ui;
-        Box::pin(async move {
-            let menu = Rc::new(move || McpMenu {
-                title: title.clone(),
-                items: APPROVAL_OPTIONS
-                    .iter()
-                    .map(|(label, _)| SelectItem::with_label(*label, *label))
-                    .collect(),
-                confirm_label: "select".to_string(),
-                cancel_label: "back".to_string(),
-                ..McpMenu::default()
-            });
-            let selected = ui.menu(menu, None).await;
-            approval_choice(selected.as_deref())
-        })
-    }
-}
-
-/// Apply persisted decisions to the pending servers, and start connections for newly approved entries.
-pub(super) async fn approve_project_servers(
-    local: &Rc<LocalOnly>,
-    state: &SharedState,
-    options: &McpExtensionOptions,
-    ctx: &dyn ExtensionContextApi,
-    prompt: &mut dyn ApprovalPrompt,
-    selected: Option<&str>,
-) -> Result<(), String> {
-    let (session, candidates) = {
-        let guard = lock(state);
-        let candidates: Vec<_> = guard
-            .servers
-            .iter()
-            .filter(|server| {
-                server.project_approval == Some(ProjectApprovalStatus::Pending)
-                    && selected.is_none_or(|name| server.entry.name == name)
-            })
-            .map(|server| server.entry.clone())
-            .collect();
-        (guard.session.clone(), candidates)
-    };
-    if session.is_cancelled() || candidates.is_empty() {
-        return Ok(());
-    }
-    let cwd = ctx.cwd();
-    let paths = McpGovernancePaths::default();
-    let mut governance = McpGovernance::load_with_paths(cwd, &paths)
-        .map_err(|error| format!("Could not load MCP governance: {error}"))?;
-    let result = tokio::select! {
-        biased;
-        () = session.cancelled() => return Ok(()),
-        result = run_project_approvals(prompt, cwd, &paths, &mut governance, &candidates, write_stderr_line) => result,
-    };
-
-    let mut newly_available = Vec::new();
-    {
-        let mut guard = lock(state);
-        if session.is_cancelled() {
-            return Ok(());
-        }
-        for server in &mut guard.servers {
-            if server.project_approval == Some(ProjectApprovalStatus::Pending) {
-                server.project_approval = Some(ProjectApprovalStatus::from_governance(
-                    &server.entry,
-                    Some(&governance),
-                ));
-                if server.is_available() {
-                    newly_available.push(server.entry.name.clone());
-                }
-            }
-        }
-    }
-    ensure_discovery_active(local, state, ctx);
-    emit_change(local);
-    let starts: Vec<_> = newly_available
-        .into_iter()
-        .map(|name| start_connection(local, state, options, name, None))
-        .collect();
-    if !starts.is_empty() {
-        drop(track(
-            local,
-            Box::pin(async move {
-                join_all(starts).await;
-            }),
-        ));
-    }
-    result
-}
-
 /// 管理器的动作。TS: `runAction`。`Err` 是管理器该上报并关闭的错误（TS 的 reject 路径）。
 ///
 /// `signin`/`exposure` 的结果成为 `server.message`；`reconnect` 与启用/禁用交给
@@ -211,21 +101,20 @@ async fn run_action(
     let session = lock(state).session.clone();
     let mut message: Option<String> = None;
     match action {
-        "approve" => {
-            let mut prompt = ManagerApprovalPrompt {
-                ui,
-                ctx: ctx.as_ref(),
+        "revoke-approval" => {
+            let binding = local
+                .panel
+                .borrow()
+                .as_ref()
+                .cloned()
+                .ok_or("会话已结束。")?;
+            let panel = super::panel::Panel {
+                binding,
+                local: Rc::clone(local),
             };
-            message = approve_project_servers(
-                local,
-                state,
-                options,
-                ctx.as_ref(),
-                &mut prompt,
-                Some(name),
-            )
-            .await
-            .err();
+            message = super::project_review::apply(&panel, ctx.as_ref(), name, None)
+                .await
+                .err();
         }
         "signin" => {
             message = sign_in_with_ui(local, state, options, ui, name).await;
@@ -359,6 +248,14 @@ pub(super) async fn show_manager(
             let Some(local) = lookup_local(token) else {
                 return Ok(());
             };
+            let binding = local.panel.borrow().as_ref().cloned();
+            if let Some(binding) = binding {
+                let panel = super::panel::Panel {
+                    binding,
+                    local: Rc::clone(&local),
+                };
+                panel.refresh_project_configuration(ctx.as_ref())?;
+            }
             manage_loop(&ui, ctx, local, state, options).await
         }
     };

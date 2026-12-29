@@ -68,8 +68,8 @@ pub use kiana_protocol::event::{
 };
 pub use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 pub use kiana_protocol::result::{
-    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget,
-    ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage,
+    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget, ResultContentBlock,
+    ResultContentKind, ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage,
 };
 pub use kiana_protocol::stream_input::{
     StreamInputFrame, UserInputBlock, UserInputContent, UserInputFrame,

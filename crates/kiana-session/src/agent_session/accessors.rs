@@ -49,6 +49,11 @@ impl AgentSession {
         lock(&self.core.invocation).permission_interrupted
     }
 
+    /// 最后一个在当前宿主调用中结束的 assistant，调用开始时清空。
+    pub fn last_invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        lock(&self.core.invocation).last_assistant.clone()
+    }
+
     pub fn last_invocation_stop_reason(&self) -> Option<StopReason> {
         lock(&self.core.invocation).last_stop_reason
     }

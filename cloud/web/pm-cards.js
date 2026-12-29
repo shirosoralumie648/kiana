@@ -97,8 +97,12 @@ function approvalQueue(view) {
 }
 function approvalState(card, view, now = Date.now()) {
   if (!card) return 'gone';
-  const found = (view?.tickets || []).some(task => (task.approvals || []).some(item => item.requestId === card.requestId));
-  if (!found) return 'gone';
+  const owner = (view?.tickets || []).find(task => (task.approvals || []).some(item =>
+    item.requestId === card.requestId && item.ticketId === card.ticketId && item.runId === card.runId &&
+    item.instanceId && item.instanceId === card.instanceId));
+  if (!owner) return 'gone';
+  if ((owner.pendingApprovals || []).some(item => item.requestId === card.requestId)
+      || (owner.uncertainApprovals || []).includes(card.requestId)) return 'pending';
   return Number(card.expiresAt) <= now ? 'expired' : 'active';
 }
 function activeApproval(view, now = Date.now()) {
@@ -118,10 +122,16 @@ function reasonOk(text) {
   const value = String(text ?? '');
   if (!value.trim()) return false;
   if (byteLength(value) > 512) return false;
-  return !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value);
+  if (/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)) return false;
+  if (/(^|[^a-z0-9_-])(authorization:|bearer |api_key[=:]|access_token=|refresh_token=|token[=:]|password[=:]|secret[=:]|ghp_|github_pat_|ksh:)/i.test(value)) return false;
+  for (const match of value.matchAll(/(^|[^a-z0-9_-])sk-/gi)) {
+    const tail = value.slice(match.index + match[0].length).replace(/^\p{White_Space}+/u, '');
+    if (/^["']/.test(tail) || byteLength(tail.split(/[\p{White_Space},;'"}\]]/u, 1)[0]) >= 12) return false;
+  }
+  return true;
 }
 function decideAction(task, card, decision, reason) {
-  const action = {type: 'decide', taskId: task.taskId, requestId: card.requestId, decision, confirmed: true};
+  const action = {type: 'decide', taskId: task.taskId, requestId: card.requestId, instanceId: card.instanceId, decision, confirmed: true};
   if (decision === 'deny') action.reason = String(reason ?? '');
   return action;
 }
@@ -273,10 +283,11 @@ function startApprovalTicker() {
 }
 
 const live = t => ['queued','running'].includes(t.state);
-const waiting = t => !!t.attention || t.approvals.length > 0;
+const waiting = t => !!t.attention || t.approvals.length > 0 || (t.pendingApprovals || []).length > 0 || (t.uncertainApprovals || []).length > 0;
 const rights = t => t.network ? pmText("写入、执行和联网","Writes, commands and network") :
   ({read:pmText("只读","Read-only"),write:pmText("写入","Write"),execute:pmText("写入和执行","Write and run commands")})[t.access];
 const attention = {
+  choose_time:'请明确时间的含义；在确认之前不会派工。',
   confirm_dispatch:'请核对目标、权限与验收条件，选择设备后确认派工。',
   needs_criteria:'写入或执行类工单需要明确的验收标准。请补充验收条件后确认派工。',
   choose_project:'请选择项目与设备。', choose_device:'请选择接单设备。',
@@ -293,15 +304,49 @@ const blank={
 };
 const fact=(text,code=false)=>node('div',text,code?'fact code':'fact');
 const criteriaDrafts=new Map();
-function clearCriteriaDrafts(){criteriaDrafts.clear();}
+const timeDrafts=new Map();
+function clearCriteriaDrafts(){criteriaDrafts.clear();timeDrafts.clear();}
 function button(text,action,primary=false) {
   const el=node('button',text,primary?'action positive':'action');
   el.type='button'; el.onclick=action; return el;
+}
+function timeVerifiable(time) {
+  if(!time)return true;
+  if(typeof time.timezone!=='string'||!time.timezone)return false;
+  const values=[time.earliestStart,time.deadline].filter(value=>value!=null);
+  if(!values.length||values.some(value=>typeof value!=='number'||!Number.isFinite(value)))return false;
+  try {
+    const format=new Intl.DateTimeFormat(document.documentElement.lang,{timeZone:time.timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,timeZoneName:'longOffset'});
+    for(const value of values)format.format(new Date(value));
+    return true;
+  }catch{return false;}
+}
+function timeFacts(time) {
+  if(!time)return [];
+  if(!timeVerifiable(time))return [fact(pmText('时间或时区无法在此浏览器核对，请重新设置时间后再派工。','The time or time zone cannot be verified in this browser. Set the time again before dispatch.'))];
+  const lines=[];
+  for(const [key,zh,en] of [['earliestStart','最早能动手','Earliest start'],['deadline','最迟要交给我','Delivery deadline']]){
+    if(time[key]==null)continue;
+    const date=new Date(time[key]);
+    const formatted=new Intl.DateTimeFormat(document.documentElement.lang,{timeZone:time.timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,timeZoneName:'longOffset'}).format(date);
+    lines.push(fact(pmText(zh,en)+'：'+formatted+' · '+(time.timezone||pmText('时区未知','Unknown time zone'))));
+  }
+  if(lines.length)lines.push(fact(pmText('夏令时回拨时本地时间可能出现两次；这里采用浏览器默认选择的时刻，请核对上方 UTC 偏移。如需另一次，目前请改用不重复的时间。','A local time can occur twice when daylight saving time ends. The browser selects one occurrence by default; check the UTC offset above. The other occurrence cannot currently be selected; choose a time outside the repeated hour.')));
+  if(lines.length)lines.push(fact(pmText('预算尚未核实，暂时估不准耗时，不能保证按时交付。定时自动派发暂不可用；到最早开始时间后，请回来选择设备并确认。','Budget is unverified and duration is unknown; delivery by the deadline is not guaranteed. Automatic scheduled dispatch is unavailable; return after the earliest start to choose a device and confirm.')));
+  return lines;
+}
+function focusIdentity(el,taskId,action,requestId='',instanceId='') {
+  el.dataset.focusTask=String(taskId??'');
+  const key=[String(taskId??''),String(requestId??''),String(action)];
+  if(instanceId)key.push(String(instanceId));
+  el.dataset.focusKey=JSON.stringify(key);
+  return el;
 }
 function contract(task) {
   const device=view.devices.find(d=>d.id===task.device);
   const content=[fact(task.objective),fact((task.project||pmText("待选项目","Select a project"))+' · '+
     (device?.name||task.device||pmText("待选设备","Select a device"))+' · '+rights(task))];
+  content.push(...timeFacts(task.time));
   if(task.device) content.push(fact(pmText("设备编号 ","Device ID ")+task.device,true));
   if(task.plan){
     content.push(fact(task.plan.reason),fact(task.plan.routingNote));
@@ -412,17 +457,20 @@ function approvalDetails(task, card, decision) {
 function approval(task,card) {
   const box=node('div',undefined,'ask-box approval-card');
   box.dataset.approval=card.requestId;
+  box.dataset.task=task.taskId;
   box.dataset.expires=String(card.expiresAt);
   box.append(...approvalBrief(task,card));
   const actions=node('div',undefined,'actions approval-actions');
   const deny=node('button',pmText("拒绝并说明","Deny with a reason"),'action negative');
   deny.type='button';
+  focusIdentity(deny,task.taskId,'decision:deny',card.requestId,card.instanceId);
   deny.onclick=()=>review(task,decideAction(task,card,'deny',''),pmText("拒绝并说明","Deny with a reason"),
     approvalDetails(task,card,'deny'),{deny:true,approvalCard:card});
   actions.append(deny);
   if(card.allowTicket){
     const ticketButton=node('button',pmText("本次派工允许","Allow for this ticket"),'action');
     ticketButton.type='button';
+    focusIdentity(ticketButton,task.taskId,'decision:ticket',card.requestId,card.instanceId);
     ticketButton.onclick=()=>review(task,decideAction(task,card,'ticket'),pmText("本次派工允许","Allow for this ticket"),
       approvalDetails(task,card,'ticket'),{approve:true,approvalCard:card,highRisk:highRisk(card,task)});
     actions.append(ticketButton);
@@ -430,6 +478,7 @@ function approval(task,card) {
   if(card.allowOnce){
     const allow=node('button',pmText("允许一次","Allow once"),'action positive');
     allow.type='button';
+    focusIdentity(allow,task.taskId,'decision:once',card.requestId,card.instanceId);
     allow.onclick=()=>review(task,decideAction(task,card,'once'),pmText("允许一次","Allow once"),
       approvalDetails(task,card,'once'),{approve:true,approvalCard:card,highRisk:highRisk(card,task)});
     actions.append(allow);
@@ -451,21 +500,84 @@ function approvalQueueBlock() {
   block.append(approval(current.task,current.card));
   return block;
 }
+function canEditTime(task,now=Date.now()){
+  return task.state==='queued'&&!task.device&&(!task.expiresAt||task.expiresAt>now)
+    &&(task.time?.deadline==null||task.time.deadline>now);
+}
+function timeChoice(task){
+  const box=node('section',undefined,'time-choice');
+  box.append(node('strong',pmText('明确时间要求','Clarify time requirements')));
+  const select=document.createElement('select');
+  select.setAttribute('aria-label',pmText('时间要求的含义','Meaning of the time requirement'));
+  for(const [value,zh,en] of [['','请选择','Choose'],['none','没有时间要求','No time requirement'],['start','最早能动手','Earliest start'],['deadline','最迟要交给我','Delivery deadline'],['both','同时指定开始和截止','Both start and deadline']]){
+    const option=node('option',pmText(zh,en));option.value=value;select.append(option);
+  }
+  const start=document.createElement('input'),end=document.createElement('input');
+  start.type=end.type='datetime-local';start.step=end.step='60';
+  start.setAttribute('aria-label',pmText('最早能动手','Earliest start'));
+  end.setAttribute('aria-label',pmText('最迟要交给我','Delivery deadline'));
+  focusIdentity(select,task.taskId,'time:meaning');
+  focusIdentity(start,task.taskId,'time:start');
+  focusIdentity(end,task.taskId,'time:deadline');
+  const currentZone=Intl.DateTimeFormat().resolvedOptions().timeZone||'';
+  const draft=timeDrafts.get(task.taskId);
+  const zoneChanged=!!draft&&draft.zone!==currentZone;
+  if(zoneChanged)timeDrafts.delete(task.taskId);
+  const saved=zoneChanged?null:draft;
+  const zone=saved?.zone||currentZone;
+  if(saved){select.value=saved.meaning;start.value=saved.start;end.value=saved.deadline;}
+  const startLabel=node('label',pmText('最早能动手','Earliest start'));startLabel.append(start);
+  const endLabel=node('label',pmText('最迟要交给我','Delivery deadline'));endLabel.append(end);
+  const sync=()=>{startLabel.hidden=!['start','both'].includes(select.value);endLabel.hidden=!['deadline','both'].includes(select.value);};
+  const saveDraft=()=>timeDrafts.set(task.taskId,{meaning:select.value,start:start.value,deadline:end.value,zone});
+  select.onchange=()=>{sync();saveDraft();};start.oninput=end.oninput=saveDraft;sync();
+  box.append(select,startLabel,endLabel,fact(pmText('时间按本机时区填写：','Times use your device time zone: ')+(zone||pmText('无法确定','unknown'))));
+  if(zoneChanged)box.append(fact(pmText('本机时区已改变，旧时间输入已清空，请重新填写。','Your device time zone changed. The old time input was cleared; enter it again.')));
+  box.append(focusIdentity(button(pmText('核对时间要求','Review time requirements'),()=>{
+    if(!select.value)return warn(pmText('请先选择时间要求的含义。','Choose what the time requirement means first.'));
+    if((['start','both'].includes(select.value)&&!start.value)||(['deadline','both'].includes(select.value)&&!end.value))return warn(pmText('请填写所选的日期和时间。','Enter the selected date and time.'));
+    let time=null;
+    try{
+      if(select.value!=='none'){
+        if(zone!==Intl.DateTimeFormat().resolvedOptions().timeZone)throw new Error(pmText('本机时区已改变，请重新打开工单并选择时间。','Your time zone changed. Reopen the ticket and choose the time.'));
+        time=parseTimeValues(['start','both'].includes(select.value)?start.value:'',['deadline','both'].includes(select.value)?end.value:'',zone);
+      }
+    }catch(error){return warn(error.message);}
+    const label=pmText('确认时间要求','Confirm time requirements');
+    const details=[fact(label),...(time?timeFacts(time):[fact(pmText('没有时间要求','No time requirement'))]),fact(pmText('确认时间不会直接派工；之后仍需核对设备和权限。','Confirming the time does not dispatch; the device and permissions still need review.'))];
+    review(task,{type:'set_time',taskId:task.taskId,time,confirmed:true},label,details);
+  },true),task.taskId,'time:review'));
+  return box;
+}
 function ticket(task,opened) {
   const item=node('details'), summary=node('summary'), top=node('div',undefined,'item-head');
   item.dataset.task=task.taskId;
   item.open=opened;
+  const availableCount=task.approvals.filter(card=>approvalState(card,view)==='active').length;
+  const pendingCount=new Set([...(task.pendingApprovals||[]).map(p=>p.requestId),...(task.uncertainApprovals||[])]).size;
+  const label=availableCount?pmText("待审批","Waiting for approval"):
+    pendingCount?pmText("审批状态未知","Approval status unknown"):
+    task.state==='queued'&&task.attention==='device_unavailable'?pmText("需要换设备","Choose another device"):states[task.state];
+  focusIdentity(summary,task.taskId,'ticket-title');
   top.append(node('span',task.project||pmText("待选项目","Select a project"),'alias'),node('span',
-    task.approvals.length?pmText("待审批","Waiting for approval"):states[task.state], 'state '+(task.approvals.length?'queued':task.state)));
+    label, 'state '+(availableCount||pendingCount?'queued':task.state)));
   const time=new Date(task.updatedAt).toLocaleString(document.documentElement.lang,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
   summary.append(top,node('p',task.objective,'objective'),node('span',time+' · '+rights(task),'stamp'));
   const detail=node('div',undefined,'detail');
   if(task.attention&&(!task.plan||attention[task.attention]))detail.append(node('p',attention[task.attention]||'请核对设备和权限。'));
-  if(task.attention==='needs_criteria'){
+  const canSetTime=canEditTime(task);
+  if(canSetTime&&(task.attention==='choose_time'||task.time))detail.append(timeChoice(task));
+  if(task.time?.deadline!=null&&task.time.deadline<=Date.now())detail.append(fact(pmText('交付截止时间已过，请新建工单。','The deadline has passed. Create a new ticket.')));
+  const unverifiedTime=!timeVerifiable(task.time);
+  const futureStart=task.time?.earliestStart!=null&&task.time.earliestStart>Date.now();
+  const expiredDeadline=task.time?.deadline!=null&&task.time.deadline<=Date.now();
+  if(futureStart)detail.append(fact(pmText('定时自动派发暂不可用。请在最早开始时间后回来选择设备并确认。','Automatic scheduled dispatch is unavailable. Return after the earliest start to choose a device and confirm.')));
+  if(task.attention==='needs_criteria'&&!futureStart&&!expiredDeadline&&!unverifiedTime){
     const area=document.createElement('textarea');
     area.rows=3; area.className='criteria-input';
     area.placeholder='每行一条验收条件，例如 file:README.md exists';
     area.setAttribute('aria-label','验收条件');
+    focusIdentity(area,task.taskId,'criteria-input');
     area.value=criteriaDrafts.get(task.taskId)??'';
     area.oninput=()=>{
       if(area.value)criteriaDrafts.set(task.taskId,area.value);
@@ -474,21 +586,23 @@ function ticket(task,opened) {
     detail.append(area);
     for(const option of task.choices||[]){
       const label=pmText("补条件后派给 ","Add criteria and dispatch to ")+option.name+' · '+option.project;
-      detail.append(button(label,()=>{
+      detail.append(focusIdentity(button(label,()=>{
         const acceptanceCriteria=area.value.split('\n').map(v=>v.trim()).filter(Boolean);
         if(!acceptanceCriteria.length)return warn(pmText("请先填写至少一条验收条件。","Add at least one acceptance criterion first."));
         review(task,{type:'choose',taskId:task.taskId,device:option.device,project:option.project,acceptanceCriteria,confirmed:true},
           label,[fact(label),...contract({...task,...option,acceptanceCriteria,criteriaAuto:undefined}),
             fact(pmText("确认后才会发送到执行设备。","Sent to the executor only after confirmation."))]);
-      }));
+      }),task.taskId,`choose:${option.device}:${option.project}`));
     }
-  }else for(const option of task.choices||[]){
+  }else if(task.attention!=='choose_time'&&!futureStart&&!expiredDeadline&&!unverifiedTime)for(const option of task.choices||[]){
     const title=pmText("派给 ","Dispatch to ")+option.name+' · '+option.project;
-    detail.append(button(title,()=>review(task,
+    detail.append(focusIdentity(button(title,()=>review(task,
       {type:'choose',taskId:task.taskId,device:option.device,project:option.project,confirmed:true},
-      pmText("派工","Dispatch"),[fact(title),...contract({...task,...option})]),true));
+      pmText("派工","Dispatch"),[fact(title),...contract({...task,...option})]),true),task.taskId,`choose:${option.device}:${option.project}`));
   }
-  if(task.approvals.length)detail.append(fact(pmText(task.approvals.length+" 项待审批，见上方。",task.approvals.length+" approval(s) waiting above.")));
+  if(pendingCount)detail.append(fact(pmText(pendingCount+" 项审批状态未知，请在执行设备核对。",pendingCount+" approval(s) unknown; check the executor.")));
+  if(task.approvals.some(card=>!card.instanceId))detail.append(fact(pmText("执行设备尚未提供审批身份，请在执行设备处理。","The executor has not provided an approval identity. Handle it on the executor.")));
+  if(availableCount)detail.append(fact(pmText(availableCount+" 项待审批，见上方。",availableCount+" approval(s) waiting above.")));
   detail.append(...contract(task).slice(1));
   if(task.state==='cancelled'){
     const late=task.lateResult;
@@ -509,15 +623,17 @@ function ticket(task,opened) {
   if(receipt) detail.append(fact('检查结果 · '+(checks[receipt.checks]||'待核对')),
     fact('工具调用 '+(receipt.toolCalls??'—')+' 次 · 证据 '+(receipt.evidence??'—')+' 项'));
   detail.append(node('p',pmText("工单 ","Ticket ")+task.taskId,'muted'));
-  if(live(task)) detail.append(button(pmText("取消派工","Cancel dispatch"),()=>review(task,{type:'cancel',taskId:task.taskId},
-    pmText("取消派工","Cancel dispatch"),[...contract(task),fact('已经执行的改动仍需在项目中核对。')])));
-  detail.append(pmTicketLink(task.taskId));
+  if(live(task)) detail.append(focusIdentity(button(pmText("取消派工","Cancel dispatch"),()=>review(task,{type:'cancel',taskId:task.taskId},
+    pmText("取消派工","Cancel dispatch"),[...contract(task),fact('已经执行的改动仍需在项目中核对。')])),task.taskId,'cancel'));
+  detail.append(focusIdentity(pmTicketLink(task.taskId),task.taskId,'ticket-link'));
   item.append(summary,detail);return item;
 }
 function renderCards(){
   const list=$('#briefs'), opened=new Map([...list.querySelectorAll('details[data-task]')].map(el=>[el.dataset.task,el.open]));
   const pending=new Set(view.tickets.filter(t=>t.attention==='needs_criteria').map(t=>t.taskId));
   for(const id of criteriaDrafts.keys())if(!pending.has(id))criteriaDrafts.delete(id);
+  const editableTimes=new Set(view.tickets.filter(t=>canEditTime(t)&&(t.attention==='choose_time'||t.time)).map(t=>t.taskId));
+  for(const id of timeDrafts.keys())if(!editableTimes.has(id))timeDrafts.delete(id);
   const rows=view.tickets.filter(t=>tab==='needs'?waiting(t):tab==='active'?live(t):!live(t));
   const count=view.tickets.filter(waiting).length;
   for(const button of document.querySelectorAll('[data-tab]')) {
@@ -530,40 +646,130 @@ function renderCards(){
   $('main').classList.toggle('show-projects',mobileTab!=='chat');
   const offset=list.scrollTop;
   const focused=list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey=focused?.dataset.focusKey;
+  const focusTask=focused?.dataset.focusTask || focused?.closest('[data-task]')?.dataset.task || '';
   const selection=focused&&typeof focused.selectionStart==='number'
     ? [focused.selectionStart,focused.selectionEnd] : null;
-  const focusedCard=focused?.closest('details[data-task]');
-  const focusedIndex=focusedCard
-    ? [...focusedCard.querySelectorAll('summary,button,a,input,select,textarea')].indexOf(focused)
-    : -1;
   const queueBlock=approvalQueueBlock();
-  list.replaceChildren(...(queueBlock?[queueBlock]:[]),...rows.map(t=>ticket(t,opened.get(t.taskId)??waiting(t))));
+  const focusOwner=focusTask && view.tickets.find(task=>task.taskId===focusTask);
+  const focusTitleVisible=focusOwner && rows.some(task=>task.taskId===focusTask);
+  let hiddenTitle=null;
+  if(focusOwner&&!focusTitleVisible){
+    hiddenTitle=node('p',pmText("工单：","Ticket: ")+(focusOwner.objective||focusOwner.taskId),'focus-fallback');
+    hiddenTitle.tabIndex=-1;
+    hiddenTitle.setAttribute('aria-label',pmText("工单标题：","Ticket title: ")+
+      (focusOwner.objective||focusOwner.taskId)+' · '+focusOwner.taskId);
+    focusIdentity(hiddenTitle,focusTask,'ticket-title');
+  }
+  list.replaceChildren(...(queueBlock?[queueBlock]:[]),...(hiddenTitle?[hiddenTitle]:[]),
+    ...rows.map(t=>ticket(t,opened.get(t.taskId)??waiting(t))));
   if(!rows.length&&!queueBlock){
     const empty=node('div',undefined,'empty');
     empty.append(node('strong',blank[tab][0]),node('span',blank[tab][1]));
     list.append(empty);
   }
-  const replacement=focusedCard && [...list.querySelectorAll('details[data-task]')]
-    .find(card=>card.dataset.task===focusedCard.dataset.task);
-  if(replacement&&focusedIndex>=0){
-    const candidate=replacement.querySelectorAll('summary,button,a,input,select,textarea')[focusedIndex];
-    const target=candidate?.getAttribute('aria-label')===focused.getAttribute('aria-label')
-      && candidate?.textContent===focused.textContent ? candidate : replacement.querySelector('summary');
-    if(target){
-      target.focus({preventScroll:true});
-      if(selection&&typeof target.setSelectionRange==='function')
-        try{target.setSelectionRange(selection[0],selection[1]);}catch{}
-    }
+  const exact=focusKey && [...list.querySelectorAll('[data-focus-key]')]
+    .find(el=>el.dataset.focusKey===focusKey);
+  const titleKey=focusTask && JSON.stringify([focusTask,'','ticket-title']);
+  const fallback=titleKey && [...list.querySelectorAll('[data-focus-key]')]
+    .find(el=>el.dataset.focusKey===titleKey);
+  const target=exact || fallback;
+  if(target){
+    target.focus({preventScroll:true});
+    if(target===exact&&selection&&typeof target.setSelectionRange==='function')
+      try{target.setSelectionRange(selection[0],selection[1]);}catch{}
   }
   startApprovalTicker();
   list.scrollTop=offset;
 }
+// A reading position belongs to the current signed-in page session only.
+let chatBookmark=null, chatDeferred=false, chatRendered=null, chatPending=null, chatUnread=false;
+function chatAtEnd(){
+  const scroll=$('#scroll');
+  return scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<80;
+}
+function chatCapture(){
+  const scroll=$('#scroll'), thread=$('#messages');
+  const saved={atEnd:chatAtEnd(),top:scroll.scrollTop};
+  if(saved.atEnd)return saved;
+  const bounds=scroll.getBoundingClientRect();
+  const x=Math.max(bounds.left+1,Math.min(bounds.right-1,bounds.left+bounds.width/2));
+  const y=bounds.top+1;
+  const point=document.caretPositionFromPoint?.(x,y);
+  const range=point?null:document.caretRangeFromPoint?.(x,y);
+  const target=point?.offsetNode??range?.startContainer;
+  const offset=point?.offset??range?.startOffset;
+  const element=target?.nodeType===1?target:target?.parentElement;
+  const message=element?.closest('[data-chat-key]');
+  if(!message||!thread.contains(message)||target.nodeType!==3)return saved;
+  const walker=document.createTreeWalker(message,NodeFilter.SHOW_TEXT);
+  let count=0,current;
+  while((current=walker.nextNode())){
+    if(current===target){
+      const marker=document.createRange();marker.setStart(current,offset);marker.collapse(true);
+      saved.key=message.dataset.chatKey;saved.offset=count+offset;
+      saved.y=marker.getBoundingClientRect().top-bounds.top;
+      break;
+    }
+    count+=current.length;
+  }
+  return saved;
+}
+function chatRestore(saved){
+  if(!saved)return;
+  const scroll=$('#scroll');
+  if(saved.atEnd){scroll.scrollTop=scroll.scrollHeight;return;}
+  const message=[...$('#messages').querySelectorAll('[data-chat-key]')].find(el=>el.dataset.chatKey===saved.key);
+  if(message){
+    const walker=document.createTreeWalker(message,NodeFilter.SHOW_TEXT);
+    let remaining=saved.offset,current;
+    while((current=walker.nextNode())){
+      if(remaining<=current.length){
+        const marker=document.createRange();marker.setStart(current,remaining);marker.collapse(true);
+        const delta=marker.getBoundingClientRect().top-scroll.getBoundingClientRect().top-saved.y;
+        if(delta)scroll.scrollTop+=delta;
+        return;
+      }
+      remaining-=current.length;
+    }
+  }
+  if(scroll.scrollTop!==saved.top)scroll.scrollTop=saved.top;
+}
+function chatNotice(){
+  const button=$('#pm-new-messages');
+  button.hidden=!chatUnread;
+  button.textContent=pmText('有新消息，查看最新','New messages, view latest');
+}
+function chatReset(){chatBookmark=null;chatDeferred=false;chatRendered=null;chatPending=null;chatUnread=false;chatNotice();}
+function chatLatest(){
+  chatUnread=false;chatBookmark={atEnd:true};chatNotice();
+  const scroll=$('#scroll');scroll.scrollTop=scroll.scrollHeight;
+}
+function chatHide(){chatBookmark=chatCapture();}
+function chatShow(){
+  if(chatDeferred){chatDeferred=false;renderChat();}
+  else chatRestore(chatBookmark);
+  chatBookmark=null;
+}
 function renderChat() {
   const scroll=$('#scroll'), thread=$('#messages');
-  const atEnd=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<80;
+  const next=JSON.stringify(view.conversation);
+  const previous=chatRendered===null?null:JSON.parse(chatRendered);
+  const appended=previous&&view.conversation.length>0&&(
+    JSON.stringify(previous.at(-1))!==JSON.stringify(view.conversation.at(-1))||
+    (view.conversation.length>previous.length&&previous.every((message,index)=>
+      JSON.stringify(message)===JSON.stringify(view.conversation[index]))));
+  if(appended&&!(chatBookmark?.atEnd??chatAtEnd()))chatUnread=true;
+  if(mobile.matches&&mobileTab!=='chat'){
+    chatDeferred=true;chatNotice();return;
+  }
+  const pendingText=planning?JSON.stringify([planning.id,planning.text,planning.isRetry]):null;
+  if(next===chatRendered&&pendingText===chatPending)return;
+  const saved=chatBookmark||chatCapture();
+  const atEnd=saved.atEnd;
   const fragment=document.createDocumentFragment();
   let lastRole;
-  for(const m of view.conversation){
+  for(const [index,m] of view.conversation.entries()){
     if(m.role==='user'){
       const row=node('article');row.append(node('div',m.text,'user'));fragment.append(row);
     }else if(lastRole==='pm'){
@@ -572,13 +778,24 @@ function renderChat() {
       const row=pair(null,'');
       (row.querySelector('.answer')??row).append(pmMarkdown(m.text));fragment.append(row);
     }
+    const item=fragment.lastElementChild;
+    const content=m.role==='user'?item.querySelector('.user'):[...item.querySelectorAll('.answer')].at(-1);
+    if(content)content.dataset.chatKey=JSON.stringify([m.role,m.at,m.text,view.conversation.slice(0,index).filter(previous=>previous.role===m.role&&previous.at===m.at&&previous.text===m.text).length]);
     lastRole=m.role;
   }
-  if(planning&&!view.conversation.some(message=>message.role==='user'&&message.text===planning.text&&message.at>=Date.now()-3000)){
+  if(planning){
     const row=node('article');row.dataset.pending='true';
-    row.append(node('div',planning.text,'user'));fragment.append(row);
+    if(planning.isRetry)row.append(node('div',pmText('正在核对上次提交…','Checking the previous submission…')));
+    else {
+      row.append(node('div',planning.text,'user'));
+      row.append(node('small',pmText('本次正在提交…','Submitting this message…')));
+    }
+    fragment.append(row);
   }
   $('#welcome').hidden=view.conversation.length>0||!!planning;
   thread.replaceChildren(fragment);
-  if(atEnd)scroll.scrollTop=scroll.scrollHeight;
+  chatRendered=next;chatPending=pendingText;
+  if(atEnd){scroll.scrollTop=scroll.scrollHeight;chatUnread=false;}
+  else chatRestore(saved);
+  chatNotice();
 }

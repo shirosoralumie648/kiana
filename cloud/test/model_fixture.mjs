@@ -18,6 +18,14 @@ export async function setup(t,limit=5,extras={},beforePlan) {
       res.writeHead(401,{'content-type':'application/json'});
       return res.end('{"error":"operator-key-do-not-copy"}');
     }
+    if(text.includes('RETRY_HINT_FIXTURE:') || text.includes('RETRY_503_FIXTURE:')) {
+      const is503=text.includes('RETRY_503_FIXTURE:');
+      const hint=body.messages[0].content.split(is503?'RETRY_503_FIXTURE:':'RETRY_HINT_FIXTURE:')[1];
+      const headers={'content-type':'application/json','x-upstream-secret':'do-not-forward'};
+      if(hint!=='missing')headers['retry-after']=hint;
+      res.writeHead(is503?503:429,headers);
+      return res.end('{"error":"private upstream detail"}');
+    }
     if(text.includes('RATE_LIMIT_FIXTURE') || text.includes('UPSTREAM_ERROR_FIXTURE')) {
       const status=text.includes('RATE_LIMIT_FIXTURE')?429:500;
       res.writeHead(status,{'content-type':'application/json'});

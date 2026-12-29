@@ -193,12 +193,9 @@ impl AgentSession {
                         })
                         .map_err(|error| AgentSessionError::other(error.to_string()))?;
                 }
-            } else if new_leaf_id.is_none() {
-                // `resetLeaf()` 只改内存 leaf（不落盘）。
-                self.core.with_session_mut(|manager| manager.reset_leaf());
-            } else if let Some(new_leaf_id) = &new_leaf_id {
+            } else {
                 self.core
-                    .with_session_mut(|manager| manager.branch(new_leaf_id))
+                    .with_session_mut(|manager| manager.select_branch_durable(new_leaf_id.as_deref()))
                     .map_err(|error| AgentSessionError::other(error.to_string()))?;
             }
             if let (Some(label), None) = (&label, &summary_entry) {

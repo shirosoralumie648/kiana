@@ -55,12 +55,44 @@ pub(super) async fn route(
 
 async fn acknowledge_wake(req: &Request, db: &D1Database, account: &str) -> Api {
     let session = digest(&cookie(req, auth::COOKIE)?.ok_or(UNAUTHORIZED)?);
-    let found = one::<Value>(db,"DELETE FROM notice_push_pending WHERE session_digest=?1
-        AND EXISTS(SELECT 1 FROM browser_sessions WHERE digest=?1 AND account_id=?2) RETURNING at_ms",
-        &[session.into(),account.into()]).await?;
+    let at = now();
+    let args = [
+        session.as_str().into(),
+        account.into(),
+        ms(at),
+        ms(at.saturating_sub(super::push::NOTICE_WAKE_MS)),
+    ];
+    // The association and the pending wake are consumed in one transaction,
+    // so a later event keeps its own generation and cannot be acknowledged here.
+    let result=db.batch(vec![
+        stmt(db,"UPDATE notice_push_deferred SET state='acknowledged'
+          WHERE session_digest=?1 AND trusted=0 AND state='pending' AND generation<=
+            (SELECT p.notice_generation FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+             WHERE p.session_digest=?1 AND b.account_id=?2 AND b.expires_at>?3 AND p.expires_at>?3
+               AND p.pause_until<=?3 AND p.inflight_id IS NULL)
+          AND EXISTS(SELECT 1 FROM notice_push_pending n WHERE n.session_digest=?1 AND n.at_ms>?4)",&args)?,
+        stmt(db,"UPDATE notice_delivery SET state='sent',last_result='accepted',updated_at=?3,lease_until=0
+          WHERE state='pending' AND EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id
+            AND d.session_digest=?1 AND d.trusted=0 AND d.state='acknowledged')
+          AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id AND d.state='pending')
+          AND EXISTS(SELECT 1 FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+            WHERE p.session_digest=?1 AND b.account_id=?2 AND b.expires_at>?3 AND p.expires_at>?3
+              AND p.pause_until<=?3 AND p.inflight_id IS NULL) AND ?4>=0",&args)?,
+        stmt(db,"DELETE FROM notice_push_pending WHERE session_digest=?1
+          AND EXISTS(SELECT 1 FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+            WHERE p.session_digest=?1 AND b.account_id=?2 AND b.expires_at>?3 AND p.expires_at>?3
+              AND p.pause_until<=?3 AND p.inflight_id IS NULL) AND ?4>=0 RETURNING at_ms",&args)?,
+        stmt(db,super::push::LEGACY_EMPTY_READY_SQL,&args)?,
+    ]).await?;
+    let found = result
+        .get(2)
+        .ok_or(INVALID)?
+        .results::<Value>()?
+        .into_iter()
+        .next();
     let pending = found
         .and_then(|row| row["at_ms"].as_u64())
-        .is_some_and(|at| now().saturating_sub(at) < super::push::NOTICE_WAKE_MS);
+        .is_some_and(|stamp| at.saturating_sub(stamp) < super::push::NOTICE_WAKE_MS);
     json(json!({"notification":pending}))
 }
 

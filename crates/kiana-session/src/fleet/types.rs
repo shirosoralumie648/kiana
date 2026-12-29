@@ -34,12 +34,25 @@ pub struct AgentPatch {
     pub additional_constraints: Vec<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Inputs and requested authority for a Fleet agent launch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnRequest {
     /// Set only by the Work governor. Kept across checkpoints, patch and handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) work_uid: Option<crate::work_d0::WorkUid>,
+    /// Durable marker: restored batch agents must fail closed without host evidence.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) batch_read_required: bool,
+    /// In-process only; never accepts evidence supplied by a model or serialized input.
+    #[serde(skip)]
+    pub(crate) batch_evidence: Option<std::sync::Arc<crate::fleet::batch_read::ReadEvidence>>,
+    /// Set by the workflow host and admitted only for the native executor.
+    #[serde(skip)]
+    pub(crate) workflow_output: Option<WorkflowOutputRetry>,
     #[serde(default, with = "uuid_wire::optional")]
     pub parent_id: Option<AgentId>,
     pub role: String,
@@ -55,6 +68,9 @@ impl SpawnRequest {
         Self {
             parent_id: None,
             work_uid: None,
+            batch_read_required: false,
+            batch_evidence: None,
+            workflow_output: None,
             role: role.into(),
             task: task.into(),
             overrides: AgentPatch::default(),
@@ -62,6 +78,13 @@ impl SpawnRequest {
             charter: None,
         }
     }
+}
+
+/// Live-only output validation and retry allowance for a single Fleet worker.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowOutputRetry {
+    pub(crate) schema: Value,
+    pub(crate) remaining: u32,
 }
 
 /// Effective role configuration after authority and overrides are applied.

@@ -16,19 +16,27 @@ impl<S: CronStore> CronScheduler<S> {
         slot: i64,
         now: i64,
         execution_id: String,
-    ) -> Result<CronExecution, CronError> {
-        let mut execution =
-            CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
+    ) -> Result<Option<CronExecution>, CronError> {
+        let execution = CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
+        let job = job.clone();
         let start_time = self.now();
         let execution = self
             .store
             .run_async(move |store| {
-                store.save_execution(&execution)?;
-                execution.status = ExecutionStatus::Running;
-                execution.started_at = Some(start_time);
-                execution.attempts = 1;
-                store.save_execution(&execution)?;
-                Ok(execution)
+                if !store.start_execution_if_current(&job, &execution)? {
+                    return Ok(None);
+                }
+                let id = execution.id.clone();
+                store.update_execution(&id, |current| {
+                    if current.status == ExecutionStatus::Claimed
+                        && current.owner == execution.owner
+                    {
+                        current.status = ExecutionStatus::Running;
+                        current.started_at = Some(start_time);
+                        current.attempts = 1;
+                    }
+                    Some(current.clone())
+                })
             })
             .await?;
         Ok(execution)
@@ -44,86 +52,76 @@ impl<S: CronStore> CronScheduler<S> {
         report: &mut TickReport,
     ) -> Result<(), CronError> {
         let finished_at = self.now();
-        let mut updated = job.clone();
-        updated.pending_slot = None;
-        updated.pending_owner = None;
-        updated.last_run_at = Some(now);
-        updated.run_count = job.run_count.saturating_add(1);
-        updated.stop_notified = false;
-        let mut notice = None;
-
-        match result {
+        let dispatch_failed = result.is_err();
+        let finish = match result {
             Ok(outcome) => {
-                let skipped = outcome.skipped;
-                let finish = outcome.finish;
-                let reason = outcome.reason;
                 execution.status = ExecutionStatus::Completed;
-                execution.outcome = Some(if skipped {
+                execution.outcome = Some(if outcome.skipped {
                     ExecutionOutcome::SkippedNoChange
                 } else {
                     ExecutionOutcome::ModelTurn
                 });
-                execution.reason = if skipped {
-                    Some(reason.unwrap_or_else(|| DEFAULT_SKIP_REASON.to_string()))
+                execution.reason = if outcome.skipped {
+                    Some(
+                        outcome
+                            .reason
+                            .unwrap_or_else(|| DEFAULT_SKIP_REASON.to_string()),
+                    )
                 } else {
-                    reason
+                    outcome.reason
                 };
-                updated.consecutive_failures = 0;
-                updated.last_error = None;
-                updated.status = CronJobStatus::Active;
-                updated.status_reason = None;
-                if finish {
-                    stop_job(
-                        &mut updated,
-                        CronJobStatus::Finished,
-                        CronJobReason::ScriptFinished,
-                        &mut notice,
-                    );
-                } else {
-                    apply_stop_conditions(&mut updated, finished_at, &mut notice);
-                }
+                outcome.finish
             }
             Err(error) => {
                 execution.status = ExecutionStatus::Failed;
-                execution.error = Some(error.clone());
-                updated.consecutive_failures = job.consecutive_failures.saturating_add(1);
-                updated.last_error = Some(error);
-                updated.status = CronJobStatus::Failed;
-                updated.status_reason = Some(CronJobReason::ScriptFailed);
-                report.failed.push(job.id.clone());
-                if updated.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                    stop_job(
-                        &mut updated,
-                        CronJobStatus::Paused,
-                        CronJobReason::ConsecutiveFailures,
-                        &mut notice,
-                    );
-                } else {
-                    apply_stop_conditions(&mut updated, finished_at, &mut notice);
-                }
+                execution.error = Some(error);
+                false
             }
-        }
+        };
         execution.finished_at = Some(finished_at);
-        self.save_execution(execution).await?;
-
-        let one_shot = job
-            .compile()
-            .map(|compiled| compiled.is_one_shot())
-            .unwrap_or(false);
-        if one_shot && updated.enabled {
-            updated.enabled = false;
-            if updated.status == CronJobStatus::Active {
-                updated.status = CronJobStatus::Finished;
-                updated.status_reason = Some(CronJobReason::OneShotCompleted);
-            } else if updated.status == CronJobStatus::Failed {
-                updated.status_reason = Some(CronJobReason::ScriptFailed);
-            }
-            updated.stop_notified = true;
+        // Schedule shape is independent of the current Local offset.
+        let mut shape = job.clone();
+        shape.timezone = "UTC".to_string();
+        let one_shot = shape.compile()?.is_one_shot();
+        execution.settlement = Some(ExecutionSettlement {
+            version: Some(1),
+            job_version: Some(job.version),
+            dispatched_at: Some(now),
+            one_shot: Some(one_shot),
+            finish: Some(finish),
+        });
+        let id = execution.id.clone();
+        let owner = execution.owner.clone();
+        let committed = self
+            .store
+            .run_async(move |store| {
+                store.update_execution(&id, |current| {
+                    if current.status != ExecutionStatus::Running || current.owner != owner {
+                        return None;
+                    }
+                    current.status = execution.status;
+                    current.outcome = execution.outcome;
+                    current.reason = execution.reason;
+                    current.error = execution.error;
+                    current.finished_at = execution.finished_at;
+                    current.settlement = execution.settlement;
+                    Some(current.clone())
+                })
+            })
+            .await?;
+        let Some(execution) = committed else {
+            report.skipped.push(job.id.clone());
+            return Ok(());
+        };
+        if dispatch_failed {
+            report.failed.push(job.id.clone());
         }
-        if self.compare_and_swap_job(updated).await?.is_some()
-            && let Some(notice) = notice
-        {
-            report.notices.push(notice);
+        if let Some((updated, notice)) = settlement_for(job, &execution) {
+            if self.compare_and_swap_job(updated).await?.is_some()
+                && let Some(notice) = notice
+            {
+                report.notices.push(notice);
+            }
         }
         Ok(())
     }
@@ -193,6 +191,81 @@ impl<S: CronStore> CronScheduler<S> {
         let _updated = self.compare_and_swap_job(updated).await?;
         Ok(())
     }
+}
+
+/// Rebuild only a complete, version-matched terminal decision. Legacy and unknown
+/// executions carry no reliable script finish evidence and are never inferred.
+pub(super) fn settlement_for(
+    job: &CronJob,
+    execution: &CronExecution,
+) -> Option<(CronJob, Option<JobNotice>)> {
+    let evidence = execution.settlement.as_ref()?;
+    if evidence.version != Some(1)
+        || evidence.job_version != Some(job.version)
+        || execution.job_id != job.id
+        || job.pending_slot != Some(execution.slot)
+        || job.pending_owner.as_ref() != Some(&execution.owner)
+    {
+        return None;
+    }
+    let finished_at = execution.finished_at?;
+    let mut updated = job.clone();
+    updated.pending_slot = None;
+    updated.pending_owner = None;
+    if let Some(policy) = &mut updated.catch_up {
+        policy.pending_original = None;
+        policy.pending_catch_up = false;
+    }
+    updated.last_run_at = Some(evidence.dispatched_at?);
+    updated.run_count = job.run_count.saturating_add(1);
+    updated.stop_notified = false;
+    let mut notice = None;
+    match execution.status {
+        ExecutionStatus::Completed if execution.outcome.is_some() => {
+            updated.consecutive_failures = 0;
+            updated.last_error = None;
+            updated.status = CronJobStatus::Active;
+            updated.status_reason = None;
+            if evidence.finish? {
+                stop_job(
+                    &mut updated,
+                    CronJobStatus::Finished,
+                    CronJobReason::ScriptFinished,
+                    &mut notice,
+                );
+            } else {
+                apply_stop_conditions(&mut updated, finished_at, &mut notice);
+            }
+        }
+        ExecutionStatus::Failed if execution.error.is_some() && !evidence.finish? => {
+            updated.consecutive_failures = job.consecutive_failures.saturating_add(1);
+            updated.last_error = execution.error.clone();
+            updated.status = CronJobStatus::Failed;
+            updated.status_reason = Some(CronJobReason::ScriptFailed);
+            if updated.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                stop_job(
+                    &mut updated,
+                    CronJobStatus::Paused,
+                    CronJobReason::ConsecutiveFailures,
+                    &mut notice,
+                );
+            } else {
+                apply_stop_conditions(&mut updated, finished_at, &mut notice);
+            }
+        }
+        _ => return None,
+    }
+    if evidence.one_shot? && updated.enabled {
+        updated.enabled = false;
+        if updated.status == CronJobStatus::Active {
+            updated.status = CronJobStatus::Finished;
+            updated.status_reason = Some(CronJobReason::OneShotCompleted);
+        } else if updated.status == CronJobStatus::Failed {
+            updated.status_reason = Some(CronJobReason::ScriptFailed);
+        }
+        updated.stop_notified = true;
+    }
+    Some((updated, notice))
 }
 
 fn stop_job(

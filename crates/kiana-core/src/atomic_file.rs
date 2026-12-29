@@ -120,6 +120,12 @@ pub fn replace_atomic_with<E>(
     return Ok(crate::storage::file_durability::sync_directory(parent));
 }
 
+/// Make directory entry changes durable for callers coordinating a safe move.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_directory(path: &Path) -> io::Result<()> {
+    crate::storage::file_durability::sync_directory(path)
+}
+
 /// 在尚未发布时自动清理临时文件的句柄。
 struct PendingTemp {
     path: PathBuf,

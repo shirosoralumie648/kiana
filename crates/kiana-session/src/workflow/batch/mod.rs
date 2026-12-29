@@ -1,11 +1,16 @@
 //! Batch read-only document processing with per-item persistence and recovery.
 
+mod accounting;
 mod claim;
 mod command;
 mod fleet_worker;
 mod manifest;
 mod run;
 mod store;
+mod store_confirmation;
+mod store_export;
+mod store_migration;
+mod store_review;
 mod worker;
 
 #[cfg(test)]

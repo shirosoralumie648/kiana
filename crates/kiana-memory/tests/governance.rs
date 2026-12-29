@@ -622,3 +622,118 @@ fn another_client_can_revoke_a_cached_prompt_row_without_refreshing_other_rows()
         .unwrap();
     assert_eq!(frozen.visible_prompt_index().unwrap().unwrap(), initial);
 }
+
+#[test]
+fn frozen_prompt_rows_expire_at_their_original_deadlines_without_writes() {
+    let fixture = fixture();
+    let service = &fixture.service;
+    service
+        .apply(
+            WriteBatch::new()
+                .add(user(
+                    "temporary agreement",
+                    "temporary agreement",
+                    "temporary body",
+                ))
+                .add(user("aging agreement", "aging agreement", "aging body"))
+                .add(user(
+                    "unrelated agreement",
+                    "unrelated agreement",
+                    "unrelated body",
+                )),
+            WriteSource::User,
+        )
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let until = now + 30_000;
+    let stale = now + 40_000;
+    let store = service.store();
+    let mut temporary = store.read_entry(&slugify("temporary agreement")).unwrap();
+    temporary.valid_until_ms = Some(until);
+    std::fs::write(
+        store.paths().entry_path(&temporary.id),
+        temporary.to_file_bytes(),
+    )
+    .unwrap();
+    let mut aging = store.read_entry(&slugify("aging agreement")).unwrap();
+    aging.last_verified_at_ms = None;
+    aging.ttl_started_at_ms = Some(stale - kiana_memory::MEMORY_TTL_MS);
+    std::fs::write(store.paths().entry_path(&aging.id), aging.to_file_bytes()).unwrap();
+    service.rebuild_index_with(now, false).unwrap();
+    let session = MemorySession::load_at(service.clone(), now).unwrap();
+    let initial_revision = session.snapshot().revision;
+    let before = session.visible_prompt_index_at(until - 1).unwrap().unwrap();
+    assert!(before.contains("temporary agreement") && before.contains("aging agreement"));
+    for time in [until, until + 1, stale - 1] {
+        let index = session.visible_prompt_index_at(time).unwrap().unwrap();
+        assert!(!index.contains("temporary agreement"));
+        assert!(index.contains("aging agreement") && index.contains("unrelated agreement"));
+        let other = MemorySession::load_at(service.clone(), time).unwrap();
+        assert_eq!(other.snapshot().revision, initial_revision);
+        assert!(
+            !other
+                .visible_prompt_index_at(time)
+                .unwrap()
+                .unwrap()
+                .contains("temporary agreement")
+        );
+    }
+    for time in [stale, stale + 1] {
+        let index = session.visible_prompt_index_at(time).unwrap().unwrap();
+        assert!(!index.contains("temporary agreement") && !index.contains("aging agreement"));
+        assert!(index.contains("unrelated agreement"));
+    }
+    // A wall-clock rollback must not resurrect a row already observed expired in this session.
+    let rolled_back = session.visible_prompt_index_at(until - 1).unwrap().unwrap();
+    assert!(
+        !rolled_back.contains("temporary agreement") && !rolled_back.contains("aging agreement")
+    );
+    let independent = MemorySession::load_at(service.clone(), until - 1).unwrap();
+    let independent_index = independent
+        .visible_prompt_index_at(until - 1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        independent_index.contains("temporary agreement")
+            && independent_index.contains("aging agreement")
+    );
+    let clone = session.clone();
+    assert!(
+        !clone
+            .visible_prompt_index_at(until - 1)
+            .unwrap()
+            .unwrap()
+            .contains("temporary agreement")
+    );
+    service
+        .apply(
+            WriteBatch::new().add(user("new agreement", "new agreement", "new body")),
+            WriteSource::User,
+        )
+        .unwrap();
+    let index = session.visible_prompt_index_at(stale).unwrap().unwrap();
+    assert!(index.contains("unrelated agreement"));
+    assert!(
+        !index.contains("new agreement")
+            && !index.contains("temporary agreement")
+            && !index.contains("aging agreement")
+    );
+    let unrelated = store.read_entry(&slugify("unrelated agreement")).unwrap();
+    service
+        .set_preference_scope(
+            &unrelated.id,
+            unrelated.revision,
+            Some(kiana_memory::entry::PreferenceScope {
+                original: "internal agreement".into(),
+                scene: None,
+                topic: None,
+                audience: Some("internal".into()),
+                goal: None,
+            }),
+        )
+        .unwrap();
+    assert!(session.visible_prompt_index_at(stale).unwrap().is_none());
+}

@@ -111,15 +111,20 @@ impl Ui {
     }
 
     /// 从只读跟随接手成为唯一写者。
-    pub(super) fn takeover(&mut self) -> Result<(), String> {
+    pub(super) async fn takeover(&mut self) -> Result<(), String> {
         if !self.session.is_read_only() {
             return Err("当前窗口已经在使用这个会话。".into());
         }
         self.session
-            .upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT)
+            .upgrade_to_writer_checked(DEFAULT_TAKEOVER_TIMEOUT)
+            .await
             .map_err(|error| {
                 if error.to_string().contains("Session file is busy") {
                     "接手失败：另一个窗口仍在写入这个会话，请稍后再试。".to_string()
+                } else if error.to_string().starts_with("接手模型")
+                    || error.to_string().starts_with("接手结果")
+                {
+                    error.to_string()
                 } else {
                     "接手失败：暂时无法接管这个会话，请稍后再试。".to_string()
                 }

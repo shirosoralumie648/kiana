@@ -10,6 +10,9 @@
 //! 最后发出 `AgentEnd`，底层循环失败则用 `AgentLoopError` 返回给上层运行入口。
 
 mod cross_parameter;
+mod loop_display;
+mod terminal;
+use loop_display::record_loop_diagnostic;
 mod edit_reminder;
 use edit_reminder::EditReminder;
 
@@ -24,8 +27,9 @@ use super::request::{reminder_message, stream_assistant_response};
 use super::run_control::RunControl;
 use super::{
     AgentLoopError, LOOP_STOP_REASON, RunEventSink, RunInput, RunQueues, declare_tool_changes,
-    emit_skipped_tool_result, execute_tool_calls, fail_tool_calls_from_truncated_message,
-    is_aborted, lock, model_level_to_ai, now_unix_ms, reasoning_or_off, sync_assistant_message,
+    emit_skipped_tool_result, emit_skipped_tool_result_with_details, execute_tool_calls,
+    fail_tool_calls_from_truncated_message, is_aborted, lock, model_level_to_ai, now_unix_ms,
+    reasoning_or_off, sync_assistant_message,
 };
 use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction, usage_token_count};
 use crate::loop_guard::{LoopDetection, LoopGuardOutcome, tool_result_text};
@@ -152,14 +156,7 @@ impl Run<'_> {
         self.new_messages
             .push(AgentMessage::Standard(Message::Assistant(message.clone())));
 
-        let calls = message
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                AssistantContentBlock::ToolCall(call) => Some(call.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let calls = terminal::tool_calls(&message);
         let (tool_results, terminal, more_tools) = if message.stop_reason == StopReason::TimeCapped
         {
             self.mark_time_capped();
@@ -172,7 +169,9 @@ impl Run<'_> {
                 true,
                 false,
             )
-        } else if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+        } else if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+            || message.is_model_refusal()
+        {
             (
                 self.skip_calls(
                     &calls,
@@ -199,11 +198,13 @@ impl Run<'_> {
             message.raw_stop_reason = Some(LOOP_STOP_REASON.into());
             message.stop_reason = StopReason::Error;
             message.error_message = Some(stop_message.clone());
+            record_loop_diagnostic(&mut message, &detection);
             sync_assistant_message(&mut self.context, self.new_messages, &message);
             (
-                self.skip_calls(
+                self.skip_loop_calls(
                     &calls,
                     &format!("Tool call was not executed. {stop_message}"),
+                    &detection,
                 )
                 .await,
                 true,
@@ -522,6 +523,7 @@ impl Run<'_> {
             message.raw_stop_reason = Some(LOOP_STOP_REASON.into());
             message.stop_reason = StopReason::Error;
             message.error_message = Some(detection.stop_message());
+            record_loop_diagnostic(message, detection);
         }
         sync_assistant_message(&mut self.context, self.new_messages, message);
         for result in &batch.messages {

@@ -75,6 +75,18 @@ impl AgentSession {
         direction: &str,
         options: ModelMutationOptions,
     ) -> Result<Option<ModelCycleResult>, AgentSessionError> {
+        let _activity = self.core.follower_activity();
+        if self.is_read_only() {
+            return Err(AgentSessionError::other(
+                "只读跟随时不能更改模型，请先接手。",
+            ));
+        }
+        self.core.prepare_takeover_tools().await?;
+        if self.is_read_only() {
+            return Err(AgentSessionError::other(
+                "只读跟随时不能更改模型，请先接手。",
+            ));
+        }
         let scoped = lock(&self.core.scoped_models).clone();
         if !scoped.is_empty() {
             let available: HashSet<(String, String)> = self
@@ -108,6 +120,10 @@ impl AgentSession {
             let thinking = self
                 .core
                 .thinking_level_for_model_switch(Some(&next.model), next.thinking_level);
+            self.core.mark_model_override();
+            if next.thinking_level.is_some() {
+                self.core.mark_thinking_override();
+            }
             self.core.agent.set_model(next.model.clone());
             // 模型路由的编辑工具随模型切换（见 set_model_impl）。
             self.core.rebuild_builtin_tool_definitions();
@@ -152,6 +168,7 @@ impl AgentSession {
         };
         let next = available[index].clone();
         let thinking = self.core.thinking_level_for_model_switch(Some(&next), None);
+        self.core.mark_model_override();
         self.core.agent.set_model(next.clone());
         self.core
             .with_session_mut(|manager| manager.append_model_change(&next.provider, &next.id))
@@ -180,7 +197,7 @@ impl AgentSession {
     pub fn set_thinking_level(&self, level: ModelThinkingLevel, options: ModelMutationOptions) {
         // TS 的同步方法在写会话文件失败时抛异常；Rust 这个公开签名返回 ()（跨 crate 调用方
         // 依赖它），因此持久化错误在这里不可见（见交付报告 deviations）。
-        let _ = self.core.set_thinking_level_impl(level, options);
+        let _ = self.core.set_thinking_level_explicit(level, options);
     }
 
     /// `cycleThinkingLevel(options?)`。
@@ -202,7 +219,7 @@ impl AgentSession {
             .map(|index| (index + 1) % levels.len())
             .unwrap_or(0);
         let next = levels[index];
-        let _ = self.core.set_thinking_level_impl(next, options);
+        let _ = self.core.set_thinking_level_explicit(next, options);
         Some(next)
     }
 

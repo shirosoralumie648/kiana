@@ -68,7 +68,7 @@ test('trusted push device survives expired login and stops on revoke', {timeout:
   await waitFor(()=>f.messages.length===1||f.errors.length);
   assert.deepEqual(f.messages,['/device-phone']);
   assert.deepEqual(f.errors,[]);
-  const wakeRes=await f.send(path+'?wake=1',{cookie:pushCookie});
+  const wakeRes=await f.send(path+'?wake=2',{cookie:pushCookie});
   assert.equal(wakeRes.status,200);
   const wake=await wakeRes.json();
   assert.equal(wake.test,true);
@@ -76,7 +76,10 @@ test('trusted push device survives expired login and stops on revoke', {timeout:
   assert.equal(wake.items.length,0);
   assert.equal(wake.filters,undefined);
   assert.equal(wake.devices,undefined);
-  assert.equal((await (await f.send(path+'?wake=1',{cookie:pushCookie})).json()).test,false);
+  // A concurrent/repeated read cannot consume the same claim twice.
+  assert.equal((await (await f.send(path+'?wake=2',{cookie:pushCookie})).json()).test,false);
+  assert.equal((await f.send(path+'?ack=1',{cookie:pushCookie,data:{ackClaim:wake.claimId,ackVersion:wake.claimVersion}})).status,200);
+  assert.equal((await (await f.send(path+'?wake=2',{cookie:pushCookie})).json()).test,false);
 
   // 在电脑上撤销这台手机后，令牌立即失效并记入账号安全事件。
   const revokeRes=await post(browser,{revoke:listed.id});
@@ -219,4 +222,90 @@ test('push filters gate categories and projects and quiet hours defer approvals'
   assert.equal(cleared.filters.quietStart,null);
   assert.equal(cleared.filters.quietEnd,null);
   assert.deepEqual(f.errors,[]);
+});
+
+test('reconnecting a trusted browser keeps its own pause and delivery preferences',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const browser=await f.browser();
+  const path='/api/pm/push';
+  const first=await f.send(path,{...browser,data:{endpoint:f.endpoint,trust:true,name:'演示电脑',platform:'desktop'}});
+  assert.equal(first.status,200,await first.clone().text());
+  const original=await first.json();
+  const pushCookie=first.headers.getSetCookie().find(v=>v.startsWith('kiana_push=')).split(';')[0];
+  const auth={cookie:browser.cookie+'; '+pushCookie};
+  const post=async data=>{
+    const response=await f.send(path,{...auth,data});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  const until=Date.now()+60000;
+  await post({preference:'digest'});
+  await post({pauseUntil:until});
+  const reconnected=await post({endpoint:f.endpoint+'-reconnected',trust:true,name:'演示电脑',platform:'desktop'});
+  assert.equal(reconnected.pauseUntil,until);
+  assert.equal(reconnected.combine,true);
+  assert.equal(reconnected.devices.find(device=>device.current).id,original.devices.find(device=>device.current).id);
+  assert.ok(!JSON.stringify(reconnected).includes(f.endpoint));
+  assert.equal((await post({pauseUntil:0})).pauseUntil,0);
+  assert.deepEqual(f.messages,[]);
+});
+
+test('legacy upgrade does not silently erase a paused subscription',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const browser=await f.browser();
+  const path='/api/pm/push';
+  const send=data=>f.send(path,{...browser,data});
+  assert.equal((await send({endpoint:f.endpoint})).status,200);
+  const until=Date.now()+60000;
+  assert.equal((await send({pauseUntil:until})).status,200);
+  const rejected=await send({endpoint:f.endpoint,trust:true,name:'电脑',platform:'desktop'});
+  assert.equal(rejected.status,409,await rejected.clone().text());
+  assert.equal((await rejected.json()).error,'push_legacy_reset_required');
+  const status=await (await f.send(path,browser)).json();
+  assert.equal(status.pauseUntil,until);
+  assert.equal(status.enabled,true);
+  assert.equal(status.trusted,false);
+  assert.equal((await send({pauseUntil:0})).status,200);
+  assert.equal((await send({endpoint:null})).status,200);
+  const upgraded=await send({endpoint:f.endpoint,trust:true,name:'电脑',platform:'desktop'});
+  assert.equal(upgraded.status,200,await upgraded.clone().text());
+  assert.equal((await upgraded.json()).trusted,true);
+  assert.deepEqual(f.messages,[]);
+});
+
+test('legacy wake client consumes once without requiring an ACK',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const browser=await f.browser();
+  const path='/api/pm/push';
+  assert.equal((await f.send(path,{...browser,data:{endpoint:f.endpoint}})).status,200);
+  assert.equal((await f.send(path,{...browser,data:{test:true}})).status,200);
+  await waitFor(()=>f.messages.length===1);
+  const first=await (await f.send(path+'?wake=1',browser)).json();
+  assert.equal(first.test,true);
+  assert.equal(first.claimId,undefined);
+  const second=await (await f.send(path+'?wake=1',browser)).json();
+  assert.equal(second.wakeClaimed,false);
+  assert.deepEqual(f.messages,['/device-phone']);
+});
+
+test('a different browser cannot take an existing push endpoint',
+  {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const owner=await f.browser(), other=await f.browser(99);
+  const path='/api/pm/push';
+  assert.equal((await f.send(path,{...owner,data:{endpoint:f.endpoint}})).status,200);
+  const until=Date.now()+60000;
+  assert.equal((await f.send(path,{...owner,data:{pauseUntil:until}})).status,200);
+  for(const data of [{endpoint:f.endpoint},{endpoint:f.endpoint,trust:true,name:'其他浏览器',platform:'desktop'}]){
+    const response=await f.send(path,{...other,data});
+    assert.equal(response.status,409,await response.clone().text());
+    assert.equal((await response.json()).error,'push_endpoint_in_use');
+  }
+  const original=await (await f.send(path,owner)).json();
+  assert.equal(original.enabled,true);
+  assert.equal(original.pauseUntil,until);
+  assert.deepEqual(f.messages,[]);
 });

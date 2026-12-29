@@ -291,12 +291,12 @@ impl<'a> ExtractionJob<'a> {
         let existing = manifest.entries;
         let transcript = self
             .source
-            .load_session(session_id)
+            .load_timed_session(session_id)
             .await
             .map_err(|error| format!("load {session_id}: {error}"))?;
         let draft = self
             .extractor
-            .extract(&transcript)
+            .extract_timed(&transcript)
             .await
             .map_err(|error| format!("extract {session_id}: {error}"))?;
         let mut redactions = RedactionSummary::default();
@@ -319,7 +319,7 @@ impl<'a> ExtractionJob<'a> {
             self.service.store(),
             revision,
             &existing,
-            &transcript,
+            &transcript.transcript,
             &plan,
             &retired,
         );

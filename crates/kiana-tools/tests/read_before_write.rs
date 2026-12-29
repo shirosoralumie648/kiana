@@ -703,6 +703,146 @@ async fn external_change_inside_the_target_is_still_rejected() {
     );
 }
 
+/// A near match must not replace a different middle line in an otherwise matching block.
+#[tokio::test]
+async fn fuzzy_edit_rejects_substantive_difference_on_middle_line() {
+    let harness = Harness::new();
+    let original = "if ready:\n    preserve_value()\n    finish()\n";
+    let path = harness.write_file("fixture.py", original);
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+    let error = execute(
+        &harness.edit_definition(),
+        edit_params(
+            &path,
+            "if ready:\n    preserve_valuE()\n    finish()",
+            "if ready:\n    replacement()\n    finish()",
+        ),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("the middle line differs in a non-whitespace character");
+    assert!(
+        error.message.contains("preserve_value()"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), original);
+}
+
+/// Internal spaces can be string data and must not be ignored by loose matching.
+#[tokio::test]
+async fn fuzzy_edit_rejects_changed_whitespace_inside_string() {
+    let harness = Harness::new();
+    let original = "if ready:\n    print(\"a b\")\n    finish()\n";
+    let path = harness.write_file("fixture.py", original);
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+    execute(
+        &harness.edit_definition(),
+        edit_params(
+            &path,
+            "if ready:\n    print(\"ab\")\n    finish()",
+            "if ready:\n    print(\"new\")\n    finish()",
+        ),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("internal whitespace is not indentation");
+    assert_eq!(fs::read_to_string(&path).expect("read"), original);
+}
+
+/// NFKC-equivalent spaces must not be silently replaced inside a string.
+#[tokio::test]
+async fn fuzzy_edit_rejects_unicode_whitespace_changes_in_string() {
+    for whitespace in ['\u{00a0}', '\u{3000}'] {
+        let harness = Harness::new();
+        let original = format!("if ready:\n    print(\"a{whitespace}b\")\n    finish()\n");
+        let path = harness.write_file("fixture.py", &original);
+        read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+        execute(
+            &harness.edit_definition(),
+            edit_params(
+                &path,
+                "if ready:\n    print(\"a b\")\n    finish()",
+                "if ready:\n    print(\"new\")\n    finish()",
+            ),
+            &harness.ctx(),
+        )
+        .await
+        .expect_err("compatibility normalization cannot erase internal whitespace");
+        assert_eq!(fs::read(&path).expect("read"), original.as_bytes());
+        execute(
+            &harness.edit_definition(),
+            edit_params(
+                &path,
+                "if ready:\n    print(\"a b\")\n    finish()",
+                "if ready:\n    print(\"a c\")\n    finish()",
+            ),
+            &harness.ctx(),
+        )
+        .await
+        .expect("unchanged equivalent space can be safely restored");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            format!("if ready:\n    print(\"a{whitespace}c\")\n    finish()\n")
+        );
+    }
+}
+
+/// Many equivalent spaces in a long common prefix are retained.
+#[tokio::test]
+async fn long_fuzzy_edit_preserves_many_equivalent_spaces() {
+    let harness = Harness::new();
+    let original = format!("{}end\n", "word\u{00a0}".repeat(300));
+    let old = format!("{}end", "word ".repeat(300));
+    let new = format!("{}finish", "word ".repeat(300));
+    let path = harness.write_file("spaces.txt", &original);
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+    execute(
+        &harness.edit_definition(),
+        edit_params(&path, &old, &new),
+        &harness.ctx(),
+    )
+    .await
+    .expect("common-prefix whitespace can be safely restored");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        format!("{}finish\n", "word\u{00a0}".repeat(300))
+    );
+}
+
+/// Large alignment falls back to prefix/suffix; ambiguous middle punctuation must not be lost.
+#[tokio::test]
+async fn long_fuzzy_edit_rejects_unmapped_middle_punctuation() {
+    let harness = Harness::new();
+    let filler = "a".repeat(1100);
+    let original = format!("start {filler} “quoted” {filler} end\n");
+    let old = format!("start {filler} \"quoted\" {filler} end");
+    let new = format!("begin {filler} \"quoted\" {filler} finish");
+    let path = harness.write_file("large.txt", &original);
+    read(&harness, &path, json!({ "path": path.to_string_lossy() })).await;
+    execute(
+        &harness.edit_definition(),
+        edit_params(&path, &old, &new),
+        &harness.ctx(),
+    )
+    .await
+    .expect_err("unmapped middle punctuation cannot be safely restored");
+    assert_eq!(fs::read_to_string(&path).expect("read"), original);
+
+    let safe_new = format!("start {filler} \"quoted\" {filler} finish");
+    execute(
+        &harness.edit_definition(),
+        edit_params(&path, &old, &safe_new),
+        &harness.ctx(),
+    )
+    .await
+    .expect("punctuation in the common prefix can be safely mapped");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        format!("start {filler} “quoted” {filler} finish\n")
+    );
+}
+
 /// 宽松匹配成功时说明不是精确匹配，并附上改完的那几行；原文弯引号保持原样。
 #[tokio::test]
 async fn loose_match_reports_not_exact_and_changed_lines() {

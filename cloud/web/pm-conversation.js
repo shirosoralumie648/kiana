@@ -5,15 +5,43 @@ let archivedTickets=[];
 let historyRevision=0;
 let exportAbort=null;
 let archiveCursor=null;
+let ticketCursor=null;
+let archiveFilters=null;
 let historyGeneration=0;
+let historyBusy=false;
 let draftOwner='';
 const draftMode='kiana.pm.draft.enabled';
 const draftKey=()=> 'kiana.pm.draft.'+draftOwner;
+const draftScopeKey=()=>draftKey()+'.scope';
+const draftPendingKey=()=>draftKey()+'.pending';
+let draftReview=null, draftPending=false, pendingRetry=null, retrySelected=false;
+function markDraftPending(pending, request=null){
+  draftPending=pending;pendingRetry=pending?request:null;retrySelected=false;draftPendingNotice();
+  if(!draftOwner||!draftEnabled())return;
+  try{if(pending)sessionStorage.setItem(draftPendingKey(),request?JSON.stringify(request):'1');else sessionStorage.removeItem(draftPendingKey());}catch{}
+}
+function draftPendingNotice(){
+  document.getElementById('pm-draft-pending').hidden=!draftPending;
+  document.getElementById('pm-draft-pending-retry').hidden=!pendingRetry;
+  const detail=document.getElementById('pm-draft-pending-original');
+  const content=document.getElementById('pm-draft-pending-content');
+  detail.hidden=true;content.textContent='';
+  try{
+    const action=JSON.parse(pendingRetry?.key);
+    if(action?.type!=='message'||typeof action.text!=='string')return;
+    content.textContent=pmText('正文：','Text: ')+action.text+'\n'+
+      pmText('项目 / 设备：','Project / device: ')+(action.project||pmText('自动选择','Automatic'))+' / '+(action.device||pmText('自动选择','Automatic'))+'\n'+
+      pmText('权限：','Access: ')+action.access+(action.network?' + '+pmText('联网','network'):'')+'\n'+
+      pmText('验收条件：','Criteria: ')+(action.acceptanceCriteria||[]).join('；')+'\n'+
+      pmText('时间要求：','Time: ')+(action.time?JSON.stringify(action.time):pmText('无','None'));
+    detail.hidden=false;
+  }catch{}
+}
 const phase=()=>document.getElementById('pm-phase');
 const stopButton=()=>document.getElementById('pm-stop');
 
-function startPlanning(id,text){
-  planning={id,text,stopping:false};
+function startPlanning(id,text,isRetry=false){
+  planning={id,text,isRetry,stopping:false};
   phase().textContent=pmText('正在规划…','Planning…');
   stopButton().hidden=false;
   renderChat();
@@ -44,9 +72,13 @@ function draftEnabled(){
 function saveDraft(){
   if(!draftOwner||!draftEnabled())return;
   try{
-    if(input.value)sessionStorage.setItem(draftKey(),input.value);
-    else sessionStorage.removeItem(draftKey());
-  }catch{}
+    if(input.value){
+      sessionStorage.setItem(draftKey(),input.value);
+      // Keep the unconfirmed scope until the user has reviewed it.
+      if(!draftReview)sessionStorage.setItem(draftScopeKey(),JSON.stringify({version:1,text:input.value,project:options.project||'',device:options.device||'',criteria:options.acceptanceCriteria,hadRights:options.access!=='read'||options.network,timeDraft:timeDraft()}));
+      else if(draftReview.saved)sessionStorage.setItem(draftScopeKey(),JSON.stringify({...draftReview.saved,text:input.value,timeDraft:timeDraft()}));
+    }else{sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());draftReview=null;draftReviewNotice();}
+  }catch{try{sessionStorage.removeItem(draftScopeKey());}catch{}}
 }
 function setupComposer(owner){
   // Project completions use the current device list on each refresh. A
@@ -54,13 +86,29 @@ function setupComposer(owner){
   if(owner!==draftOwner){
     draftOwner=owner;
     document.getElementById('pm-draft').checked=draftEnabled();
-    try{input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';}catch{}
+    options=fresh();draftReview=null;draftPending=false;pendingRetry=null;retrySelected=false;clearTime();
+    try{
+      const rawPending=draftEnabled()?sessionStorage.getItem(draftPendingKey()):null;
+      draftPending=!!rawPending;
+      try{const saved=JSON.parse(rawPending);if(saved?.version===1&&typeof saved.id==='string'&&typeof saved.key==='string')pendingRetry=saved;}catch{}
+      input.value=draftEnabled()?sessionStorage.getItem(draftKey())??'':'';
+      if(input.value){
+        const raw=sessionStorage.getItem(draftScopeKey());
+        let saved=null;try{saved=JSON.parse(raw);}catch{}
+        if(saved?.version===1&&saved.text===input.value&&typeof saved.project==='string'&&typeof saved.device==='string'&&Array.isArray(saved.criteria)&&saved.criteria.every(c=>typeof c==='string')&&typeof saved.hadRights==='boolean'&&Boolean(saved.project)===Boolean(saved.device)){
+          options={...fresh(),...(saved.project?{project:saved.project,device:saved.device}:{}),acceptanceCriteria:saved.criteria};
+          restoreTimeDraft(saved.timeDraft);
+          if(saved.project||saved.criteria.length||saved.hadRights)draftReview={legacy:false,saved};
+        }else draftReview={legacy:true};
+      }
+    }catch{input.value='';}
+    scopeLabel();draftReviewNotice();draftPendingNotice();
   }
   updateProjectControls();
 }
 function clearConversationMemory(){
   exportAbort?.abort();
-  historyGeneration++;archived=[];archivedTickets=[];historyRevision=0;archiveCursor=null;endPlanning('');
+  historyGeneration++;archived=[];archivedTickets=[];historyRevision=0;archiveCursor=null;ticketCursor=null;archiveFilters=null;endPlanning('');
   document.getElementById('pm-history-output').replaceChildren();
   document.getElementById('pm-completions').replaceChildren();
 }
@@ -81,25 +129,49 @@ function updateProjectControls(){
 
 function pmTicketLink(id){
   const link=document.createElement('a');
-  link.textContent=pmText('打开工单详情','Open ticket details');
+  link.textContent=pmText('打开工单详情（新标签页）','Open ticket details (new tab)');
   link.href='/ticket?'+new URLSearchParams({id});
+  link.target='_blank';link.rel='noopener';
   return link;
 }
 
-async function readHistory(reset=false){
-  if(!usable())return;
+function setHistoryBusy(busy){
+  historyBusy=busy;
+  document.getElementById('pm-history-more').disabled=busy;
+  document.getElementById('pm-history-tickets-more').disabled=busy;
+}
+
+async function readHistory(reset=false,kind='messages'){
+  if(!usable()||(!reset&&historyBusy))return;
   const generation=++historyGeneration;
   const host=document.getElementById('pm-history-output');
-  const q=document.getElementById('pm-history-search').value.trim();
-  const project=document.getElementById('pm-history-project').value.trim();
-  const state=document.getElementById('pm-history-state').value;
-  const device=document.getElementById('pm-history-device').value.trim();
+  if(reset||!archiveFilters){
+    const q=document.getElementById('pm-history-search').value.trim();
+    const project=document.getElementById('pm-history-project').value.trim();
+    const state=document.getElementById('pm-history-state').value;
+    const device=document.getElementById('pm-history-device').value.trim();
+    const date=document.getElementById('pm-history-from').value;
+    const end=document.getElementById('pm-history-to').value;
+    const start=date?new Date(date+'T00:00:00'):null;
+    const next=end?new Date(end+'T00:00:00'):null;
+    if(next)next.setDate(next.getDate()+1);
+    archiveFilters={q,project,state,device,from:start?.getTime(),to:next?next.getTime()-1:Date.now()+1000};
+  }
+  const {q,project,state,device,from,to}=archiveFilters;
   const params=new URLSearchParams({q,project,state,device});
-  const date=document.getElementById('pm-history-from').value;
-  const end=document.getElementById('pm-history-to').value;
-  if(date)params.set('from',String(Date.parse(date+'T00:00:00Z')));
-  if(end)params.set('to',String(Date.parse(end+'T23:59:59.999Z')));
-  if(!reset&&archiveCursor!=null)params.set('before',String(archiveCursor));
+  if(from!=null)params.set('from',String(from));
+  if(to!=null)params.set('to',String(to));
+  if(!reset){
+    if(kind==='messages'){
+      if(archiveCursor==null)return;
+      params.set('before',String(archiveCursor));params.set('tickets','0');
+    }else{
+      if(ticketCursor==null)return;
+      params.set('ticketBeforeUpdated',String(ticketCursor.updatedAt));
+      params.set('ticketBeforeId',ticketCursor.taskId);params.set('messages','0');
+    }
+  }
+  setHistoryBusy(true);
   try{
     const response=await fetch('/api/pm/history?'+params,{headers:accountHeaders(),signal:AbortSignal.timeout(8000),cache:'no-store'});
     if(generation!==historyGeneration)return;
@@ -107,9 +179,17 @@ async function readHistory(reset=false){
     if(!response.ok)throw Error();
     const data=await response.json();
     if(generation!==historyGeneration)return;
-    archived=reset?data.messages:archived.concat(data.messages);
-    if(reset){archivedTickets=data.tickets;historyRevision=data.revision;}
-    archiveCursor=data.before;
+    if(reset||kind==='messages'){
+      archived=reset?data.messages:archived.concat(data.messages);
+      archiveCursor=data.before;
+    }
+    if(reset||kind==='tickets'){
+      const rows=new Map((reset?[]:archivedTickets).map(ticket=>[ticket.taskId,ticket]));
+      for(const ticket of data.tickets)rows.set(ticket.taskId,ticket);
+      archivedTickets=[...rows.values()].sort((a,b)=>b.updatedAt-a.updatedAt||b.taskId.localeCompare(a.taskId));
+      ticketCursor=data.ticketBefore;
+    }
+    if(reset)historyRevision=data.revision;
     const content=document.createDocumentFragment();
     for(const message of archived){
       const row=document.createElement('article');
@@ -125,24 +205,38 @@ async function readHistory(reset=false){
         box.setAttribute('data-pm-queued','');
         label.append(box,ticket.objective);row.append(label);
       }else row.append(ticket.objective);
-      row.append(' · ',pmTicketLink(ticket.taskId));content.append(row);
+      const time=document.createElement('time');time.dateTime=new Date(ticket.updatedAt).toISOString();time.textContent=new Date(ticket.updatedAt).toLocaleString();
+      row.append(' · ',time,' · ',pmTicketLink(ticket.taskId));content.append(row);
     }
     host.replaceChildren(content);
     if(!host.childElementCount)host.textContent=pmText('没有匹配的对话或工单。','No matching messages or tickets.');
     document.getElementById('pm-history-more').hidden=archiveCursor==null;
+    document.getElementById('pm-history-tickets-more').hidden=ticketCursor==null;
   }catch{if(generation===historyGeneration)host.textContent=pmText('历史读取失败，请重试。','Could not load history. Try again.');}
+  finally{if(generation===historyGeneration)setHistoryBusy(false);}
 }
 
 stopButton().onclick=stopPlanning;
+document.getElementById('pm-draft-pending-retry').onclick=()=>{if(!pendingRetry)return;retrySelected=true;warn(pmText('请核对原文、目标和权限后点发送；改动后的内容不能使用原编号。','Review the original text, target and permissions, then send. Changes cannot reuse the original ID.'));};
+document.getElementById('pm-draft-pending-continue').onclick=()=>{retry=null;markDraftPending(false);};
 document.getElementById('pm-draft').onchange=event=>{
   try{
     sessionStorage.setItem(draftMode,event.target.checked?'on':'off');
-    if(!event.target.checked&&draftOwner)sessionStorage.removeItem(draftKey());
-    else saveDraft();
+    if(!event.target.checked&&draftOwner){sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());sessionStorage.removeItem(draftPendingKey());}
+    else {saveDraft();if(draftPending)markDraftPending(true,pendingRetry);}
   }catch{}
 };
 document.getElementById('pm-history-form').onsubmit=event=>{event.preventDefault();void readHistory(true);};
-document.getElementById('pm-history-more').onclick=()=>void readHistory();
+document.getElementById('pm-history-more').onclick=()=>void readHistory(false,'messages');
+document.getElementById('pm-history-tickets-more').onclick=()=>void readHistory(false,'tickets');
+for(const id of ['search','project','state','device','from','to']){
+  document.getElementById('pm-history-'+id).addEventListener('input',()=>{
+    historyGeneration++;setHistoryBusy(false);archiveCursor=null;ticketCursor=null;archiveFilters=null;
+    document.getElementById('pm-history-more').hidden=true;
+    document.getElementById('pm-history-tickets-more').hidden=true;
+    document.getElementById('pm-history-output').textContent=pmText('筛选条件已更改，请重新搜索。','Filters changed. Search again.');
+  });
+}
 document.getElementById('pm-history-toggle').onclick=()=>{
   const dialog=document.getElementById('pm-history');
   dialog.showModal();void readHistory(true);

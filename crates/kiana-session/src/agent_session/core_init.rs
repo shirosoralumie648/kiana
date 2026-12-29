@@ -3,7 +3,7 @@
 
 mod startup_context;
 mod telemetry_init;
-use startup_context::{read_registry, startup_continuity};
+use startup_context::{read_registry, session_execution_refusal, startup_continuity};
 
 use super::memory_runtime::resolve_session_memory_resolution;
 use super::nested_instructions::NestedInstructionState;
@@ -101,6 +101,7 @@ impl Core {
             resource_loader,
             custom_tools,
             model_runtime,
+            account_bound,
             cache_warmer,
             initial_active_tool_names,
             uses_default_tools,
@@ -140,18 +141,8 @@ impl Core {
             continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取 writer lease 再取 execution claim，被拒绝的进程不得写合成 tool result，Busy 路径零写入。
-        let writer_lease_refusal = session_manager
-            .acquire_existing_writer_lease()
-            .err()
-            .map(|error| error.to_string());
-        let execution_refusal = writer_lease_refusal.or_else(|| {
-            continuity.as_ref().and_then(|runtime| {
-                runtime
-                    .begin_session(session_manager.get_session_id())
-                    .err()
-            })
-        });
+        let execution_refusal =
+            session_execution_refusal(&mut session_manager, continuity.as_deref());
         // plan / plan-mode 状态从会话里的 `plan-mode` 自定义条目恢复（最新的生效）。
         let plan_state = plan_state_from_entries(&session_manager.get_branch(None));
         let snapshot = Arc::new(SessionSnapshot::new(&session_manager));
@@ -175,7 +166,6 @@ impl Core {
         // `prepareRequest` reject 后 `handleRunFailure` 生成的错误 assistant 消息。
         let original_stream = agent.stream_function();
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
-        // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
         let subagent_stream_is_builtin = Arc::new(AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
@@ -227,12 +217,12 @@ impl Core {
             let guard_original_stream = Arc::clone(&original_stream);
             let guard_self_ref = Arc::clone(&self_ref);
             agent.set_stream_function_guard(Some(Arc::new(move |replacement: StreamFn| {
-                if Arc::ptr_eq(&replacement, &guard_standard) {
+                if account_bound || Arc::ptr_eq(&replacement, &guard_standard) {
                     *lock(&guard_class) = None;
                     // 恢复本会话的包装：子代理也回到构造时的原始流函数。
                     *lock(&guard_subagent_stream) = Arc::clone(&guard_original_stream);
                     guard_subagent_builtin.store(builtin_stream_function, Ordering::SeqCst);
-                    return replacement;
+                    return Arc::clone(&guard_standard);
                 }
                 let builtin = Arc::ptr_eq(&replacement, &stream_simple_stream_fn());
                 *lock(&guard_class) = Some(builtin);
@@ -393,7 +383,6 @@ impl Core {
             diagnostics: config_diagnostics,
         };
         startup.phase("hooks");
-        let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
         startup.finish_session();
         let root_instructions = resource_loader.get_instructions();
@@ -412,9 +401,10 @@ impl Core {
             )),
             settings_manager,
             model_runtime,
+            account_bound,
             cache_warmer,
+            shell_cwd: Arc::new(ShellCwdState::new(cwd.as_str())),
             cwd,
-            shell_cwd,
             scoped_models: Mutex::new(scoped_models),
             initial_active_tool_names,
             uses_default_tools: uses_default_tools.unwrap_or(false),
@@ -456,7 +446,6 @@ impl Core {
             memory_resolution: Mutex::new(memory_resolution),
             output_language_override,
             continuity,
-            pending_checkpoints: Mutex::new(Vec::new()),
             side_session: Mutex::new(side::SideState::default()),
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),
             recovery_lock: tokio::sync::Mutex::new(()),
@@ -1097,7 +1086,6 @@ impl Core {
             *will_retry = self.will_retry_fast_mode(message);
         }
         if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
-            self.flush_checkpoint_mappings();
             *lock(&self.fallback_turn) = post_run::FallbackTurn::default();
             lock(&self.last_fast_mode_request).take();
             lock(&self.fast_mode_retry).take();

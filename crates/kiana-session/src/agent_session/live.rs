@@ -3,6 +3,11 @@
 use super::*;
 
 impl AgentSession {
+    /// Whether this session's model requests require a fixed account.
+    pub fn has_account_binding(&self) -> bool {
+        self.core.account_bound
+    }
+
     // A session can navigate to another history without replacing Core. A new
     // history needs a fresh sender even when the old subscribers still exist.
     pub(crate) fn live_orchestration(

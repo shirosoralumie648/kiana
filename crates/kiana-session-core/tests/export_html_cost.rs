@@ -5,7 +5,7 @@
 //!
 //! 1. 断言 `template.js` 仍包含同一对边界（函数完整、顺序正确）；
 //! 2. 断言导出的 base64 载荷里 `usage.cost` 的 totals 与分量逐字幸存（JS 数字格式：
-//!    `0` 而不是 `0.0`），并与 TS 导出逐字节相同。
+//!    `0` 而不是 `0.0`），除迁移后的 v4 头部外，与 TS 导出逐字节相同。
 
 use base64::Engine as _;
 use kiana_session_core::export::index::{ExportOptions, export_from_file};
@@ -60,7 +60,7 @@ fn uses_recorded_totals_while_falling_back_to_component_sums_for_old_sessions() 
     let payload = export_payload();
     assert_eq!(
         payload, EXPECTED_PAYLOAD,
-        "payload must match TS byte for byte"
+        "payload must match the TS baseline with the migrated v4 header"
     );
 
     // 第一条：total = 0.9（provider 汇报值），分量 0.1 + 0.2 + 0 + 0。

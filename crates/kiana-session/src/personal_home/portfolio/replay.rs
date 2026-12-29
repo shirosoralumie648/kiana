@@ -86,3 +86,21 @@ fn failed_import_does_not_spend_the_offer() {
     assert!(receive(root, "malformed").is_err());
     assert_eq!(receive(root, &id).unwrap(), id);
 }
+
+// Prepare a claimed ticket through the portfolio transaction without starting a worker.
+pub(crate) fn claim_for_team_test(root: &Path, id: &str) -> Result<()> {
+    update(root, |state| {
+        let ticket = state
+            .tickets
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or("missing ticket")?;
+        ticket.archive_receipt(None);
+        ticket.state = State::Running;
+        ticket.reserved_run_id = Some(crate::subagent::new_run_id().0);
+        ticket.receipt = None;
+        ticket.site_check = None;
+        ticket.updated_at_ms = timestamp();
+        Ok(())
+    })
+}

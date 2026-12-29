@@ -25,12 +25,11 @@ import tempfile
 import unittest
 from unittest import mock
 from urllib import error as urllib_error
-from urllib import request as urllib_request
+from urllib import parse as urllib_parse
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import check_release_artifacts
 import release
 import release_packages as rp
 
@@ -470,9 +469,6 @@ class TestLayoutResolution(unittest.TestCase):
         with mock.patch.object(rp, "_fetch_tag_layout_source", return_value="nothing"):
             with self.assertRaises(ValueError):
                 rp.resolve_layout(TAG, self.sums)
-
-
-from urllib import parse as urllib_parse
 
 
 def git_blob_sha(raw: bytes) -> str:
@@ -2085,7 +2081,6 @@ class TestSubmitWinget(_PublishBase):
         secret = "ghp_WingetPayloadSecretToken123456789"
         env = {"WINGET_TOKEN": secret}
         manifest_dir = self.make_manifests()
-        full_guide = rp.winget_manual_guide(TAG, BASE, REPO)
         guide_needles = ("wingetcreate new", "wingetcreate update", "NestedInstallerType: portable", "方式二", f"package-manifests-{TAG}", "manifests/s/Shirosoralumie648/Kiana/0.2.0/")
 
         malformed_user_payloads = ([], {"id": 123}, {"login": None}, {"login": "bad login!!"}, "nope")
@@ -2553,7 +2548,7 @@ class TestWorkflowAndRepoContract(unittest.TestCase):
         self.assertIn("needs: [prepare, gates, desktop, ide, build, cloud, verify, attest, release, promote]", self.blocks["record"])
         self.assertIn("needs: [prepare, verify]", self.blocks["promote"])
         for name in ("promote", "record"):
-            cond = [l for l in self.blocks[name].splitlines() if l.startswith("    if: ")]
+            cond = [line for line in self.blocks[name].splitlines() if line.startswith("    if: ")]
             self.assertTrue(cond and cond[0].startswith("    if: ${{ inputs.automatic && "), cond)
 
     def test_wave_d1_and_rust_doc_invariants_still_hold(self):
@@ -2909,13 +2904,13 @@ class TestDownloadPageHtml(unittest.TestCase):
 
         # Static hrefs stay on latest release page; archive labels match their platform (#35).
         link_pairs = list(zip(parser.links, parser.link_texts))
-        asset_pairs = [(l, t) for l, t in link_pairs if "data-asset-platform" in l or "data-asset-kind" in l]
+        asset_pairs = [(link, t) for link, t in link_pairs if "data-asset-platform" in link or "data-asset-kind" in link]
         self.assertGreaterEqual(len(asset_pairs), 8)
         for link, _ in asset_pairs:
             self.assertEqual(link.get("href"), LATEST_RELEASE_URL, link)
-        archive_pairs = [(l, t) for l, t in asset_pairs if l.get("data-asset-kind") == "archive"]
+        archive_pairs = [(link, t) for link, t in asset_pairs if link.get("data-asset-kind") == "archive"]
         self.assertEqual(len(archive_pairs), 4, f"expected 4 archive buttons, got {len(archive_pairs)}")
-        plats = [l.get("data-asset-platform") for l, _ in archive_pairs]
+        plats = [link.get("data-asset-platform") for link, _ in archive_pairs]
         self.assertEqual(sorted(plats), sorted(ARCH_LABEL_TO_PLATFORM.values()),
                          f"archive platforms must be the 4 supported targets once each, got {plats}")
         labels = [t for _, t in archive_pairs]
@@ -3934,7 +3929,7 @@ class TestCrossDocumentContracts(unittest.TestCase):
     def test_readme_first_screen_and_crate_count(self):
         self.assertNotIn("releases/tag/", self.readme)
         lines = self.readme.splitlines()
-        link_rows = [l for l in lines[:8] if "releases/latest" in l]
+        link_rows = [line for line in lines[:8] if "releases/latest" in line]
         self.assertTrue(link_rows, "first screen must link to releases/latest")
         self.assertNotIn("v0.1.0", link_rows[0])
         self.assertIn("](docs/download.html)", self.readme)
@@ -4269,9 +4264,9 @@ class _BashBlockSandbox:
         if fail:
             lines.append("exit 7")
         lines += [
-            f'root="${{KIANA_INSTALL_ROOT:-$HOME/.kiana}}"',
+            'root="${KIANA_INSTALL_ROOT:-$HOME/.kiana}"',
             'mkdir -p "$root/bin" || exit 1',
-            f'cat > "$root/bin/kiana" <<\'EOF_K\'\n#!/usr/bin/env bash\necho FAKE_KIANA_OK "$@"\nEOF_K',
+            'cat > "$root/bin/kiana" <<\'EOF_K\'\n#!/usr/bin/env bash\necho FAKE_KIANA_OK "$@"\nEOF_K',
             'chmod 755 "$root/bin/kiana" || exit 1',
         ]
         if body_extra:
@@ -4498,7 +4493,7 @@ class TestInstallAndManualBlocksBehavior(unittest.TestCase):
     def test_manual_sums_zero_or_multiple_entries_rejected(self):
         bin_dir = self._prepopulate_bin()
         before = {p.name: p.read_bytes() for p in bin_dir.iterdir()}
-        archive = self._write_release("v0.3.0", "linux-x86_64", {
+        self._write_release("v0.3.0", "linux-x86_64", {
             "kiana": "#!/bin/sh\necho OK\n",
             "kiana-rpc": "#!/bin/sh\necho OK\n",
             "kiana-host": "#!/bin/sh\necho OK\n",

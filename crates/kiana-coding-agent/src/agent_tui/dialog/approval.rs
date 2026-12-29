@@ -363,6 +363,41 @@ impl Dialog {
         }
     }
 
+    pub(super) fn render_too_small(
+        &mut self,
+        t: Theme,
+        cols: usize,
+        rows: usize,
+        screen: &mut Hits<Target>,
+    ) -> String {
+        if self.action.is_some() {
+            self.selected = self.count().saturating_sub(1);
+        } else if self.plan {
+            self.selected = 0;
+        }
+        screen.row(
+            0,
+            1 + usize::from(self.guard.banner),
+            8,
+            Target::Key("\x1b"),
+        );
+        let mut fallback = Vec::new();
+        if self.guard.banner {
+            fallback.push(t.ink(
+                Hint,
+                &clip(
+                    &self.locale.text("native.approval.draft_note_short"),
+                    cols.saturating_sub(1),
+                ),
+            ));
+        }
+        fallback.extend([
+            t.ink(Peach, &self.locale.text("native.approval.reveal")),
+            t.key("Esc", &self.locale.text("native.key.cancel")),
+        ]);
+        t.frame(&fallback, cols, rows, None)
+    }
+
     pub(super) fn finish_frame(
         &self,
         mut context: Vec<String>,
@@ -373,15 +408,24 @@ impl Dialog {
     ) -> Vec<String> {
         if self.guard.banner {
             let w = width.saturating_sub(4).max(2);
-            let note = t.ink(
-                Hint,
-                &clip("有一条等你批准：打字先记入输入框，Tab 切到审批卡", w),
-            );
+            let full_note = self.locale.text("native.approval.draft_note");
+            let note_text = if kiana_tui::text::visible_width(&full_note) <= w {
+                full_note
+            } else {
+                self.locale.text("native.approval.draft_note_short")
+            };
+            let note = t.ink(Hint, &clip(&note_text, w));
             let mut banner = vec![];
             if !self.guard.draft_preview.is_empty() {
                 banner.push(t.ink(
                     Hint,
-                    &format!("  草稿：{}", clip(&self.guard.draft_preview, w)),
+                    &format!(
+                        "  {}",
+                        self.locale.format(
+                            "native.approval.draft_preview",
+                            &[("draft", &clip(&self.guard.draft_preview, w))],
+                        )
+                    ),
                 ));
             }
             banner.push(note);

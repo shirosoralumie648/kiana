@@ -247,7 +247,7 @@ mod session_manager_in_memory_with_preloaded_entries {
             other => panic!("expected message entry, got {other:?}"),
         };
 
-        assert_eq!(session.get_header().unwrap().version, Some(3.0));
+        assert_eq!(session.get_header().unwrap().version, Some(4.0));
         assert_eq!(restored.message.role(), "custom");
         assert_eq!(restored.id, "abc12345");
     }

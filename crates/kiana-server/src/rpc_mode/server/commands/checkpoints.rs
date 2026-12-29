@@ -2,7 +2,7 @@
 //! mapping before restoration so a stale picker cannot restore a later turn.
 use super::{AgentSessionFacade, RpcResponse, success_response};
 use kiana_session::agent_session::{AgentSession, rewind::RewindMode};
-use kiana_session::checkpoint::{RestoreUndoFile, apply_restore_undo};
+use kiana_session::checkpoint::{RestoreUndoFile, apply_restore_undo_report};
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -101,8 +101,8 @@ async fn undo_checkpoint(
             .map_err(|e| e.to_string())?;
     }
     let code = !state.files.is_empty();
-    let restored = match apply_restore_undo(session.cwd(), &mut state.files) {
-        Ok(restored) => restored,
+    let report = match apply_restore_undo_report(session.cwd(), &mut state.files) {
+        Ok(report) => report,
         Err(error) => {
             if state.conversation {
                 let _ = session.undo_rewind_conversation(state.previous_leaf.as_deref(), leaf);
@@ -113,7 +113,8 @@ async fn undo_checkpoint(
     let conversation = state.conversation;
     *saved = None;
     Ok(json!({
-        "restored": restored,
+        "restored": report.restored,
+        "retainedOriginals": retained_originals(&report.retained_originals),
         "code": code,
         "conversation": conversation,
     }))
@@ -204,7 +205,8 @@ pub(crate) async fn checkpoint_action(
                 "userEdits":c.map(|r| &r.skipped_user_edits),
                 "untracked":c.map(|r| &r.skipped_no_ledger),
                 "unsupported":c.map(|r| &r.skipped_unsupported),
-                "unrestored":details(c.map(|r| &r.skipped_details))
+                "unrestored":details(c.map(|r| &r.skipped_details)),
+                "retainedOriginals": c.map(|r| retained_originals(&r.retained_originals))
             });
             undo = report
                 .code
@@ -248,4 +250,16 @@ fn list_points(
         }));
     }
     json!({"sessionId":session.session_id(), "leafId":leaf, "points":points})
+}
+
+fn retained_originals(items: &[kiana_session::checkpoint::RetainedOriginal]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            json!({
+                "path": item.path,
+                "recoveryPath": item.recovery_path,
+            })
+        })
+        .collect()
 }

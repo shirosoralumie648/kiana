@@ -469,6 +469,23 @@ async fn direct_reject_skips_later_modifying_calls_and_stops_turn() {
             "{denied}"
         );
 
+        let details = h
+            .session
+            .messages()
+            .into_iter()
+            .find_map(|message| match message {
+                AgentMessage::Standard(Message::ToolResult(result))
+                    if result.tool_call_id == "call-reject" =>
+                {
+                    result.details
+                }
+                _ => None,
+            })
+            .expect("denial carries display metadata");
+        assert_eq!(details["kianaUserDenial"]["step"], 1);
+        assert_eq!(details["kianaUserDenial"]["stopped"], true);
+        assert_eq!(details["kianaUserDenial"]["reason"], "");
+
         let skipped = tool_text_by_id(&h, "call-skip");
         assert!(skipped.contains("因为前一步被拒绝，没有执行"), "{skipped}");
 

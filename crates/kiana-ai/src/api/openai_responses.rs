@@ -865,16 +865,12 @@ async fn run_responses_inner(
         body: Some(crate::http::json_body(&params)),
         timeout_ms: options.base.timeout_ms,
     };
-    // 除最终响应外还返回最后一次失败信息：HTTP 非 2xx 时 SDK 错误对象带 status 与解析后的
-    // body，catch 需要用它格式化（见 `ResponsesRunError.last_failure`）。
+    // 最终失败保留 provider 的 status 与响应体。
     let (response, last_failure) = request_with_retry(
         client,
         request,
-        options.base.signal.clone(),
-        super::upstream_gateway::provider_retry_limit(&options.base),
-        options.base.max_retry_delay_ms,
+        &options.base,
         options.base.upstream_gateway.is_none(),
-        options.base.on_retry.clone(),
     )
     .await;
     let response = response.map_err(|error| ResponsesRunError {
@@ -990,10 +986,9 @@ async fn run_responses(
         (configuration_update_effort.as_deref(), replay.as_ref()),
     )
     .await;
-    let Err(failure) = result else {
+    let Err(mut failure) = result else {
         return;
     };
-    // 取消优先：即使错误本身是 HTTP/解析失败，只要 signal 已触发就按 aborted 上报。
     let aborted = options
         .base
         .signal
@@ -1004,8 +999,7 @@ async fn run_responses(
     } else {
         StopReason::Error
     };
-    // 前缀只区分大小写敏感的字面量 `OpenAI` 与其它 provider 名；`format_thrown_error`
-    // 在没有 status/body 时返回纯 message，有则在前面拼 `<prefix> (<status>): `。
+    // 保留 OpenAI 的专用大小写形式。
     let prefix = format!(
         "{} API error",
         if model.provider == "openai" {
@@ -1014,9 +1008,10 @@ async fn run_responses(
             model.provider.as_str()
         }
     );
+    let retry =
+        crate::utils::provider_retry::RateLimitRetry::import_error(output, &mut failure.error);
     let error_message = format_thrown_error(failure.error, failure.last_failure, Some(&prefix));
-    // Sign in with ChatGPT 与其它应用共享订阅额度；ChatGPT Business 还有工作区级上限。
-    // 两个判定都是**子串包含**，因此错误正文里带 code 也能命中；提示语是用户可见文案，改动需同步测试。
+    // 订阅额度错误按服务返回的 code 附加指引。
     output.error_message = Some(
         if error_message.contains("subscription_sharing_usage_limit_exceeded") {
             format!("{error_message}\nCheck your ChatGPT usage: {CHATGPT_USAGE_URL}")
@@ -1029,15 +1024,13 @@ async fn run_responses(
         },
     );
     if let Some(message) = output.error_message.take() {
-        output.error_message = Some(hosted_failure.message(message, aborted));
+        output.error_message = Some(hosted_failure.message_with_retry(message, aborted, retry));
     }
-    // 事件 reason 与 stop_reason 同源：消费方只看事件也能区分取消与失败。
     let reason = if aborted {
         ErrorReason::Aborted
     } else {
         ErrorReason::Error
     };
-    // 先推 error 事件（会顺带写入 durationMs），再用同一份消息提交 `end` 的结果。
     let _ = stream.push(crate::types::AssistantMessageEvent::Error {
         reason,
         error: Box::new(output.clone()),

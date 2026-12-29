@@ -81,7 +81,8 @@ pub async fn identify(
             return Ok(user);
         }
     }
-    if req.method() == Method::Get
+    if (req.method() == Method::Get
+        || (req.method() == Method::Post && query(&req.url()?, "ack").as_deref() == Some("1")))
         && req.path() == "/api/pm/push"
         && let Some(token) = cookie(req, PUSH_COOKIE)?
     {

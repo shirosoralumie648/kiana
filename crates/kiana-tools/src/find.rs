@@ -866,7 +866,7 @@ fn build_result(
     lines: &[String],
     effective_limit: f64,
     matched: usize,
-    scan_limit: Option<usize>,
+    scan_limit: Option<(usize, FindSortOrder)>,
     search_display: &str,
 ) -> AgentToolResult<JsonValue> {
     let result_limit_reached = (matched as f64) >= effective_limit;
@@ -905,10 +905,8 @@ fn build_result(
             details.insert("truncation".to_string(), value);
         }
     }
-    if let Some(scan_limit) = scan_limit {
-        notices.push(format!(
-            "Find exceeded tools.find.maxScanEntries ({scan_limit}). Skipped modification-time scan and applied the result limit in path order"
-        ));
+    if let Some((scan_limit, sort)) = scan_limit {
+        notices.push(local_find::scan_limit_notice(sort, scan_limit));
     }
     if !notices.is_empty() {
         output.push_str(&format!("\n\n[{}]", notices.join(". ")));
@@ -991,9 +989,9 @@ impl FindExecute {
         signal: Option<&CancellationToken>,
         effective_limit: f64,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        let scan_limit = (self.options.sort == FindSortOrder::Mtime
-            && matched > self.options.max_scan_entries)
-            .then_some(self.options.max_scan_entries);
+        let output_limit = effective_limit.ceil() as usize;
+        let max_scan_entries = self.options.max_scan_entries;
+        let scan_limit = (matched > max_scan_entries).then_some(max_scan_entries);
         if self.options.sort == FindSortOrder::Mtime && scan_limit.is_none() {
             let mut by_mtime = Vec::with_capacity(paths.len());
             for path in paths {
@@ -1013,14 +1011,15 @@ impl FindExecute {
         } else {
             paths.sort_unstable();
         }
-        paths.truncate(effective_limit.ceil() as usize);
+        paths.truncate(self.options.max_scan_entries.max(output_limit));
+        paths.truncate(output_limit);
         let lines: Vec<_> = paths.into_iter().map(|path| path.display).collect();
         let search_display = crate::path_utils::display_path_relative_to(search_path, &self.cwd);
         Ok(build_result(
             &lines,
             effective_limit,
             matched,
-            scan_limit,
+            scan_limit.map(|limit| (limit, self.options.sort)),
             &search_display,
         ))
     }

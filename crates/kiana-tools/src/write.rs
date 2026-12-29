@@ -320,7 +320,7 @@ impl ToolDefinitionExecute for WriteExecute {
                 let dir = dirname(&real_path);
                 check_abort(signal)?;
 
-                let (old_text, detected) =
+                let (old_text, detected, before_sha) =
                     encoding_io::load_existing_text(remote, &read_state, &real_path, prior_hash)
                         .await?;
                 let content = encoding_io::apply_line_endings(content, old_text.as_deref());
@@ -364,6 +364,9 @@ impl ToolDefinitionExecute for WriteExecute {
                 .await?;
                 // 写成功后旧读快照立即失效；用写出的字节建立新基线（见 read 模块文档）。
                 read_state.record_write(&real_path, &final_bytes, true);
+                if remote.is_none() {
+                    crate::write_evidence::record(before_sha, &final_bytes);
+                }
                 check_abort(signal)?;
 
                 let display_path = display_path_relative_to(&absolute_path, &cwd);

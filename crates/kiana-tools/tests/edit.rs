@@ -547,7 +547,7 @@ async fn matches_unicode_dashes_and_nbsp() {
     )
     .await
     .expect("fuzzy nbsp");
-    assert!(read(&nbsp).contains("universe"));
+    assert_eq!(read(&nbsp), "hello\u{00a0}universe\n");
 }
 
 #[tokio::test]
@@ -711,7 +711,7 @@ async fn supports_fuzzy_matching_in_multi_edit_mode() {
     .expect("fuzzy multi");
     assert_eq!(
         read(&file),
-        "console.log(\u{2018}world\u{2019});\nhello universe\n"
+        "console.log(\u{2018}world\u{2019});\nhello\u{00a0}universe\n"
     );
 }
 

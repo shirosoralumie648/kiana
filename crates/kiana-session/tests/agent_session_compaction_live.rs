@@ -83,6 +83,7 @@ async fn create_session(in_memory: bool) -> LiveHarness {
         resource_loader,
         custom_tools: Vec::new(),
         model_runtime: runtime,
+        account_bound: false,
         cache_warmer: None,
         initial_active_tool_names: None,
         uses_default_tools: Some(true),

@@ -397,14 +397,15 @@ nodes:
     let (paused, ()) = tokio::join!(run.run_until_blocked(), async {
         host.started.notified().await;
         assert!(matches!(run.status(), WorkflowStatus::Running { node_id } if node_id == "plan"));
-        run.pause_downstream();
+        run.try_pause_downstream().unwrap();
         host.release.notify_one();
     });
     assert_eq!(paused.unwrap(), WorkflowStatus::Paused);
     assert!(run.checkpoint("plan").unwrap().is_some());
     assert!(run.checkpoint("signoff").unwrap().is_none());
 
-    run.resume_downstream();
+    let pause_id = run.pause_id().unwrap();
+    run.resume_downstream_at(pause_id.as_deref()).unwrap();
     assert!(matches!(
         run.run_until_blocked().await.unwrap(),
         WorkflowStatus::AwaitingHuman(_)
@@ -446,8 +447,7 @@ nodes:
 }
 
 struct RetryHost {
-    scouts: Cell<usize>,
-    retry_started: Notify,
+    first_failure: Notify,
 }
 
 impl kiana_session::fleet::FleetExecutor for RetryHost {
@@ -462,14 +462,12 @@ impl kiana_session::fleet::FleetExecutor for RetryHost {
 
         Box::pin(async move {
             if context.configuration().role == "scout" {
-                self.scouts.set(self.scouts.get() + 1);
-                if self.scouts.get() == 1 {
-                    return Err(FleetError::Invalid("retry this member".to_owned()));
-                }
-                self.retry_started.notify_one();
-                std::future::pending().await
+                self.first_failure.notify_one();
+                Err(FleetError::Invalid(
+                    "completion acknowledgement lost".to_owned(),
+                ))
             } else {
-                self.retry_started.notified().await;
+                self.first_failure.notified().await;
                 Ok(FleetRead {
                     output: Some(json!({"winner": "reviewer"})),
                     ..FleetRead::default()
@@ -480,7 +478,7 @@ impl kiana_session::fleet::FleetExecutor for RetryHost {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn first_pass_cancels_an_outstanding_fleet_retry() {
+async fn first_pass_does_not_repeat_a_failed_fleet_member() {
     use kiana_policy::PermissionMode;
     use kiana_session::fleet::{AgentStatus, Fleet, FleetAuthority, registry::RoleRegistry};
     use kiana_session::role_charter::RoleCharterAuthority;
@@ -501,7 +499,7 @@ async fn first_pass_cancels_an_outstanding_fleet_retry() {
                     verification_checks: Default::default(),
                 },
             },
-            Rc::new(RetryHost {scouts: Cell::new(0), retry_started: Notify::new()}),
+            Rc::new(RetryHost {first_failure: Notify::new()}),
         );
         let host = Rc::new(FleetWorkflowHost::new(
             fleet.clone(), None, |_| Err("command execution is not requested".into()),
@@ -526,8 +524,8 @@ nodes:
             .await.unwrap().unwrap();
         assert!(matches!(status, WorkflowStatus::Finished { outcome: Outcome::Passed, output } if output["winner"] == "reviewer"));
         let agents = fleet.list();
-        assert_eq!(agents.len(), 3);
-        assert_eq!(agents.iter().filter(|node| node.agent.status == AgentStatus::Cancelled).count(), 1);
+        assert_eq!(agents.len(), 2);
+        assert!(agents.iter().any(|node| node.agent.status == AgentStatus::Failed));
         assert!(agents.iter().all(|node| node.agent.status.is_terminal()));
     }).await;
 }

@@ -13,10 +13,7 @@ use kiana_protocol::mesh_sync::backup::{
 };
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
 const INVALID: &str = "备份服务返回了无效记录，未继续操作。";
 const NETWORK: &str = "连接备份服务失败。重新联网后执行 kiana backup now 将从已保存的分片继续。";
@@ -302,6 +299,7 @@ impl Reader for Remote {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub(super) stream: String,
     pub(super) label: Option<String>,
@@ -342,6 +340,52 @@ impl Candidate {
     }
 }
 
+/// Read only authenticated first parts while planning. Full payloads are read
+/// one at a time after the user has selected destinations.
+pub(super) async fn select_metadata(
+    reader: &dyn Reader,
+    keys: &Keys,
+    selector: Option<&str>,
+) -> Result<Vec<(Head, Candidate)>> {
+    let mut heads = reader.heads();
+    heads.sort_by_key(|head| std::cmp::Reverse(head.updated_at));
+    let exact_stream = selector.is_some_and(|name| heads.iter().any(|head| head.stream == name));
+    if exact_stream {
+        heads.retain(|head| selector == Some(head.stream.as_str()));
+    }
+    let mut selected = Vec::new();
+    for head in heads {
+        let unknown = |error: String| {
+            if exact_stream {
+                error
+            } else {
+                format!(
+                    "无法识别备份 {} 的来源，不能确认它是否属于所选范围；未写入。请用备份 ID 单独恢复。原因：{error}",
+                    head.stream
+                )
+            }
+        };
+        let first = reader.first(&head, keys).await.map_err(&unknown)?;
+        let (item, _) = Item::decode(&first.1).map_err(&unknown)?;
+        if keys.name(&format!("project/{}", item.project())) != head.project {
+            return Err(unknown("备份项目标识不一致。".into()));
+        }
+        if let Some(name) = selector
+            && name != head.stream
+            && name != item.label()
+            && name != item.project()
+        {
+            continue;
+        }
+        let candidate = Candidate::from_item(&head, &item, None, None);
+        selected.push((head, candidate));
+    }
+    if selected.is_empty() {
+        return Err("没有匹配的完整备份。请用 kiana backup status 查看可恢复的记录。".into());
+    }
+    Ok(selected)
+}
+
 pub(super) async fn select(
     reader: &dyn Reader,
     keys: &Keys,
@@ -349,7 +393,6 @@ pub(super) async fn select(
 ) -> Result<Vec<Candidate>> {
     let mut heads = reader.heads();
     heads.sort_by_key(|head| std::cmp::Reverse(head.updated_at));
-    let mut seen = BTreeSet::new();
     let mut items = Vec::new();
     let mut unknown = Vec::new();
     for head in heads {
@@ -412,9 +455,6 @@ pub(super) async fn select(
             && name != item.label()
             && name != item.project()
         {
-            continue;
-        }
-        if !seen.insert(item.identity()) {
             continue;
         }
         let candidate = match reader.rest(&head, keys, first).await {
