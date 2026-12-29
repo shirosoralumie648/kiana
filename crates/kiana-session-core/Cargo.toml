@@ -19,6 +19,7 @@ uuid = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-json = { workspace = true }
+tokio-util = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true }
@@ -37,7 +38,6 @@ winapi-util = { workspace = true }
 kiana-test-support = { workspace = true }
 insta = { workspace = true }
 regex = { workspace = true }
-tokio-util = { workspace = true }
 pretty_assertions = { workspace = true }
 
 [[test]]
