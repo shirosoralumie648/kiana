@@ -329,3 +329,92 @@ fn cas_reenable_recomputes_from_enable_time_and_rejects_stale_writer() {
     );
     assert_eq!(first.get_job("paused").expect("get"), Some(saved));
 }
+
+#[test]
+fn confirmed_legacy_local_rebuilds_only_reviewed_version_and_preserves_ledger() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let mut legacy = CronJob::new("legacy", "prompt", ScheduleSpec::cron("30 7 * * 1"));
+    legacy.timezone = "Local".into();
+    legacy.next_run_at = Some(100);
+    store.save_job_at(&legacy, 0).expect("save");
+    let mut completed =
+        CronExecution::claimed("done", &legacy, 50, ProcessFingerprint::current(), 50);
+    completed.status = ExecutionStatus::Completed;
+    let mut missed =
+        CronExecution::claimed("missed", &legacy, 20, ProcessFingerprint::current(), 20);
+    missed.status = ExecutionStatus::Missed;
+    store.save_execution(&completed).expect("save completed");
+    store.save_execution(&missed).expect("save missed");
+    let reviewed = store.get_job("legacy").expect("get").expect("job");
+    let mut changed = reviewed.clone();
+    changed.prompt = "changed after review".into();
+    assert!(
+        store
+            .compare_and_swap_job(reviewed.version, &changed)
+            .expect("edit")
+    );
+    assert!(
+        !store
+            .confirm_legacy_local_schedule("legacy", reviewed.version)
+            .expect("stale")
+    );
+    let current = store.get_job("legacy").expect("get").expect("job");
+    assert_eq!(current.next_run_at, Some(100));
+    let before = now_secs();
+    assert!(
+        store
+            .confirm_legacy_local_schedule("legacy", current.version)
+            .expect("confirm")
+    );
+    let restored = store.get_job("legacy").expect("get").expect("job");
+    assert!(restored.next_run_at.expect("next") > before);
+    assert_eq!(
+        restored
+            .local_schedule
+            .as_ref()
+            .map(|snapshot| snapshot.version),
+        Some(1)
+    );
+    assert_eq!(store.get_execution("done").expect("get"), Some(completed));
+    assert_eq!(store.get_execution("missed").expect("get"), Some(missed));
+    assert!(
+        store
+            .confirm_legacy_local_schedule("legacy", restored.version)
+            .is_err()
+    );
+}
+
+#[test]
+fn confirmed_legacy_local_rejects_pending_and_active_execution() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileCronStore::new(dir.path()).expect("store");
+    let mut pending = CronJob::new("pending", "prompt", ScheduleSpec::cron("30 7 * * 1"));
+    pending.timezone = "Local".into();
+    pending.next_run_at = Some(100);
+    pending.pending_slot = Some(50);
+    store.save_job_at(&pending, 0).expect("save pending");
+    assert!(
+        store
+            .confirm_legacy_local_schedule("pending", pending.version)
+            .is_err()
+    );
+    assert_eq!(store.get_job("pending").expect("get"), Some(pending));
+    let mut active = CronJob::new("active", "prompt", ScheduleSpec::cron("30 7 * * 1"));
+    active.timezone = "Local".into();
+    active.next_run_at = Some(100);
+    store.save_job_at(&active, 0).expect("save active");
+    let execution =
+        CronExecution::claimed("running", &active, 50, ProcessFingerprint::current(), 50);
+    store.save_execution(&execution).expect("save execution");
+    assert!(
+        store
+            .confirm_legacy_local_schedule("active", active.version)
+            .is_err()
+    );
+    assert_eq!(store.get_job("active").expect("get"), Some(active));
+    assert_eq!(
+        store.get_execution("running").expect("get"),
+        Some(execution)
+    );
+}

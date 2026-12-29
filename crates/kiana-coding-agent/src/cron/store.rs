@@ -40,40 +40,12 @@ use super::job_state::{
 use super::schedule::{CompiledSchedule, ScheduleError, ScheduleSpec};
 use super::time::now_secs;
 
+mod error;
 mod file;
+mod local;
+pub use error::CronError;
 pub use file::FileCronStore;
-
-/// cron 错误。
-#[derive(Debug, Error)]
-pub enum CronError {
-    /// 调度表达式错误。
-    #[error("schedule error: {0}")]
-    Schedule(#[from] ScheduleError),
-    /// 持久化错误。
-    #[error("cron store error: {0}")]
-    Store(#[from] CronStoreError),
-    /// job 字段不合法。
-    #[error("invalid cron job: {0}")]
-    InvalidJob(String),
-    /// job 不存在。
-    #[error("cron job {0:?} does not exist")]
-    JobNotFound(String),
-    /// execution 不存在。
-    #[error("cron execution {0:?} does not exist")]
-    ExecutionNotFound(String),
-    /// 同一行 delivery 已被 claim。
-    #[error("delivery for execution {0:?} was already claimed")]
-    DeliveryAlreadyClaimed(String),
-    /// delivery 的 owner 已死亡，结果永久 unknown。
-    #[error("delivery for execution {0:?} is permanently unknown")]
-    DeliveryUnknown(String),
-    /// delivery claim token 不匹配。
-    #[error("delivery claim token mismatch for execution {0:?}")]
-    DeliveryTokenMismatch(String),
-    /// 脚本逃逸受管目录。
-    #[error("script {0:?} escapes the managed script directory")]
-    ScriptEscape(String),
-}
+pub use local::LocalScheduleV1;
 
 /// store 错误。
 #[derive(Debug, Error)]
@@ -226,6 +198,9 @@ pub struct CronJob {
     /// 下一次计划时间（epoch 秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<i64>,
+    /// Local cron 槽位的偏移快照；缺失表示旧记录需要人工复核。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_schedule: Option<LocalScheduleV1>,
     /// 已推进但尚未 dispatch 的槽位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_slot: Option<i64>,
@@ -275,6 +250,7 @@ impl CronJob {
             last_error: None,
             stop_notified: false,
             next_run_at: None,
+            local_schedule: None,
             pending_slot: None,
             pending_owner: None,
             last_run_at: None,
@@ -293,6 +269,7 @@ impl CronJob {
         if self.next_run_at.is_none() {
             let compiled = self.compile()?;
             self.next_run_at = compiled.initial_next(now);
+            self.local_schedule = self.local_snapshot(&compiled);
         }
         Ok(())
     }
@@ -464,17 +441,29 @@ fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Opt
     if previous.is_some_and(|old| old.version != job.version) {
         return None;
     }
+    let schedule_changed = previous
+        .is_some_and(|old| old.schedule != saved.schedule || old.timezone != saved.timezone);
+    // Do not abandon an already reserved slot when the configuration changes.
+    if schedule_changed && previous.is_some_and(|old| old.pending_slot.is_some()) {
+        return None;
+    }
     let newly_enabled = previous.map_or(saved.enabled, |old| !old.enabled && saved.enabled);
     if newly_enabled && previous.is_some() {
         saved.pending_slot = None;
         saved.pending_owner = None;
     }
-    if newly_enabled && (previous.is_some() || saved.next_run_at.is_none()) {
-        saved.next_run_at = saved.compile().ok().and_then(|schedule| {
-            schedule
+    if (newly_enabled && (previous.is_some() || saved.next_run_at.is_none()))
+        || (schedule_changed && saved.enabled)
+    {
+        if let Ok(schedule) = saved.compile() {
+            saved.next_run_at = schedule
                 .initial_next(now)
-                .filter(|slot| !schedule.is_one_shot() || *slot >= now)
-        });
+                .filter(|slot| !schedule.is_one_shot() || *slot >= now);
+            saved.local_schedule = saved.local_snapshot(&schedule);
+        } else {
+            saved.next_run_at = None;
+            saved.local_schedule = None;
+        }
     }
     if let Some(old) = previous {
         saved.version = old.version.checked_add(1)?;
@@ -515,6 +504,16 @@ pub trait CronStore: Send + Sync {
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError>;
     /// 乐观并发写；成功时把 `job.version` 设为 `expected + 1`。
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError>;
+    /// 用户复核后按所确认版本重建旧 Local cron 的未来计划；版本冲突返回 false，
+    /// 不自动重试。存在 pending、活跃 execution 或快照时拒绝。
+    fn confirm_legacy_local_schedule(
+        &self,
+        id: &str,
+        expected_version: u64,
+    ) -> Result<bool, CronError> {
+        local::confirm_legacy_local(self, id, expected_version, now_secs())
+    }
+
     /// Whether execution creation can be fenced against the current job.
     fn supports_fenced_execution_start(&self) -> bool {
         false

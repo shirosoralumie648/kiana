@@ -1854,3 +1854,6 @@ async fn failed_start_after_claim_write_is_marked_unknown_and_never_replayed() {
     );
     assert_eq!(store.list_executions().expect("executions").len(), 1);
 }
+
+#[path = "local_tests.rs"]
+mod local_tests;
