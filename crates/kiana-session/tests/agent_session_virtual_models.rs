@@ -792,11 +792,24 @@ fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_window() 
         .await;
         let compacted_before_small = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&compacted_before_small);
+        let dispatched_models = Arc::new(Mutex::new(Vec::new()));
+        let first_model = Arc::clone(&dispatched_models);
+        let second_model = Arc::clone(&dispatched_models);
+        let echo = match echo_response() {
+            FauxResponseStep::Message(message) => message,
+            FauxResponseStep::Factory(_) => panic!("echo fixture must be a message"),
+        };
         routed.harness.set_responses(vec![
-            echo_response(),
-            FauxResponseStep::message_factory(move |_input: FauxResponseInput| {
+            FauxResponseStep::message_factory(move |input: FauxResponseInput| {
+                lock(&first_model).push((input.model.id, input.options.and_then(|o| o.reasoning)));
+                std::future::ready(echo.clone())
+            }),
+            FauxResponseStep::message_factory(move |input: FauxResponseInput| {
                 let flag = Arc::clone(&flag);
+                let second_model = Arc::clone(&second_model);
                 async move {
+                    lock(&second_model)
+                        .push((input.model.id, input.options.and_then(|o| o.reasoning)));
                     flag.store(true, Ordering::SeqCst);
                     faux_assistant_message("small answer", Default::default())
                 }
@@ -817,9 +830,16 @@ fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_window() 
             "compaction finished between the turns"
         );
         assert_eq!(
-            routed.dispatched(),
-            vec!["faux/large:high".to_string(), "faux/small:off".to_string()]
+            *lock(&dispatched_models),
+            vec![
+                (
+                    "large".to_string(),
+                    Some(kiana_ai::types::ThinkingLevel::High)
+                ),
+                ("small".to_string(), None),
+            ]
         );
+        assert_eq!(routed.dispatched(), vec!["faux/small:off".to_string()]);
     });
 }
 
