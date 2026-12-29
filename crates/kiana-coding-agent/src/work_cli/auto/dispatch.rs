@@ -48,8 +48,11 @@ pub(super) async fn run(
                 options,
                 profile,
                 &exe,
-                (root, boundary),
-                state_dir,
+                TakeScope {
+                    root,
+                    boundary,
+                    state_dir,
+                },
                 state,
                 index,
                 output,
@@ -305,17 +308,26 @@ fn remaining(state: &state::AutoState) -> Duration {
     Duration::from_millis(state.max_time_ms.saturating_sub(state.elapsed_ms).max(1))
 }
 
+struct TakeScope<'a> {
+    root: &'a Path,
+    boundary: &'a permissions::Boundary,
+    state_dir: &'a Path,
+}
+
 async fn take(
     options: &args::Options,
     profile: &profile::Profile,
     exe: &Path,
-    scope: (&Path, &permissions::Boundary),
-    state_dir: &Path,
+    scope: TakeScope<'_>,
     state: &mut state::AutoState,
     index: usize,
     output: &Output,
 ) -> Result<(), String> {
-    let (root, boundary) = scope;
+    let TakeScope {
+        root,
+        boundary,
+        state_dir,
+    } = scope;
     let id = state.tickets[index].id.clone();
     kiana_session::personal_home::portfolio::apply_boundary(root, &id, &boundary.text)?;
     state.tickets[index].attempts += 1;
