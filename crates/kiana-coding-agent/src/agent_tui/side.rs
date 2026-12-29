@@ -98,6 +98,12 @@ impl Side {
             .unwrap_or_default();
     }
 
+    fn apply_retry_end(&mut self, event: &Value) {
+        if event["success"] == true {
+            self.error.clear();
+        }
+    }
+
     async fn request_state(&self, rpc: &mut Rpc) {
         let _ = send(rpc, "side_state", json!({})).await;
     }
@@ -122,6 +128,7 @@ impl Side {
                     }
                     self.request_state(rpc).await;
                 }
+                "auto_retry_end" => self.apply_retry_end(event),
                 "side_error" => {
                     self.running = false;
                     self.error =
@@ -524,6 +531,16 @@ mod tests {
         assert_eq!(side.scroll, 0);
         assert!(side.input.text.is_empty());
         assert!(side.notice.is_empty());
+        assert!(side.error.is_empty());
+    }
+
+    #[test]
+    fn successful_retry_clears_error_but_failed_retry_keeps_it() {
+        let mut side = Side::default();
+        side.error = "请求失败".into();
+        side.apply_retry_end(&json!({"success": false}));
+        assert_eq!(side.error, "请求失败");
+        side.apply_retry_end(&json!({"success": true}));
         assert!(side.error.is_empty());
     }
 
