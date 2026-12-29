@@ -81,14 +81,14 @@ pub(super) fn node_fs_error_message(syscall: &str, path: &str, error: &std::io::
             .find(|entry| entry.0 == raw)
             .map(|entry| (entry.1, entry.2))
     });
-    #[cfg(not(unix))]
-    let mapped: Option<(&str, &str)> = None;
-    let (code, description) = mapped.unwrap_or_else(|| match error.kind() {
+    let (code, description) = match error.kind() {
         std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
         std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
         std::io::ErrorKind::AlreadyExists => ("EEXIST", "file already exists"),
         _ => ("UNKNOWN", "unknown error"),
-    });
+    };
+    #[cfg(unix)]
+    let (code, description) = mapped.unwrap_or((code, description));
     if code == "UNKNOWN" {
         return error.to_string();
     }

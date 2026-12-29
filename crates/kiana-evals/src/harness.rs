@@ -63,6 +63,9 @@
 //! - **失败要带 run**：vitest-evals 的失败 run 语义由 `complete_harness_run` 统一实现，
 //!   新增失败路径时不要绕过它直接返回错误。
 
+#[path = "directory_builder.rs"]
+mod directory_builder;
+
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1093,12 +1096,7 @@ fn mkdtemp(parent: &Path, prefix: &str) -> Result<PathBuf, (std::io::Error, Path
         let suffix = random_suffix();
         let path = parent.join(format!("{prefix}{suffix}"));
         last_path = path.clone();
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
+        let builder = directory_builder::with_mode(0o700);
         match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1411,6 +1409,7 @@ fn node_fs_error(error: &std::io::Error, syscall: &str, path: Option<&Path>) -> 
 ///
 /// Node 的非 `fs` `errnoException` 用 "EPERM, Operation not permitted"（没有 syscall 与路径），
 /// 但错误对象仍有可枚举的 `errno`/`code`/`syscall`（`errno` 为正数，与 fs 的负 errno 不同）。
+#[cfg(any(unix, test))]
 fn node_process_error(error: &std::io::Error, syscall: &str) -> HarnessError {
     let (code, description) = node_error_parts(error);
     let mut characters = description.chars();

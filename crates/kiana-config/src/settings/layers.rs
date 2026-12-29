@@ -250,7 +250,7 @@ fn system_config_dir() -> PathBuf {
         if let Some(program_data) = std::env::var_os("ProgramData") {
             return PathBuf::from(program_data).join("kiana");
         }
-        return PathBuf::from(r"C:\ProgramData\kiana");
+        PathBuf::from(r"C:\ProgramData\kiana")
     }
     #[cfg(not(windows))]
     {
