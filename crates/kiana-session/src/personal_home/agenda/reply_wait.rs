@@ -11,6 +11,7 @@ mod goals;
 use goals::ReplyGoal;
 mod human;
 mod source;
+mod version;
 pub(crate) use check::poll_replies;
 pub(super) use commands::command;
 pub(super) use display::list;
@@ -488,26 +489,18 @@ impl Waits {
             Err(_) => return Err("无法读取回信等待。".into()),
         };
         let mut ids = BTreeSet::new();
+        let required = data.required_schema();
+        // #1120: only the observed v3 downgrade of a v4 document is recoverable.
+        let legacy_fraction = data.schema_version == 1
+            && required == 2
+            && data.waits.iter().all(|w| {
+                w.prior_evidence.is_empty()
+                    && !(w.status == ReplyWaitStatus::Answered && w.last_reason.is_some())
+            });
         if !matches!(data.schema_version, 1 | 2 | 3 | 4)
-            || (data.schema_version < 4
-                && data.waits.iter().any(|w| {
-                    !w.goals.is_empty()
-                        || w.goal_reply.is_some()
-                        || w.status == ReplyWaitStatus::Completed
-                }))
-            || (data.schema_version < 3
-                && data.waits.iter().any(|w| {
-                    w.mode != ReplyMode::Any
-                        || w.automatic_reply.is_some()
-                        || w.uncertain_reply.is_some()
-                        || !w.prior_uncertain.is_empty()
-                        || w.manually_confirmed
-                }))
-            || (data.schema_version == 1
-                && data.waits.iter().any(|w| {
-                    !w.prior_evidence.is_empty()
-                        || (w.status == ReplyWaitStatus::Answered && w.last_reason.is_some())
-                }))
+            || (data.schema_version < required
+                && !(data.schema_version == 3 && required == 4)
+                && !legacy_fraction)
             || data.profile != owner.profile_id
             || data.waits.len() > LIMIT
             || data
@@ -516,6 +509,9 @@ impl Waits {
                 .any(|w| !ids.insert(w.id) || !w.valid(&data))
         {
             return Err("回信等待与当前档案不符或数据有误。".into());
+        }
+        if data.schema_version == 3 && required == 4 {
+            data.schema_version = 4;
         }
         if data.schema_version == 1 {
             let mut corrected = false;
@@ -551,7 +547,8 @@ impl Waits {
 }
 
 fn save(root: &Path, data: &Waits) -> Result<(), String> {
-    if data.schema_version >= 2 {
+    let schema = data.schema_version.max(data.required_schema());
+    if schema >= 2 {
         let path = directory(root).join(FILE);
 
         match private_bytes(&path, BYTES) {
@@ -559,11 +556,16 @@ fn save(root: &Path, data: &Waits) -> Result<(), String> {
                 let version = serde_json::from_slice::<Value>(&old)
                     .ok()
                     .and_then(|v| v.get("schema_version").and_then(Value::as_u64));
-                if let Some(version @ (1 | 2 | 3)) =
-                    version.filter(|v| *v < u64::from(data.schema_version))
-                {
-                    let backup = directory(root)
-                        .join(format!("personal-reply-waits.v{version}.backup.json"));
+                if let Some(version @ (1 | 2 | 3)) = version.filter(|v| *v < u64::from(schema)) {
+                    let recovered = version == 3
+                        && serde_json::from_slice::<Waits>(&old)
+                            .is_ok_and(|old_data| old_data.required_schema() == 4);
+                    let name = if recovered {
+                        "personal-reply-waits.v3.regressed.backup.json".to_owned()
+                    } else {
+                        format!("personal-reply-waits.v{version}.backup.json")
+                    };
+                    let backup = directory(root).join(name);
                     match private_bytes(&backup, BYTES) {
                         Ok(saved) if saved == old => {}
                         Ok(_) => return Err("旧版备份已存在且内容不同，请先保管备份。".into()),
@@ -579,7 +581,9 @@ fn save(root: &Path, data: &Waits) -> Result<(), String> {
             Err(_) => return Err("无法备份旧版回信等待。".into()),
         }
     }
-    let bytes = private_json(data).map_err(|_| "无法保存回信等待。")?;
+    let mut value = serde_json::to_value(data).map_err(|_| "无法保存回信等待。")?;
+    value["schema_version"] = Value::from(schema);
+    let bytes = kiana_json::stringify_native(&value).into_bytes();
     if bytes.len() as u64 > BYTES {
         return Err("回信等待文件已满。".into());
     }

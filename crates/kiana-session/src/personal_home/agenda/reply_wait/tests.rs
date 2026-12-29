@@ -1953,3 +1953,5 @@ mod archive_tests;
 mod human_tests;
 
 mod goals_tests;
+
+mod version_tests;
