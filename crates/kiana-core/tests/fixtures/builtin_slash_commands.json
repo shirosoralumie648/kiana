@@ -91,7 +91,7 @@
  {
   "name": "pr",
   "description": "Prepare or update a GitHub pull request",
-  "argumentHint": "[--dry-run]"
+  "argumentHint": "[--dry-run | --checks]"
  },
  {
   "name": "worktree",

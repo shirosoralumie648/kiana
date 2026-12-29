@@ -15,6 +15,7 @@ pub(super) enum Target {
     Menu(usize),
     Item(String),
     Unlocked(String, String),
+    PrWatch(String),
     BriefAnswer(usize),
     Ticket(String, &'static str),
     Member(String),
@@ -163,6 +164,7 @@ impl Ui {
                 return self.key("\r").await;
             }
             Unlocked(id, event) => return self.open_unlock(&id, &event),
+            PrWatch(event) => return self.open_pr_watch(&event),
             Ticket(id, action) => {
                 self.go(Page::Ticket(id.clone()));
                 self.ticket_action(&id, action).await?;

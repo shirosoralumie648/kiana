@@ -271,7 +271,7 @@ const COMMANDS: &[CommandRegistration] = &[
     builtin(
         "pr",
         "Prepare or update a GitHub pull request",
-        Some("[--dry-run]"),
+        Some("[--dry-run | --checks]"),
         Prompt,
     ),
     builtin(
@@ -648,7 +648,7 @@ mod tests {
                         "[--scope uncommitted|base:<ref>|commit:<sha>|path:<spec>] [--effort low|medium|high] [--fix] [--gate]"
                     ),
                 ),
-                ("pr", Some("[--dry-run]")),
+                ("pr", Some("[--dry-run | --checks]")),
                 (
                     "worktree",
                     Some("create [name] | list | remove <name> [--force]")

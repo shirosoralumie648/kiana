@@ -533,6 +533,9 @@ impl Ui {
                 }
                 let words: Vec<_> = args.split_whitespace().collect();
                 match words.as_slice() {
+                    ["pr-open" | "pr-dismiss" | "pr-notices", args @ ..] => {
+                        return self.pr_notice_command(op, args);
+                    }
                     ["unlock", ticket] => return self.open_named_unlock(ticket),
                     ["unlock", ..] => return Err("用法 /work unlock <工单编号>".into()),
                     ["portfolio"] => return self.open_project_brief(None),
@@ -545,9 +548,7 @@ impl Ui {
                     args,
                 ))
                 .await?;
-                if op == "agenda" {
-                    self.recheck_reminders();
-                }
+                self.after_work_operation(op);
                 self.go(Page::Document(format!("Work   /   {op}"), text));
                 self.refresh()?;
             }
@@ -562,37 +563,38 @@ impl Ui {
 }
 
 fn desk_work_operation(op: &str) -> bool {
-    matches!(
-        op,
-        "team"
-            | "agenda"
-            | "unlock"
-            | "watch"
-            | "unwatch"
-            | "watches"
-            | "observe"
-            | "paired"
-            | "plan-note"
-            | "requirement"
-            | "profile"
-            | "personal"
-            | "portfolio"
-            | "incoming"
-            | "outbox"
-            | "timeline"
-            | "brief"
-            | "share"
-            | "share-result"
-            | "receive"
-            | "offer"
-            | "list"
-            | "bench"
-            | "status"
-            | "approvals"
-            | "memory"
-            | "skills"
-            | "set-budget"
-            | "unprotect"
-            | "runs"
-    )
+    pr_watches::is_operation(op)
+        || matches!(
+            op,
+            "team"
+                | "agenda"
+                | "unlock"
+                | "watch"
+                | "unwatch"
+                | "watches"
+                | "observe"
+                | "paired"
+                | "plan-note"
+                | "requirement"
+                | "profile"
+                | "personal"
+                | "portfolio"
+                | "incoming"
+                | "outbox"
+                | "timeline"
+                | "brief"
+                | "share"
+                | "share-result"
+                | "receive"
+                | "offer"
+                | "list"
+                | "bench"
+                | "status"
+                | "approvals"
+                | "memory"
+                | "skills"
+                | "set-budget"
+                | "unprotect"
+                | "runs"
+        )
 }

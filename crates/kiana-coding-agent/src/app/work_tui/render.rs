@@ -449,6 +449,7 @@ impl Ui {
         }
         if rows >= 12 && !modal && self.form.is_none() && self.page == Page::Home {
             self.unlocks.lines(t, w, &mut before, &mut composer_hits);
+            self.pr_watches.lines(t, w, &mut before, &mut composer_hits);
         }
         if rows >= 15 && w >= 35 && !modal && self.form.is_none() && self.cmd.is_none() {
             self.brief_prompt

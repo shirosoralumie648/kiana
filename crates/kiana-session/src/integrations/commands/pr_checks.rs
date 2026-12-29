@@ -1,5 +1,6 @@
 //! 判断 PR 必需检查、人工待办与合并状态，并决定何时发出“必需已通过”提醒。
 //! 分类与提醒判定只依赖纯数据结构；GitHub CLI 读取封装在 `commands/pr.rs`，便于测试构造快照。
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 /// 检查或提交状态的来源。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,7 +34,7 @@ pub(crate) struct ObservedCheck {
     pub head_sha: String,
 }
 /// 一个必需检查及其可选的指定来源。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct RequiredCheck {
     pub name: String,
     pub app_id: Option<u64>,
@@ -58,7 +59,7 @@ pub(crate) enum RequiredChecks {
 }
 impl RequiredChecks {
     /// 排序去重；只有明确拿到清单时才返回 `Some`。
-    fn normalized_names(&self) -> Option<Vec<RequiredCheck>> {
+    pub(crate) fn normalized_names(&self) -> Option<Vec<RequiredCheck>> {
         match self {
             Self::Known(names) => {
                 let mut names: Vec<RequiredCheck> = names
@@ -227,11 +228,11 @@ pub(crate) struct PrCheckReport {
     pub notification: Option<RequiredPassedNotice>,
 }
 /// 持续关注时保存的每个 PR 的状态。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CheckWatchState {
-    prs: BTreeMap<(String, u64), WatchedPr>,
+    prs: BTreeMap<String, WatchedPr>,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct WatchedPr {
     head_sha: String,
     current_required: Option<Vec<RequiredCheck>>,
@@ -275,6 +276,18 @@ pub(crate) fn classify(snapshot: &PrCheckSnapshot) -> PrCheckReport {
         notification: None,
     }
 }
+/// Only call after an authoritative PR read confirms this exact current head.
+/// A force-push can make an earlier head current again.
+pub(crate) fn evaluate_authoritative_watch(
+    state: &mut CheckWatchState,
+    snapshot: &PrCheckSnapshot,
+) -> WatchEvaluation {
+    let key = format!("{}/{}", snapshot.repository, snapshot.pull_request);
+    if let Some(watch) = state.prs.get_mut(&key) {
+        watch.superseded.remove(&snapshot.head_sha);
+    }
+    evaluate_watch(state, snapshot)
+}
 /// 按仓库、PR、当前提交和适用必需集合判断是否发出提醒。
 pub(crate) fn evaluate_watch(
     state: &mut CheckWatchState,
@@ -283,7 +296,7 @@ pub(crate) fn evaluate_watch(
     let mut report = classify(snapshot);
     let entry = state
         .prs
-        .entry((snapshot.repository.clone(), snapshot.pull_request))
+        .entry(format!("{}/{}", snapshot.repository, snapshot.pull_request))
         .or_default();
     if snapshot.head_sha.is_empty() {
         return WatchEvaluation {

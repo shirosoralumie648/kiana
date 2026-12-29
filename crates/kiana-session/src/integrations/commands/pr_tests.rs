@@ -159,3 +159,53 @@ fn payloads_fail_closed_and_preserve_bound_identity() {
     assert!(matches!(visibility, CheckVisibility::Incomplete(_)));
     assert_eq!(encode_path_segment("release/1.0"), "release%2F1.0");
 }
+
+#[test]
+fn watched_view_requires_exact_identity_head_and_base() {
+    assert!(valid_watched_head(&"a".repeat(40)));
+    assert!(!valid_watched_head("../bad"));
+    assert!(!valid_watched_head("abcd"));
+    let mut view = RawPr {
+        number: 7,
+        head_ref_oid: "current".into(),
+        base_ref_name: "main".into(),
+        url: "https://github.com/Owner/Repo/pull/7".into(),
+        ..RawPr::default()
+    };
+    assert!(watched_view_is_current(
+        &view,
+        "owner/repo",
+        7,
+        "current",
+        "main"
+    ));
+    assert!(!watched_view_is_current(
+        &view,
+        "owner/repo",
+        7,
+        "old",
+        "main"
+    ));
+    assert!(!watched_view_is_current(
+        &view,
+        "owner/repo",
+        7,
+        "current",
+        "other"
+    ));
+    assert!(!watched_view_is_current(
+        &view,
+        "owner/repo",
+        8,
+        "current",
+        "main"
+    ));
+    view.url = "https://elsewhere.example/owner/repo/pull/7".into();
+    assert!(!watched_view_is_current(
+        &view,
+        "owner/repo",
+        7,
+        "current",
+        "main"
+    ));
+}

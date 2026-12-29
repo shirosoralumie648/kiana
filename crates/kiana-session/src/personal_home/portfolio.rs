@@ -54,11 +54,17 @@ pub use run_receipt::{
 };
 mod auto;
 pub use auto::{apply_boundary, rework};
+mod pr_watch;
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
     ProjectQuestion, ProjectReply, answer_decision, answer_decision_with_sources, project_reply,
     reconcile, review, review_decision, take, take_reviewed, take_reviewed_with_sources,
+};
+pub use pr_watch::{PrWatchError, PrWatchNotice, PrWatchRefresh};
+pub(crate) use pr_watch::{
+    command as pr_watch_command, dismiss as dismiss_pr_watch, refresh as refresh_pr_watches,
+    review as review_pr_watch,
 };
 pub(crate) use projection::{
     DeskTopic, DeskView, OfferBook, desk_attachment, desk_root, desk_scope,
