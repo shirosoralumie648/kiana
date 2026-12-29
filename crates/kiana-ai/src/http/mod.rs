@@ -60,6 +60,7 @@ use crate::types::ProviderResponse;
 
 mod default_client;
 mod diagnostics;
+mod model_dispatch;
 #[cfg_attr(target_arch = "wasm32", path = "fetch.rs")]
 pub mod reqwest_client;
 
@@ -87,6 +88,10 @@ pub use socket::NativeWebSocket;
 pub use socket::WebSocketTransport;
 
 pub use diagnostics::{HttpError, TransportErrorKind};
+pub(crate) use model_dispatch::current_model_dispatch;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use model_dispatch::dispatch_model_attempt;
+pub use model_dispatch::{DispatchReceipt, ModelDispatch, with_model_dispatch};
 pub use token_cache::ExpiringTokenCache;
 
 /// 盒装 future。
@@ -161,6 +166,21 @@ pub trait HttpClient: Send + Sync {
         request: HttpRequest,
         signal: Option<&'a tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<HttpResponse, HttpError>>;
+
+    /// Dispatch a model payload. Forwarding transports must propagate this method
+    /// to every physical attempt. Custom clients require explicit support for admission.
+    fn execute_model<'a>(
+        &'a self,
+        request: HttpRequest,
+        signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            if current_model_dispatch().is_some() {
+                return Err(HttpError::model_blocked("当前传输不支持后台请求收尾控制"));
+            }
+            self.execute(request, signal).await
+        })
+    }
 }
 
 /// 响应的统一视图。

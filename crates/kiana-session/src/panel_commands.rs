@@ -58,6 +58,7 @@
 //! - 所有来自任务记录的自由文本先经 [`sanitize_status_text`] 去 ANSI/控制字符并折叠成
 //!   单行，避免终端注入。
 
+mod closeout;
 mod external_events;
 mod tasks;
 mod text;
@@ -67,6 +68,7 @@ mod work_format;
 pub use work::WORK_COMMAND_USAGE;
 use work::execute_work_read;
 
+pub(crate) use closeout::sanitize_closeout_notice;
 pub use tasks::{format_task_records, format_tasks};
 pub use text::sanitize_status_text;
 pub use work_format::format_run_details;
@@ -311,6 +313,9 @@ pub async fn execute_headless_with_cancel(
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
+    }
+    if name == "tasks" && (args == "closeout" || args.starts_with("closeout ")) {
+        return Some(closeout::execute_closeout(session, args).await);
     }
     if name == "tasks" && !args.is_empty() {
         return Some(tasks::execute_tasks_args(session, args).await);

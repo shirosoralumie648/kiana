@@ -127,13 +127,26 @@ impl BackgroundTaskManager {
             slot,
             context,
             live_guard,
+            grant_guard,
+            grant,
         } = prepared;
         let manager = Arc::clone(self);
         let spawn_task_id = task_id.clone();
         let join = tokio::spawn(async move {
             let _live_guard = live_guard;
+            let _grant_guard = grant_guard;
             manager
-                .run_task(&spawn_task_id, context, work, immediate, permits, true)
+                .run_task(
+                    &spawn_task_id,
+                    context,
+                    work,
+                    immediate,
+                    permits,
+                    TaskLaunch {
+                        grant,
+                        cleanup_queued: true,
+                    },
+                )
                 .await;
         });
         *slot.join.lock().unwrap_or_else(|p| p.into_inner()) = Some(join);

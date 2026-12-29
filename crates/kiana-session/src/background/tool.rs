@@ -68,6 +68,24 @@ pub fn wrap_bash_background_scoped_with_timeout_policy(
     scope_provider: Option<BackgroundScopeProvider>,
     timeout_policy: kiana_tools::bash::TimeoutPolicy,
 ) -> AgentTool {
+    wrap_bash_with_turn(
+        tool,
+        manager,
+        parent_session_id,
+        scope_provider,
+        timeout_policy,
+        None,
+    )
+}
+
+pub(crate) fn wrap_bash_with_turn(
+    tool: AgentTool,
+    manager: Option<Arc<BackgroundTaskManager>>,
+    parent_session_id: String,
+    scope_provider: Option<BackgroundScopeProvider>,
+    timeout_policy: kiana_tools::bash::TimeoutPolicy,
+    turn_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+) -> AgentTool {
     let inner = Arc::clone(&tool.execute);
     // 只在会话拥有后台任务管理器时声明 `background`，让工具 schema 反映可用能力。
     let parameters = if manager.is_some() {
@@ -82,6 +100,7 @@ pub fn wrap_bash_background_scoped_with_timeout_policy(
             parent_session_id,
             scope_provider,
             timeout_policy,
+            turn_provider,
         }),
         parameters,
         ..tool
@@ -115,6 +134,7 @@ struct BashBackgroundExecute {
     parent_session_id: String,
     scope_provider: Option<BackgroundScopeProvider>,
     timeout_policy: kiana_tools::bash::TimeoutPolicy,
+    turn_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
 impl AgentToolExecute for BashBackgroundExecute {
@@ -278,7 +298,10 @@ impl BashBackgroundExecute {
             .unwrap_or((None, None));
         BackgroundTaskSpec::new(
             self.parent_session_id.clone(),
-            format!("tool:{tool_call_id}"),
+            self.turn_provider
+                .as_ref()
+                .map(|provider| provider())
+                .unwrap_or_else(|| format!("tool:{tool_call_id}")),
             "bash",
         )
         .with_description(description)

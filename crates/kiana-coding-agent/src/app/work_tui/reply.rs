@@ -11,6 +11,7 @@ struct Preview {
     stage: String,
     changed: bool,
     last_activity: Option<Instant>,
+    closeout_notice: Option<String>,
 }
 
 impl Preview {
@@ -35,6 +36,13 @@ impl Preview {
             }
             AgentSessionEvent::FallbackModelSwitched { warning, .. } => {
                 self.stage = warning.clone();
+            }
+            AgentSessionEvent::HookNotification {
+                hook_event,
+                message,
+                ..
+            } if hook_event == "background_closeout" => {
+                self.closeout_notice = Some(message.clone());
             }
             _ => {}
         }
@@ -94,6 +102,18 @@ impl Reply {
 }
 
 impl Ui {
+    pub(super) async fn tasks_command(&mut self, cmd: &str, args: &str) -> Result<()> {
+        if cmd != "tasks" || !(args == "closeout" || args.starts_with("closeout ")) {
+            self.root(Page::Tasks);
+            return Ok(());
+        }
+        let command = format!("/tasks {args}");
+        let text = kiana_session::panel_commands::execute_headless(&self.session, &command)
+            .await
+            .ok_or("没有这条指令。")??;
+        self.go(Page::Document("后台任务收尾".into(), text));
+        Ok(())
+    }
     pub(super) fn send_home(&mut self, text: &str, addressed: bool, queue: bool) -> Result<()> {
         // Match AgentSession::prompt_at_desk before reserving a turn or discarding the draft.
         if text.len() > 16_384 {
@@ -184,6 +204,12 @@ impl Ui {
             .await
             .unwrap_or_else(|_| Err("本次回复中断。".into()));
         let settled = self.client.finish_terminal(outcome);
+        let closeout_notice = reply
+            .preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closeout_notice
+            .take();
         if settled.is_ok()
             && let Some(at) = self.client.message_times().last().copied()
             && let Some((question, answer)) = self.client.snapshot().0.last()
@@ -226,6 +252,9 @@ impl Ui {
             }
         }
         self.sync_chat();
+        if let Some(notice) = closeout_notice {
+            self.go(Page::Document("后台任务收尾".into(), notice));
+        }
         if self.session.has_dispatch_card() || self.session.has_private_brief() {
             self.queue.pause();
             if self.session.has_dispatch_card()
@@ -283,6 +312,20 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::terminal_ui::composer::{self, Action};
+
+    #[test]
+    fn closeout_notice_is_retained_for_the_work_user() {
+        let mut preview = Preview::default();
+        preview.update(&AgentSessionEvent::HookNotification {
+            message: "后台任务仍可能产生费用".into(),
+            level: "info".into(),
+            hook_event: "background_closeout".into(),
+        });
+        assert_eq!(
+            preview.closeout_notice.as_deref(),
+            Some("后台任务仍可能产生费用")
+        );
+    }
 
     fn queue(items: &[&str]) -> Queue {
         let mut queue = Queue::default();

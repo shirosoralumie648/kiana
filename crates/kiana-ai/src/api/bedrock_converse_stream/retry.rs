@@ -39,7 +39,7 @@ pub(super) async fn send_with_retry(
         let request =
             build_http_request(model, config, command_input, options, observed_raw_response)
                 .await?;
-        let response = match client.execute(request, signal).await {
+        let response = match client.execute_model(request, signal).await {
             Ok(response) => response,
             Err(error) => {
                 // 传输失败在 SDK 里是带 `ECONNRESET`/`ETIMEDOUT` 等 code 的普通 Error（transient）。

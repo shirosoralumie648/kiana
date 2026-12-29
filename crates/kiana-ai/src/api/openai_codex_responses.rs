@@ -81,7 +81,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
+
+mod model_frame;
 use indexmap::IndexMap;
+use model_frame::send_websocket_model_frame;
 use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -777,6 +780,13 @@ async fn run_stream_inner(
     }
 
     if transport != crate::types::Transport::Sse && !websocket_disabled_for_session {
+        let cancelled = || {
+            options
+                .base
+                .signal
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        };
         let mut retried_websocket_connection_limit = false;
         let mut retried_missing_websocket_continuation = false;
         loop {
@@ -815,12 +825,7 @@ async fn run_stream_inner(
             // 已取消时一律上抛，避免把取消当成可恢复故障。
             match result {
                 Ok(()) => {
-                    if options
-                        .base
-                        .signal
-                        .as_ref()
-                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                    {
+                    if cancelled() {
                         return Err(AiError::aborted("Request was aborted"));
                     }
                     assert_successful_output(output)?;
@@ -831,14 +836,11 @@ async fn run_stream_inner(
                     stream.end(output.clone());
                     return Ok(());
                 }
+                Err(error) if error.name == "ModelDispatchBlocked" => return Err(error),
                 Err(error) => {
                     let websocket_started =
                         websocket_started.load(std::sync::atomic::Ordering::SeqCst);
-                    let aborted = options
-                        .base
-                        .signal
-                        .as_ref()
-                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
+                    let aborted = cancelled();
                     let connection_limit_before_start =
                         !websocket_started && is_websocket_connection_limit_reached_error(&error);
                     let previous_response_not_found = is_previous_response_not_found_error(&error);
@@ -934,7 +936,7 @@ async fn run_stream_inner(
         let request_url = request.url.clone();
         let timeout_error =
             || HttpError::transport(crate::http::TransportErrorKind::Timeout, &request_url);
-        let send = fetch.execute(request, signal.as_ref());
+        let send = fetch.execute_model(request, signal.as_ref());
         let sent = match (header_timeout, &signal) {
             (Some(timeout_ms), Some(token)) => {
                 tokio::select! {
@@ -3074,28 +3076,20 @@ async fn process_websocket_stream(
         }
     });
 
-    // 帧格式：`{"type":"response.create", ...请求体}`；请求体字段后写入，若其中含 `type`
-    // 会覆盖前者（`build_request_body` 不产出该键，但 `on_payload` 可以整体替换请求体）。
-    let frame = {
-        let mut map = Map::new();
-        map.insert("type".into(), Value::String("response.create".into()));
-        if let Value::Object(body) = &request_body {
-            for (key, value) in body {
-                map.insert(key.clone(), value.clone());
-            }
-        }
-        kiana_json::js_object::stringify(&Value::Object(map))
-    };
     let mut socket = acquired.socket.take().expect("acquire returns a socket");
-    if let Err(error) = socket.send(WsMessage::Text(frame.into())).await {
-        if let Some((session_id, account_id_key, id)) = &acquired.tracking {
-            clear_websocket_continuation(session_id, account_id_key, *id);
-        }
-        // TS：抛出后 catch 清空 continuation、`keepConnection = false`，finally 里的 release
-        // 关闭 socket 并**删除缓存条目**。只关闭 socket 会让条目永远停在 busy=true。
-        release_websocket(acquired, socket, false);
-        return Err(AiError::new(AiErrorKind::Transport, error.to_string()));
-    }
+    let _receipt =
+        match send_websocket_model_frame(&mut socket, &request_body, options.base.signal.as_ref())
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if let Some((session_id, account_id_key, id)) = &acquired.tracking {
+                    clear_websocket_continuation(session_id, account_id_key, *id);
+                }
+                release_websocket(acquired, socket, false);
+                return Err(error);
+            }
+        };
     let reader = WsEventReader::new(socket, options.base.signal.clone(), idle_timeout_ms);
     let mapper = CodexEventMapper {
         on_provider_stream_event: options.base.on_provider_stream_event.clone(),

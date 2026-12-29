@@ -1318,7 +1318,7 @@ async fn run_stream(
     // 单次请求；取消令牌直接交给 HttpClient，由底层负责中断（本层不设整体超时）。
     let client = resolve_client(&base).map_err(|error| StreamFailure::Other(error.message))?;
     let response = client
-        .execute(request, base.signal.as_ref())
+        .execute_model(request, base.signal.as_ref())
         .await
         .map_err(|error| http_error_to_ai_failure(error, base.signal.as_ref()))?;
 

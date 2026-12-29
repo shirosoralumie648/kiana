@@ -655,7 +655,7 @@ async fn execute_request(
             .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
         let url = request.url.clone();
         let deadline = crate::timers::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        match crate::timers::timeout_at(deadline, client.execute(request, signal)).await {
+        match crate::timers::timeout_at(deadline, client.execute_model(request, signal)).await {
             Ok(result) => result,
             Err(_) => Err(HttpError::transport(
                 crate::http::TransportErrorKind::Timeout,
@@ -663,7 +663,7 @@ async fn execute_request(
             )),
         }
     } else {
-        client.execute(request, signal).await
+        client.execute_model(request, signal).await
     };
     let response = match request_result {
         Ok(response) => response,

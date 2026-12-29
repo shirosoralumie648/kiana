@@ -1709,7 +1709,7 @@ pub(crate) async fn request_stream_with_retry_hint(
             let signal = options.signal.clone();
             async move {
                 let response = client_handle
-                    .execute(request, signal.as_ref())
+                    .execute_model(request, signal.as_ref())
                     .await
                     .map_err(|error| {
                         if signal

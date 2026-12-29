@@ -129,27 +129,31 @@ fn render_notice(
         notice.push_str(&format!("  - {}\n", task.describe()));
     }
     notice.push_str(&format!(
-        "已开始的调用在收尾：{} 个可能产生费用的任务\n",
+        "可能产生费用的任务：{} 个（受管请求的运行状态见下方回执；外部命令的内部请求状态未知）\n",
         wrapping_up.len()
     ));
     for task in wrapping_up {
         notice.push_str(&format!("  - {}\n", task.describe()));
     }
     notice.push_str(&format!(
-        "还允许启动新的付费调用：{}\n",
+        "当前会话新任务允许启动受管付费调用：{}\n",
         if can_start_new_paid_calls {
             "是"
         } else {
             "否"
         }
     ));
+    notice.push_str("受管模型请求在提交传输时检查许可。外部进程内部调用、后台 Work 发起的 shell 及自定义模型实现仍可能产生费用，内部请求不受逐次约束。\n");
     notice.push_str(&format!("{}\n", permission.describe(now_ms)));
     notice.push_str(&format!(
         "{}\n",
         describe_remaining_budget(remaining_budget_usd)
     ));
     notice.push_str(&format!("{}\n", stop_entry.describe()));
-    notice.push_str(&format!("{}\n", book.describe_totals()));
+    notice.push_str(&format!(
+        "关联任务记录：{} 条。以下受管请求回执以本机传输时间为准，上游扣费未知。\n",
+        book.receipts().len()
+    ));
     if !external_caveats.is_empty() {
         notice.push_str("外部/未知命令限制：\n");
         for caveat in external_caveats {

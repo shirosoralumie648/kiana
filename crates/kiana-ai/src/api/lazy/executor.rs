@@ -24,7 +24,7 @@ pub(crate) fn spawn_forward_with_runtime<F>(future: F, _runtime: Option<tokio::r
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    wasm_bindgen_futures::spawn_local(future);
+    wasm_bindgen_futures::spawn_local(inherit_model_dispatch(future));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +32,7 @@ pub(crate) fn spawn_forward_with_runtime<F>(future: F, runtime: Option<tokio::ru
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let future = inherit_model_dispatch(future);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(future);
         return;
@@ -56,6 +57,16 @@ where
             // 不会结束。本函数没有错误返回通道，无法把该失败上报给流。
         }
     });
+}
+
+fn inherit_model_dispatch<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let dispatch = crate::http::current_model_dispatch();
+    async move {
+        match dispatch {
+            Some(dispatch) => crate::http::with_model_dispatch(dispatch, future).await,
+            None => future.await,
+        }
+    }
 }
 
 /// 同步 poll `setup` 一次（TS 在 [`lazy_stream`] 里直接调用 `setup()`）。

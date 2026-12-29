@@ -9,13 +9,19 @@ use serde::{Deserialize, Serialize};
 
 use super::journal::{BackgroundTaskRecord, BackgroundTaskStatus};
 
+mod attempts;
 mod classify;
 mod manager;
 mod receipt;
 mod summary;
 
+pub(super) use manager::{CloseoutRegistry, with_task_grant};
+pub(crate) use manager::{TaskGrant, current_task_grant};
+
 pub use classify::classify_command;
-pub(crate) use classify::{infer_record_charge_source, infer_spec_charge_source};
+pub(crate) use classify::{
+    infer_record_charge_source, infer_spec_charge_source, looks_like_preview,
+};
 pub use receipt::{ChargeReceipt, ChargeReceiptBook};
 pub(crate) use summary::build_closeout_summary;
 
@@ -90,10 +96,10 @@ impl ChargeSource {
     pub fn startup_notice(self) -> Option<String> {
         let notice = match self {
             Self::WorkBudget => {
-                "启动前说明：计费来源为 Work 预算，可观测并受 Work 硬上限约束；对话结束后按收尾策略决定是否继续。"
+                "启动前说明：这是 Work 后台任务；逐次费用和实时剩余额度尚未由收尾摘要归集，对话结束后按收尾策略处理受管请求。"
             }
             Self::MeteredChannel => {
-                "启动前说明：计费来源为受管可计量通道，可观测；对话结束后按收尾策略决定是否继续。"
+                "启动前说明：这是受管后台任务；逐次费用尚未由收尾摘要归集，对话结束后按收尾策略处理受管请求。"
             }
             Self::ExternalCredentials => {
                 "启动前限制：该命令使用外部自带凭据，Kiana 无法观测或约束它发起的付费调用；对话结束后仍可能产生费用，可用停止入口结束进程。"
@@ -113,7 +119,7 @@ impl ChargeSource {
         let state = status.as_str();
         let notice = match self {
             Self::WorkBudget | Self::MeteredChannel => format!(
-                "费用说明：已按扣费来源记录回执（同一调用只计一次），结束时状态为 {state}。"
+                "费用说明：任务结束时状态为 {state}；逐次调用费用尚未归集，不能据此认定没有费用。"
             ),
             Self::ExternalCredentials => format!(
                 "费用说明：该调用使用外部自带凭据，Kiana 无法观测或约束其费用；结束时状态为 {state}，仍可能产生费用。"
@@ -257,7 +263,7 @@ impl StopEntry {
             )
         } else {
             format!(
-                "停止入口：调用 {} 取消任务 [{}]，或在 {} 面板停止",
+                "停止入口：调用 {} 取消任务 [{}]，或使用 /tasks closeout cancel <任务ID>（{} 查看列表）",
                 self.tool,
                 self.task_ids.join(", "),
                 self.panel
@@ -345,7 +351,7 @@ impl CloseoutChoice {
         self
     }
 
-    /// 设置剩余额度。
+    /// 设置剩余额度快照；运行时尚未连接实时账本，`apply_closeout` 会拒绝此字段。
     pub fn with_remaining_budget_usd(mut self, remaining_budget_usd: f64) -> Self {
         self.remaining_budget_usd = Some(remaining_budget_usd);
         self
@@ -433,10 +439,11 @@ impl CloseoutTask {
     pub fn describe(&self) -> String {
         let description = self.description.as_deref().unwrap_or("（无描述）");
         format!(
-            "{}（{}，{}，启动于 {} ms）：{}",
+            "{}（{}，{}，{}，登记于 {} ms）：{}",
             self.task_id,
             self.tool,
             self.charge_source.label(),
+            self.status.as_str(),
             self.started_at_ms,
             description
         )

@@ -3,8 +3,10 @@
 
 use super::*;
 
+mod closeout;
 mod condensation;
 mod handoff;
+mod turn_context;
 
 pub(super) use handoff::PromptQueueHandoff;
 use handoff::RunPromptDelivery;
@@ -298,6 +300,13 @@ impl Core {
             return Err(AgentSessionError::other(PROMPT_CANCELLED));
         }
         drop(ide_cancel);
+        if let Some(manager) = self
+            .continuity
+            .as_ref()
+            .and_then(|c| c.background_manager())
+        {
+            manager.clear_closeout(&self.session_id());
+        }
         let on_started: Option<Arc<dyn Fn() + Send + Sync>> = preflight.map(|preflight| {
             Arc::new(move || preflight(PromptDisposition::Started)) as Arc<dyn Fn() + Send + Sync>
         });
@@ -314,19 +323,6 @@ impl Core {
             None,
         )
         .await
-    }
-
-    fn turn_context_runtime(&self) -> Option<IdeRuntimeHandle> {
-        if self
-            .settings_manager
-            .get_ide_settings()
-            .context_sharing
-            .enabled
-        {
-            lock(&self.ide_runtime).clone()
-        } else {
-            None
-        }
     }
 
     fn queue_streaming_prompt(
@@ -862,6 +858,9 @@ impl Core {
         self.finish_desk_recall(run.is_ok() && persistence_error.is_none());
         if let Some(share) = share {
             Box::pin(self.finish_pm_sync(share, run.is_ok() && persistence_error.is_none())).await;
+        }
+        if run.is_ok() && persistence_error.is_none() {
+            self.begin_background_closeout().await;
         }
         self.emit_agent_settled().await;
         match persistence_error {

@@ -1431,7 +1431,7 @@ async fn create_message_response(
     let request_url = request.url.clone();
     let timeout_error =
         || HttpError::transport(crate::http::TransportErrorKind::Timeout, &request_url);
-    let send = client.fetch.execute(request, signal);
+    let send = client.fetch.execute_model(request, signal);
     let timeout_ms = timeout_ms.filter(|timeout| *timeout > 0);
     let result = match (timeout_ms, signal) {
         (Some(timeout_ms), Some(token)) => {
