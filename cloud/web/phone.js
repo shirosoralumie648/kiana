@@ -4,8 +4,10 @@
 //   snapshot-part { type, id, index, total, data }   data 是快照 JSON 的字符串分片
 //   delta / approval / status   同名字段的部分更新
 // messages: [{ role, text }]；todos: [{ text, done }]；tools: [{ title, state }]；approvals: [{ id, tool, detail }]
-import { generateKeyPair, b64urlEncode, b64urlDecode, seal, open } from "/phone-e2ee.mjs";
+import { DESKTOP_TO_PHONE, PHONE_TO_DESKTOP, generateKeyPair, b64urlEncode, b64urlDecode, seal, open } from "/phone-e2ee.mjs?v=2";
 
+const PAIR_VERSION = 2;
+const UPDATE_PROMPT = "请更新电脑上的 Kiana，刷新手机网页，再扫描电脑上 /phone 生成的二维码。";
 const byId = (id) => document.getElementById(id);
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -13,7 +15,7 @@ const ROLE = new Map([["user", "你"], ["assistant", "Agent"], ["tool", "工具"
 const FIELDS = ["title", "state", "model", "permission", "messages", "todos", "tools", "approvals"];
 
 const app = {
-  token: readToken(),
+  pairingKey: null,
   pairId: "",
   desktopPub: null,
   keys: null,
@@ -39,11 +41,18 @@ const app = {
   pinger: 0,
 };
 
-function readToken() {
-  const raw = location.hash.startsWith("#") ? location.hash.slice(1) : "";
-  const token = new URLSearchParams(raw).get("t") || "";
-  if (token) history.replaceState(null, "", location.pathname + location.search);
-  return token;
+function readPairing() {
+  const fragment = location.hash;
+  if (!fragment) return null;
+  try {
+    history.replaceState(null, "", location.pathname + location.search);
+    const match = /^#pair=([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/.exec(fragment);
+    if (!match) return { outdated: true };
+    b64urlDecode(match[1]);
+    return { token: match[1], key: b64urlDecode(match[2]) };
+  } catch {
+    return null;
+  }
 }
 
 function signinHref() {
@@ -77,58 +86,85 @@ function newClientId() {
 }
 
 async function boot() {
-  let loggedIn = false;
+  const pairing = readPairing();
+  let keys;
   try {
-    loggedIn = (await fetch("/api/auth/status")).ok;
-  } catch {
-    gate("无法连接账号服务，请检查网络后刷新。", null);
-    return;
-  }
-  if (!app.token) {
-    gate(
-      loggedIn
-        ? "请用手机扫描电脑上 /phone 显示的二维码。"
-        : "请先登录，再用手机扫描电脑上 /phone 显示的二维码。",
-      loggedIn ? null : signinHref(),
-    );
-    return;
-  }
-  if (!loggedIn) {
-    gate("登录后请重新扫描电脑上的二维码。", signinHref());
-    return;
-  }
-  const keys = generateKeyPair();
-  let res;
-  try {
-    res = await fetch("/api/phone/pair/claim", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: app.token, phone_pub_b64: b64urlEncode(keys.publicKey) }),
-    });
-  } catch {
-    gate("网络连接失败，请刷新重试。", null);
-    return;
-  }
-  if (!res.ok) {
-    let code = "";
+    let loggedIn;
     try {
-      code = (await res.json()).error || "";
-    } catch {}
-    if (code === "phone_pair_used") gate("这个二维码已经用过了，请在电脑上重新 /phone。", null);
-    else if (code === "phone_pair_expired") gate("二维码已过期，请在电脑上重新 /phone。", null);
-    else if (res.status === 401) gate("登录已过期，请重新登录后再扫码。", signinHref());
-    else gate("配对失败，请回到电脑重新 /phone。", null);
-    return;
+      loggedIn = (await fetch("/api/auth/status")).ok;
+    } catch {
+      gate("无法连接账号服务，请检查网络后重新扫码。", null);
+      return;
+    }
+    if (app.stopped) return;
+    if (loggedIn && pairing?.outdated) {
+      gate(UPDATE_PROMPT, null);
+      return;
+    }
+    if (!pairing || !loggedIn) {
+      gate(
+        loggedIn
+          ? "请在电脑上输入 /phone，扫描新生成的二维码。"
+          : "请先登录，再扫描电脑上 /phone 生成的二维码。",
+        loggedIn ? null : signinHref(),
+      );
+      return;
+    }
+    let res;
+    try {
+      keys = generateKeyPair();
+      res = await fetch("/api/phone/pair/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: pairing.token,
+          phone_pub_b64: b64urlEncode(keys.publicKey),
+          version: PAIR_VERSION,
+        }),
+      });
+    } catch {
+      gate("配对连接失败，请在电脑上重新打开 /phone 并扫码。", null);
+      return;
+    }
+    if (!res.ok) {
+      let code = "";
+      try {
+        code = (await res.json()).error || "";
+      } catch {}
+      if (code === "phone_pair_update") gate(UPDATE_PROMPT, null);
+      else if (code === "phone_pair_used") gate("这个二维码已经用过了，请在电脑上重新 /phone。", null);
+      else if (code === "phone_pair_expired") gate("二维码已过期，请在电脑上重新 /phone。", null);
+      else if (res.status === 401) gate("登录已过期，请重新登录后再扫码。", signinHref());
+      else gate("配对失败，请回到电脑重新 /phone。", null);
+      return;
+    }
+    try {
+      const data = await res.json();
+      if (data.version !== PAIR_VERSION) {
+        gate(UPDATE_PROMPT, null);
+        return;
+      }
+      const desktopPub = b64urlDecode(data.desktop_pub);
+      if (typeof data.pair_id !== "string" || !data.pair_id || desktopPub.length !== 32) {
+        throw new Error("invalid pairing response");
+      }
+      if (app.stopped) return;
+      app.pairId = data.pair_id;
+      app.desktopPub = desktopPub;
+      app.keys = keys;
+      app.pairingKey = pairing.key;
+    } catch {
+      gate("配对失败，请回到电脑重新 /phone。", null);
+      return;
+    }
+    byId("gate").hidden = true;
+    byId("app").hidden = false;
+    renderDoc();
+    connect();
+  } finally {
+    if (app.pairingKey !== pairing?.key) pairing?.key?.fill(0);
+    if (app.keys !== keys) keys?.privateKey.fill(0);
   }
-  const data = await res.json();
-  app.pairId = data.pair_id;
-  app.desktopPub = b64urlDecode(data.desktop_pub);
-  app.keys = keys;
-  app.token = "";
-  byId("gate").hidden = true;
-  byId("app").hidden = false;
-  renderDoc();
-  connect();
 }
 
 function connect() {
@@ -182,6 +218,11 @@ function scheduleReconnect() {
 
 function stop(text) {
   app.stopped = true;
+  app.pairingKey?.fill(0);
+  app.pairingKey = null;
+  app.keys?.privateKey.fill(0);
+  app.keys = null;
+  clearTimeout(app.resyncTimer);
   clearInterval(app.pinger);
   clearTimeout(app.timer);
   if (app.ws && app.ws.readyState <= 1) app.ws.close();
@@ -211,7 +252,7 @@ async function drain(ws) {
       }
       let payload;
       try {
-        const plain = await open(app.keys.privateKey, app.keys.publicKey, app.pairId, msg.envelope, seq);
+        const plain = await open(app.keys.privateKey, app.keys.publicKey, app.pairingKey, DESKTOP_TO_PHONE, app.pairId, msg.envelope, seq);
         payload = JSON.parse(decoder.decode(plain));
       } catch {
         app.buffer.clear();
@@ -220,6 +261,7 @@ async function drain(ws) {
         banner("收到一条无法解密的消息，正在重新同步。");
         return;
       }
+      if (app.stopped) return;
       if (handlePayload(payload)) banner("");
       app.buffer.delete(seq);
       app.lastSeq = seq;
@@ -231,6 +273,7 @@ async function drain(ws) {
 }
 
 function onMessage(ws, data) {
+  if (app.stopped || app.ws !== ws) return;
   let msg;
   try {
     msg = JSON.parse(data);
@@ -269,7 +312,7 @@ function onMessage(ws, data) {
       armResync(ws);
       return;
     }
-    drain(ws);
+    return drain(ws);
   }
 }
 
@@ -289,12 +332,12 @@ async function acceptAwaiting(ws, msg) {
   if (!msg.envelope || msg.envelope.aad_seq !== msg.seq) return;
   let payload;
   try {
-    const plain = await open(app.keys.privateKey, app.keys.publicKey, app.pairId, msg.envelope, msg.seq);
+    const plain = await open(app.keys.privateKey, app.keys.publicKey, app.pairingKey, DESKTOP_TO_PHONE, app.pairId, msg.envelope, msg.seq);
     payload = JSON.parse(decoder.decode(plain));
   } catch {
     return;
   }
-  if (!payload || payload.type !== "snapshot-part") return;
+  if (app.stopped || !payload || payload.type !== "snapshot-part") return;
   if (
     typeof payload.id !== "string" ||
     !payload.id ||
@@ -642,8 +685,9 @@ async function deliver(entry) {
   let envelope;
   try {
     envelope = await seal(
-      app.keys.privateKey,
+      app.pairingKey,
       app.desktopPub,
+      PHONE_TO_DESKTOP,
       app.pairId,
       entry.seq,
       encoder.encode(JSON.stringify(entry.body)),
@@ -652,6 +696,7 @@ async function deliver(entry) {
     return { ok: false, error: "local" };
   }
   try {
+    if (app.stopped) return { ok: false, error: "local" };
     const res = await fetch("/api/phone/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -738,5 +783,7 @@ byId("stop").addEventListener("click", async () => {
   const result = await sendCommand("stop", { type: "stop" });
   banner(result.ok ? (result.offline ? "停止已排队，等电脑上线。" : "已发送停止。") : "停止没有发出去，请重试。");
 });
+
+window.addEventListener("pagehide", () => stop("请在电脑上重新打开 /phone 并扫码。"));
 
 boot();

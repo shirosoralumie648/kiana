@@ -2,9 +2,11 @@
 // 用 node:crypto 做交叉向量，不依赖 wrangler。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from 'node:crypto';
 import {
   ALGORITHM,
+  DESKTOP_TO_PHONE,
+  PHONE_TO_DESKTOP,
   aeadOpen,
   aeadSeal,
   b64urlDecode,
@@ -18,6 +20,7 @@ import {
 } from '../web/phone-e2ee.mjs';
 
 const hex = bytes => Buffer.from(bytes).toString('hex');
+const pairingKey = new Uint8Array(32).fill(6);
 const fromHex = value => new Uint8Array(Buffer.from(value, 'hex'));
 
 test('x25519 matches RFC 7748 section 6.1', () => {
@@ -70,77 +73,77 @@ test('aeadSeal matches node:crypto chacha20-poly1305 and aeadOpen round-trips', 
   assert.deepEqual(new Uint8Array(Buffer.concat([decipher.update(sealed.subarray(0, sealed.length - 16)), decipher.final()])), plaintext);
 });
 
-test('deriveKey is SHA-256 over the agreed transcript', async () => {
+test('deriveKey matches the agreed HKDF transcript', async () => {
   const shared = new Uint8Array(32).fill(3);
   const eph = new Uint8Array(32).fill(4);
   const peer = new Uint8Array(32).fill(5);
-  const expected = new Uint8Array(createHash('sha256').update(Buffer.concat([
-    Buffer.from(shared), Buffer.from(eph), Buffer.from(peer), Buffer.from('kiana-phone-v1'), Buffer.from('pair-xyz'),
-  ])).digest());
-  assert.deepEqual(await deriveKey(shared, eph, peer, 'pair-xyz'), expected);
-  assert.equal(hex(expected), '784d3e04e1f68a44133b3637fa1f816509b0ceb45539f8b8877fe96ee0de6a8a');
+  const info = Buffer.concat([
+    Buffer.from('kiana-phone-v2'), Buffer.from(DESKTOP_TO_PHONE), eph, peer, Buffer.from('pair-xyz'),
+  ]);
+  const expected = new Uint8Array(hkdfSync('sha256', shared, pairingKey, info, 32));
+  assert.deepEqual(await deriveKey(pairingKey, shared, eph, peer, DESKTOP_TO_PHONE, 'pair-xyz'), expected);
 });
 
 test('seal/open round-trips with fresh ephemeral keys per frame', async () => {
   const a = generateKeyPair();
   const b = generateKeyPair();
-  const first = await seal(a.privateKey, b.publicKey, 'pair-1', 1, new TextEncoder().encode('第一条'));
-  const second = await seal(a.privateKey, b.publicKey, 'pair-1', 2, new TextEncoder().encode('第二条'));
+  const first = await seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 1, new TextEncoder().encode('第一条'));
+  const second = await seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 2, new TextEncoder().encode('第二条'));
   assert.equal(first.algorithm, ALGORITHM);
   assert.notEqual(first.ephemeral_pub_b64, second.ephemeral_pub_b64);
   assert.notEqual(first.nonce_b64, second.nonce_b64);
-  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, 'pair-1', first, 1)), '第一条');
-  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, 'pair-1', second, 2)), '第二条');
+  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', first, 1)), '第一条');
+  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', second, 2)), '第二条');
 });
 
 test('open rejects a wrong key, tampered ciphertext, tampered ephemeral key and wrong pair', async () => {
   const a = generateKeyPair();
   const b = generateKeyPair();
   const wrong = generateKeyPair();
-  const envelope = await seal(a.privateKey, b.publicKey, 'pair-1', 1, new TextEncoder().encode('秘密'));
+  const envelope = await seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 1, new TextEncoder().encode('秘密'));
 
-  await assert.rejects(() => open(wrong.privateKey, wrong.publicKey, 'pair-1', envelope, 1));
+  await assert.rejects(() => open(wrong.privateKey, wrong.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', envelope, 1));
 
   const raw = b64urlDecode(envelope.ciphertext_b64);
   raw[0] ^= 1;
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-1', { ...envelope, ciphertext_b64: b64urlEncode(raw) }, 1));
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', { ...envelope, ciphertext_b64: b64urlEncode(raw) }, 1));
 
   const eph = b64urlDecode(envelope.ephemeral_pub_b64);
   eph[0] ^= 1;
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-1', { ...envelope, ephemeral_pub_b64: b64urlEncode(eph) }, 1));
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', { ...envelope, ephemeral_pub_b64: b64urlEncode(eph) }, 1));
 
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-2', envelope, 1));
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-2', envelope, 1));
 });
 
 test('open rejects a replayed envelope when the outer sequence moved on', async () => {
   const a = generateKeyPair();
   const b = generateKeyPair();
-  const envelope = await seal(a.privateKey, b.publicKey, 'pair-1', 1, new TextEncoder().encode('第一条'));
-  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, 'pair-1', envelope, 1)), '第一条');
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-1', envelope, 2), /seq mismatch/);
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-1', { ...envelope, aad_seq: 2 }, 1), /seq mismatch/);
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-1', envelope, undefined), /seq mismatch/);
+  const envelope = await seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 1, new TextEncoder().encode('第一条'));
+  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', envelope, 1)), '第一条');
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', envelope, 2), /seq mismatch/);
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', { ...envelope, aad_seq: 2 }, 1), /seq mismatch/);
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', envelope, undefined), /seq mismatch/);
 });
 
 test('open binds the outer sequence to the envelope aad_seq', async () => {
   const a = generateKeyPair();
   const b = generateKeyPair();
-  const envelope = await seal(a.privateKey, b.publicKey, 'pair-1', 1, new TextEncoder().encode('第一条'));
-  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, 'pair-1', envelope, 1)), '第一条');
-  await assert.rejects(() => open(b.privateKey, b.publicKey, 'pair-1', envelope, 2), /seq mismatch/);
+  const envelope = await seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 1, new TextEncoder().encode('第一条'));
+  assert.equal(new TextDecoder().decode(await open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', envelope, 1)), '第一条');
+  await assert.rejects(() => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', envelope, 2), /seq mismatch/);
 });
 
 test('seal and open enforce the 48 KiB ciphertext cap', async () => {
   const a = generateKeyPair();
   const b = generateKeyPair();
-  const envelope = await seal(a.privateKey, b.publicKey, 'pair-1', 1, new Uint8Array(MAX_CIPHERTEXT_BYTES - 16));
+  const envelope = await seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 1, new Uint8Array(MAX_CIPHERTEXT_BYTES - 16));
   assert.equal(b64urlDecode(envelope.ciphertext_b64).length, MAX_CIPHERTEXT_BYTES);
   await assert.rejects(
-    () => seal(a.privateKey, b.publicKey, 'pair-1', 2, new Uint8Array(MAX_CIPHERTEXT_BYTES - 15)),
+    () => seal(pairingKey, b.publicKey, DESKTOP_TO_PHONE, 'pair-1', 2, new Uint8Array(MAX_CIPHERTEXT_BYTES - 15)),
     /ciphertext too large/,
   );
   await assert.rejects(
-    () => open(b.privateKey, b.publicKey, 'pair-1', { ...envelope, ciphertext_b64: b64urlEncode(new Uint8Array(MAX_CIPHERTEXT_BYTES + 1)) }, 1),
+    () => open(b.privateKey, b.publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', { ...envelope, ciphertext_b64: b64urlEncode(new Uint8Array(MAX_CIPHERTEXT_BYTES + 1)) }, 1),
     /bad ciphertext/,
   );
 });
@@ -154,8 +157,8 @@ test('aeadSeal and deriveKey match the fixed Rust cross vectors', async () => {
   );
   assert.equal(hex(sealed), 'a2831cf7729d7db05c7a82e8482bdd9bb81cef614d3889683479b5143b8fa7');
   assert.equal(
-    hex(await deriveKey(new Uint8Array(32).fill(3), new Uint8Array(32).fill(4), new Uint8Array(32).fill(5), 'pair-xyz')),
-    '784d3e04e1f68a44133b3637fa1f816509b0ceb45539f8b8877fe96ee0de6a8a',
+    hex(await deriveKey(pairingKey, new Uint8Array(32).fill(3), new Uint8Array(32).fill(4), new Uint8Array(32).fill(5), DESKTOP_TO_PHONE, 'pair-xyz')),
+    '727295ee7d68c7cc435189e71a8df090b34648937c6637c1b2f28abebc40ac7c',
   );
 });
 
@@ -167,4 +170,45 @@ test('base64url round-trips without padding or plus/slash', () => {
   assert.equal(b64urlEncode(new Uint8Array([251, 255])), '-_8');
   assert.throws(() => b64urlDecode('-_8='), /bad base64url/);
   assert.throws(() => b64urlDecode('-_9'), /bad base64url/);
+});
+
+test('paired frames require matching pairing information and direction', async () => {
+  const { privateKey, publicKey } = generateKeyPair();
+  const otherPairing = new Uint8Array(32).fill(7);
+  const message = new TextEncoder().encode('你好');
+  const frame = await seal(pairingKey, publicKey, DESKTOP_TO_PHONE, 'pair-1', 1, message);
+  await assert.rejects(() => open(privateKey, publicKey, null, DESKTOP_TO_PHONE, 'pair-1', frame, 1), /invalid pairing/);
+  await assert.rejects(() => open(privateKey, publicKey, otherPairing, DESKTOP_TO_PHONE, 'pair-1', frame, 1), /bad tag/);
+  await assert.rejects(() => open(privateKey, publicKey, pairingKey, PHONE_TO_DESKTOP, 'pair-1', frame, 1), /bad tag/);
+  assert.deepEqual(await open(privateKey, publicKey, pairingKey, DESKTOP_TO_PHONE, 'pair-1', frame, 1), message);
+});
+
+test('paired message and approval match the desktop frame vectors', async () => {
+  const alice = fromHex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a');
+  const bob = fromHex('5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb');
+  const base = fromHex('09' + '00'.repeat(31));
+  const cases = [
+    {
+      direction: DESKTOP_TO_PHONE, sender: alice, recipient: bob,
+      ciphertext: 'cn5LhuwaSwiWHX6IVC4jLJ_Zx7icnAr5VyshAyuqKHpCfcnL8d5hSqiVTTAuAWPDjTVs2tiypt0z3aPfVt7J0EfrrrymRZfRXQs55zOIhcmQLIsQ8QygX2-8eqIfPQNbUJgADtS5GfTfrFrblLY',
+      payload: { type: 'snapshot', messages: [{ role: 'assistant', text: 'hello' }], approvals: [{ id: 'a1' }] },
+    },
+    {
+      direction: PHONE_TO_DESKTOP, sender: bob, recipient: alice,
+      ciphertext: '4JBjIgE0VMjlIyTu_4alWCyVKgY4VaNcHyJ1_6vEZmMPFtRTiAieSVvv-4kStym8KYA1ao_C-mCSadJiqMza1Q4LqJRRcPrhfesSArI',
+      payload: { type: 'approve', approval_id: 'a1', decision: 'allow_once' },
+    },
+  ];
+  for (const [index, { direction, sender, recipient, ciphertext, payload }] of cases.entries()) {
+    const seq = index + 1;
+    const envelope = {
+      algorithm: ALGORITHM,
+      ephemeral_pub_b64: b64urlEncode(x25519(sender, base)),
+      nonce_b64: b64urlEncode(new Uint8Array(12).fill(seq)),
+      ciphertext_b64: ciphertext,
+      aad_seq: seq,
+    };
+    const plain = await open(recipient, x25519(recipient, base), pairingKey, direction, 'pair-fixed', envelope, seq);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(plain)), payload);
+  }
 });

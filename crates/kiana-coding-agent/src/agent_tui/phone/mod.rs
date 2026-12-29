@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::phone_remote::wire::PhoneCommand;
-use crate::phone_remote::{pairing, qr, state};
+use crate::phone_remote::{pairing, state};
 use crate::terminal_ui::mouse::Input;
 use crate::terminal_ui::style::{Hint, Peach, Strong, center};
 use kiana_config::cloud::load_device_session;
@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 const PAIR_TTL_S: u64 = 120;
 const MAX_MESSAGES: usize = 40;
@@ -44,8 +45,7 @@ pub(super) struct Phone {
     task: Option<JoinHandle<Result<(), String>>>,
     cancel: CancellationToken,
     last_doc: Value,
-    link: String,
-    qr: Vec<String>,
+    qr: Option<Zeroizing<Vec<String>>>,
     panel: bool,
     snapshot: u64,
     pair_id: String,
@@ -86,8 +86,7 @@ impl Phone {
         self.from = None;
         self.phase = Phase::Off;
         self.panel = false;
-        self.qr.clear();
-        self.link.clear();
+        self.qr = None;
         self.last_doc = state::empty_doc();
         self.pair_id.clear();
         self.expires_at = 0;
@@ -117,6 +116,7 @@ impl Phone {
 
     /// 断开手机：等 bridge 在服务器上撤销这次配对。没撤销成就保留状态，好让用户重试。
     pub(super) async fn shutdown(&mut self) -> Result<(), String> {
+        self.qr = None;
         self.stop();
         let outcome = match self.task.take() {
             None => self.revoke_again().await,
@@ -247,18 +247,18 @@ impl Ui {
             dirty = true;
             match event {
                 BridgeEvent::Paired {
-                    link,
+                    qr,
                     pair_id,
                     expires_at,
                 } => {
-                    self.phone.link = link;
+                    self.phone.qr = Some(qr);
                     self.phone.pair_id = pair_id;
                     self.phone.expires_at = expires_at;
-                    self.phone.qr = qr::render(&self.phone.link).unwrap_or_default();
                     self.phone.phase = Phase::Pairing;
                     self.notice = "用手机浏览器扫二维码，2 分钟内有效。".into();
                 }
                 BridgeEvent::Claimed => {
+                    self.phone.qr = None;
                     self.phone.phase = Phase::Live;
                     self.phone.connected_at = kiana_config::cloud::now_ms();
                     self.phone.last_activity = "刚连上".into();
@@ -309,8 +309,7 @@ impl Ui {
                     self.phone.to = None;
                     self.phone.from = None;
                     self.phone.task = None;
-                    self.phone.qr.clear();
-                    self.phone.link.clear();
+                    self.phone.qr = None;
                     self.phone.last_doc = state::empty_doc();
                     // 保留 pair_id：撤销可能还没成功，shutdown/revoke_again 还能重试。
                     self.phone.expires_at = 0;
@@ -396,8 +395,7 @@ impl Ui {
         let device = load_device_session()
             .map_err(|error| error.to_string())?
             .ok_or("请先运行 kiana login --device-code。")?;
-        self.phone.qr.clear();
-        self.phone.link.clear();
+        self.phone.qr = None;
         self.phone.last_doc = state::empty_doc();
         self.phone.pair_id.clear();
         self.phone.expires_at = 0;
@@ -419,30 +417,27 @@ impl Ui {
             return None;
         }
         let width = cols.saturating_sub(1);
+        if let Some(qr) = &self.phone.qr {
+            let qr_width = qr.first().map_or(0, |line| line.chars().count());
+            if rows < qr.len() || width < qr_width {
+                let hint = theme.ink(Hint, "请放大终端窗口，显示完整二维码。");
+                return Some(theme.frame(&[center(&hint, width)], cols, rows, None));
+            }
+            if rows < qr.len() + 8 {
+                let lines: Vec<_> = qr.iter().map(|row| center(row, width)).collect();
+                return Some(theme.frame(&lines, cols, rows, None));
+            }
+        }
         let mut lines: Vec<String> = vec![String::new()];
         lines.push(center(&theme.ink(Strong, "在手机上继续"), width));
         lines.push(String::new());
         match self.phone.phase {
             Phase::Pairing => {
-                if self.phone.link.is_empty() {
-                    lines.push(center(&theme.ink(Hint, "正在生成一次性二维码…"), width));
-                } else {
-                    if self.phone.qr.is_empty() {
-                        lines.push(center(
-                            &theme.ink(Hint, "二维码画不出来，直接复制这个链接："),
-                            width,
-                        ));
-                    } else {
-                        for row in &self.phone.qr {
-                            lines.push(center(row, width));
-                        }
-                        lines.push(String::new());
-                        lines.push(center(
-                            &theme.ink(Hint, "扫码或在手机上打开这个链接："),
-                            width,
-                        ));
+                if let Some(qr) = &self.phone.qr {
+                    for row in qr.iter() {
+                        lines.push(center(row, width));
                     }
-                    lines.push(center(&theme.ink(Peach, &self.phone.link), width));
+                    lines.push(String::new());
                     let left = self
                         .phone
                         .expires_at
@@ -457,6 +452,8 @@ impl Ui {
                         ),
                         width,
                     ));
+                } else {
+                    lines.push(center(&theme.ink(Hint, "正在生成一次性二维码…"), width));
                 }
             }
             Phase::Live => {

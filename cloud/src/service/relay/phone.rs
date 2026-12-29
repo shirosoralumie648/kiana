@@ -1,6 +1,7 @@
 //! 手机接续：一次性配对、端到端加密帧的转发和有界离线 outbox。
 //! 中继只看 JSON 形状、帧大小和序号，不解密，也不落明文。
 use super::*;
+use crate::phone_pair::{PAIR_VERSION, Pair};
 use crate::service::auth::Principal;
 use kiana_json::stringify_native;
 use std::cell::RefCell;
@@ -11,6 +12,8 @@ const TOKEN_PREFIX: &str = "phone/token/";
 const OUT_PREFIX: &str = "phone/out/";
 const CMD_PREFIX: &str = "phone/cmd/";
 const DEDUP_PREFIX: &str = "phone/dedup/";
+const PAIR_ALGORITHM: &str = "x25519-chacha20poly1305-v2";
+const PAIR_UPDATE: Fault = Fault(410, "phone_pair_update");
 const PAIR_TTL_MAX_S: u64 = 120;
 const SESSION_TTL_MS: u64 = 8 * 3600 * 1000;
 /// 中继一帧的字节上限。48 KiB 密文的 JSON 帧约 66 KiB，装不进 64 KiB，
@@ -21,27 +24,6 @@ const CIPHERTEXT_B64_MAX: usize = 65_536;
 const OUT_LIMIT: usize = 200;
 const OUT_BYTES: usize = 256 * 1024;
 const DEDUP_LIMIT: usize = 512;
-
-#[derive(Serialize, Deserialize, Clone)]
-pub(super) struct Pair {
-    pub account: String,
-    pub device: String,
-    pub token_hash: String,
-    pub desktop_pub: String,
-    pub created_at: u64,
-    pub claim_by: u64,
-    pub expires_at: u64,
-    #[serde(default)]
-    pub claimed: bool,
-    #[serde(default)]
-    pub phone_pub: Option<String>,
-    #[serde(default)]
-    pub revoked: bool,
-    #[serde(default)]
-    pub last_seq: u64,
-    #[serde(default)]
-    pub last_event_seq: u64,
-}
 
 #[derive(Serialize, Deserialize)]
 struct Seen {
@@ -102,9 +84,7 @@ fn envelope_ok(value: &serde_json::Value, frame_seq: u64) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
-    if obj.len() != 5
-        || obj.get("algorithm").and_then(|v| v.as_str()) != Some("x25519-chacha20poly1305-v1")
-    {
+    if obj.len() != 5 || obj.get("algorithm").and_then(|v| v.as_str()) != Some(PAIR_ALGORITHM) {
         return false;
     }
     let (Some(eph), Some(nonce), Some(ct)) = (
@@ -385,6 +365,9 @@ impl Account {
             .filter(|id| valid_id(id))
             .ok_or(DENIED)?;
         let value = body::<serde_json::Value>(&mut req, 4096).await?;
+        if value.get("version").and_then(|v| v.as_u64()) != Some(PAIR_VERSION) {
+            return Err(PAIR_UPDATE);
+        }
         let desktop_pub = value
             .get("desktop_pub_b64")
             .and_then(|v| v.as_str())
@@ -409,6 +392,7 @@ impl Account {
             created_at,
             claim_by,
             expires_at: claim_by,
+            version: PAIR_VERSION,
             claimed: false,
             phone_pub: None,
             revoked: false,
@@ -421,11 +405,16 @@ impl Account {
             .put(&format!("{TOKEN_PREFIX}{}", pair.token_hash), &id)
             .await?;
         self.schedule().await?;
-        json(json!({"pair_id": id, "token": token, "expires_at": claim_by}))
+        json(
+            json!({"pair_id": id, "token": token, "expires_at": claim_by, "version": PAIR_VERSION}),
+        )
     }
 
     async fn phone_pair_claim(&self, mut req: Request, account: &str) -> Api {
         let value = body::<serde_json::Value>(&mut req, 4096).await?;
+        if value.get("version").and_then(|v| v.as_u64()) != Some(PAIR_VERSION) {
+            return Err(PAIR_UPDATE);
+        }
         let token = value.get("token").and_then(|v| v.as_str()).ok_or(INVALID)?;
         let phone_pub = value
             .get("phone_pub_b64")
@@ -453,6 +442,10 @@ impl Account {
                 };
                 if pair.account != account || pair.revoked || pair.claim_by <= at {
                     *slot.borrow_mut() = Some(Err(Fault(410, "phone_pair_expired")));
+                    return Ok(());
+                }
+                if !pair.is_current() {
+                    *slot.borrow_mut() = Some(Err(PAIR_UPDATE));
                     return Ok(());
                 }
                 if pair.claimed {
@@ -488,6 +481,7 @@ impl Account {
             "pair_id": id,
             "desktop_pub": desktop_pub,
             "expires_at": expires_at,
+            "version": PAIR_VERSION,
         }))
     }
 
@@ -517,12 +511,18 @@ impl Account {
 
     async fn phone_relay(&self, req: Request, account: &str, id: &str) -> Api {
         let pair = self.phone_pair(id).await?.ok_or(NOT_FOUND)?;
-        if pair.account != account || pair.revoked || !pair.claimed || pair.expires_at <= now() {
+        if pair.account != account || pair.revoked || pair.expires_at <= now() {
             return Err(DENIED);
         }
         let device = req.headers().get("X-Kiana-Device")?.ok_or(DENIED)?;
         if device != pair.device {
             return Err(DENIED);
+        }
+        if !pair.is_current() {
+            return Err(PAIR_UPDATE);
+        }
+        if !pair.claimed {
+            return Err(Fault(409, "phone_pair_pending"));
         }
         let tag = format!("phone-desktop:{id}");
         for ws in self.state.get_websockets_with_tag(&tag) {
@@ -573,6 +573,9 @@ impl Account {
         let pair = self.phone_pair(id).await?.ok_or(NOT_FOUND)?;
         if pair.account != account || pair.revoked || !pair.claimed || pair.expires_at <= now() {
             return Err(DENIED);
+        }
+        if !pair.is_current() {
+            return Err(PAIR_UPDATE);
         }
         let tag = format!("phone-watch:{id}");
         let pair_ws = WebSocketPair::new()?;
@@ -663,6 +666,10 @@ impl Account {
                     *slot.borrow_mut() = Some(Err(DENIED));
                     return Ok(());
                 }
+                if !pair.is_current() {
+                    *slot.borrow_mut() = Some(Err(PAIR_UPDATE));
+                    return Ok(());
+                }
                 let mut seen = txn.get::<Vec<Seen>>(&dkey).await.ok().unwrap_or_default();
                 if let Some(entry) = seen.iter().find(|entry| entry.client_id == client_id) {
                     *slot.borrow_mut() = Some(Ok((entry.seq, true)));
@@ -713,6 +720,10 @@ impl Account {
         let pair = self.phone_pair(id).await?.ok_or(DENIED)?;
         if pair.revoked || !pair.claimed || pair.expires_at <= now() {
             return Err(DENIED);
+        }
+        if !pair.is_current() {
+            self.phone_revoke(id).await?;
+            return Err(PAIR_UPDATE);
         }
         match (me.role.as_str(), value.get("t").and_then(|v| v.as_str())) {
             ("desktop", Some("event")) => {
