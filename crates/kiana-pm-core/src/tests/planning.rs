@@ -254,7 +254,18 @@ fn explicit_choice_that_is_no_longer_usable_is_treated_as_no_planner() {
         let (applied, out) = apply_advised_with_model(&store, &pool, prompt, 2, None, None)
             .await
             .unwrap();
-        assert!(out.is_empty());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].device, "laptop");
+        match &out[0].frame {
+            Frame::TaskDispatch(dispatch) => assert_eq!(dispatch.task_id, "pm-task-0"),
+            other => panic!("unexpected frame {other:?}"),
+        }
+        let fallback = applied.ticket("pm-task-0").unwrap();
+        assert_eq!(fallback.access, Access::Read);
+        assert_eq!(
+            fallback.acceptance_criteria,
+            vec![kiana_protocol::mesh_sync::relay::work::RUN_ANSWERED_CRITERION]
+        );
         assert!(
             applied
                 .conversation
