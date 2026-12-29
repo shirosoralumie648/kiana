@@ -2,8 +2,8 @@
 
 use super::*;
 use kiana_ai::types::{
-    SystemContent, SystemMessage, SystemRole, Tool, ToolReference, UserContent, UserMessage,
-    UserRole,
+    AssistantMessage, SystemContent, SystemMessage, SystemRole, Tool, ToolReference, UserContent,
+    UserMessage, UserRole,
 };
 
 #[test]
@@ -224,4 +224,83 @@ fn reordered_json_keys_in_tool_schema_invalidate_cached_digest() {
     assert_eq!(cache.digest(&first), wire_digest_uncached(&first));
     assert_eq!(cache.digest(&reordered), wire_digest_uncached(&reordered));
     assert_eq!(cache.digest(&first), wire_digest_uncached(&first));
+}
+
+#[test]
+fn nested_order_changes_keep_the_wire_digest_exact() {
+    let moving_object = r#"{"outer":[{"alpha":1,"beta":2}]}"#;
+    let reordered = r#"{"outer":[{"beta":2,"alpha":1}]}"#;
+    let assistant = serde_json::to_value(AssistantMessage::default()).expect("assistant fixture");
+    let assistant = kiana_json::stringify(&assistant);
+    let cases = [
+        r#"{"role":"system","content":"","timestamp":1,"sections":{"alpha":"A","beta":"B"}}"#
+            .to_owned(),
+        assistant.replace(
+            r#""content":[]"#,
+            &format!(
+                r#""content":[{{"type":"toolCall","id":"read-1","name":"read","arguments":{moving_object}}}]"#
+            ),
+        ),
+        assistant.replace(
+            r#""content":[]"#,
+            &format!(
+                r#""content":[{{"type":"server_tool_use","id":"search-1","name":"search","input":{moving_object}}}]"#
+            ),
+        ),
+        format!(
+            r#"{{"role":"toolResult","toolCallId":"read-1","toolName":"read","content":[],"details":{moving_object},"isError":false,"timestamp":2}}"#
+        ),
+        format!(
+            r#"{{"role":"toolResult","toolCallId":"read-1","toolName":"read","content":[],"nestedCalls":{{"calls":[{moving_object}],"complete":true}},"isError":false,"timestamp":2}}"#
+        ),
+    ];
+    for (index, fixture) in cases.iter().enumerate() {
+        let changed = if index == 0 {
+            fixture.replace(r#""alpha":"A","beta":"B""#, r#""beta":"B","alpha":"A""#)
+        } else {
+            fixture.replace(moving_object, reordered)
+        };
+        let first: Message = serde_json::from_str(fixture).expect("valid fixture");
+        let second: Message = serde_json::from_str(&changed).expect("valid reordered fixture");
+        assert_eq!(first, second, "ordinary equality ignores key order");
+        let mut cache = WireDigestCaches::default();
+        let expected = wire_digest_uncached(std::slice::from_ref(&first));
+        let changed_expected = wire_digest_uncached(std::slice::from_ref(&second));
+        assert_ne!(expected, changed_expected, "{fixture}");
+        for (message, digest) in [
+            (&first, &expected),
+            (&second, &changed_expected),
+            (&first, &expected),
+        ] {
+            assert_eq!(
+                &cache.digest(std::slice::from_ref(message)),
+                digest,
+                "{fixture}"
+            );
+        }
+    }
+}
+
+#[test]
+fn extending_tool_history_serializes_only_new_messages() {
+    let mut messages = vec![Message::Assistant(AssistantMessage::default())];
+    let mut cache = WireDigestCache::default();
+    assert_eq!(cache.digest(&messages), wire_digest_uncached(&messages));
+    let tool_result = |id: usize| {
+        let result = serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": format!("read-{id}"),
+            "toolName": "read",
+            "content": [{"type": "text", "text": "result"}],
+            "details": {"filename": format!("file-{id}.txt")},
+            "isError": false,
+            "timestamp": id,
+        });
+        serde_json::from_value(result).expect("tool result fixture")
+    };
+    for index in 1..=4 {
+        messages.push(tool_result(index));
+        assert_eq!(cache.digest(&messages), wire_digest_uncached(&messages));
+        assert_eq!(cache.serializations, index + 1);
+    }
 }

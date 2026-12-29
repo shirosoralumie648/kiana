@@ -15,6 +15,10 @@ use web_time::{Duration, Instant};
 use crate::session_telemetry::SessionTelemetry;
 use crate::types::{AgentEvent, AgentMessage};
 
+#[path = "runtime_metrics_message_eq.rs"]
+mod message_eq;
+use message_eq::same_message;
+
 /// 对外暴露的运行时指标快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeMetricsSnapshot {
@@ -184,41 +188,44 @@ struct WireDigestCaches {
 
 impl WireDigestCaches {
     fn digest(&mut self, messages: &[Message]) -> String {
-        let values: Vec<_> = messages
-            .iter()
-            .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
-            .collect();
-        let common = self
-            .slots
-            .each_ref()
-            .map(|slot| slot.common_prefix(&values));
-        let exact = |i: usize| {
-            common[i] == messages.len() && self.slots[i].prefixes.len() == messages.len()
-        };
-        let index = if exact(0) {
-            0
-        } else if exact(1) {
-            1
-        } else if self.slots[0].prefixes.is_empty() {
-            0
-        } else if self.slots[1].prefixes.is_empty() {
-            1
-        } else if common[0] == 0 && common[1] == 0 {
-            1 - self.last_used
-        } else if common[0] >= common[1] {
-            0
+        let recent = self.last_used;
+        let recent_common = self.slots[recent].common_prefix(messages);
+        if recent_common == messages.len() && self.slots[recent].prefixes.len() == messages.len() {
+            return self.slots[recent].digest_with_common(messages, recent_common);
+        }
+
+        let other = 1 - recent;
+        let other_common = self.slots[other].common_prefix(messages);
+        let index = if other_common == messages.len()
+            && self.slots[other].prefixes.len() == messages.len()
+        {
+            other
+        } else if self.slots[recent].prefixes.is_empty() {
+            recent
+        } else if self.slots[other].prefixes.is_empty()
+            || (recent_common == 0 && other_common == 0)
+            || other_common > recent_common
+        {
+            other
+        } else if recent_common > other_common {
+            recent
         } else {
-            1
+            0
         };
         self.last_used = index;
-        self.slots[index].digest_with_common(messages, &values, common[index])
+        let common = if index == recent {
+            recent_common
+        } else {
+            other_common
+        };
+        self.slots[index].digest_with_common(messages, common)
     }
 }
 
 /// 缓存规范 JSON 中每个消息前缀的 SHA-256 状态，追加时只处理新消息。
 #[derive(Debug, Default)]
 struct WireDigestCache {
-    prefixes: Vec<(Value, Sha256)>,
+    prefixes: Vec<(Message, Sha256)>,
     #[cfg(test)]
     serializations: usize,
     #[cfg(test)]
@@ -229,30 +236,21 @@ struct WireDigestCache {
 }
 
 impl WireDigestCache {
-    fn common_prefix(&self, messages: &[Value]) -> usize {
+    fn common_prefix(&self, messages: &[Message]) -> usize {
         self.prefixes
             .iter()
             .zip(messages)
-            .take_while(|((cached, _), current)| ordered_json_eq(cached, current))
+            .take_while(|((cached, _), current)| same_message(cached, current))
             .count()
     }
 
     #[cfg(test)]
     fn digest(&mut self, messages: &[Message]) -> String {
-        let values: Vec<_> = messages
-            .iter()
-            .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
-            .collect();
-        let common = self.common_prefix(&values);
-        self.digest_with_common(messages, &values, common)
+        let common = self.common_prefix(messages);
+        self.digest_with_common(messages, common)
     }
 
-    fn digest_with_common(
-        &mut self,
-        messages: &[Message],
-        values: &[Value],
-        common: usize,
-    ) -> String {
+    fn digest_with_common(&mut self, messages: &[Message], common: usize) -> String {
         if common == self.prefixes.len()
             && common == messages.len()
             && let Some(digest) = &self.digest
@@ -271,17 +269,18 @@ impl WireDigestCache {
                 hasher
             }
         };
-        for value in &values[common..] {
+        for message in &messages[common..] {
             #[cfg(test)]
             {
                 self.serializations += 1;
             }
-            let text = kiana_json::stringify(&kiana_json::normalize_numbers(value.clone()));
+            let value = serde_json::to_value(message).unwrap_or(Value::Null);
+            let text = kiana_json::stringify(&kiana_json::normalize_numbers(value));
             if !self.prefixes.is_empty() {
                 hasher.update(b",");
             }
             hasher.update(text.as_bytes());
-            self.prefixes.push((value.clone(), hasher.clone()));
+            self.prefixes.push((message.clone(), hasher.clone()));
         }
         #[cfg(test)]
         {
@@ -304,35 +303,6 @@ impl WireDigestCache {
         self.digest = Some(digest.clone());
         digest
     }
-}
-
-// `Value::PartialEq` ignores object insertion order, but JS JSON output does not.
-fn ordered_json_eq(left: &Value, right: &Value) -> bool {
-    let mut pending = vec![(left, right)];
-    while let Some((left, right)) = pending.pop() {
-        match (left, right) {
-            (Value::Object(a), Value::Object(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-                for ((ka, va), (kb, vb)) in a.iter().zip(b) {
-                    if ka != kb {
-                        return false;
-                    }
-                    pending.push((va, vb));
-                }
-            }
-            (Value::Array(a), Value::Array(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-                pending.extend(a.iter().zip(b));
-            }
-            (a, b) if a == b => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn current_tool_names(messages: &[Message]) -> Vec<String> {
