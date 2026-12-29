@@ -51,7 +51,7 @@ impl Ui {
             return Err(Editor::TOO_LONG.into());
         }
         if self.form.is_some() {
-            return self.form_key(k);
+            return self.form_key(k).await;
         }
         if self.find.is_some() {
             self.find_key(k);

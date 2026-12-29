@@ -292,13 +292,11 @@ fn feedback_hint_requires_a_complete_safe_current_receipt() {
     let mut ticket = accepted();
     ticket["receipt"]["lifecycle"] = json!("accepted");
     let collapsed = card(&ticket, None, false);
-    assert!(collapsed.contains("实际使用遇到问题？按 T"));
+    assert!(collapsed.contains("实际使用遇到问题？按 B"));
     let expanded = card(&ticket, None, true);
-    assert!(expanded.contains("/work rework-brief work-uid-12345678 usage run-12345678"));
-    assert!(expanded.contains("原 Work 的所属会话"));
-    assert!(expanded.contains(r#""handling":"record_only""#));
-    assert!(expanded.contains(r#""runId":"run-12345678""#));
-    assert!(expanded.contains("版本标签未经认证"));
+    assert!(expanded.contains("原 Work 所属会话"));
+    assert!(!expanded.contains("/work run-annotate"));
+    assert!(!expanded.contains("填写预期"));
     for (field, value) in [
         ("workUid", json!(null)),
         ("workUid", json!("123")),

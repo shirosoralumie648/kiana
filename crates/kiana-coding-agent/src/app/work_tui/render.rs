@@ -43,7 +43,7 @@ impl Ui {
         let title = self.locale.work_title(enabled, pending, working, minutes);
         self.sync_session_status(screen, pending, working, minutes, title.as_deref());
         screen.set_title(title.as_deref());
-        let changed = screen.show(self.render(cols, rows, screen.mouse_enabled()));
+        let changed = self.show_usage_review_frame(screen, cols, rows);
         if changed {
             self.after_brief_paint(cols, rows);
         }
@@ -61,7 +61,7 @@ impl Ui {
 
     fn hints(&self) -> &str {
         if self.form.is_some() {
-            return "Enter 下一项或保存   Ctrl+S 保存   Esc 放弃   ↑↓ 切换字段";
+            return self.form_hints();
         }
         if self.cmd.is_some() {
             return "Enter 执行   ↑↓ 选择   Tab 补全   Esc 取消";
@@ -196,6 +196,9 @@ impl Ui {
             return Some(menu::compose(t, e, "›", "输入命令", w, cap, false));
         }
         if let Some(f) = &self.form {
+            if f.usage_reviewing() {
+                return None;
+            }
             let field = &f.fields[f.at];
             if !field.choices.is_empty() {
                 let label = format!(
@@ -544,6 +547,7 @@ impl Ui {
             self.before_input(w, rows, modal, prompt_rows, lines.len());
         let height =
             rows.saturating_sub(lines.len() + before.len() + prompt_rows + usize::from(rows > 2));
+        self.prepare_usage_review(w, height);
         let mut body_hits = Hits::new(w, height);
         let mut body = if let Some(f) = &self.form {
             self.form_body(f, w, height, &mut body_hits)

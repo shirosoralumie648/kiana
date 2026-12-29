@@ -97,6 +97,9 @@ impl Ui {
         };
         match t["state"].as_str() {
             Some("queued") if ready(t) => "Enter 核对派工卡   L 记录   F6 项目   Esc 返回",
+            Some("accepted") if handoff::feedback_target(t).is_some() => {
+                "B 反馈使用问题   V 记录   A 收下   R 返工   T 细节   Esc 返回"
+            }
             Some("accepted") => "V 记录   A 收下   R 返工   S 换人   T 细节   Esc 返回",
             Some("needs_review") | Some("failed") => {
                 "V 记录   R 重试   S 换人   D 完成   X 放弃   T 细节   Esc 返回"
@@ -152,6 +155,9 @@ impl Ui {
                 } else {
                     self.form = Some(Form::reassign(id, ""));
                 }
+            }
+            "b" if handoff::feedback_target(&t).is_some() => {
+                self.open_usage_feedback(id, &t).await?
             }
             "t" => {
                 self.handoff.details = !self.handoff.details;

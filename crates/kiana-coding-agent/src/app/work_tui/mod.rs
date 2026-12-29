@@ -19,6 +19,7 @@ mod nav;
 mod pages;
 mod palette;
 mod pointer;
+mod usage_feedback;
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use pointer::Target;
 mod chat_refresh;
@@ -483,6 +484,7 @@ async fn handle_work_inputs(
             }
             continue;
         }
+        ui.usage_review_check_size(screen.size());
         let result = match input {
             Input::Pointer(p) => {
                 if stale || draw && p.gesture == mouse::Gesture::Click {

@@ -446,6 +446,73 @@ fn usage_feedback_legacy_key_and_length_boundary() {
 }
 
 #[test]
+fn feedback_ui_preview_changes_with_run_owner_and_revision() {
+    let home = tempfile::tempdir().unwrap();
+    let mut header = header();
+    populate(
+        &mut header,
+        vec![test_leaf()],
+        vec![],
+        receipt_context(home.path()),
+    );
+    header.runs.get_mut(RUN).unwrap().run_seq = 1;
+    let file = UsageFeedbackFile::default();
+    let digest = super::usage_feedback::ui::preview(&header, &file, RUN)
+        .unwrap()
+        .preview_digest;
+    header.revision += 1;
+    assert_ne!(
+        digest,
+        super::usage_feedback::ui::preview(&header, &file, RUN)
+            .unwrap()
+            .preview_digest
+    );
+    header.revision -= 1;
+    header.owner_epoch += 1;
+    assert_ne!(
+        digest,
+        super::usage_feedback::ui::preview(&header, &file, RUN)
+            .unwrap()
+            .preview_digest
+    );
+    header.owner_epoch -= 1;
+    add_terminal_run(&mut header, "run-new", 2);
+    assert_ne!(
+        digest,
+        super::usage_feedback::ui::preview(&header, &file, RUN)
+            .unwrap()
+            .preview_digest
+    );
+    let mut writable = file;
+    let request = feedback_request(
+        RUN,
+        "v1",
+        UsageIssueKind::DeliveryDefect,
+        "预期",
+        "实际",
+        FeedbackHandling::RecordOnly,
+    );
+    assert!(
+        super::usage_feedback::ui::prepare_confirmed(
+            &header,
+            &mut writable,
+            request.clone(),
+            &digest
+        )
+        .is_err()
+    );
+    assert!(writable.feedback.is_empty());
+    let fresh = super::usage_feedback::ui::preview(&header, &writable, RUN)
+        .unwrap()
+        .preview_digest;
+    let (_, duplicate) =
+        super::usage_feedback::ui::prepare_confirmed(&header, &mut writable, request, &fresh)
+            .unwrap();
+    assert!(!duplicate);
+    assert_eq!(writable.feedback.len(), 1);
+}
+
+#[test]
 fn feedback_baseline_includes_runs_already_started_before_rework() {
     let home = tempfile::tempdir().unwrap();
     let mut header = header();

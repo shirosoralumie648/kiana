@@ -4,6 +4,7 @@ mod details;
 mod opinions;
 mod text;
 use super::*;
+pub(super) use details::feedback_target;
 use details::state;
 use kiana_session::personal_home::portfolio;
 use kiana_session::provenance::FileChangeKind;
@@ -321,7 +322,7 @@ pub(super) fn card(t: &Value, extra: Option<&Extra>, details_open: bool) -> Stri
         sections.push(format!("你提过的意见\n{lines}"));
     }
     if details::feedback_target(t).is_some() {
-        sections.push("实际使用遇到问题？按 T 查看原 Work 会话的反馈入口。".into());
+        sections.push("实际使用遇到问题？按 B 反馈，需在原 Work 所属会话操作。".into());
     }
     sections.push(format!("助手说\n{}", assistant_text(extra)));
     sections.push(details::technical(t, extra, details_open).join("\n"));
@@ -353,6 +354,8 @@ type Loading = tokio::task::JoinHandle<(String, Value, Extra)>;
 #[derive(Default)]
 pub(super) struct Desk {
     pub(super) details: bool,
+    pub(super) usage_feedback_drafts: BTreeMap<String, Form>,
+    pub(super) usage_review_gate: usage_feedback::ReviewGate,
     pub(super) cache: BTreeMap<String, (Value, Extra)>,
     tasks: BTreeMap<String, (Value, Loading)>,
 }
