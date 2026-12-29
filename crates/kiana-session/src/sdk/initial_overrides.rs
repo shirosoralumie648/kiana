@@ -37,7 +37,7 @@ pub(super) fn persist_new_session_metadata(
                 }
                 manager.append_thinking_level_change(level)?;
             }
-            Ok(())
+            Ok::<(), kiana_session_core::session_manager::SessionManagerError>(())
         })?;
     }
     Ok(())
