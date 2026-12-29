@@ -60,11 +60,38 @@ pub(super) struct Score {
     pub tasks: usize,
     pub revision: String,
     pub receipts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<PairResult>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PairResult {
+    pub task: String,
+    pub baseline: bool,
+    pub candidate: bool,
+    pub receipt: String,
 }
 impl Score {
     pub fn net(&self) -> usize {
         self.fixed.saturating_sub(self.broken)
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The host fixes the case identities and checks before the first request.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetentionPlan {
+    pub schema: u8,
+    pub cases: Vec<(String, String)>,
+    pub rounds: u8,
+    pub required: Vec<String>,
+    #[serde(default)]
+    pub started: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -77,6 +104,12 @@ pub(super) struct Version {
     pub reviewed_binding: Option<Binding>,
     pub status: Status,
     pub score: Option<Score>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trial_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retention_runs: Vec<Score>,
     pub confirmation: Option<String>,
     pub successful: Vec<Proof>,
     pub failures: u8,
@@ -91,7 +124,20 @@ impl Version {
         self.entry.update().rule(self.binding.detailed)
     }
     pub fn revision(&self) -> String {
-        digest(&json!([self.id, self.origin, self.binding, self.rule()]))
+        if let Some(plan) = &self.retention {
+            digest(&json!([
+                self.id,
+                self.origin,
+                self.binding,
+                self.rule(),
+                plan.schema,
+                plan.cases,
+                plan.rounds,
+                plan.required
+            ]))
+        } else {
+            digest(&json!([self.id, self.origin, self.binding, self.rule()]))
+        }
     }
     pub fn net(&self) -> usize {
         self.score.as_ref().map_or(0, Score::net)
@@ -103,6 +149,48 @@ impl Version {
                 && score.tasks == 3
                 && score.tasks >= score.fixed.saturating_add(score.broken)
                 && crate::work_pm_v2::skill_card::beneficial(score.fixed, score.broken)
+                && (self.retention.is_some() || self.retention_runs.is_empty())
+                && self.retention.as_ref().is_none_or(|plan| {
+                    plan.schema == 1
+                        && plan.started
+                        && (1..=3).contains(&plan.rounds)
+                        && !plan.required.is_empty()
+                        && self.retention_runs.len() == usize::from(plan.rounds)
+                        && self.retention_runs.first() == Some(score)
+                        && self.retention_runs.iter().all(|run| {
+                            run.revision == self.revision()
+                                && run.tasks == 3
+                                && run.receipts.len() == 3
+                                && crate::work_pm_v2::skill_card::beneficial(run.fixed, run.broken)
+                                && run.pairs.len() == plan.cases.len()
+                                && run
+                                    .pairs
+                                    .iter()
+                                    .filter(|p| !p.baseline && p.candidate)
+                                    .count()
+                                    == run.fixed
+                                && run
+                                    .pairs
+                                    .iter()
+                                    .filter(|p| p.baseline && !p.candidate)
+                                    .count()
+                                    == run.broken
+                                && run
+                                    .pairs
+                                    .iter()
+                                    .zip(&run.receipts)
+                                    .all(|(pair, receipt)| &pair.receipt == receipt)
+                                && plan.cases.iter().all(|(id, _)| {
+                                    run.pairs.iter().filter(|p| &p.task == id).count() == 1
+                                })
+                                && plan.required.iter().all(|id| {
+                                    run.pairs.iter().filter(|p| &p.task == id).count() == 1
+                                        && run.pairs.iter().any(|p| {
+                                            &p.task == id && p.candidate && !p.receipt.is_empty()
+                                        })
+                                })
+                        })
+                })
         })
     }
     fn approved(&self) -> bool {
@@ -115,6 +203,9 @@ impl Version {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Board {
+    /// Absent means the legacy format. Version 1 adds frozen retention batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<u8>,
     pub observations: Vec<Proof>,
     pub versions: Vec<Version>,
     next: u64,
@@ -249,6 +340,9 @@ impl Board {
             reviewed_binding: None,
             status: Status::Candidate,
             score: None,
+            trial_started: false,
+            retention: None,
+            retention_runs: Vec::new(),
             confirmation: None,
             successful: Vec::new(),
             failures: 0,
@@ -266,9 +360,9 @@ impl Board {
             if self.best(entry, current).is_some() {
                 continue;
             }
-            let Some((source_id, origin)) = self
+            let Some((source_id, origin, plan)) = self
                 .tier_source(entry, current)
-                .map(|source| (source.id, source.origin.clone()))
+                .map(|source| (source.id, source.origin.clone(), source.retention.clone()))
             else {
                 continue;
             };
@@ -276,7 +370,16 @@ impl Board {
                 "{} 待验证：沿用 v{source_id} 的来源，当前先用内置规则，通过当前档位独立复测后再批准。",
                 current.tier_label()
             );
-            changed |= self.propose(entry, origin, current, Some(reason));
+            if self.propose(entry, origin, current, Some(reason)) {
+                if let Some(mut plan) = plan {
+                    plan.started = false;
+                    self.versions
+                        .last_mut()
+                        .expect("proposal creates a version")
+                        .retention = Some(plan);
+                }
+                changed = true;
+            }
         }
         changed
     }

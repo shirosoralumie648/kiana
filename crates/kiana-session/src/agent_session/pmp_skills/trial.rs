@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 mod audit;
 mod cases;
 mod combination;
-pub(super) use audit::report;
+pub(super) use audit::{attempted, report};
 pub(super) use combination::together;
 mod frozen;
 use cases::{Case, cases};
@@ -97,6 +97,21 @@ fn bound_library(v: &Version, tasks: &[Case], source: &str) -> Result<SkillCardL
     library
         .bind_pmp_rule(v.id, v.entry.update(), v.binding.detailed)
         .map_err(|e| e.to_string())?;
+    if let Some(plan) = &v.retention
+        && plan
+            .required
+            .iter()
+            .all(|id| tasks.iter().any(|case| &case.id == id))
+    {
+        library
+            .require_holdouts(
+                v.id,
+                plan.required
+                    .iter()
+                    .map(|id| skill_task_id(&WorkUid(id.clone()))),
+            )
+            .map_err(|e| e.to_string())?;
+    }
     Ok(library)
 }
 
@@ -153,7 +168,81 @@ async fn answer(
     })
 }
 
+pub(super) fn case_rows(entry: Entry) -> Vec<(String, String, String)> {
+    cases(entry)
+        .into_iter()
+        .map(|case| {
+            let check = digest(&json!([
+                case.prompt,
+                case.expected,
+                include_str!("trial/frozen.rs"),
+                OUTPUT_FORMAT,
+                MAX_TOKENS
+            ]));
+            (
+                case.id,
+                format!("{} · 通过条件 {}", case.prompt, case.expected.join(" → ")),
+                check,
+            )
+        })
+        .collect()
+}
+
+pub(super) fn retention_plan(
+    v: &Version,
+    rounds: u8,
+    selected: &[usize],
+) -> Result<RetentionPlan, String> {
+    let rows = case_rows(v.entry);
+    let selected: std::collections::BTreeSet<_> = selected.iter().copied().collect();
+    if !(1..=3).contains(&rounds)
+        || selected.is_empty()
+        || selected.iter().any(|i| *i == 0 || *i > rows.len())
+    {
+        return Err("请指定 1–3 次和有效的题目编号。".into());
+    }
+    Ok(RetentionPlan {
+        schema: 1,
+        cases: rows
+            .iter()
+            .map(|(id, _, check)| (id.clone(), check.clone()))
+            .collect(),
+        rounds,
+        required: selected
+            .into_iter()
+            .map(|i| rows[i - 1].0.clone())
+            .collect(),
+        started: false,
+    })
+}
+
+pub(super) fn check_plan(v: &Version) -> Result<(), String> {
+    if let Some(plan) = &v.retention {
+        let rows = case_rows(v.entry);
+        let actual: Vec<_> = rows.into_iter().map(|(id, _, check)| (id, check)).collect();
+        if plan.schema != 1
+            || plan.cases != actual
+            || !(1..=3).contains(&plan.rounds)
+            || plan.required.is_empty()
+            || plan
+                .required
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != plan.required.len()
+            || plan
+                .required
+                .iter()
+                .any(|id| !plan.cases.iter().any(|(case, _)| case == id))
+        {
+            return Err("保留项题集或判断条件已变化，证据不足，请重新冻结新批次。".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn evaluate(session: &AgentSession, v: &Version) -> Result<Score, String> {
+    check_plan(v)?;
     let tasks = cases(v.entry);
     let skill = v.entry.update().skill();
     let baseline = pmp::instructions(&[skill]);
@@ -244,6 +333,7 @@ async fn collect(
         )
     };
     let mut receipts = Vec::new();
+    let mut pairs = Vec::new();
     let id = v.id;
     for (i, case) in tasks.into_iter().enumerate() {
         check()?;
@@ -276,10 +366,12 @@ async fn collect(
         .await
         .map_err(|_| "独立验证被中断。")??;
         library = next;
-        receipts.push(format!(
+        let receipt = format!(
             "{} · {} / {}",
             verified.task, verified.baseline.id, verified.candidate.id
-        ));
+        );
+        pairs.push(verified.result()?);
+        receipts.push(receipt);
         journal.pair(verified)?;
     }
     check()?;
@@ -289,6 +381,7 @@ async fn collect(
         broken,
         tasks: receipts.len(),
         receipts,
+        pairs,
         revision: v.revision(),
     })
 }
