@@ -184,10 +184,14 @@ struct WireDigestCaches {
 
 impl WireDigestCaches {
     fn digest(&mut self, messages: &[Message]) -> String {
+        let values: Vec<_> = messages
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+            .collect();
         let common = self
             .slots
             .each_ref()
-            .map(|slot| slot.common_prefix(messages));
+            .map(|slot| slot.common_prefix(&values));
         let exact = |i: usize| {
             common[i] == messages.len() && self.slots[i].prefixes.len() == messages.len()
         };
@@ -207,32 +211,54 @@ impl WireDigestCaches {
             1
         };
         self.last_used = index;
-        self.slots[index].digest(messages)
+        self.slots[index].digest_with_common(messages, &values, common[index])
     }
 }
 
 /// 缓存规范 JSON 中每个消息前缀的 SHA-256 状态，追加时只处理新消息。
 #[derive(Debug, Default)]
 struct WireDigestCache {
-    prefixes: Vec<(Message, Sha256)>,
+    prefixes: Vec<(Value, Sha256)>,
     #[cfg(test)]
     serializations: usize,
+    #[cfg(test)]
+    tool_scans: usize,
     tools: Vec<String>,
     tools_json: String,
     digest: Option<String>,
 }
 
 impl WireDigestCache {
-    fn common_prefix(&self, messages: &[Message]) -> usize {
+    fn common_prefix(&self, messages: &[Value]) -> usize {
         self.prefixes
             .iter()
             .zip(messages)
-            .take_while(|((cached, _), current)| cached == *current)
+            .take_while(|((cached, _), current)| ordered_json_eq(cached, current))
             .count()
     }
 
+    #[cfg(test)]
     fn digest(&mut self, messages: &[Message]) -> String {
-        let common = self.common_prefix(messages);
+        let values: Vec<_> = messages
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+            .collect();
+        let common = self.common_prefix(&values);
+        self.digest_with_common(messages, &values, common)
+    }
+
+    fn digest_with_common(
+        &mut self,
+        messages: &[Message],
+        values: &[Value],
+        common: usize,
+    ) -> String {
+        if common == self.prefixes.len()
+            && common == messages.len()
+            && let Some(digest) = &self.digest
+        {
+            return digest.clone();
+        }
         if common != self.prefixes.len() || common != messages.len() {
             self.prefixes.truncate(common);
             self.digest = None;
@@ -245,18 +271,21 @@ impl WireDigestCache {
                 hasher
             }
         };
-        for message in &messages[common..] {
+        for value in &values[common..] {
             #[cfg(test)]
             {
                 self.serializations += 1;
             }
-            let value = serde_json::to_value(message).unwrap_or(Value::Null);
-            let text = kiana_json::stringify(&kiana_json::normalize_numbers(value));
+            let text = kiana_json::stringify(&kiana_json::normalize_numbers(value.clone()));
             if !self.prefixes.is_empty() {
                 hasher.update(b",");
             }
             hasher.update(text.as_bytes());
-            self.prefixes.push((message.clone(), hasher.clone()));
+            self.prefixes.push((value.clone(), hasher.clone()));
+        }
+        #[cfg(test)]
+        {
+            self.tool_scans += 1;
         }
         let tools = current_tool_names(messages);
         if tools != self.tools || self.tools_json.is_empty() {
@@ -275,6 +304,35 @@ impl WireDigestCache {
         self.digest = Some(digest.clone());
         digest
     }
+}
+
+// `Value::PartialEq` ignores object insertion order, but JS JSON output does not.
+fn ordered_json_eq(left: &Value, right: &Value) -> bool {
+    let mut pending = vec![(left, right)];
+    while let Some((left, right)) = pending.pop() {
+        match (left, right) {
+            (Value::Object(a), Value::Object(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for ((ka, va), (kb, vb)) in a.iter().zip(b) {
+                    if ka != kb {
+                        return false;
+                    }
+                    pending.push((va, vb));
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                pending.extend(a.iter().zip(b));
+            }
+            (a, b) if a == b => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn current_tool_names(messages: &[Message]) -> Vec<String> {

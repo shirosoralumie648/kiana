@@ -132,3 +132,96 @@ fn alternating_prefix_and_extension_remain_cached() {
         );
     }
 }
+
+#[test]
+fn exact_digest_hit_reuses_tools_and_mutations_invalidate_it() {
+    let mut cache = WireDigestCaches::default();
+    let message = |text: &str| {
+        Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text(text.into()),
+            timestamp: 1,
+        })
+    };
+    let original = vec![message("original")];
+    assert_eq!(cache.digest(&original), wire_digest_uncached(&original));
+    let scans: usize = cache.slots.iter().map(|slot| slot.tool_scans).sum();
+    for _ in 0..3 {
+        assert_eq!(cache.digest(&original), wire_digest_uncached(&original));
+        assert_eq!(
+            cache
+                .slots
+                .iter()
+                .map(|slot| slot.tool_scans)
+                .sum::<usize>(),
+            scans
+        );
+    }
+    let mut changed = original.clone();
+    changed.push(message("appended"));
+    assert_eq!(cache.digest(&changed), wire_digest_uncached(&changed));
+    assert!(
+        cache
+            .slots
+            .iter()
+            .map(|slot| slot.tool_scans)
+            .sum::<usize>()
+            > scans
+    );
+    changed[0] = message("modified");
+    assert_eq!(cache.digest(&changed), wire_digest_uncached(&changed));
+    let mut system = vec![Message::System(SystemMessage {
+        role: SystemRole::System,
+        content: SystemContent::Text("system".into()),
+        sections: None,
+        tools_added: Some(vec![Tool {
+            name: "read".into(),
+            description: "read files".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            constrained_sampling: None,
+        }]),
+        tools_removed: None,
+        timestamp: 0,
+    })];
+    assert_eq!(cache.digest(&system), wire_digest_uncached(&system));
+    assert_eq!(cache.digest(&system), wire_digest_uncached(&system));
+    if let Message::System(message) = &mut system[0] {
+        message.tools_removed = Some(vec![ToolReference {
+            name: "read".into(),
+        }]);
+    }
+    assert_eq!(cache.digest(&system), wire_digest_uncached(&system));
+}
+
+#[test]
+fn reordered_json_keys_in_tool_schema_invalidate_cached_digest() {
+    let make = |schema: &str| {
+        Message::System(SystemMessage {
+            role: SystemRole::System,
+            content: SystemContent::Text("system".into()),
+            sections: None,
+            tools_added: Some(vec![Tool {
+                name: "read".into(),
+                description: "read files".into(),
+                parameters: serde_json::from_str(schema).expect("valid fixture"),
+                constrained_sampling: None,
+            }]),
+            tools_removed: None,
+            timestamp: 0,
+        })
+    };
+    let first = vec![make(r#"{"outer":{"alpha":1,"beta":2}}"#)];
+    let reordered = vec![make(r#"{"outer":{"beta":2,"alpha":1}}"#)];
+    assert_eq!(
+        first, reordered,
+        "fixture exposes order-insensitive PartialEq"
+    );
+    assert_ne!(
+        wire_digest_uncached(&first),
+        wire_digest_uncached(&reordered)
+    );
+    let mut cache = WireDigestCaches::default();
+    assert_eq!(cache.digest(&first), wire_digest_uncached(&first));
+    assert_eq!(cache.digest(&reordered), wire_digest_uncached(&reordered));
+    assert_eq!(cache.digest(&first), wire_digest_uncached(&first));
+}
