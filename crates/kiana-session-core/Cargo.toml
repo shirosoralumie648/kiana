@@ -24,6 +24,7 @@ kiana-json = { workspace = true }
 tokio = { workspace = true }
 kiana-core = { workspace = true }
 tempfile = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time", "io-util"] }
@@ -36,7 +37,6 @@ winapi-util = { workspace = true }
 kiana-test-support = { workspace = true }
 insta = { workspace = true }
 regex = { workspace = true }
-sha2 = { workspace = true }
 tokio-util = { workspace = true }
 pretty_assertions = { workspace = true }
 
