@@ -124,9 +124,23 @@ fn mixed_success_receipt_reports_each_check_without_expanding_answer_claim() {
                 access: Access::Read,
                 network: false,
                 timeout_seconds: None,
+                time: None,
             },
         };
         let (submitted, frames) = apply(&store, &pool, request, 1).await.unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(
+            submitted.tickets[0].attention.as_deref(),
+            Some("choose_time")
+        );
+        let (submitted, frames) = confirm_no_time_and_choose(
+            &store,
+            &pool,
+            &submitted.tickets[0].task_id,
+            "receipt-time",
+            1,
+        )
+        .await;
         assert_eq!(frames.len(), 1);
         let result = Frame::TaskResult {
             task_id: submitted.tickets[0].task_id.clone(),
@@ -189,9 +203,23 @@ fn same_family_and_undecidable_receipt_rows_keep_each_condition_visible() {
                 access: Access::Read,
                 network: false,
                 timeout_seconds: None,
+                time: None,
             },
         };
         let (submitted, frames) = apply(&store, &pool, request, 1).await.unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(
+            submitted.tickets[0].attention.as_deref(),
+            Some("choose_time")
+        );
+        let (submitted, frames) = confirm_no_time_and_choose(
+            &store,
+            &pool,
+            &submitted.tickets[0].task_id,
+            "receipt-time",
+            1,
+        )
+        .await;
         assert_eq!(frames.len(), 1);
         let result = Frame::TaskResult {
             task_id: submitted.tickets[0].task_id.clone(),
@@ -277,6 +305,7 @@ fn rule_write_without_criteria_waits_for_explicit_confirmed_criteria() {
                 access: Access::Write,
                 network: false,
                 timeout_seconds: None,
+                time: None,
             },
         };
         let (s, frames) = apply(&store, &pool, write, 1).await.unwrap();
@@ -285,6 +314,8 @@ fn rule_write_without_criteria_waits_for_explicit_confirmed_criteria() {
             "write without criteria must not dispatch"
         );
         let id = s.tickets[0].task_id.clone();
+        assert_eq!(s.tickets[0].attention.as_deref(), Some("choose_time"));
+        let s = clarify_no_time(&store, &pool, &id, "w1-time", 1).await;
         assert_eq!(s.tickets[0].attention.as_deref(), Some("needs_criteria"));
         assert_eq!(s.tickets[0].device, None);
         assert!(s.tickets[0].acceptance_criteria.is_empty());
@@ -349,10 +380,17 @@ fn rule_write_without_criteria_waits_for_explicit_confirmed_criteria() {
                 access: Access::Execute,
                 network: false,
                 timeout_seconds: None,
+                time: None,
             },
         };
         let (s2, out2) = apply(&store, &pool, exec, 5).await.unwrap();
         assert!(out2.is_empty());
+        let id2 = s2.tickets.last().unwrap().task_id.clone();
+        assert_eq!(
+            s2.tickets.last().unwrap().attention.as_deref(),
+            Some("choose_time")
+        );
+        let s2 = clarify_no_time(&store, &pool, &id2, "e1-time", 5).await;
         assert_eq!(
             s2.tickets.last().unwrap().attention.as_deref(),
             Some("needs_criteria")
@@ -373,6 +411,10 @@ fn redispatch_without_criteria_still_waits_for_criteria() {
         .unwrap();
         let (s, out) = apply(&store, &pool, request, 1).await.unwrap();
         assert!(out.is_empty());
+        let ticket = s.tickets.last().unwrap();
+        assert_eq!(ticket.attention.as_deref(), Some("choose_time"));
+        let id = ticket.task_id.clone();
+        let s = clarify_no_time(&store, &pool, &id, "r1-time", 1).await;
         let ticket = s.tickets.last().unwrap();
         assert_eq!(ticket.attention.as_deref(), Some("needs_criteria"));
         assert!(ticket.acceptance_criteria.is_empty());

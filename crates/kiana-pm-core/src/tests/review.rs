@@ -169,8 +169,15 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
         )
         .await
         .unwrap();
-        assert_eq!(out.len(), 1);
+        assert!(out.is_empty());
         let child_id = format!("pm-{}-0", "rw1");
+        assert_eq!(
+            state.ticket(&child_id).unwrap().attention.as_deref(),
+            Some("choose_time")
+        );
+        let (state, out) =
+            confirm_no_time_and_choose(&store, &pool, &child_id, "rw1-confirm", 10).await;
+        assert_eq!(out.len(), 1);
         assert_eq!(out[0].device, "runner");
         match &out[0].frame {
             Frame::TaskDispatch(dispatch) => assert_eq!(&dispatch.task_id, &child_id),
@@ -374,6 +381,7 @@ fn rework_keeps_objective_within_brief_limit() {
         let text = format!("@gallery 看看 README 写了什么 {}", "a".repeat(3800));
         let (state, _) = apply(&store, &pool, say("long", &text), 1).await.unwrap();
         let task_id = state.tickets[0].task_id.clone();
+        confirm_no_time_and_choose(&store, &pool, &task_id, "long-confirm", 1).await;
         let failed = Frame::TaskResult {
             task_id: task_id.clone(),
             status: MeshTaskStatus::Completed,
@@ -398,7 +406,7 @@ fn rework_keeps_objective_within_brief_limit() {
         )
         .await
         .unwrap();
-        assert_eq!(out.len(), 1);
+        assert!(out.is_empty());
         let child = done
             .tickets
             .iter()
@@ -407,5 +415,54 @@ fn rework_keeps_objective_within_brief_limit() {
         assert!(child.objective.len() <= 4096);
         assert!(child.objective.contains("返工要求："));
         assert!(child.objective.ends_with("</rework-handoff>"));
+    });
+}
+
+#[test]
+fn rework_after_deadline_requires_a_new_editable_time() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let parent = review_ready(&store, &pool, "expired").await;
+        let mut desk = store.load().await.unwrap();
+        let ticket = desk
+            .tickets
+            .iter_mut()
+            .find(|t| t.task_id == parent.task_id)
+            .unwrap();
+        ticket.time = Some(TicketTime {
+            earliest_start: None,
+            deadline: Some(9),
+            timezone: "Asia/Shanghai".into(),
+        });
+        store.save(&desk).await.unwrap();
+        let (desk, out) = apply(
+            &store,
+            &pool,
+            review_request(
+                "expired-rework",
+                &parent.task_id,
+                "rework",
+                Some("补充测试"),
+                true,
+            ),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        let child = desk.ticket("pm-expired-rework-0").unwrap();
+        assert_eq!(child.attention.as_deref(), Some("choose_time"));
+        assert!(child.time.is_none());
+        assert!(child.expires_at > 10);
+        let clarified = clarify_no_time(&store, &pool, &child.task_id, "expired-time", 10).await;
+        assert_eq!(
+            clarified
+                .ticket(&child.task_id)
+                .unwrap()
+                .attention
+                .as_deref(),
+            Some("confirm_dispatch")
+        );
     });
 }

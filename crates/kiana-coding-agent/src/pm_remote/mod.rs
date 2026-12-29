@@ -13,11 +13,14 @@ use uuid::Uuid;
 
 mod planner_hint;
 mod screen;
+mod time_view;
 
 const HELP: &str = "kiana work pm [status] [--json]
 kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--accept 验收项]...
     [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
 kiana work pm choose <派工号> <设备> <项目> [--accept 验收项]... [--confirm] [--wait]
+kiana work pm time <派工号> none --confirm
+kiana work pm time <派工号> <最早 UTC 毫秒或 -> <截止 UTC 毫秒或 -> <时区> --confirm
 kiana work pm auto-read <on|off>
 kiana work pm history <project> [clear --confirm]
 kiana work pm approve <派工号> <请求号> [--ticket] --confirm
@@ -132,6 +135,19 @@ fn command(words: &[&str]) -> Result<Action, String> {
             let (confirmed, checks) = parse_choose_flags(flags)?;
             json!({"type":"choose","taskId":id,"device":device,"project":project,
                 "confirmed":confirmed,"acceptanceCriteria":checks})
+        }
+        ["time", id, "none", "--confirm"] => {
+            json!({"type":"set_time","taskId":id,"time":null,"confirmed":true})
+        }
+        ["time", id, start, deadline, zone, "--confirm"] => {
+            let instant = |value: &str| -> Result<Option<u64>, String> {
+                if value == "-" {
+                    Ok(None)
+                } else {
+                    value.parse::<u64>().map(Some).map_err(|_| HELP.into())
+                }
+            };
+            json!({"type":"set_time","taskId":id,"time":{"earliestStart":instant(start)?,"deadline":instant(deadline)?,"timezone":zone},"confirmed":true})
         }
         ["history", project, "clear", "--confirm"] => {
             json!({"type":"clear_history","project":project,"confirmed":true})
@@ -262,7 +278,8 @@ async fn run(
             }
             let request = new_request(command(&words)?);
             let selector = match &request.action {
-                Action::Choose { task_id, .. }
+                Action::SetTime { task_id, .. }
+                | Action::Choose { task_id, .. }
                 | Action::Decide { task_id, .. }
                 | Action::Review { task_id, .. } => task_id.clone(),
                 _ => format!("pm-{}-", request.id),
@@ -362,6 +379,9 @@ fn lines(view: &Value) -> Vec<String> {
             .collect::<Vec<_>>()
             .join("；");
         out.push(clean(&format!("  验收条件  {checks}")));
+        if let Some((_, summary)) = time_view::summary(item) {
+            out.push(clean(&format!("  {summary}")));
+        }
         if item["plan"].is_object() {
             out.push(clean(&planning_details(item)));
             if item["state"] == "queued" && item["device"].is_null() {
@@ -369,6 +389,9 @@ fn lines(view: &Value) -> Vec<String> {
                     "  核对后用 kiana work pm choose <派工号> <设备> <项目> --confirm 派工".into(),
                 );
             }
+        }
+        if item["attention"] == "choose_time" {
+            out.push("  请确认时间：网页设置，或 kiana work pm time <派工号> none --confirm 确认无时间要求。".into());
         }
         if item["attention"] == "needs_criteria" {
             out.push("  需先补验收条件：kiana work pm choose <派工号> <设备> <项目> --accept <条件> --confirm".into());
@@ -430,6 +453,42 @@ fn lines(view: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_shows_ticket_time_and_zone() {
+        let view = json!({"conversation":[],"tickets":[{"taskId":"pm-r-0","project":"gallery","state":"queued","objective":"检查 README","acceptanceCriteria":[],"time":{"earliestStart":0,"deadline":null,"timezone":"Asia/Shanghai"}}]});
+        let text = lines(&view).join("\n");
+        assert!(text.contains("Asia/Shanghai"));
+        assert!(text.contains("+08:00"));
+        assert!(text.contains("UTC 1970-01-01"));
+    }
+
+    #[test]
+    fn time_commands_require_confirmation_and_preserve_instants() {
+        assert!(command(&["time", "pm-1-0", "none"]).is_err());
+        let none = command(&["time", "pm-1-0", "none", "--confirm"]).unwrap();
+        assert!(matches!(
+            none,
+            Action::SetTime {
+                time: None,
+                confirmed: true,
+                ..
+            }
+        ));
+        let timed =
+            command(&["time", "pm-1-0", "100", "200", "Asia/Shanghai", "--confirm"]).unwrap();
+        let Action::SetTime {
+            time: Some(time), ..
+        } = timed
+        else {
+            panic!("expected time");
+        };
+        assert_eq!(
+            (time.earliest_start, time.deadline, time.timezone.as_str()),
+            (Some(100), Some(200), "Asia/Shanghai")
+        );
+        assert!(command(&["time", "pm-1-0", "bad", "200", "UTC", "--confirm"]).is_err());
+    }
 
     #[test]
     fn choose_command_accepts_criteria_for_waiting_tickets() {

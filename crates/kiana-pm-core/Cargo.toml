@@ -8,6 +8,7 @@ publish = false
 description = "Portable Kiana personal PM conversation, dispatch and receipt state machine."
 
 [dependencies]
+chrono-tz = { workspace = true }
 kiana-json = { workspace = true }
 kiana-protocol = { workspace = true }
 serde = { workspace = true }

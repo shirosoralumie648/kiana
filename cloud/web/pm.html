@@ -68,6 +68,13 @@
         <button type="button" id="pm-new-messages" class="action" hidden>有新消息，查看最新</button>
         <form id="composer">
           <textarea rows="2" aria-label="消息" placeholder="交代任务，或用 @项目名 指定项目…" autocomplete="off" maxlength="4096" required></textarea>
+          <details id="pm-time-options">
+            <summary>时间要求（可选）</summary>
+            <label>最早能动手 <input id="pm-earliest" type="datetime-local" step="60"></label>
+            <label>最迟要交给我 <input id="pm-deadline" type="datetime-local" step="60"></label>
+            <p id="pm-time-zone"></p>
+            <p>两项含义不同；有时间要求时请明确填写。能否安排以工单状态为准；暂时估不准耗时，不能保证按时交付。</p>
+          </details>
           <div class="send-row">
             <button id="scope" type="button" title="派工选项" aria-label="派工选项">自动选择 · 只读</button>
             <button id="send" type="submit" aria-label="发送" disabled>

@@ -131,6 +131,11 @@ impl Desk {
             return Err(Error::Conflict);
         }
         let objective = rework_objective(parent, reason)?;
+        let expired_time = parent
+            .time
+            .as_ref()
+            .and_then(|t| t.deadline)
+            .is_some_and(|deadline| deadline <= now);
         let draft = Draft {
             project: parent.project.clone(),
             device: None,
@@ -138,11 +143,23 @@ impl Desk {
             network: parent.network,
             acceptance_criteria: parent.acceptance_criteria.clone(),
             timeout_seconds: 3600,
+            explicit_timeout: parent.timeout_seconds,
+            time: if expired_time {
+                None
+            } else {
+                parent.time.clone()
+            },
+            time_unresolved: expired_time
+                || parent.time_unresolved
+                || !super::timing::plain_untimed(reason),
         };
         let mut child = self.new_ticket(&id, &objective, &draft, now)?;
         child.rework_of = Some(parent.task_id.clone());
         let mut dispatched_to = None;
-        if let (Some(project), Some(device)) = (parent.project.clone(), parent.device.clone()) {
+        if child.time.is_none()
+            && !child.time_unresolved
+            && let (Some(project), Some(device)) = (parent.project.clone(), parent.device.clone())
+        {
             let name = devices
                 .iter()
                 .find(|d| d.id == device)
@@ -155,11 +172,18 @@ impl Desk {
                     name: name.clone(),
                 },
                 now,
-            ));
+            )?);
             dispatched_to = Some(name);
         }
         if dispatched_to.is_none() {
-            child.attention = Some("choose_device".into());
+            child.attention = Some(
+                if child.time_unresolved {
+                    "choose_time"
+                } else {
+                    "choose_device"
+                }
+                .into(),
+            );
         }
         let review = decider.manual(
             ReviewDecision::Rework,
@@ -175,10 +199,13 @@ impl Desk {
             ticket.updated_at = now;
             ticket.manual_review = Some(review);
         }
+        let needs_time = child.time_unresolved;
         self.tickets.push(child);
         let mut text = format!("已退回返工（{}）：{reason}。已生成返工单 {id}", decider.who);
         if let Some(name) = dispatched_to {
             text.push_str(&format!("，派回 {name}。"));
+        } else if needs_time {
+            text.push_str("，等待明确时间要求。");
         } else {
             text.push_str("，等待选择设备。");
         }

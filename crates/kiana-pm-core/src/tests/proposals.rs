@@ -85,8 +85,15 @@ fn one_sentence_two_tickets_and_live_recheck_before_confirmation() {
         assert!(
             view.tickets
                 .iter()
-                .all(|t| t.device.is_none() && t.attention.as_deref() == Some("confirm_dispatch"))
+                .all(|t| t.device.is_none() && t.attention.as_deref() == Some("choose_time"))
         );
+        for (i, ticket) in view.tickets.iter().enumerate() {
+            let clarify = request(
+                &format!("clarify{i}"),
+                json!({"type":"set_time","taskId":ticket.task_id,"time":null,"confirmed":true}),
+            );
+            apply(&store, &pool, clarify, 4).await.unwrap();
+        }
         let confirm = |i: usize, flag: bool| {
             request(
                 &format!("pick{i}"),
@@ -302,4 +309,38 @@ fn brief_accepts_each_spelling_but_never_duplicates_or_missing_criteria() {
     assert_eq!(json!(local)["acceptanceCriteria"], checks);
     payload["acceptanceCriteria"] = checks;
     assert!(serde_json::from_value::<WorkProposal>(payload).is_err());
+}
+
+#[test]
+fn model_auto_read_preserves_unresolved_time_from_original_request() {
+    block_on(async {
+        let store = setup(true);
+        let devices = pool();
+        let request = say("later", "明早八点才开始检查 gallery 的 README");
+        let (state, out) = propose(
+            &store,
+            &devices,
+            request,
+            vec![task("gallery", "laptop", "read")],
+        )
+        .await;
+        assert!(out.is_empty());
+        assert!(state.tickets[0].time_unresolved);
+        assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+    });
+}
+
+#[test]
+fn model_cannot_add_an_unconfirmed_time_to_plain_read() {
+    block_on(async {
+        let store = setup(true);
+        let devices = pool();
+        let request = say("model-time", "检查 gallery");
+        let mut proposal = task("gallery", "laptop", "read");
+        proposal["objective"] = json!("明早八点才开始检查 gallery");
+        let (state, out) = propose(&store, &devices, request, vec![proposal]).await;
+        assert!(out.is_empty());
+        assert!(state.tickets[0].time_unresolved);
+        assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+    });
 }
