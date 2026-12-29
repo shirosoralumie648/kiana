@@ -441,11 +441,10 @@ impl Ui {
                 ),
             ));
         }
-        if let Some(text) = self.reminders.banner()
-            && rows > 8
-            && !modal
-        {
-            before.push(t.ink(Peach, &clip(&text, w)));
+        if rows > 8 && !modal {
+            for text in self.reminders.banners() {
+                before.push(t.ink(Peach, &clip(&text, w)));
+            }
         }
         if rows >= 12 && !modal && self.form.is_none() && self.page == Page::Home {
             self.unlocks.lines(t, w, &mut before, &mut composer_hits);
