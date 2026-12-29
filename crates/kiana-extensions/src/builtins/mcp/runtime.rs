@@ -67,6 +67,7 @@
 //! [`ServerState`] → [`ConnectionFields`] → [`McpServerConnection`]（`new`、`get_client`、
 //! `with_client`、`open`、`close`）→ `McpToolCaller`/`McpResourceServer` 两个实现。
 
+mod catalog;
 mod tool_dispatch;
 pub(super) const PROJECT_APPROVAL_CHANGED: &str = "McpProjectApprovalChanged";
 
@@ -78,7 +79,7 @@ use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -925,6 +926,10 @@ struct ConnectionInner {
     auth_provider: Option<Arc<dyn AuthProvider>>,
     /// 工具刷新通知的单调代次。领取代次与应用结果共用同一把锁。
     tools_refresh_generation: Mutex<u64>,
+    /// 提示模板刷新代次；通知与结果提交均持有 tools_refresh_generation 锁。
+    prompts_refresh_generation: AtomicU64,
+    /// 最近的工具目录错误及其是否已经恢复。
+    tool_refresh_error: Mutex<Option<(String, bool)>>,
 }
 
 /// 一个配置好的服务器。调用发现连接已断开时懒重连。
@@ -1103,6 +1108,8 @@ impl McpServerConnection {
                 oauth_provider,
                 auth_provider,
                 tools_refresh_generation: Mutex::new(0),
+                prompts_refresh_generation: AtomicU64::new(0),
+                tool_refresh_error: Mutex::new(None),
             }),
             fields,
         }
@@ -1116,11 +1123,6 @@ impl McpServerConnection {
     /// 当前状态（快照）。
     pub fn state(&self) -> ServerState {
         *read_lock(&self.fields.state)
-    }
-
-    /// 当前错误（快照）。
-    pub fn error(&self) -> Option<String> {
-        read_lock(&self.fields.error).clone()
     }
 
     /// 当前工具列表（快照）。
@@ -1608,162 +1610,6 @@ impl McpServerConnection {
         }
     }
 
-    /// 连接之后的初始化与状态记录。
-    ///
-    /// 顺序：`connect`（启动传输 + initialize 握手）→ 注册工具变更/关闭监听 → 按 capabilities
-    /// 决定是否 `tools/list` → 再次确认连接仍有效 → 一次性发布 tools/has_resources/
-    /// instructions/state → 通知回调。
-    async fn setup_connected_client(
-        &self,
-        client: &Arc<McpClient>,
-        transport: &Arc<dyn McpTransport>,
-        stdio: Option<&Arc<StdioTransport>>,
-    ) -> Result<(), McpTransportError> {
-        // 1) 启动传输并完成 initialize 握手；失败（传输、协议、超时）由调用方关闭 client。
-        client.connect(Arc::clone(transport)).await?;
-        // 2) 工具/prompt 列表变化通知：异步刷新，不阻塞通知分发。
-        let connection_inner = Arc::downgrade(&self.inner);
-        let connection_fields = Arc::downgrade(&self.fields);
-        let entry = self.entry.clone();
-        let tools_client = Arc::downgrade(client);
-        client.on_notification(
-            "notifications/tools/list_changed",
-            Arc::new(move |_params: Option<&Value>| {
-                let (Some(inner), Some(fields), Some(client)) = (
-                    connection_inner.upgrade(),
-                    connection_fields.upgrade(),
-                    tools_client.upgrade(),
-                ) else {
-                    return Ok(());
-                };
-                let connection = McpServerConnection {
-                    entry: entry.clone(),
-                    inner,
-                    fields,
-                };
-                let generation = {
-                    let mut generation = connection
-                        .inner
-                        .tools_refresh_generation
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if connection.closed()
-                        || connection
-                            .current_client()
-                            .is_some_and(|current| !transport_ptr_eq(&current, &client))
-                    {
-                        return Ok(());
-                    }
-                    *generation += 1;
-                    *generation
-                };
-                tokio::spawn(async move {
-                    connection.refresh_tools(client, generation).await;
-                });
-                Ok(())
-            }),
-        );
-        let connection_inner = Arc::downgrade(&self.inner);
-        let connection_fields = Arc::downgrade(&self.fields);
-        let entry = self.entry.clone();
-        let prompts_client = Arc::downgrade(client);
-        client.on_notification(
-            "notifications/prompts/list_changed",
-            Arc::new(move |_params: Option<&Value>| {
-                let (Some(inner), Some(fields), Some(client)) = (
-                    connection_inner.upgrade(),
-                    connection_fields.upgrade(),
-                    prompts_client.upgrade(),
-                ) else {
-                    return Ok(());
-                };
-                let connection = McpServerConnection {
-                    entry: entry.clone(),
-                    inner,
-                    fields,
-                };
-                tokio::spawn(async move {
-                    connection.refresh_prompts(client).await;
-                });
-                Ok(())
-            }),
-        );
-        // 3) 传输关闭：只处理“当前客户端且未关闭”的情况，见 handle_client_close。
-        let connection_inner = Arc::downgrade(&self.inner);
-        let connection_fields = Arc::downgrade(&self.fields);
-        let entry = self.entry.clone();
-        let close_client = Arc::downgrade(client);
-        let close_stdio = stdio.cloned();
-        client.on_close(Arc::new(move || {
-            if let (Some(inner), Some(fields), Some(client)) = (
-                connection_inner.upgrade(),
-                connection_fields.upgrade(),
-                close_client.upgrade(),
-            ) {
-                McpServerConnection {
-                    entry: entry.clone(),
-                    inner,
-                    fields,
-                }
-                .handle_client_close(&client, close_stdio.clone());
-            }
-            Ok(())
-        }));
-        // 没有 tools capability 的服务器（只有 prompts 或 resources）不回答 tools/list。
-        let capabilities = client.server_capabilities();
-        let has_tools = capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.has_tools());
-        let tools = if has_tools {
-            client.list_tools(&McpRequestOptions::new()).await?
-        } else {
-            Vec::new()
-        };
-        // prompts capability 按类型化字段判断：`prompts: null`（旧服务器/测试夹具常见）
-        // 不触发 `prompts/list`，避免对未声明该能力的服务器发请求。
-        let has_prompts = capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.prompts.is_some());
-        let prompts = if has_prompts {
-            client.list_prompts(&McpRequestOptions::new()).await?
-        } else {
-            Vec::new()
-        };
-        // tools/list / prompts/list 期间连接可能被 close() 或服务器断开：写状态前再确认一次，避免把已失效的
-        // 连接标成 connected。
-        let generation = self
-            .inner
-            .tools_refresh_generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.check_ready_to_publish(client)?;
-        // 4) 先登记 current_client（后续请求才能复用），再发布其余字段。
-        self.set_current_client(Some(Arc::clone(client)));
-        self.set_tools(tools);
-        self.set_prompts(prompts);
-        // TS: `client.serverCapabilities?.resources !== undefined` —— **存在性**，不是真值：
-        // `resources: null`/`false`/`[]` 也算有 resources。宽松解析把非对象值（含显式 `null`，
-        // 由 `patch_nulls` 补回）留在 `extra` 里，所以两处都要看。
-        let has_resources = capabilities.as_ref().is_some_and(|capabilities| {
-            capabilities.resources.is_some() || capabilities.extra.contains_key("resources")
-        });
-        self.fields
-            .has_resources
-            .store(has_resources, Ordering::SeqCst);
-        self.set_instructions(
-            client
-                .instructions()
-                .map(sanitize_instructions)
-                .filter(|instructions| !instructions.is_empty()),
-        );
-        self.set_state(ServerState::Connected);
-        self.set_error(None);
-        drop(generation);
-        (self.inner.on_tools)(self);
-        self.changed();
-        Ok(())
-    }
-
     /// 把连接错误写成状态与文案，并返回包装后的错误。
     ///
     /// 两种分支：需要登录时置 `needs-auth` 并返回登录指引（返回的文案不含 stderr 尾部）；
@@ -1813,76 +1659,6 @@ impl McpServerConnection {
             Some(stderr) => format!("Connection closed\n{stderr}"),
             None => "Connection closed".to_string(),
         }));
-        self.changed();
-    }
-
-    /// `notifications/tools/list_changed` 的处理：重新 `tools/list`。
-    ///
-    /// 只有当前客户端的最新刷新可以更新工具或错误。回调在释放锁后触发。
-    async fn refresh_tools(&self, client: Arc<McpClient>, generation: u64) {
-        if self.require_project_access().is_err() {
-            return;
-        }
-
-        let result = client.list_tools(&McpRequestOptions::new()).await;
-        let tools_changed = {
-            let latest = self
-                .inner
-                .tools_refresh_generation
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let current = self
-                .inner
-                .client
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *latest != generation
-                || self.closed()
-                || !current
-                    .as_ref()
-                    .is_some_and(|current| transport_ptr_eq(current, &client))
-            {
-                return;
-            }
-            match result {
-                Ok(tools) => {
-                    self.set_tools(tools);
-                    true
-                }
-                Err(error) => {
-                    self.set_error(Some(format!("Failed to refresh tools: {error}")));
-                    false
-                }
-            }
-        };
-        if tools_changed {
-            (self.inner.on_tools)(self);
-        }
-        self.changed();
-    }
-
-    /// `notifications/prompts/list_changed` 的处理：重新 `prompts/list`。
-    ///
-    /// 与 [`Self::refresh_tools`] 相同：失败只写 `error`（`Failed to refresh prompts: ...`）
-    /// 不改 state；成功后复用 `on_tools` 回调，让扩展重新注册 prompt 命令（命令按名字覆盖，
-    /// 已删除的 prompt 由命令处理器在调用时判定“不再可用”）。
-    async fn refresh_prompts(&self, client: Arc<McpClient>) {
-        if self.require_project_access().is_err() {
-            return;
-        }
-
-        match client.list_prompts(&McpRequestOptions::new()).await {
-            Ok(prompts) => {
-                if !self.is_current_client(&client) || self.closed() {
-                    return;
-                }
-                self.set_prompts(prompts);
-                (self.inner.on_tools)(self);
-            }
-            Err(error) => {
-                self.set_error(Some(format!("Failed to refresh prompts: {error}")));
-            }
-        }
         self.changed();
     }
 
@@ -2071,6 +1847,7 @@ mod tests {
     //!
     //! fixture：`entry()` 用 `validate_mcp_server_config` 造合法条目；文件 URL 与 `~` 展开的
     //! 期望值来自 Node 实测（`pathToFileURL(path).href`、`path.join(homedir(), ...)`）。
+    mod catalog_tests;
     use super::*;
     use serde_json::json;
 
@@ -2084,7 +1861,6 @@ mod tests {
             override_: None,
         }
     }
-
     /// 测试用 manager：`DangerFullAccess` 不触发后端探测，构造是纯内存操作。
     fn test_manager(label: &str) -> Arc<SandboxManager> {
         Arc::new(SandboxManager::new(
@@ -2302,7 +2078,6 @@ mod tests {
         assert_eq!(expand_home("/absolute/x"), "/absolute/x");
         assert_eq!(expand_home("relative/x"), "relative/x");
     }
-
     #[test]
     fn basename_matches_node_path_basename() {
         assert_eq!(basename(Path::new(".")), ".");

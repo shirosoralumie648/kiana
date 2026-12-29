@@ -162,3 +162,33 @@ async fn skill_rows_show_unsupported_items() {
         })
         .await;
 }
+
+#[test]
+fn mcp_detail_distinguishes_failed_and_recovered_catalog_with_same_count() {
+    let mut manager = Manager::default();
+    manager.page = Page::Server;
+    manager.server = "example".into();
+    let mut row = server("connected");
+    row.tools.push("lookup".into());
+    row.error = Some("工具列表未更新，暂用上次结果：Failed to refresh tools: temporary".into());
+    manager.data.mcp.servers.push(row);
+    let failed = manager.details();
+    assert!(failed[0].contains("已连接") && failed[0].contains("1 个工具"));
+    assert!(failed[1].contains("工具列表未更新，暂用上次结果"));
+    assert!(manager.rows().iter().any(|item| item.id == "reconnect"));
+
+    manager.data.mcp.servers[0].error = Some(format!(
+        "历史记录，工具列表已恢复\n{}\nFailed to refresh tools: temporary",
+        "prompt failure ".repeat(80),
+    ));
+    let recovered = manager.details();
+    assert_eq!(failed[0], recovered[0]);
+    assert!(
+        wrap(&clean(&recovered[1]), 40)
+            .iter()
+            .take(5)
+            .any(|line| line.contains("历史记录，工具列表已恢复"))
+    );
+    assert!(recovered[1].contains("prompt failure"));
+    assert!(recovered[1].contains("temporary"));
+}

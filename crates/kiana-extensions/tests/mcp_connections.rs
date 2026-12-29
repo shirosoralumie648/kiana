@@ -1570,6 +1570,7 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
     let server = pair.server.clone();
     let list_calls = Arc::new(AtomicUsize::new(0));
 
+    let handler_prompts = Arc::new(AtomicUsize::new(0));
     let handler_server = server.clone();
     let handler_calls = Arc::clone(&list_calls);
     server.on_message(move |message: &Value| {
@@ -1583,11 +1584,37 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
                         "id": id,
                         "result": {
                             "protocolVersion": LATEST_PROTOCOL_VERSION,
-                            "capabilities": {"tools": {}},
+                            "capabilities": {"tools": {}, "prompts": {}},
                             "serverInfo": {"name": "failure-then-success", "version": "1.0.0"},
                         },
                     }))
                     .await;
+            });
+            return Ok(());
+        }
+        if message.get("method").and_then(Value::as_str) == Some("tools/call") {
+            let id = message["id"].clone();
+            let responder = handler_server.clone();
+            tokio::spawn(async move {
+                let _ = responder
+                    .send(json!({"jsonrpc":"2.0", "id":id,
+                    "result":{"content":[{"type":"text", "text":"ok"}]}}))
+                    .await;
+            });
+            return Ok(());
+        }
+        if message.get("method").and_then(Value::as_str) == Some("prompts/list") {
+            let id = message["id"].clone();
+            let responder = handler_server.clone();
+            let initial = handler_prompts.fetch_add(1, Ordering::SeqCst) == 0;
+            tokio::spawn(async move {
+                let response = if initial {
+                    json!({"jsonrpc":"2.0", "id":id, "result":{"prompts":[]}})
+                } else {
+                    json!({"jsonrpc":"2.0", "id":id,
+                        "error":{"code":-32603,"message":"prompt failure ".repeat(80)}})
+                };
+                let _ = responder.send(response).await;
             });
             return Ok(());
         }
@@ -1638,6 +1665,16 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
                         .await;
                 });
             }
+            3 => {
+                tokio::spawn(async move {
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32603, "message": "again"}
+                        }))
+                        .await;
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -1684,6 +1721,34 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
     )
     .await;
 
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .contains("工具列表未更新，暂用上次结果")
+    );
+
+    server
+        .send(json!({"jsonrpc":"2.0", "method":"notifications/prompts/list_changed"}))
+        .await
+        .unwrap();
+    wait_until(
+        || {
+            connection
+                .error()
+                .is_some_and(|error| error.contains("prompt failure"))
+        },
+        "the prompt error should be recorded independently",
+    )
+    .await;
+
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .starts_with("工具列表未更新，暂用上次结果")
+    );
+
     // 较新的通知随后成功：新定义被应用，已有错误不被成功路径清掉。
     server
         .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
@@ -1708,6 +1773,44 @@ async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failur
             .is_some_and(|error| error.contains("Failed to refresh tools")),
         "the earlier failure should remain reported: {:?}",
         connection.error()
+    );
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .contains("历史记录，工具列表已恢复")
+    );
+    assert!(connection.error().unwrap().contains("prompt failure"));
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .starts_with("历史记录，工具列表已恢复")
+    );
+    let called = connection
+        .call_tool("race", json!({}), &McpRequestOptions::new())
+        .await
+        .unwrap();
+    assert_ne!(called.is_error, Some(true));
+    assert_eq!(called.content.len(), 1);
+    server
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        .await
+        .unwrap();
+    wait_until(
+        || {
+            connection
+                .error()
+                .is_some_and(|error| error.contains("again"))
+        },
+        "a later failure should replace the recovered state",
+    )
+    .await;
+    assert!(
+        connection
+            .error()
+            .unwrap()
+            .contains("工具列表未更新，暂用上次结果")
     );
     connection.close().await;
 }
@@ -1836,3 +1939,6 @@ async fn close_during_refresh_does_not_apply_old_client_tools() {
         "a refresh in flight across close must not replace the tools"
     );
 }
+
+#[path = "mcp_connections/catalog.rs"]
+mod catalog;
