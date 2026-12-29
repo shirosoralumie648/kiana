@@ -50,8 +50,8 @@ use serde::{Deserialize, Serialize};
 use super::schedule::CompiledSchedule;
 use super::store::{
     CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore, CronStoreError,
-    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionStatus, JobNotice,
-    ProcessFingerprint,
+    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionSettlement, ExecutionStatus,
+    JobNotice, ProcessFingerprint,
 };
 use super::time::{FixedOffset, now_secs};
 
@@ -263,6 +263,13 @@ impl<S: CronStore> CronScheduler<S> {
                 report.skipped.push(job.id);
                 continue;
             }
+            if self
+                .recover_known_terminal(&job, &executions, &mut report)
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?
+            {
+                continue;
+            }
             let mut compiled = match job.compile() {
                 Ok(compiled) => compiled,
                 Err(error) => {
@@ -278,13 +285,6 @@ impl<S: CronStore> CronScheduler<S> {
                 report.skipped.push(job.id);
                 continue;
             }
-            if self
-                .enforce_stop_conditions(&job, now, &mut report)
-                .await
-                .map_err(|e| Self::tick_error(e, &report.warnings))?
-            {
-                continue;
-            }
             let Some(job) = self
                 .prepare_local(job, &mut compiled, &mut report)
                 .await
@@ -296,6 +296,13 @@ impl<S: CronStore> CronScheduler<S> {
                 self.recover_pending(job, &compiled, now, &mut report)
                     .await
                     .map_err(|e| Self::tick_error(e, &report.warnings))?;
+                continue;
+            }
+            if self
+                .enforce_stop_conditions(&job, now, &mut report)
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?
+            {
                 continue;
             }
             let Some(due) = job.next_run_at else {
@@ -587,5 +594,7 @@ impl<S: CronStore> CronScheduler<S> {
     }
 }
 
+#[cfg(test)]
+mod settlement_tests;
 #[cfg(test)]
 mod tests;

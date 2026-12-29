@@ -123,7 +123,7 @@ impl<S: CronStore> CronScheduler<S> {
             .max_by_key(|execution| execution.claimed_at);
 
         if let Some(existing) = existing {
-            let execution = existing.clone();
+            let mut execution = existing.clone();
             let mut final_status = execution.status;
             if execution.status.is_active() {
                 if execution.owner.is_alive() {
@@ -148,22 +148,29 @@ impl<S: CronStore> CronScheduler<S> {
                                     delivery.unknown = true;
                                 }
                             }
-                            Some(current.status)
+                            Some(current.clone())
                         })
                     })
                     .await?;
-                let Some(status) = status else {
+                let Some(current) = status else {
                     report.skipped.push(job.id);
                     return Ok(());
                 };
-                if status.is_active() {
+                if current.status.is_active() {
                     report.skipped.push(job.id);
                     return Ok(());
                 }
-                final_status = status;
-                if status == ExecutionStatus::Unknown {
+                final_status = current.status;
+                execution = current;
+                if final_status == ExecutionStatus::Unknown {
                     report.unknown.push(id);
                 }
+            }
+            if self
+                .recover_terminal_decision(&job, &execution, report)
+                .await?
+            {
+                return Ok(());
             }
             // 已有 execution（无论刚才标 unknown 还是终态）都绝不重派。
             let mut updated = job.clone();
@@ -189,6 +196,9 @@ impl<S: CronStore> CronScheduler<S> {
             report.skipped.push(job.id);
             return Ok(());
         }
+        if self.enforce_stop_conditions(&job, now, report).await? {
+            return Ok(());
+        }
         if Self::exceeded_grace(&job, slot, now) {
             self.record_missed(&job, slot, now, MissedReason::AtScan, report)
                 .await?;
@@ -207,5 +217,62 @@ impl<S: CronStore> CronScheduler<S> {
         };
         self.dispatch_claimed(&updated, slot, claim_now, report, true)
             .await
+    }
+    /// A completed pending execution can settle without compiling Local time.
+    pub(super) async fn recover_known_terminal(
+        &self,
+        job: &CronJob,
+        executions: &[CronExecution],
+        report: &mut TickReport,
+    ) -> Result<bool, CronError> {
+        let Some(slot) = job.pending_slot else {
+            return Ok(false);
+        };
+        let Some(execution) = executions
+            .iter()
+            .filter(|execution| execution.job_id == job.id && execution.slot == slot)
+            .max_by_key(|execution| execution.claimed_at)
+        else {
+            return Ok(false);
+        };
+        if !execution.status.is_terminal() {
+            return Ok(false);
+        }
+        self.recover_terminal_decision(job, execution, report).await
+    }
+
+    /// Apply terminal evidence without relying on the current Local timezone.
+    /// Unknown or incomplete evidence holds the pending slot for review.
+    pub(super) async fn recover_terminal_decision(
+        &self,
+        job: &CronJob,
+        execution: &CronExecution,
+        report: &mut TickReport,
+    ) -> Result<bool, CronError> {
+        if !matches!(
+            execution.status,
+            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Unknown
+        ) && execution.settlement.is_none()
+        {
+            return Ok(false);
+        }
+        if let Some((updated, notice)) = super::lifecycle::settlement_for(job, execution) {
+            if self.compare_and_swap_job(updated).await?.is_some() {
+                if let Some(notice) = notice {
+                    report.notices.push(notice);
+                }
+                report.recovered.push(job.id.clone());
+            }
+            return Ok(true);
+        }
+        // A changed version alone does not prove the user chose to discard the
+        // execution: even editing a prompt increments the version. Keep the
+        // reservation until the user explicitly pauses and re-enables the job.
+        report.warnings.push(format!(
+            "{}: terminal settlement unknown or task changed; review execution before resuming",
+            job.id
+        ));
+        report.skipped.push(job.id.clone());
+        Ok(true)
     }
 }

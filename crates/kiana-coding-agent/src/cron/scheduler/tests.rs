@@ -219,7 +219,8 @@ async fn dead_owner_execution_becomes_unknown_and_is_never_redelivered() {
     assert!(second.dispatched.is_empty());
     assert_eq!(dispatcher.seen.lock().expect("seen").len(), 0);
     let stored = store.get_job("dead").expect("get").expect("some");
-    assert_eq!(stored.pending_slot, None);
+    assert_eq!(stored.pending_slot, Some(slot));
+    assert!(!second.warnings.is_empty());
 }
 
 #[tokio::test]
@@ -1842,7 +1843,8 @@ async fn failed_start_after_claim_write_is_marked_unknown_and_never_replayed() {
             .pending_owner
             .is_none()
     );
-    scheduler.tick(now).await.expect("recover");
+    let report = scheduler.tick(now).await.expect("recover");
+    assert!(!report.warnings.is_empty());
     assert!(dispatcher.seen.lock().expect("seen").is_empty());
     assert!(
         store
@@ -1850,7 +1852,7 @@ async fn failed_start_after_claim_write_is_marked_unknown_and_never_replayed() {
             .expect("get")
             .expect("job")
             .pending_slot
-            .is_none()
+            .is_some()
     );
     assert_eq!(store.list_executions().expect("executions").len(), 1);
 }

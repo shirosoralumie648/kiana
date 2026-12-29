@@ -44,12 +44,14 @@ mod error;
 mod file;
 mod history;
 mod local;
+mod settlement;
 pub use error::CronError;
 pub use file::FileCronStore;
 pub use history::{
     HistoryError, HistoryInterval, ScheduleHistoryV1, ScheduleRevision, query_history,
 };
 pub use local::LocalScheduleV1;
+pub use settlement::ExecutionSettlement;
 
 /// store 错误。
 #[derive(Debug, Error)]
@@ -409,6 +411,9 @@ pub struct CronExecution {
     /// 跳过或结束原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Versioned terminal settlement; absent on legacy or uncertain executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<ExecutionSettlement>,
     /// delivery 记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryRecord>,
@@ -439,6 +444,7 @@ impl CronExecution {
             outcome: None,
             reason: None,
             delivery: None,
+            settlement: None,
             attempts: 0,
         }
     }
