@@ -95,6 +95,8 @@ impl BatchWorker for MockWorker {
                 message: format!("external write failed for {}", item.id),
                 receipt: Some(receipt),
                 external_write: true,
+                delivery_uncertain: false,
+                citations: Vec::new(),
             });
         }
         if fail {
@@ -102,6 +104,8 @@ impl BatchWorker for MockWorker {
                 message: format!("mock failure for {}", item.id),
                 receipt: Some(receipt),
                 external_write: false,
+                delivery_uncertain: false,
+                citations: Vec::new(),
             });
         }
         Ok(BatchWorkOutput {
@@ -856,4 +860,232 @@ fn a_batch_has_one_run_at_a_time() {
     drop(claim);
     assert!(!store.is_running("one"));
     assert!(store.claim("one").is_some());
+}
+
+struct NullWorker;
+
+#[async_trait::async_trait(?Send)]
+impl BatchWorker for NullWorker {
+    async fn run(
+        &self,
+        item: &BatchItem,
+        _: &CancellationToken,
+    ) -> Result<BatchWorkOutput, BatchWorkerError> {
+        Ok(BatchWorkOutput {
+            result: json!(null),
+            citations: vec![BatchCitation {
+                source: item.source.clone(),
+                location: "line 1".into(),
+                quote: None,
+            }],
+            receipt: BatchReceipt {
+                id: "null-receipt".into(),
+                cost_usd: 0.25,
+                tokens: 4,
+                external_write: false,
+            },
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_null_survives_reopen_export_and_reruns() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "source");
+    let manifest = manifest_rows(dir.path(), "manifest.csv", &[row("a", "a.txt", "find")]);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        Rc::new(NullWorker),
+        BatchControl::new(),
+    );
+    assert_eq!(run.execute(RunMode::Pending).await.unwrap().saved, 1);
+    let reopened = store.load_spec(&spec.batch_id).unwrap();
+    let item = &store.load_items(&reopened).unwrap()[0];
+    assert_eq!(item.result, Some(json!(null)));
+    assert_eq!(item.citations.len(), 1);
+    assert_eq!(item.receipt.as_ref().unwrap().id, "null-receipt");
+    assert_eq!(item.cost_usd, 0.25);
+    let csv = store.export_csv(&spec.batch_id).unwrap();
+    let rows = parse_csv_records(&csv).unwrap();
+    assert_eq!(rows[1][11], "null");
+    assert_eq!(run.execute(RunMode::Pending).await.unwrap().dispatched, 0);
+    assert_eq!(
+        run.execute(RunMode::FailedOnly).await.unwrap().dispatched,
+        0
+    );
+}
+
+#[test]
+fn legacy_ambiguous_result_requires_review_without_losing_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "source");
+    let manifest = manifest_rows(dir.path(), "manifest.csv", &[row("a", "a.txt", "find")]);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut item = store.load_items(&spec).unwrap().remove(0);
+    item.status = BatchItemStatus::Saved;
+    item.citations.push(BatchCitation {
+        source: "a.txt".into(),
+        location: "line 1".into(),
+        quote: None,
+    });
+    item.cost_usd = 0.25;
+    item.attempt_cost_usd = 0.25;
+    item.tokens = 4;
+    item.attempt_tokens = 4;
+    item.result_input_version = Some(item.input_version.clone());
+    item.receipt = Some(BatchReceipt {
+        id: "old".into(),
+        cost_usd: 0.25,
+        tokens: 4,
+        external_write: false,
+    });
+    let mut value = serde_json::to_value(item).unwrap();
+    value["format_version"] = json!(1);
+    value.as_object_mut().unwrap().remove("result_is_null");
+    let path = dir
+        .path()
+        .join("store")
+        .join(&spec.batch_id)
+        .join("items")
+        .join("1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, kiana_json::stringify_native_pretty(&value, 2)).unwrap();
+    let item = &store.load_items(&spec).unwrap()[0];
+    assert_eq!(item.status, BatchItemStatus::NeedsReconciliation);
+    assert!(item.needs_review);
+    assert_eq!(item.citations.len(), 1);
+    assert_eq!(item.receipt.as_ref().unwrap().id, "old");
+    assert_eq!(item.cost_usd, 0.25);
+    store
+        .review_delivery(&spec.batch_id, 1, "old", "null")
+        .unwrap();
+    let item = &store.load_items(&spec).unwrap()[0];
+    assert_eq!(item.status, BatchItemStatus::Saved);
+    assert_eq!(item.result, Some(json!(null)));
+    assert!(!item.needs_review);
+}
+
+#[test]
+fn ordinary_values_keep_their_identity_in_item_records() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "source");
+    let manifest = manifest_rows(dir.path(), "manifest.csv", &[row("a", "a.txt", "find")]);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut item = store.load_items(&spec).unwrap().remove(0);
+    for value in [json!(false), json!(0), json!(""), json!({"answer": "yes"})] {
+        item.result = Some(value.clone());
+        store.save_item(&spec.batch_id, &item).unwrap();
+        assert_eq!(store.load_items(&spec).unwrap()[0].result, Some(value));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn review_legacy_missing_retries_only_one_and_keeps_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "source");
+    write_file(dir.path(), "b.txt", "other");
+    let manifest = manifest_rows(
+        dir.path(),
+        "manifest.csv",
+        &[row("a", "a.txt", "find"), row("b", "b.txt", "find")],
+    );
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut items = store.load_items(&spec).unwrap();
+    items[0].status = BatchItemStatus::Saved;
+    items[0].cost_usd = 0.25;
+    items[0].attempt_cost_usd = 0.25;
+    items[0].tokens = 4;
+    items[0].attempt_tokens = 4;
+    items[0].receipt = Some(BatchReceipt {
+        id: "old".into(),
+        cost_usd: 0.25,
+        tokens: 4,
+        external_write: false,
+    });
+    items[0].citations.push(BatchCitation {
+        source: "a.txt".into(),
+        location: "line 1".into(),
+        quote: None,
+    });
+    items[1].status = BatchItemStatus::Failed;
+    store.save_item(&spec.batch_id, &items[1]).unwrap();
+    let mut old = serde_json::to_value(&items[0]).unwrap();
+    old["format_version"] = json!(1);
+    old.as_object_mut().unwrap().remove("result_is_null");
+    old.as_object_mut().unwrap().remove("prior_attempts");
+    let old_text = kiana_json::stringify_native_pretty(&old, 2);
+    let path = dir
+        .path()
+        .join("store")
+        .join(&spec.batch_id)
+        .join("items")
+        .join("1.json");
+    std::fs::write(&path, &old_text).unwrap();
+    assert!(
+        store
+            .review_delivery(&spec.batch_id, 1, "wrong", "missing")
+            .is_err()
+    );
+    store
+        .review_delivery(&spec.batch_id, 1, "old", "missing")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("v1.json")).unwrap(),
+        old_text
+    );
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    assert_eq!(
+        run.execute(RunMode::FailedIndex(1))
+            .await
+            .unwrap()
+            .dispatched,
+        1
+    );
+    assert_eq!(state.borrow().calls, vec!["a"]);
+    let records = store.load_items(&spec).unwrap();
+    assert_eq!(
+        records[0].prior_attempts[0].receipt.as_ref().unwrap().id,
+        "old"
+    );
+    assert_eq!(records[0].prior_attempts[0].citations[0].location, "line 1");
+    assert_eq!(records[0].cost_usd, 0.25);
+    assert_eq!(records[1].status, BatchItemStatus::Failed);
+}
+
+#[test]
+fn batch_claim_respects_existing_file_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BatchStore::new(dir.path());
+    let lock =
+        kiana_core::file_lock::FileLock::try_acquire_exclusive(dir.path().join("one/batch.lock"))
+            .unwrap()
+            .unwrap();
+    assert!(store.claim("one").is_none());
+    drop(lock);
+    assert!(store.claim("one").is_some());
+}
+
+#[test]
+fn damaged_saved_v2_record_is_not_silently_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.txt", "source");
+    let manifest = manifest_rows(dir.path(), "manifest.csv", &[row("a", "a.txt", "find")]);
+    let store = BatchStore::new(dir.path().join("store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
+    let mut item = store.load_items(&spec).unwrap().remove(0);
+    item.status = BatchItemStatus::Saved;
+    store.save_item(&spec.batch_id, &item).unwrap();
+    assert!(store.load_items(&spec).is_err());
 }

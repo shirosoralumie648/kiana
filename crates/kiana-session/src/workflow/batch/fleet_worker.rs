@@ -87,14 +87,19 @@ impl BatchWorker for FleetBatchWorker {
                     message: "execution cancelled".into(),
                     receipt,
                     external_write: false,
+                    delivery_uncertain: false,
+                    citations: Vec::new(),
                 });
             }
         };
-        let read = self
-            .fleet
-            .read(id)
-            .map_err(|error| BatchWorkerError::new(error.to_string()))?;
         let receipt = Self::receipt(id, &snapshot);
+        let read = self.fleet.read(id).map_err(|error| BatchWorkerError {
+            message: error.to_string(),
+            receipt: Some(receipt.clone()),
+            external_write: false,
+            delivery_uncertain: true,
+            citations: Vec::new(),
+        })?;
         if snapshot.status != AgentStatus::Completed {
             let message = read.receipt.map_or_else(
                 || format!("fleet agent {id} ended with {:?}", snapshot.status),
@@ -104,10 +109,24 @@ impl BatchWorker for FleetBatchWorker {
                 message,
                 receipt: Some(receipt),
                 external_write: false,
+                delivery_uncertain: false,
+                citations: Vec::new(),
             });
         }
-        let output = read.output.unwrap_or(Value::Null);
-        let (result, citations) = split_output(output);
+        let output = read.output.ok_or_else(|| BatchWorkerError {
+            message: "fleet agent completed without output".into(),
+            receipt: Some(receipt.clone()),
+            external_write: false,
+            delivery_uncertain: true,
+            citations: Vec::new(),
+        })?;
+        let (result, citations) = split_output(output).map_err(|citations| BatchWorkerError {
+            message: "fleet agent returned citations without a result".into(),
+            receipt: Some(receipt.clone()),
+            external_write: false,
+            delivery_uncertain: true,
+            citations,
+        })?;
         Ok(BatchWorkOutput {
             result,
             citations,
@@ -116,15 +135,11 @@ impl BatchWorker for FleetBatchWorker {
     }
 }
 
-fn split_output(output: Value) -> (Value, Vec<BatchCitation>) {
+fn split_output(output: Value) -> Result<(Value, Vec<BatchCitation>), Vec<BatchCitation>> {
     if !output.is_object() {
-        return (output, Vec::new());
+        return Ok((output, Vec::new()));
     }
     let object = output.as_object().expect("checked object");
-    let result = object
-        .get("result")
-        .cloned()
-        .unwrap_or_else(|| output.clone());
     let citations = object
         .get("citations")
         .and_then(Value::as_array)
@@ -147,5 +162,33 @@ fn split_output(output: Value) -> (Value, Vec<BatchCitation>) {
                 .collect()
         })
         .unwrap_or_default();
-    (result, citations)
+    if (object.contains_key("citations") || object.contains_key("error"))
+        && !object.contains_key("result")
+    {
+        return Err(citations);
+    }
+    let result = object.get("result").cloned().unwrap_or(output);
+    Ok((result, citations))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_output;
+    use serde_json::json;
+
+    #[test]
+    fn structured_output_requires_result_and_preserves_null() {
+        let citations = json!([{"source": "a.txt", "location": "line 1"}]);
+        let missing = split_output(json!({"citations": citations})).unwrap_err();
+        assert_eq!(missing[0].source, "a.txt");
+        assert!(split_output(json!({"error": "failed"})).is_err());
+        let (result, citations) =
+            split_output(json!({"result": null, "citations": citations})).unwrap();
+        assert_eq!(result, json!(null));
+        assert_eq!(citations.len(), 1);
+        assert_eq!(
+            split_output(json!({"answer": false})).unwrap().0,
+            json!({"answer": false})
+        );
+    }
 }

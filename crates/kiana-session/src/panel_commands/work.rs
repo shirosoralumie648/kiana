@@ -18,7 +18,7 @@ pub const WORK_COMMAND_USAGE: &str = concat!(
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | run-log <work> [revision] | run-original <work> <run> <sequence> | run-compare <work> <JSON> | run-annotate <work> <revision> <JSON> | rework-brief <work> | submit <id> | verify <id>",
     " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
-    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest>",
+    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed [--index N]] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest> | batch review <batch-id> <index> <receipt-id> <null|missing> confirm",
     " | approvals [--all] | approve <approvalId>",
     " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
 );
@@ -101,18 +101,20 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
         }
         ["run", batch_id, rest @ ..] => {
             let options = parse_run_options(rest)?;
+            let claim = store
+                .claim(batch_id)
+                .ok_or_else(|| format!("Batch {batch_id} 正在后台运行。"))?;
             let spec = store
                 .load_spec(batch_id)
                 .map_err(|error| error.to_string())?;
             let worker = FleetBatchWorker::for_session(session, &options.role)?;
-            let mode = if options.only_failed {
+            let mode = if let Some(index) = options.index {
+                RunMode::FailedIndex(index)
+            } else if options.only_failed {
                 RunMode::FailedOnly
             } else {
                 RunMode::Pending
             };
-            let claim = store
-                .claim(batch_id)
-                .ok_or_else(|| format!("Batch {batch_id} 正在后台运行。"))?;
             let control = BatchControl::bound_to(session.lifetime());
             let run = BatchRun::new(store, spec, Rc::new(worker), control);
             session.run_beside_conversation("work_batch", async move {
@@ -153,10 +155,19 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
                 .map_err(|error| error.to_string())?;
             Ok(format!("Batch {batch_id} 已恢复。"))
         }
-        ["recheck", batch_id, _] if store.is_running(batch_id) => Err(format!(
-            "Batch {batch_id} 正在后台运行。先 /work batch pause {batch_id}，等已派出的做完再复核。"
-        )),
+        ["review", batch_id, index, receipt, decision, "confirm"] => {
+            let index = index
+                .parse()
+                .map_err(|_| "项目编号必须是整数".to_string())?;
+            store
+                .review_delivery(batch_id, index, receipt, decision)
+                .map_err(|error| error.to_string())?;
+            Ok("已记录决定；不会自动重跑。".into())
+        }
         ["recheck", batch_id, manifest] => {
+            let _claim = store
+                .claim(batch_id)
+                .ok_or_else(|| format!("Batch {batch_id} 正在运行或复核。"))?;
             let spec = store
                 .load_spec(batch_id)
                 .map_err(|error| error.to_string())?;
