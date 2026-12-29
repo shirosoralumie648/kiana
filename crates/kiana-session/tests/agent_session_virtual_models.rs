@@ -234,12 +234,20 @@ fn virtual_model_factory(
     })
 }
 
-async fn create_routed_harness(route: RouteFn, mut options: HarnessOptions) -> RoutedHarness {
+async fn create_routed_harness(route: RouteFn, options: HarnessOptions) -> RoutedHarness {
+    create_routed_harness_with_window(route, options, 1000).await
+}
+
+async fn create_routed_harness_with_window(
+    route: RouteFn,
+    mut options: HarnessOptions,
+    small_window: u64,
+) -> RoutedHarness {
     let requests: Arc<Mutex<Vec<ModelRouteRequest>>> = Arc::new(Mutex::new(Vec::new()));
     options.models = Some(vec![
         FauxModelDefinition {
             id: "small".to_string(),
-            context_window: Some(1000),
+            context_window: Some(small_window),
             ..Default::default()
         },
         FauxModelDefinition {
@@ -725,9 +733,13 @@ fn compacts_before_a_request_routed_to_a_model_with_a_smaller_window() {
             }),
         ]);
         routed.prompt("hello").await;
-        assert!(routed.compaction_reasons().is_empty());
+        assert!(
+            routed.compaction_reasons().is_empty(),
+            "timeline={:?}",
+            routed.harness.compaction_diagnostics()
+        );
 
-        // 约 2k token 装得下刚回答的 large，但装不下 small 的 1k 窗口。
+        // Replay the same history before routing the next request.
         routed
             .harness
             .session
@@ -736,7 +748,9 @@ fn compacts_before_a_request_routed_to_a_model_with_a_smaller_window() {
 
         assert_eq!(
             routed.compaction_reasons(),
-            vec![CompactionReason::Threshold]
+            vec![CompactionReason::Threshold],
+            "timeline={:?}",
+            routed.harness.compaction_diagnostics()
         );
         assert!(
             compacted_before_small.load(Ordering::SeqCst),
@@ -789,12 +803,134 @@ fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_window() 
             }),
         ]);
 
-        // 约 2k token 装得下第一个 turn 的 large，但装不下第二个 turn 的 small。
+        // Replay the same input across a routed continuation.
         routed.prompt("x".repeat(8000)).await;
 
         assert_eq!(
             routed.compaction_reasons(),
-            vec![CompactionReason::Threshold]
+            vec![CompactionReason::Threshold],
+            "timeline={:?}",
+            routed.harness.compaction_diagnostics()
+        );
+        assert!(
+            compacted_before_small.load(Ordering::SeqCst),
+            "compaction finished between the turns"
+        );
+        assert_eq!(
+            routed.dispatched(),
+            vec!["faux/large:high".to_string(), "faux/small:off".to_string()]
+        );
+    });
+}
+
+/// Control: same route and content, with a 50k target window.
+#[test]
+fn large_window_control_before_a_routed_request() {
+    large_stack::run(|| async {
+        let routed = create_routed_harness_with_window(
+            Arc::new(default_route),
+            HarnessOptions {
+                settings: Some(settings(json!({
+                    "compaction": {"keepRecentTokens": 1, "reserveTokens": 0}
+                }))),
+                extension_factories: vec![extension_compaction_factory("compacted")],
+                ..Default::default()
+            },
+            50_000,
+        )
+        .await;
+        let compacted_before_small = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&compacted_before_small);
+        routed.harness.set_responses(vec![
+            text_response(&"y".repeat(8000)),
+            FauxResponseStep::message_factory(move |_input: FauxResponseInput| {
+                let flag = Arc::clone(&flag);
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    faux_assistant_message("small answer", Default::default())
+                }
+            }),
+        ]);
+        routed.prompt("hello").await;
+        assert!(
+            routed.compaction_reasons().is_empty(),
+            "timeline={:?}",
+            routed.harness.compaction_diagnostics()
+        );
+
+        // Replay the same history before routing the next request.
+        routed
+            .harness
+            .session
+            .set_thinking_level(ModelThinkingLevel::Low, ModelMutationOptions::default());
+        routed.prompt("next").await;
+
+        assert_eq!(
+            routed.compaction_reasons(),
+            Vec::<CompactionReason>::new(),
+            "timeline={:?}",
+            routed.harness.compaction_diagnostics()
+        );
+        assert!(
+            compacted_before_small.load(Ordering::SeqCst),
+            "compaction finished before the small request"
+        );
+        assert_eq!(
+            routed.dispatched().last().map(String::as_str),
+            Some("faux/small:off")
+        );
+    });
+}
+
+/// Control: same continuation and content, with a 50k target window.
+#[test]
+fn large_window_control_between_turns() {
+    large_stack::run(|| async {
+        let route: RouteFn = Arc::new(|request, ctx| {
+            if request.reason == ModelRouteReason::Continuation {
+                return Box::pin(async move {
+                    Ok(ModelRoute {
+                        model: find_model(ctx.as_ref(), "small"),
+                        thinking_level: ModelThinkingLevel::Off,
+                        state: None,
+                    })
+                });
+            }
+            default_route(request, ctx)
+        });
+        let routed = create_routed_harness_with_window(
+            route,
+            HarnessOptions {
+                settings: Some(settings(json!({
+                    "compaction": {"keepRecentTokens": 1, "reserveTokens": 0}
+                }))),
+                extension_factories: vec![extension_compaction_factory("compacted")],
+                ..Default::default()
+            },
+            50_000,
+        )
+        .await;
+        let compacted_before_small = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&compacted_before_small);
+        routed.harness.set_responses(vec![
+            echo_response(),
+            FauxResponseStep::message_factory(move |_input: FauxResponseInput| {
+                let flag = Arc::clone(&flag);
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    faux_assistant_message("small answer", Default::default())
+                }
+            }),
+        ]);
+
+        // Replay the same input across a routed continuation.
+        routed.prompt("x".repeat(8000)).await;
+
+        assert_eq!(
+            routed.compaction_reasons(),
+            Vec::<CompactionReason>::new(),
+            "timeline={:?}",
+            routed.harness.compaction_diagnostics()
         );
         assert!(
             compacted_before_small.load(Ordering::SeqCst),

@@ -1126,7 +1126,9 @@ async fn compacts_after_oversized_tool_result(model_override: bool) {
         let order = order.lock().unwrap().clone();
         assert_eq!(
             order.iter().take(2).copied().collect::<Vec<_>>(),
-            vec!["compaction", "provider"]
+            vec!["compaction", "provider"],
+            "timeline={:?}",
+            harness.compaction_diagnostics()
         );
         let observed = observed_settings.lock().unwrap();
         assert_eq!(
@@ -1143,7 +1145,9 @@ async fn compacts_after_oversized_tool_result(model_override: bool) {
         );
         assert_eq!(
             compaction_starts(&harness).last().copied(),
-            Some(CompactionReason::Threshold)
+            Some(CompactionReason::Threshold),
+            "timeline={:?}",
+            harness.compaction_diagnostics()
         );
         let resumed = resumed_request.lock().unwrap();
         assert!(resumed.contains("compacted history"));
@@ -1170,6 +1174,7 @@ async fn compacts_after_an_oversized_tool_result_with_model_override() {
 }
 
 mod steering;
+mod window_control;
 
 /// TS: "does not compact after a terminating tool result"
 #[tokio::test]
