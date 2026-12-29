@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use chrono::Local;
 use common::{Harness, HarnessOptions, ScriptedUi, create_harness, faux_text_response, run};
-use kiana_ai::types::Message;
-use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
+use kiana_ai::utils::{
+    text::get_system_message_text,
+    transcript::{get_current_system_message, get_current_system_prompt},
+};
 use kiana_ext_api::types::ExtensionMode;
 use kiana_policy::PermissionMode;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
@@ -46,6 +48,27 @@ async fn prompt(harness: &Harness) -> String {
     get_system_message_text(&get_current_system_message(&messages).expect("system message"))
 }
 
+async fn captured_prompt(harness: &Harness) -> kiana_ai::types::Context {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = captured.clone();
+    harness.set_responses(vec![
+        kiana_ai::providers::faux::FauxResponseStep::message_factory(move |request| {
+            *sink.lock().unwrap() = Some(request.context.0);
+            std::future::ready(kiana_ai::providers::faux::faux_assistant_message(
+                "Done",
+                Default::default(),
+            ))
+        }),
+    ]);
+    harness
+        .session
+        .prompt("Hello".into(), PromptOptions::default())
+        .await
+        .unwrap();
+    let result = captured.lock().unwrap().take().expect("model request");
+    result
+}
+
 fn environment_block(system: &str) -> &str {
     let opening = "<environment>\n";
     let start = system.find(opening).expect("environment start") + opening.len();
@@ -54,33 +77,6 @@ fn environment_block(system: &str) -> &str {
         .expect("environment end")
         + start;
     &system[start..end]
-}
-
-fn environment_patch_count(harness: &Harness) -> usize {
-    convert_to_llm(&harness.session.messages())
-        .iter()
-        .filter(|message| {
-            matches!(
-                message,
-                Message::System(system)
-                    if system
-                        .sections
-                        .as_ref()
-                        .is_some_and(|sections| sections.contains_key("environment"))
-            )
-        })
-        .count()
-}
-
-fn last_environment_section(harness: &Harness) -> String {
-    convert_to_llm(&harness.session.messages())
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            Message::System(system) => system.sections.as_ref()?.get("environment")?.clone(),
-            _ => None,
-        })
-        .expect("environment section")
 }
 
 #[tokio::test]
@@ -156,34 +152,94 @@ async fn first_turn_includes_environment_facts_without_leaking_secrets() {
 async fn later_turns_skip_unchanged_environment_and_permission_change_appends_a_patch() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
-        let first = prompt(&harness).await;
-        assert_eq!(environment_patch_count(&harness), 1);
-        let first_messages = convert_to_llm(&harness.session.messages());
-        let first_system = first_messages
-            .first()
-            .cloned()
-            .expect("first system message");
-        assert!(matches!(first_system, Message::System(_)));
-
-        let second = prompt(&harness).await;
-        assert_eq!(second, first);
-        assert_eq!(environment_patch_count(&harness), 1);
-        let second_messages = convert_to_llm(&harness.session.messages());
-        assert_eq!(second_messages.first().cloned(), Some(first_system.clone()));
+        let first = captured_prompt(&harness).await;
+        let second = captured_prompt(&harness).await;
+        assert!(matches!(
+            first.messages.first(),
+            Some(kiana_ai::types::Message::System(_))
+        ));
+        assert!(second.messages.starts_with(&first.messages));
+        assert_eq!(
+            second
+                .messages
+                .iter()
+                .filter(|m| matches!(m, kiana_ai::types::Message::System(_)))
+                .count(),
+            first
+                .messages
+                .iter()
+                .filter(|m| matches!(m, kiana_ai::types::Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            get_current_system_prompt(&second.messages),
+            get_current_system_prompt(&first.messages)
+        );
+        assert!(
+            common::user_texts_in_context(&second)
+                .iter()
+                .all(|text| !text.starts_with("Session context changed"))
+        );
 
         harness
             .session
             .set_permission_mode(PermissionMode::ReadOnly);
-        let third = prompt(&harness).await;
-        assert_eq!(environment_patch_count(&harness), 2);
-        let latest_environment = last_environment_section(&harness);
-        assert!(latest_environment.contains("Permission mode: read-only — "));
-        assert!(!latest_environment.contains("Permission mode: workspace — "));
-        let third_messages = convert_to_llm(&harness.session.messages());
-        assert_eq!(third_messages.first().cloned(), Some(first_system));
-        assert!(third.contains("Permission mode: read-only — "));
-        assert!(!third.contains("Permission mode: workspace — "));
-        assert_eq!(third, harness.session.system_prompt());
+        let third = captured_prompt(&harness).await;
+        assert!(third.messages.starts_with(&second.messages));
+        assert_eq!(
+            third
+                .messages
+                .iter()
+                .filter(|m| matches!(m, kiana_ai::types::Message::System(_)))
+                .count(),
+            second
+                .messages
+                .iter()
+                .filter(|m| matches!(m, kiana_ai::types::Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            get_current_system_prompt(&third.messages),
+            get_current_system_prompt(&second.messages)
+        );
+        let notes: Vec<_> = common::user_texts_in_context(&third)
+            .into_iter()
+            .filter(|text| text.starts_with("Session context changed"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("Permission mode: read-only — "),
+            "{notes:?}"
+        );
+        assert!(
+            !notes[0].contains("Permission mode: workspace — "),
+            "{notes:?}"
+        );
+        let fourth = captured_prompt(&harness).await;
+        assert!(fourth.messages.starts_with(&third.messages));
+        assert_eq!(
+            fourth
+                .messages
+                .iter()
+                .filter(|m| matches!(m, kiana_ai::types::Message::System(_)))
+                .count(),
+            third
+                .messages
+                .iter()
+                .filter(|m| matches!(m, kiana_ai::types::Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            get_current_system_prompt(&fourth.messages),
+            get_current_system_prompt(&third.messages)
+        );
+        assert_eq!(
+            common::user_texts_in_context(&fourth)
+                .iter()
+                .filter(|text| text.starts_with("Session context changed"))
+                .count(),
+            1
+        );
         harness.cleanup();
     })
     .await;
