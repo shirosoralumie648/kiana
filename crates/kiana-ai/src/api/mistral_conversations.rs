@@ -665,7 +665,7 @@ async fn request_mistral_stream(
     };
     let client = resolve_client(options).map_err(|error| MistralFailure::Other(error.message))?;
 
-    let execute = client.execute(request, Some(&header_token));
+    let execute = client.execute_model(request, Some(&header_token));
     let response = tokio::select! {
         result = execute => result,
         _ = crate::timers::sleep(std::time::Duration::from_millis(timeout_ms)) => {

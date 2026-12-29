@@ -122,9 +122,15 @@ impl UpstreamGateway {
             attempt.url = url.into();
             attempt.timeout_ms = Some(request.timeout_ms.map_or(timeout, |ms| ms.min(timeout)));
             set_gateway_headers(&mut attempt, &self.credentials[index]);
-            result = self.client.execute(attempt, signal).await;
+            result = self.client.execute_model(attempt, signal).await;
             if signal.is_some_and(CancellationToken::is_cancelled) {
                 return Err(HttpError::new(ABORTED_MESSAGE));
+            }
+            if result
+                .as_ref()
+                .is_err_and(|error| error.kind() == Some(TransportErrorKind::ModelDispatchBlocked))
+            {
+                return result;
             }
             let decision = dispatch_result(&result);
             self.record_attempt(index, previous_failure, decision);
@@ -168,6 +174,14 @@ struct GatewayClient {
 }
 
 impl HttpClient for GatewayClient {
+    fn execute_model<'a>(
+        &'a self,
+        request: HttpRequest,
+        signal: Option<&'a CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        self.execute(request, signal)
+    }
+
     fn execute<'a>(
         &'a self,
         mut request: HttpRequest,

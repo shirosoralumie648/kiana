@@ -463,7 +463,7 @@ impl Ui {
             "progress" => self.root(Page::Progress),
             "ultra" => Box::pin(self.compare(args, None)).await?,
             "dispatch" => self.open_card(None, None)?,
-            "board" | "tasks" => self.root(Page::Tasks),
+            "board" | "tasks" => self.tasks_command(cmd, args).await?,
             "files" | "artifacts" => self.root(Page::Files),
             "people" | "members" => self.root(Page::People),
             "flows" => self.root(Page::Flows),

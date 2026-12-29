@@ -36,6 +36,8 @@ pub mod journal;
 pub mod limits;
 pub(crate) mod model_tools;
 pub mod output;
+mod prepare;
+use prepare::GrantGuard;
 pub mod retention;
 pub mod tool;
 pub(crate) mod worker;
@@ -442,6 +444,13 @@ struct PreparedTask {
     slot: Arc<TaskSlot>,
     context: BackgroundTaskContext,
     live_guard: LiveTaskGuard,
+    grant_guard: GrantGuard,
+    grant: closeout::TaskGrant,
+}
+
+struct TaskLaunch {
+    grant: closeout::TaskGrant,
+    cleanup_queued: bool,
 }
 
 struct Inner {
@@ -457,7 +466,8 @@ struct Inner {
     /// 最近一次后台完成路径的错误（journal/notify 失败不会让父会话崩溃，但必须可诊断）。
     last_error: Mutex<Option<String>>,
     /// 按父会话保存的收尾策略；没有记录时按正常对话处理。
-    closeout: Mutex<HashMap<String, closeout::SessionCloseout>>,
+    closeout: Mutex<closeout::CloseoutRegistry>,
+    closeout_control: Arc<Mutex<()>>,
     /// task id -> 扣费来源的内存 side table（持久化记录字段保持兼容）。
     charge_sources: Mutex<HashMap<String, ChargeSource>>,
 }
@@ -514,7 +524,8 @@ impl BackgroundTaskManager {
                 notify_lock: tokio::sync::Mutex::new(()),
                 finish_lock: tokio::sync::Mutex::new(()),
                 last_error: Mutex::new(None),
-                closeout: Mutex::new(HashMap::new()),
+                closeout: Mutex::new(closeout::CloseoutRegistry::default()),
+                closeout_control: Arc::default(),
                 charge_sources: Mutex::new(HashMap::new()),
             }),
         })
@@ -554,13 +565,26 @@ impl BackgroundTaskManager {
             slot,
             context,
             live_guard,
+            grant_guard,
+            grant,
         } = prepared;
         let manager = Arc::clone(self);
         let spawn_task_id = task_id.clone();
         let join = tokio::spawn(async move {
             let _live_guard = live_guard;
+            let _grant_guard = grant_guard;
             manager
-                .run_task(&spawn_task_id, context, work, immediate, permits, false)
+                .run_task(
+                    &spawn_task_id,
+                    context,
+                    work,
+                    immediate,
+                    permits,
+                    TaskLaunch {
+                        grant,
+                        cleanup_queued: false,
+                    },
+                )
                 .await;
         });
         *slot
@@ -627,13 +651,26 @@ impl BackgroundTaskManager {
             slot,
             context,
             live_guard,
+            grant_guard,
+            grant,
         } = prepared;
         let manager = Arc::clone(self);
         let finish_task_id = task_id.clone();
         let join = local.spawn_local(async move {
             let _live_guard = live_guard;
+            let _grant_guard = grant_guard;
             manager
-                .run_task(&finish_task_id, context, work, immediate, permits, false)
+                .run_task(
+                    &finish_task_id,
+                    context,
+                    work,
+                    immediate,
+                    permits,
+                    TaskLaunch {
+                        grant,
+                        cleanup_queued: false,
+                    },
+                )
                 .await;
         });
         *slot
@@ -653,7 +690,7 @@ impl BackgroundTaskManager {
         work: F,
         immediate: Option<OwnedSemaphorePermit>,
         permits: Arc<Semaphore>,
-        cleanup_queued: bool,
+        launch: TaskLaunch,
     ) where
         F: FnOnce(BackgroundTaskContext) -> Fut,
         Fut: std::future::Future<Output = TaskOutcome>,
@@ -676,8 +713,20 @@ impl BackgroundTaskManager {
                 }
             },
         };
-        let outcome = if permit.is_some() || cleanup_queued {
-            kiana_tools::bash::with_background_task(work(context)).await
+        let cancelled =
+            !launch.cleanup_queued && (permit.is_none() || context.cancel.is_cancelled());
+        let admission = if launch.cleanup_queued || cancelled {
+            Ok(())
+        } else {
+            launch.grant.admit()
+        };
+        let outcome = if cancelled {
+            TaskOutcome::cancelled()
+        } else if admission.is_ok() {
+            let work = kiana_tools::bash::with_background_task(work(context));
+            closeout::with_task_grant(launch.grant, work).await
+        } else if let Err(error) = admission {
+            TaskOutcome::failed(error.to_string())
         } else {
             TaskOutcome::cancelled()
         };
@@ -702,106 +751,6 @@ impl BackgroundTaskManager {
         record.pid = Some(std::process::id());
         record.process_start_token = current_process_start_token();
         self.inner.options.journal.save(record).await
-    }
-
-    /// 打开输出文件、登记活任务并写入 journal 初始记录（`Queued` 或 `Running`）；
-    /// 执行器由调用方负责。
-    async fn prepare(
-        &self,
-        spec: BackgroundTaskSpec,
-        abort_on_cancel: bool,
-        initial_status: BackgroundTaskStatus,
-    ) -> Result<PreparedTask, BackgroundTaskError> {
-        let charge_source = spec.charge_source.unwrap_or_else(|| {
-            closeout::infer_spec_charge_source(
-                &spec.tool,
-                spec.description.as_deref(),
-                spec.work_backed,
-            )
-        });
-        // 收尾策略检查发生在打开输出文件、写 journal 之前：被拦截的启动不留记录。
-        self.admit_launch(&spec.parent_session_id, charge_source, now_millis())?;
-        let task_id = format!("task_{}", uuid::Uuid::new_v4());
-        // 先登记再写 Running 记录：否则另一个会话的 sweep 可能在这两步之间把记录
-        // 当成“进程丢失”终结掉。早期返回时 guard 随作用域 drop，登记不会残留。
-        let live_guard = LiveTaskGuard::register(&task_id);
-        let acceptance_criteria = spec.acceptance_criteria.clone();
-        let acceptance_workdir = spec
-            .workdir
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let output_path = self
-            .inner
-            .options
-            .output_dir
-            .join(format!("{task_id}.output"));
-        let output = BackgroundTaskOutput::open(&output_path, self.inner.options.max_output_bytes)
-            .map_err(|error| BackgroundTaskError::OutputRejected {
-                path: output_path.to_string_lossy().into_owned(),
-                message: error.to_string(),
-            })?;
-        let output_bytes = output.written();
-        let now = now_millis();
-        let record = BackgroundTaskRecord {
-            version: 1,
-            task_id: task_id.clone(),
-            parent_session_id: spec.parent_session_id,
-            parent_turn_id: spec.parent_turn_id,
-            tool: spec.tool,
-            description: spec.description,
-            status: initial_status,
-            terminal_seq: 0,
-            terminal: None,
-            output_path: output_path.to_string_lossy().into_owned(),
-            output_bytes,
-            output_truncated: output.is_truncated(),
-            notified: false,
-            attempts: 1,
-            created_at_ms: now,
-            updated_at_ms: now,
-            pid: Some(std::process::id()),
-            process_start_token: current_process_start_token(),
-            work_backed: spec.work_backed,
-            work_id: spec.work_id,
-            run_id: spec.run_id,
-            scope_work_id: spec.scope_work_id,
-            scope_work_uid: spec.scope_work_uid,
-        };
-        self.inner.options.journal.save(record).await?;
-        self.inner
-            .charge_sources
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(task_id.clone(), charge_source);
-
-        let cancel = CancellationToken::new();
-        let output = Arc::new(Mutex::new(output));
-        let slot = Arc::new(TaskSlot {
-            cancel: cancel.clone(),
-            output: Arc::clone(&output),
-            join: Mutex::new(None),
-            abort_on_cancel,
-        });
-        self.inner
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(task_id.clone(), Arc::clone(&slot));
-
-        let context = BackgroundTaskContext {
-            task_id: task_id.clone(),
-            cancel,
-            output: TaskOutputHandle { inner: output },
-            acceptance_criteria,
-            workdir: acceptance_workdir,
-        };
-        Ok(PreparedTask {
-            task_id,
-            output_path,
-            slot,
-            context,
-            live_guard,
-        })
     }
 
     /// 取消任务。
@@ -833,7 +782,14 @@ impl BackgroundTaskManager {
             // 丢弃。没有执行槽就只报告“取消请求未送达”，不代写终态。
             return Ok(false);
         };
-        slot.cancel.cancel();
+        {
+            let _control = self
+                .inner
+                .closeout_control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            slot.cancel.cancel();
+        }
         if !slot.abort_on_cancel {
             // 协作式本地任务：终态必须来自任务自己（Work 账本是权威）。这里
             // 抢写 `Cancelled` 会与“Work 已成功、task 尚未 finish”的完成路径

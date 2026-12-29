@@ -40,6 +40,7 @@ pub(super) fn stream(stream: StreamFn, runtime: &SubagentRuntime) -> StreamFn {
         stream,
         runtime.output_language().map(str::to_owned),
         runtime.work_control.get().cloned(),
+        crate::background::closeout::current_task_grant(),
     );
     match runtime.telemetry() {
         Some(telemetry) => crate::agent_session::telemetry_stream::wrap(stream, &telemetry),

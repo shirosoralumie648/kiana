@@ -45,7 +45,7 @@ impl Feed {
         if packet["type"] == "hook_notification"
             && matches!(
                 packet["hookEvent"].as_str(),
-                Some("background_model" | "background_recap")
+                Some("background_model" | "background_recap" | "background_closeout")
             )
         {
             self.note(
