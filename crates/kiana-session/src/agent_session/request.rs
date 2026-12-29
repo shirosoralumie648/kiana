@@ -6,6 +6,9 @@ use kiana_ai::fallback_models::{FallbackChain, is_overload_error};
 use super::fallback_models::strip_signature_blocks;
 use super::*;
 mod attachments;
+mod fixed_context;
+pub(super) use fixed_context::FIXED_CONTEXT_TOO_LARGE;
+use fixed_context::{fixed_context_error, fixed_context_too_large};
 mod scoped_tools;
 use scoped_tools::declare_scoped_tools;
 
@@ -178,102 +181,6 @@ impl Core {
         }
         self.apply_pm_rules(context, model);
         self.attach_work_projection(context, model, scoped).await;
-    }
-
-    /// 请求前输入预检（第 9 周）：估算放不进窗口时先压缩一次，仍放不进则返回 typed
-    /// `ContextWindowExceeded`，由流函数入口在下一次 stream 调用时失败（零 provider 请求）。
-    /// 请求前输入预检；必要时压缩并**重新应用 Work 作用域**。
-    ///
-    /// 返回 `(error, refreshed_scope)`：`refreshed_scope` 只在发生压缩后为 `Some`，
-    /// 调用方必须用它覆盖 revision 使用的 scoped 元数据。压缩后绝不能把请求副本
-    /// 重置为全量 `projection().messages`：那会把其它 Work 的内容注入并让
-    /// `ContextRevision` 虚报 `focusApplied=true`（V1.1 审计 F-02）。
-    async fn ensure_request_fits_context(
-        &self,
-        model: &Model,
-        context: &mut AgentContext,
-    ) -> (
-        Option<kiana_ai::AiError>,
-        Option<crate::work_context::ScopedProjection>,
-    ) {
-        // faux provider 的 context_window 只用于驱动会话阈值测试，provider 本身不执行
-        // 窗口限制；硬失败会改变脚本化轨迹的语义。非 faux provider（含测试用的独立
-        // mock provider）仍然零请求失败。
-        if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
-            return (None, None);
-        }
-        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
-            model,
-            transcript_for_context(context),
-        );
-        let input_error = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => None,
-            Err(_) if self.compiled_history_fits(model, &transcript) => return (None, None),
-            Err(error) => Some(error),
-        };
-        // 发请求前估算回答空间：适配器会再扣 4096 安全余量，若只剩极少空间，模型只能
-        // 吐出半个词，随后再压缩重试既多付输入费用又白等一轮。空间不够时先压缩一次。
-        let room = estimate_answer_room(
-            &transcript,
-            model.context_window.unwrap_or(0),
-            model.max_tokens,
-        );
-        if input_error.is_none() && room.fits() {
-            return (None, None);
-        }
-        let settings = self.compaction_settings(Some(model));
-        if !settings.enabled {
-            // 不能把已知放不下的请求发出去：压缩关闭时直接返回可读错误。
-            let error = match input_error {
-                Some(error) => error.into(),
-                None => super::helpers::answer_room_error(&room, false, false, false),
-            };
-            return (Some(error), None);
-        }
-        // Use the same adaptive, scope-aware preparation used after a turn.
-        // A second check below still rejects an unsendable request.
-        self.run_auto_compaction_for(CompactionReason::Overflow, false, Some(model))
-            .await;
-        let projection = self.projection();
-        let mut refreshed = match self.resolve_scope_sync(&projection) {
-            Ok(scoped) => scoped,
-            Err(error) => {
-                *lock(&self.last_context_error) = Some(error.clone());
-                return (Some(error.to_ai_error()), None);
-            }
-        };
-        self.select_desk_history(&projection, &mut refreshed);
-        context.messages = refreshed.messages.clone();
-        declare_scoped_tools(context, &refreshed);
-        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
-            model,
-            transcript_for_context(context),
-        );
-        let input_overflow = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => false,
-            Err(_) if self.compiled_history_fits(model, &transcript) => {
-                return (None, Some(refreshed));
-            }
-            Err(_) => true,
-        };
-        let room = estimate_answer_room(
-            &transcript,
-            model.context_window.unwrap_or(0),
-            model.max_tokens,
-        );
-        if input_overflow {
-            return (
-                Some(super::helpers::answer_room_error(&room, true, true, true)),
-                Some(refreshed),
-            );
-        }
-        if !room.fits() {
-            return (
-                Some(super::helpers::answer_room_error(&room, false, true, true)),
-                Some(refreshed),
-            );
-        }
-        (None, Some(refreshed))
     }
 
     // -- prepareRequest 投影 -------------------------------------------------
@@ -508,7 +415,7 @@ impl Core {
                 Err(error) => self.record_persistence_error(&error),
             }
         }
-        if self.exceeds_compaction_threshold_with_scoped(&route.model, &projection, &scoped) {
+        if self.route_needs_compaction(&route.model, &context, &projection, &scoped) {
             self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =

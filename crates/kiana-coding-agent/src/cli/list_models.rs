@@ -132,7 +132,7 @@ pub(crate) async fn list_provider_models(
         )));
     }
 
-    let models = model_runtime
+    let mut models = model_runtime
         .get_available(
             provider,
             kiana_ai::auth::types::AuthOperationOptions { signal },
@@ -148,6 +148,14 @@ pub(crate) async fn list_provider_models(
         return Ok(());
     }
 
+    // `all` exposes the unfiltered account catalog; explicit model selection is
+    // unaffected by this presentation filter.
+    let show_all = search_pattern == Some("all");
+    if !show_all {
+        models.retain(|model| !kiana_config::models::resolver::is_known_non_chat_model(model));
+    }
+    let search_pattern = if show_all { None } else { search_pattern };
+
     // TS 的 `if (searchPattern)`：空串是 falsy，与未给出一样不过滤；只有真非空才做
     // fuzzy 过滤（纯空白串会进入 fuzzy_filter，而它 trim 后为空，原样返回）。
     let search_pattern = search_pattern.filter(|pattern| !pattern.is_empty());
@@ -158,6 +166,10 @@ pub(crate) async fn list_provider_models(
         None => models,
     };
 
+    if filtered_models.is_empty() && search_pattern.is_none() && !show_all {
+        output.write_line_stdout("默认列表没有对话模型；使用 --list-models all 查看全部。");
+        return Ok(());
+    }
     if filtered_models.is_empty() {
         output.write_line_stdout(&format!(
             "No models matching \"{}\"",
@@ -217,12 +229,19 @@ fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
     };
     let origins = account.as_ref().map(|p| &p.origins);
     let images = model.input.contains(&ModelInputModality::Image);
+    let estimate = account
+        .as_ref()
+        .filter(|p| p.origins.context_window == FieldSource::Unknown)
+        .and_then(|p| p.gateway.as_ref())
+        .and_then(|g| g.declared.as_ref())
+        .and_then(|d| d.estimated_context_window);
     Row {
         provider: model.provider.clone(),
         model: model.id.clone(),
-        context: tokens(
+        context: context_label(
             model.context_window,
-            origins.is_some_and(|f| f.context_window == FieldSource::Local),
+            origins.map(|f| f.context_window),
+            estimate,
         ),
         max_out: tokens(
             model.max_tokens,
@@ -247,9 +266,43 @@ fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
     }
 }
 
+fn context_label(
+    actual: Option<u64>,
+    source: Option<FieldSource>,
+    estimate: Option<u64>,
+) -> String {
+    if source == Some(FieldSource::Unknown)
+        && let Some(value) = estimate
+    {
+        return format!("{} (estimated)", format_token_count(value));
+    }
+    if actual.is_none() && source == Some(FieldSource::Unknown) {
+        return "?".into();
+    }
+    let value = format_token_count(actual.unwrap_or(0));
+    if source == Some(FieldSource::Local) {
+        format!("~{value}")
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimated_context_is_distinct_from_configured_limit() {
+        assert_eq!(
+            context_label(None, Some(FieldSource::Unknown), Some(128_000)),
+            "128K (estimated)"
+        );
+        assert_eq!(
+            context_label(Some(64_000), Some(FieldSource::Configured), Some(128_000)),
+            "64K"
+        );
+        assert_eq!(context_label(None, Some(FieldSource::Unknown), None), "?");
+    }
 
     #[test]
     fn format_token_count_matches_js_to_fixed_semantics() {

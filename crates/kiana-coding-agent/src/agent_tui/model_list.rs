@@ -76,6 +76,9 @@ impl Ui {
         }
         let mut ready = HashSet::new();
         for model in models {
+            if !all && kiana_config::models::resolver::is_known_non_chat_model(&model) {
+                continue;
+            }
             if vision_only
                 && !model
                     .input

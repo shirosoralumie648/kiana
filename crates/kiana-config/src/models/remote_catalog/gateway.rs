@@ -141,7 +141,9 @@ impl GatewayCatalog {
             .read(&self.store_key(auth)?, Default::default())
             .await
             .map_err(|_| DiscoveryError::Store)?;
-        Ok(entry.map(|entry| self.project(entry, reason)))
+        Ok(entry
+            .filter(|entry| metadata::current_cache(&self.provider, entry))
+            .map(|entry| self.project(entry, reason)))
     }
 
     pub async fn refresh(
@@ -176,6 +178,7 @@ impl GatewayCatalog {
                 Err(error)
             }
             Err(error) => cached
+                .filter(|entry| metadata::current_cache(&self.provider, entry))
                 .map(|entry| self.project(entry, Some(error)))
                 .ok_or(error),
         }
@@ -195,7 +198,7 @@ impl GatewayCatalog {
         let now = super::now_ms();
         let mut declared = HashMap::new();
         let models = catalog_models(&rows, self, seed, auth, &mut declared)?;
-        Ok(ModelsStoreEntry {
+        let mut entry = ModelsStoreEntry {
             models,
             checked_at: Some(now),
             etag,
@@ -206,7 +209,9 @@ impl GatewayCatalog {
             .into_iter()
             .collect(),
             ..ModelsStoreEntry::default()
-        })
+        };
+        metadata::mark_cache(&mut entry);
+        Ok(entry)
     }
 
     async fn list_rows(
@@ -234,7 +239,9 @@ impl GatewayCatalog {
         // Re-parse pre-metadata listings on the first online refresh. An old
         // cache entry may have inferred reasoning from the model name.
         if let Some(etag) = cached
-            .filter(|entry| entry.extra.contains_key(DECLARED))
+            .filter(|entry| {
+                metadata::current_cache(&self.provider, entry) && entry.extra.contains_key(DECLARED)
+            })
             .and_then(|entry| entry.etag.as_deref())
         {
             let etag = HeaderValue::from_str(etag).map_err(|_| DiscoveryError::InvalidCatalog)?;
@@ -255,7 +262,9 @@ impl GatewayCatalog {
             .and_then(|etag| etag.to_str().ok())
             .filter(|etag| !contains_credential(etag, auth))
             .map(str::to_owned);
-        if response.status() == StatusCode::NOT_MODIFIED && cached.is_some() {
+        if response.status() == StatusCode::NOT_MODIFIED
+            && cached.is_some_and(|entry| metadata::current_cache(&self.provider, entry))
+        {
             return Ok(None);
         }
         if !response.status().is_success() {
@@ -507,13 +516,7 @@ fn catalog_models(
             {
                 return None;
             }
-            if let Some(methods) = row
-                .get("supportedGenerationMethods")
-                .and_then(Value::as_array)
-                && !methods
-                    .iter()
-                    .any(|method| method == "generateContent" || method == "streamGenerateContent")
-            {
+            if !metadata::supports_generation(row) {
                 return None;
             }
             let mut metadata = CatalogMetadata::parse(row);
@@ -528,11 +531,14 @@ fn catalog_models(
                 .get(id)
                 .copied()
                 .or_else(|| seed_by_id.get(id).copied());
-            let mut model = model_from_row(row, id, target, seed_entry, auth, &metadata);
-            crate::models::model_family::apply_catalog_family_thinking(
-                &target.provider,
+            let mut model = metadata::model_from_row(row, id, target, seed_entry, auth, &metadata);
+            metadata.finalize(
                 &mut model,
+                id,
+                target,
+                auth,
                 &chat_seed_models,
+                seed_entry.is_some(),
             );
             declared.insert(id.to_owned(), metadata);
             Some(model)
@@ -552,48 +558,4 @@ fn catalog_models(
         metadata::explicitly_non_chat,
     );
     Ok(models)
-}
-
-fn model_from_row(
-    row: &Value,
-    id: &str,
-    target: &GatewayCatalog,
-    seed: Option<&AnyModel>,
-    auth: &ModelAuth,
-    metadata: &CatalogMetadata,
-) -> AnyModel {
-    let mut model = seed.map_or_else(Model::default, |entry| entry.model().clone());
-    model.id = id.to_owned();
-    model.provider = target.provider.clone();
-    let shared_endpoint = |api: &str| matches!(api, "openai-completions" | "openai-responses");
-    let native_messages = target.provider == "openrouter" && model.api == "anthropic-messages";
-    if model.api.is_empty()
-        || (model.model_type.is_none_or(|kind| kind == ModelType::Chat)
-            && !native_messages
-            && !(shared_endpoint(&target.api) && shared_endpoint(&model.api)))
-    {
-        model.api.clone_from(&target.api);
-    }
-    model.base_url.clear();
-    model.headers = None;
-    model.name = ["display_name", "displayName", "name"]
-        .into_iter()
-        .find_map(|field| row.get(field).and_then(Value::as_str))
-        .filter(|name| {
-            !name.is_empty()
-                && !name.chars().any(char::is_control)
-                && !name.starts_with("models/")
-                && !contains_credential(name, auth)
-        })
-        .or_else(|| seed.map(|entry| entry.model().name.as_str()))
-        .unwrap_or(id)
-        .to_owned();
-    metadata.apply(&mut model);
-    let kind = seed.map(AnyModel::model_type).unwrap_or(ModelType::Chat);
-    model.model_type = (kind != ModelType::Chat).then_some(kind);
-    match kind {
-        ModelType::Image => AnyModel::Image(model),
-        ModelType::Classifier => AnyModel::Classifier(model),
-        ModelType::Chat => AnyModel::Chat(model),
-    }
 }

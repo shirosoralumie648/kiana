@@ -15,7 +15,7 @@
   {app} --version                查看版本号
 
 {bold_open}配置{bold_close}
-  {app} --list-models [关键词]   列出可用模型
+  {app} --list-models [关键词]   列出可用模型（用 all 查看全部）
   {app} auth login --provider <名称>   配置渠道密钥
   {app} auth device-code         获取设备码并登录
   {app} login --device-code      使用设备码登录
