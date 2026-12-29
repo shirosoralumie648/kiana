@@ -339,6 +339,7 @@ struct ExitInfo {
 /// supervisor 的控制消息。
 enum SupervisorCommand {
     /// 向子进程发送指定信号（Unix: `kill(2)`）。
+    #[cfg(unix)]
     Signal(i32),
     /// 强杀（TS: `kill("SIGKILL")`；非 Unix 为 `Child::kill`）。
     Kill,
@@ -1653,14 +1654,14 @@ fn finish_process(state: &ProcessState, info: ExitInfo) {
 /// - **`child.wait()` 完成**（唯一出口）：把 `(code, signal)` 记进
 ///   [`ProcessState::exit_info`]，缓存退出错误，用同一个 [`Arc`] 错误拒绝全部 pending
 ///   请求，然后 `notify_one` 唤醒可能正在 [`RpcClient::stop`] 里等待的调用方，循环结束。
-/// - **控制消息**：[`SupervisorCommand::Signal`] 走 [`signal_child`]（Unix 用 `kill(2)`
+/// - **控制消息**：`SupervisorCommand::Signal` 走 `signal_child`（Unix 用 `kill(2)`
 ///   发送 SIGTERM 等指定信号），[`SupervisorCommand::Kill`] 用 `Child::kill()` 强杀；
 ///   两个分支都不结束循环，只有子进程真正退出才收尾。
 /// - **通道关闭**（`stop()` 之后句柄整体被丢弃）：`control_open` 置 `false`，select
 ///   不再监听该分支，supervisor 只等 `child.wait()`。
 async fn supervise(
     mut child: tokio::process::Child,
-    pid: Option<u32>,
+    _pid: Option<u32>,
     mut control_rx: mpsc::Receiver<SupervisorCommand>,
     state: Arc<ProcessState>,
 ) {
@@ -1673,8 +1674,9 @@ async fn supervise(
             }
             command = control_rx.recv(), if control_open => {
                 match command {
+                    #[cfg(unix)]
                     Some(SupervisorCommand::Signal(signal)) => {
-                        signal_child(&mut child, pid, signal).await;
+                        signal_child(&mut child, _pid, signal).await;
                     }
                     Some(SupervisorCommand::Kill) => {
                         let _ = child.kill().await;
@@ -1700,12 +1702,6 @@ async fn signal_child(child: &mut tokio::process::Child, pid: Option<u32>, signa
             libc::kill(pid as libc::pid_t, signal);
         }
     }
-}
-
-/// 非 Unix：没有可移植的“发送指定信号”，退化为强杀。
-#[cfg(not(unix))]
-async fn signal_child(child: &mut tokio::process::Child, _pid: Option<u32>, _signal: i32) {
-    let _ = child.kill().await;
 }
 
 /// 处理 stdout 的一行（TS: `handleLine`）。
