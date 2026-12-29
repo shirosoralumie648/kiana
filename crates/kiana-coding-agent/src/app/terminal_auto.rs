@@ -3,7 +3,9 @@
 //! 只在一个真正的前台交互终端里、且没有显式要求别的运行方式时生效；
 //! 其余情况保持原来的启动路径。`KIANA_KEEP_ALIVE=0` 可以关掉自动常驻。
 use crate::cli::args::{Application, Args, Mode};
-use crate::cli::setup::{CliExit, CliResult, Output};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::cli::setup::CliExit;
+use crate::cli::setup::{CliResult, Output};
 use std::io::IsTerminal;
 
 pub(crate) async fn enter(

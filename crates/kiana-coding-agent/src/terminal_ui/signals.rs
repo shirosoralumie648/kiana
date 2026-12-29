@@ -28,6 +28,7 @@ fn wake_sender() -> &'static watch::Sender<u64> {
     WAKE.get_or_init(|| watch::channel(0u64).0)
 }
 
+#[cfg(unix)]
 fn bump_wake() {
     wake_sender().send_modify(|generation| *generation = generation.wrapping_add(1));
 }
@@ -74,6 +75,7 @@ pub(crate) fn requested() -> bool {
     REQUESTED.load(Ordering::SeqCst)
 }
 
+#[cfg(unix)]
 fn request() {
     REQUESTED.store(true, Ordering::SeqCst);
     let _ = sender().send(true);
