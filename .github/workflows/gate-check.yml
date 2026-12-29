@@ -309,6 +309,7 @@ jobs:
             | tee artifacts/gates/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
       - name: Workspace unit tests (all 29 crates)
+        id: workspace_lib
         run: |
           set -o pipefail
           unset NO_COLOR
@@ -317,10 +318,15 @@ jobs:
           python3 -B scripts/check_quiet_skips.py target/nextest/ci/junit.xml
       - name: Workspace integration tests (all 29 crates)
         id: workspace
+        # Collect integration diagnostics after a unit failure without clearing that failure.
+        if: ${{ !cancelled() && (steps.workspace_lib.outcome == 'success' || steps.workspace_lib.outcome == 'failure') }}
         run: |
           set -o pipefail
           unset NO_COLOR
-          # The library pass above writes to the same path and overlaps this run.
+          # Preserve the unit report before integration tests write to the same path.
+          if [[ -f target/nextest/ci/junit.xml ]]; then
+            cp target/nextest/ci/junit.xml artifacts/gates/kiana-v1/evidence/CI/nextest-lib.xml
+          fi
           rm -f target/nextest/ci/junit.xml
           cargo nextest run --locked --tests -p kiana-core -p kiana-policy -p kiana-agent-core \
             -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-extensions -p kiana-server \
@@ -334,6 +340,29 @@ jobs:
           mv target/nextest/ci/junit.xml artifacts/gates/kiana-v1/evidence/CI/nextest.xml
           python3 -B scripts/release_ci.py metrics artifacts/gates/kiana-v1
           python3 -B scripts/check_quiet_skips.py artifacts/gates/kiana-v1/evidence/CI/nextest.xml
+      - name: Collect pending protocol snapshots after a protocol test failure
+        if: ${{ !cancelled() && steps.workspace.outcome == 'failure' }}
+        env:
+          INSTA_UPDATE: new
+        run: |
+          set -o pipefail
+          evidence=artifacts/gates/kiana-v1/evidence/CI
+          if ! sed -E 's/\x1b\[[0-9;]*m//g' "$evidence/nextest.log" |
+            grep -E 'FAIL.*kiana-protocol::suite[[:space:]]+protocol_schema::(protocol_schema_snapshot|typescript_types_snapshot)([[:space:]]|$)' >/dev/null; then
+            exit 0
+          fi
+          mkdir -p "$evidence/protocol-schema"
+          snapshots=crates/kiana-protocol/tests/snapshots
+          snapshot_status=0
+          for name in protocol_schema_snapshot typescript_types_snapshot; do
+            cargo test --locked -p kiana-protocol --test suite -- --exact "protocol_schema::$name" ||
+              snapshot_status=$?
+            pending="$snapshots/suite__protocol_schema__${name}.snap.new"
+            if [[ -f "$pending" ]]; then
+              cp "$pending" "$evidence/protocol-schema/"
+            fi
+          done
+          exit "$snapshot_status"
       - name: Prune workspace test executables
         run: |
           find target/debug/deps -maxdepth 1 -type f -executable \
