@@ -252,8 +252,18 @@ fn parse_time_of_day(time: &str, raw: &str) -> Result<(u32, u32, u32, FixedOffse
     } else {
         (time, FixedOffset::utc())
     };
-    // 秒的小数部分对 cron 无意义，直接丢弃。
-    let body = body.split('.').next().unwrap_or(body);
+    // Cron 精度只有整秒，但先完整校验秒小数，避免把非法时间截断成有效值。
+    let body = if let Some((whole_seconds, fraction)) = body.split_once('.') {
+        if fraction.is_empty()
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+            || whole_seconds.split(':').count() != 3
+        {
+            return Err(invalid("invalid fractional seconds"));
+        }
+        whole_seconds
+    } else {
+        body
+    };
     let mut fields = body.split(':');
     let hour = fields
         .next()
@@ -361,6 +371,18 @@ mod tests {
             parse_iso8601("2026-11-07T09:30:00.123Z").expect("fraction"),
             parse_iso8601("2026-11-07T09:30:00Z").expect("utc")
         );
+        assert_eq!(
+            parse_iso8601("2024-02-29T23:59:59.000001+23:59").expect("upper fields"),
+            parse_iso8601("2024-02-29T00:00:59Z").expect("same instant")
+        );
+        assert_eq!(
+            parse_iso8601("0000-01-01T00:00:00Z").expect("year zero"),
+            days_from_civil(0, 1, 1) * SECS_PER_DAY
+        );
+        assert_eq!(
+            parse_iso8601("2147483647-12-31T23:59:59Z").expect("maximum year"),
+            days_from_civil(i32::MAX, 12, 31) * SECS_PER_DAY + 86_399
+        );
     }
 
     #[test]
@@ -370,6 +392,17 @@ mod tests {
         assert!(parse_iso8601("2026-02-30").is_err());
         assert!(parse_iso8601("2026-11-07T24:00:00Z").is_err());
         assert!(parse_iso8601("2026-11-07T09:61:00Z").is_err());
+        for input in [
+            "2026-11-07T09:30:00.garbageZ",
+            "2026-11-07T09:30:00.Z",
+            "2026-11-07T09:30.5Z",
+            "2026-11-07T09:30:00.1.2Z",
+            "2026-11-07T09:30:00.１２Z",
+            "2026-11-07T09:30:00.1:2Z",
+            "2026-11-07T09:30:00+24:01",
+        ] {
+            assert!(parse_iso8601(input).is_err(), "accepted {input}");
+        }
     }
 
     #[test]
@@ -393,6 +426,18 @@ mod tests {
             -19_800
         );
         assert_eq!(FixedOffset::parse("+0800").expect("offset").minutes(), 480);
+        assert_eq!(
+            FixedOffset::parse("+24:00")
+                .expect("upper offset")
+                .minutes(),
+            1_440
+        );
+        assert_eq!(
+            FixedOffset::parse("-24:00")
+                .expect("lower offset")
+                .minutes(),
+            -1_440
+        );
         assert!(FixedOffset::parse("Asia/Shanghai").is_none());
         assert!(FixedOffset::parse("+25:00").is_none());
     }

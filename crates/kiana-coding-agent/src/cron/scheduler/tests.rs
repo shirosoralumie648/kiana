@@ -76,6 +76,55 @@ fn fixed_scheduler(
 }
 
 #[tokio::test]
+async fn impossible_cron_is_reported_and_never_dispatched() {
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let now = at("2028-02-29T09:00:00Z");
+    let task = job("impossible", ScheduleSpec::cron("0 9 31 2 *"), now);
+    store.insert_legacy_job(&task);
+    let scheduler = fixed_scheduler(store.clone(), dispatcher.clone(), now);
+    for time in [now, now + 120, now + 86_400] {
+        let report = scheduler.tick(time).await.expect("tick");
+        assert!(report.dispatched.is_empty());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|reason| reason.contains("cannot occur"))
+        );
+    }
+    assert!(dispatcher.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn leap_day_dispatch_does_not_repeat_after_restart() {
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let slot = at("2028-02-29T09:00:00Z");
+    let mut task = job("leap", ScheduleSpec::cron("0 9 29 2 *"), slot);
+    task.grace_minutes = 1;
+    task.next_run_at = None;
+    store.insert_legacy_job(&task);
+    let first = fixed_scheduler(store.clone(), dispatcher.clone(), slot);
+    let initialized = first.tick(at("2026-01-01T00:00:00Z")).await.unwrap();
+    assert_eq!(initialized.initialized, vec!["leap"]);
+    assert_eq!(
+        store.get_job("leap").unwrap().unwrap().next_run_at,
+        Some(slot)
+    );
+    assert_eq!(first.tick(slot).await.unwrap().dispatched, vec!["leap"]);
+    assert_eq!(
+        store.get_job("leap").unwrap().unwrap().next_run_at,
+        Some(at("2032-02-29T09:00:00Z"))
+    );
+    let restarted = fixed_scheduler(store.clone(), dispatcher.clone(), slot + 120);
+    for now in [slot + 120, slot + 86_400] {
+        assert!(restarted.tick(now).await.unwrap().dispatched.is_empty());
+    }
+    assert_eq!(dispatcher.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn one_shot_fires_once_and_stops() {
     let store = Arc::new(MemoryCronStore::new());
     let dispatcher = Arc::new(RecordingDispatcher::default());
@@ -219,7 +268,8 @@ async fn dead_owner_execution_becomes_unknown_and_is_never_redelivered() {
     assert!(second.dispatched.is_empty());
     assert_eq!(dispatcher.seen.lock().expect("seen").len(), 0);
     let stored = store.get_job("dead").expect("get").expect("some");
-    assert_eq!(stored.pending_slot, None);
+    assert_eq!(stored.pending_slot, Some(slot));
+    assert!(!second.warnings.is_empty());
 }
 
 #[tokio::test]
@@ -962,6 +1012,30 @@ async fn legacy_disabled_job_is_classified_as_paused_without_notice() {
     assert_eq!(stored.status_reason, Some(CronJobReason::UserPaused));
     assert!(stored.stop_notified);
     assert_eq!(dispatcher.seen.lock().expect("seen").len(), 0);
+}
+
+#[tokio::test]
+async fn legacy_invalid_one_shot_is_skipped_without_blocking_other_jobs() {
+    let base = at("2026-11-07T10:00:00Z");
+    let store = Arc::new(MemoryCronStore::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let invalid = job(
+        "bad-at",
+        ScheduleSpec::at("2026-11-07T09:30:00.garbageZ"),
+        base,
+    );
+    store.insert_legacy_job(&invalid);
+    store
+        .save_job(&job("good", ScheduleSpec::duration("1h"), base))
+        .expect("save valid job");
+    let scheduler = fixed_scheduler(store, dispatcher.clone(), base);
+
+    let report = scheduler.tick(base).await.expect("tick continues");
+    assert_eq!(report.dispatched, vec!["good"]);
+    assert_eq!(report.skipped.len(), 1);
+    assert!(report.skipped[0].contains("bad-at"));
+    assert!(report.skipped[0].contains("invalid fractional seconds"));
+    assert_eq!(dispatcher.seen.lock().expect("seen").len(), 1);
 }
 
 #[tokio::test]
@@ -1842,7 +1916,8 @@ async fn failed_start_after_claim_write_is_marked_unknown_and_never_replayed() {
             .pending_owner
             .is_none()
     );
-    scheduler.tick(now).await.expect("recover");
+    let report = scheduler.tick(now).await.expect("recover");
+    assert!(!report.warnings.is_empty());
     assert!(dispatcher.seen.lock().expect("seen").is_empty());
     assert!(
         store
@@ -1850,7 +1925,7 @@ async fn failed_start_after_claim_write_is_marked_unknown_and_never_replayed() {
             .expect("get")
             .expect("job")
             .pending_slot
-            .is_none()
+            .is_some()
     );
     assert_eq!(store.list_executions().expect("executions").len(), 1);
 }

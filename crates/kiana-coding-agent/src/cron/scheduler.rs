@@ -50,8 +50,8 @@ use serde::{Deserialize, Serialize};
 use super::schedule::CompiledSchedule;
 use super::store::{
     CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore, CronStoreError,
-    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionStatus, JobNotice,
-    ProcessFingerprint,
+    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionSettlement, ExecutionStatus,
+    JobNotice, ProcessFingerprint,
 };
 use super::time::{FixedOffset, now_secs};
 
@@ -263,10 +263,19 @@ impl<S: CronStore> CronScheduler<S> {
                 report.skipped.push(job.id);
                 continue;
             }
+            if self
+                .recover_known_terminal(&job, &executions, &mut report)
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?
+            {
+                continue;
+            }
             let mut compiled = match job.compile() {
                 Ok(compiled) => compiled,
                 Err(error) => {
-                    report.skipped.push(format!("{}: {error}", job.id));
+                    let reason = format!("{}: {error}", job.id);
+                    report.warnings.push(reason.clone());
+                    report.skipped.push(reason);
                     continue;
                 }
             };
@@ -276,13 +285,6 @@ impl<S: CronStore> CronScheduler<S> {
                     .any(|execution| execution.job_id == job.id && execution.status.is_active())
             {
                 report.skipped.push(job.id);
-                continue;
-            }
-            if self
-                .enforce_stop_conditions(&job, now, &mut report)
-                .await
-                .map_err(|e| Self::tick_error(e, &report.warnings))?
-            {
                 continue;
             }
             let Some(job) = self
@@ -298,6 +300,13 @@ impl<S: CronStore> CronScheduler<S> {
                     .map_err(|e| Self::tick_error(e, &report.warnings))?;
                 continue;
             }
+            if self
+                .enforce_stop_conditions(&job, now, &mut report)
+                .await
+                .map_err(|e| Self::tick_error(e, &report.warnings))?
+            {
+                continue;
+            }
             let Some(due) = job.next_run_at else {
                 if compiled.is_one_shot()
                     && compiled.initial_next(now).is_some_and(|slot| slot <= now)
@@ -308,6 +317,7 @@ impl<S: CronStore> CronScheduler<S> {
                 }
                 let mut updated = job.clone();
                 updated.next_run_at = compiled.initial_next(now);
+                Self::warn_if_no_next(&updated, &mut report);
                 updated.local_schedule = updated.local_snapshot(&compiled);
                 if self
                     .compare_and_swap_job(updated)
@@ -568,7 +578,7 @@ impl<S: CronStore> CronScheduler<S> {
         if compiled.is_one_shot() {
             return None;
         }
-        let next = compiled.next_after(slot).unwrap_or(now);
+        let next = compiled.next_after(slot)?;
         if next > now {
             return Some(next);
         }
@@ -587,5 +597,7 @@ impl<S: CronStore> CronScheduler<S> {
     }
 }
 
+#[cfg(test)]
+mod settlement_tests;
 #[cfg(test)]
 mod tests;
