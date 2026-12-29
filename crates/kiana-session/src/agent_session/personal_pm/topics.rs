@@ -23,6 +23,10 @@ impl AgentSession {
     }
 }
 
+fn agenda_topic(root: &Path, query: &str) -> Option<DeskTopic> {
+    agenda::requested(query).then(|| DeskTopic::ReadOnly(agenda::attachment(root, query)))
+}
+
 pub(super) async fn select(
     core: &Core,
     root: &Path,
@@ -37,8 +41,8 @@ pub(super) async fn select(
         };
         return Some((selected, None));
     }
-    if agenda::requested(query) {
-        return Some((DeskTopic::ReadOnly(agenda::attachment(root, query)), None));
+    if let Some(topic) = agenda_topic(root, query) {
+        return Some((topic, None));
     }
     if let Some(status) = crate::personal_home::team::attachment(root, query) {
         return Some((DeskTopic::ReadOnly(status), None));
@@ -67,6 +71,36 @@ pub(super) async fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_capacity_question_selects_private_deterministic_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::personal_home::prepare(root).unwrap();
+        agenda::command(root, &["add", "2099-03-07", "报告"]).unwrap();
+        agenda::command(
+            root,
+            &[
+                "capacity",
+                "estimate",
+                "0",
+                "1",
+                "1",
+                "180",
+                "2099-03-07T18:00:00+08:00",
+                "split",
+            ],
+        )
+        .unwrap();
+        let Some(DeskTopic::ReadOnly(text)) = agenda_topic(root, "这周还能接一件事吗？")
+        else {
+            panic!("capacity request not routed")
+        };
+        assert!(text.contains("personal-agenda-capacity"));
+        assert!(text.contains("报告"));
+        assert!(text.contains("180 分钟"));
+        assert!(agenda_topic(root, "讨论这周还能接一件事吗").is_none());
+    }
 
     #[test]
     fn a_private_topic_must_be_named_at_the_start_of_the_turn() {
