@@ -16,12 +16,18 @@ function cleanItem(item){
   if(!['approval','accepted','review'].includes(item.kind))return null;
   if(typeof item.ticketId!=='string'||!TOKEN.test(item.ticketId))return null;
   const requestId=typeof item.requestId==='string'&&TOKEN.test(item.requestId)?item.requestId:null;
-  return {kind:item.kind,ticketId:item.ticketId,requestId};
+  const instanceId=typeof item.instanceId==='string'&&TOKEN.test(item.instanceId)?item.instanceId:null;
+  if(Object.hasOwn(item,'instanceId')&&(!instanceId||!requestId||item.kind!=='approval'))return null;
+  return {kind:item.kind,ticketId:item.ticketId,requestId,instanceId};
 }
 function matchesResolved(data,item){
   if(!data||data.ticket!==item.ticketId)return false;
   if(data.kind&&data.kind!==item.kind)return false;
-  if(item.kind==='approval'&&data.requestId&&item.requestId&&data.requestId!==item.requestId)return false;
+  if(item.kind==='approval'){
+    if((data.instanceId||null)!==(item.instanceId||null))return false;
+    if(item.instanceId)return data.requestId===item.requestId;
+    if(data.requestId&&item.requestId&&data.requestId!==item.requestId)return false;
+  }
   return true;
 }
 async function closeResolved(resolved){
@@ -33,15 +39,27 @@ async function closeResolved(resolved){
     }
   }catch{}
 }
-async function showItem(item){
+async function showOnce(tag,title,options,claimId){
+  if(claimId){
+    try{
+      const visible=await self.registration.getNotifications({tag});
+      if(visible.some(notification=>notification.tag===tag&&notification.data?.claimId===claimId))return;
+    }catch{}
+    options.data.claimId=claimId;
+  }
+  await self.registration.showNotification(title,{...options,tag});
+}
+async function showItem(item,claimId){
   const clean=cleanItem(item);
   if(!clean)return;
-  const tag='kiana-work-'+clean.kind+'-'+clean.ticketId+(clean.requestId?'-'+clean.requestId:'');
-  await self.registration.showNotification('Kiana Work',{
-    body:LABEL[clean.kind],icon:'/kiana-192.png',tag,
+  const tag=clean.instanceId
+    ? ['kiana-work-approval',clean.ticketId,clean.requestId,clean.instanceId].join(':')
+    : 'kiana-work-'+clean.kind+'-'+clean.ticketId+(clean.requestId?'-'+clean.requestId:'');
+  await showOnce(tag,'Kiana Work',{
+    body:LABEL[clean.kind],icon:'/kiana-192.png',
     data:{tab:clean.kind==='accepted'?'history':'needs',ticket:clean.ticketId,
-      kind:clean.kind,requestId:clean.requestId}
-  });
+      kind:clean.kind,requestId:clean.requestId,...(clean.instanceId?{instanceId:clean.instanceId}:{})}
+  },claimId);
 }
 const showNotice=()=>self.registration.showNotification('Kiana',{
   body:'通知中心有更新。打开后查看。',icon:'/kiana-192.png',tag:'kiana-notices',data:{notices:true}
@@ -62,7 +80,7 @@ async function announce(){
   if(await paused())return;
   let status;
   try{
-    const response=await fetch('/api/pm/push?wake=2',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
+    const response=await fetch('/api/pm/push?wake=2&partial=1',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(6000)});
     if(response.ok)status=await response.json();
   }catch{}
   if(!status||status.enabled===false||await paused())return;
@@ -77,7 +95,11 @@ async function announce(){
   }
   if(status.notice===true){if(await paused())return;await showNotice();}
   if(status.quota===true){if(await paused())return;await showQuota();}
-  if(Array.isArray(status.items))for(const item of status.items){if(await paused())return;await showItem(item);}
+  const retryItems=[];
+  if(Array.isArray(status.items))for(const item of status.items){
+    if(await paused())return;
+    try{await showItem(item,status.partialAck===true?status.claimId:null);}catch{retryItems.push(item);}
+  }
   if(Number.isSafeInteger(status.pauseSummaryCount)&&status.pauseSummaryCount>0){
     if(await paused())return;
     await self.registration.showNotification('Kiana Work',{
@@ -85,7 +107,17 @@ async function announce(){
       icon:'/kiana-192.png',tag:'kiana-work-pause-summary-'+status.claimId,data:{tab:'history'}
     });
   }
-  if(!(status.items?.length||status.pauseSummaryCount||status.test||status.notice||status.quota)){
+  let retryOverflow=false;
+  if(status.overflow===true){
+    if(await paused())return;
+    try{
+      await showOnce('kiana-work-overflow','Kiana Work',{
+        body:'还有提醒未逐条显示。请打开工作台查看待办和历史。',
+        icon:'/kiana-192.png',data:{tab:'needs'}
+      },status.claimId);
+    }catch{retryOverflow=true;}
+  }
+  if(!(status.items?.length||status.pauseSummaryCount||status.test||status.notice||status.quota||status.overflow)){
     if(await paused())return;
     const category=status.urgent||status.event;
     const delivered=status.deliveryCount>1?'多项工单已完成并通过验收。':'一项工单已完成并通过验收。';
@@ -97,11 +129,15 @@ async function announce(){
       body,icon:'/kiana-192.png',tag:'kiana-work-'+(category||'update'),data:{tab,ticket}
     });
   }
-  // If the worker stops before this ACK the same lease can be retried. Tags
-  // reduce duplicate displays, but displaying and ACKing are not atomic.
+  if((retryItems.length||retryOverflow)&&status.partialAck!==true)throw new Error('notification failed');
+  // Distinct fields keep a partial ACK from becoming a full ACK if the server
+  // rolls back between the wake and this request.
+  const ack=status.partialAck===true
+    ? {partialClaim:status.claimId,partialVersion:status.claimVersion,retryItems,...(retryOverflow?{retryOverflow}:{})}
+    : {ackClaim:status.claimId,ackVersion:status.claimVersion};
   try{
     await fetch('/api/pm/push?ack=1',{method:'POST',credentials:'same-origin',cache:'no-store',
-      headers:{'Content-Type':'application/json'},body:JSON.stringify({ackClaim:status.claimId,ackVersion:status.claimVersion}),
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(ack),
       signal:AbortSignal.timeout(4000)});
   }catch{}
 }

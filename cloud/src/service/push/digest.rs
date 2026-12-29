@@ -77,51 +77,61 @@ struct Due {
     due: Option<u64>,
 }
 
+// D1 limits each compound SELECT to five terms. Group deadlines while
+// still choosing the minimum in a single read.
 async fn next(db: &D1Database, desk: &str) -> Api<Option<u64>> {
     Ok(one::<Due>(
         db,
         "SELECT min(due) AS due FROM (
-            SELECT min(max(due_at,pause_until)) AS due FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND due_at IS NOT NULL
+            SELECT min(due) AS due FROM (
+                SELECT min(max(due_at,pause_until)) AS due FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND due_at IS NOT NULL
+                UNION ALL
+                SELECT min(max(deferred_until,pause_until)) FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND deferred_until IS NOT NULL
+                UNION ALL
+                SELECT min(max(due_at,pause_until)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND due_at IS NOT NULL
+                UNION ALL
+                SELECT min(max(deferred_until,pause_until)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND deferred_until IS NOT NULL
+            )
             UNION ALL
-            SELECT min(max(deferred_until,pause_until)) FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND deferred_until IS NOT NULL
+            SELECT min(due) AS due FROM (
+                SELECT min(max(pause_until,pause_retry_at,?2)) AS due FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND (paused_items<>'[]' OR paused_pending<>'{}' OR paused_overflow=1)
+                UNION ALL
+                SELECT min(max(pause_until,pause_retry_at,?2)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND (paused_items<>'[]' OR paused_pending<>'{}' OR paused_overflow=1)
+                UNION ALL
+                SELECT min(max(pause_until,pause_due_retry_at,?2)) FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND (pause_due<>'{}' OR (pause_legacy_summary=1 AND pause_due_retry_at>0))
+                UNION ALL
+                SELECT min(max(pause_until,pause_due_retry_at,?2)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND (pause_due<>'{}' OR (pause_legacy_summary=1 AND pause_due_retry_at>0))
+            )
             UNION ALL
-            SELECT min(max(due_at,pause_until)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND due_at IS NOT NULL
+            SELECT min(due) AS due FROM (
+                SELECT min(max(pause_until,?2)) AS due FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND (paused_notice_at IS NOT NULL OR paused_quota=1)
+                UNION ALL
+                SELECT min(max(pause_until,?2)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND (paused_notice_at IS NOT NULL OR paused_quota=1)
+            )
             UNION ALL
-            SELECT min(max(deferred_until,pause_until)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND deferred_until IS NOT NULL
-            UNION ALL
-            SELECT min(max(pause_until,pause_retry_at,?2)) FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND (paused_items<>'[]' OR paused_pending<>'{}')
-            UNION ALL
-            SELECT min(max(pause_until,pause_retry_at,?2)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND (paused_items<>'[]' OR paused_pending<>'{}')
-            UNION ALL
-            SELECT min(max(pause_until,pause_due_retry_at,?2)) FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND (pause_due<>'{}' OR (pause_legacy_summary=1 AND pause_due_retry_at>0))
-            UNION ALL
-            SELECT min(max(pause_until,pause_due_retry_at,?2)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND (pause_due<>'{}' OR (pause_legacy_summary=1 AND pause_due_retry_at>0))
-            UNION ALL
-            SELECT min(max(pause_until,?2)) FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND (paused_notice_at IS NOT NULL OR paused_quota=1)
-            UNION ALL
-            SELECT min(max(pause_until,?2)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND (paused_notice_at IS NOT NULL OR paused_quota=1)
-            UNION ALL
-            SELECT min(max(pause_until,inflight_until)) FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NOT NULL
-            UNION ALL
-            SELECT min(max(pause_until,inflight_until)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NOT NULL
-            UNION ALL
-            SELECT min(max(pause_until,inflight_until)) FROM pm_push
-            WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NULL AND inflight_ready=1
-            UNION ALL
-            SELECT min(max(pause_until,inflight_until)) FROM pm_push_device
-            WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NULL AND inflight_ready=1
+            SELECT min(due) AS due FROM (
+                SELECT min(max(pause_until,inflight_until)) AS due FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NOT NULL
+                UNION ALL
+                SELECT min(max(pause_until,inflight_until)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NOT NULL
+                UNION ALL
+                SELECT min(max(pause_until,inflight_until)) FROM pm_push
+                WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NULL AND (inflight_ready=1 OR inflight_retry=1)
+                UNION ALL
+                SELECT min(max(pause_until,inflight_until)) FROM pm_push_device
+                WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NULL AND (inflight_ready=1 OR inflight_retry=1)
+            )
         )",
         &[desk.into(), ms(now())],
     )
@@ -207,21 +217,20 @@ pub(super) async fn queue(batch: Queue<'_>) -> Api<()> {
 
 fn deferred_sql(table: Table) -> String {
     let name = table.name();
+    let waiting = super::items::bounded_items(
+        "items", "item_overflow", "item_overflow",
+        "SELECT value,0 AS age,CAST(key AS INTEGER) AS position FROM json_each(deferred,'$.items')
+         UNION ALL SELECT json_object('kind','accepted','ticketId',value),1,0 FROM json_each(pending)
+           WHERE typeof(value)='text' AND due_at<=?3 AND pause_recover=0
+         UNION ALL SELECT value,2,CAST(key AS INTEGER) FROM json_each(items)",
+    );
     format!(
         "UPDATE {name} SET
-        inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL THEN 1 ELSE inflight_ready END,
+        inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
         urgent=json_extract(deferred,'$.urgent'),
         event=json_extract(deferred,'$.urgent'),
         urgent_until=?,
-        items=(SELECT json_group_array(json(value)) FROM (SELECT value FROM (
-            SELECT value,0 AS age FROM json_each({name}.deferred,'$.items')
-            UNION ALL
-            SELECT json_object('kind','accepted','ticketId',value),1
-            FROM json_each({name}.pending)
-            WHERE typeof(value)='text' AND {name}.due_at<=? AND {name}.pause_recover=0
-            UNION ALL
-            SELECT value,2 FROM json_each({name}.items)
-        ) GROUP BY value ORDER BY min(age),value LIMIT 20)),
+        {waiting},
         delivered_count=CASE WHEN due_at<=? AND pause_recover=0 THEN
             (SELECT count(*) FROM json_each({name}.pending)) ELSE delivered_count END,
         pending=CASE WHEN due_at<=? AND pause_recover=0 THEN '{{}}' ELSE pending END,
@@ -238,16 +247,19 @@ fn deferred_sql(table: Table) -> String {
 
 fn pending_sql(table: Table) -> String {
     let name = table.name();
+    let waiting = super::items::bounded_items(
+        "items",
+        "item_overflow",
+        "item_overflow",
+        "SELECT json_object('kind','accepted','ticketId',value) AS value,0 AS age,0 AS position
+           FROM json_each(pending) WHERE typeof(value)='text'
+         UNION ALL SELECT value,1,CAST(key AS INTEGER) FROM json_each(items)",
+    );
     format!(
         "UPDATE {name} SET event='accepted',due_at=NULL,
-        inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL THEN 1 ELSE inflight_ready END,
+        inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
         delivered_count=(SELECT count(*) FROM json_each({name}.pending)),
-        items=CASE WHEN pause_recover=1 THEN items ELSE (SELECT json_group_array(json(value)) FROM (SELECT value FROM (
-            SELECT json_object('kind','accepted','ticketId',value) AS value,0 AS age
-            FROM json_each({name}.pending) WHERE typeof(value)='text'
-            UNION ALL
-            SELECT value,1 FROM json_each({name}.items)
-        ) GROUP BY value ORDER BY min(age),value LIMIT 20)) END,
+        {waiting},
         pause_summary=CASE WHEN pause_recover=1 THEN (SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,{name}.pending)) ORDER BY key LIMIT 20)) ELSE pause_summary END,
         pause_recover=0,pending='{{}}'
         WHERE desk=? AND expires_at>? AND due_at<=? AND pause_until<=? AND pause_recover=0
@@ -334,8 +346,29 @@ pub(in crate::service) async fn flush(
     targets.extend(super::resume_paused_alerts(&db, env, &desk, at).await?);
     targets.extend(retry_inflight(&db, env, &desk, current, at).await?);
     for table in [Table::Legacy, Table::Device] {
+        let alerts = super::device::pending_alerts(table, "?5");
+        let empty = format!(
+            "UPDATE {} SET inflight_retry=0,inflight_ready=0,inflight_until=0,inflight_attempts=0
+             WHERE desk=?1 AND expires_at>?2 AND pause_until<=?3 AND inflight_id IS NULL
+             AND inflight_retry=1 AND inflight_until<=?4 AND items='[]' AND event IS NULL
+             AND test_pending=0 AND item_overflow=0 AND pause_summary='{{}}' AND pause_legacy_summary=0
+             AND NOT {alerts}",
+            table.name()
+        );
+        run(
+            &db,
+            &empty,
+            &[
+                desk.as_str().into(),
+                ms(at),
+                ms(at),
+                ms(at),
+                ms(at.saturating_sub(NOTICE_WAKE_MS)),
+            ],
+        )
+        .await?;
         let sql = format!(
-            "UPDATE {} SET inflight_until=?+min(3600000,30000*(1 << min(inflight_attempts+1,7))),inflight_attempts=min(inflight_attempts+1,7) WHERE desk=? AND expires_at>? AND pause_until<=? AND inflight_id IS NULL AND inflight_ready=1 AND inflight_until<=? RETURNING endpoint,session_digest,{} AS trusted",
+            "UPDATE {} SET inflight_until=?+min(3600000,30000*(1 << min(inflight_attempts+1,7))),inflight_attempts=min(inflight_attempts+1,7),inflight_ready=1 WHERE desk=? AND expires_at>? AND pause_until<=? AND inflight_id IS NULL AND (inflight_ready=1 OR inflight_retry=1) AND inflight_until<=? RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
         );
@@ -410,7 +443,7 @@ async fn resume_due(db: &D1Database, desk: &str, current: &Desk, at: u64) -> Api
             let keep = kiana_json::stringify_native(&keep);
             let send = kiana_json::stringify_native(&send);
             let sql = format!(
-                "UPDATE {} SET pause_due=?,pause_due_retry_at=?,pause_legacy_summary=?,pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?)) ORDER BY key LIMIT 20)), event=CASE WHEN ?=1 AND event IS NULL THEN 'accepted' ELSE event END, inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END, inflight_ready=CASE WHEN ?=1 AND inflight_id IS NULL THEN 1 ELSE inflight_ready END, inflight_until=CASE WHEN ?=1 AND inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND pause_due=? AND pause_legacy_summary=? RETURNING endpoint,session_digest,{} AS trusted",
+                "UPDATE {} SET pause_due=?,pause_due_retry_at=?,pause_legacy_summary=?,pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?)) ORDER BY key LIMIT 20)),  inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END, inflight_ready=CASE WHEN ?=1 AND inflight_id IS NULL THEN 1 ELSE inflight_ready END, inflight_until=CASE WHEN ?=1 AND inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND pause_due=? AND pause_legacy_summary=? RETURNING endpoint,session_digest,{} AS trusted",
                 table.name(),
                 table.trusted()
             );
@@ -423,7 +456,6 @@ async fn resume_due(db: &D1Database, desk: &str, current: &Desk, at: u64) -> Api
                     ms(if blocked { deadline } else { 0 }),
                     ms(u64::from(legacy)),
                     send.as_str().into(),
-                    ms(u64::from(deliver)),
                     ms(u64::from(deliver)),
                     ms(u64::from(deliver)),
                     ms(at + 30_000),
@@ -451,6 +483,7 @@ struct Paused {
     session_digest: String,
     paused_items: String,
     paused_pending: String,
+    paused_overflow: i64,
     pause_retry_at: u64,
     hold_until: u64,
     combine: i64,
@@ -470,7 +503,7 @@ async fn resume(
     let quiet = super::filter::quiet_until(at, &prefs);
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
-            "SELECT session_digest,paused_items,paused_pending,pause_retry_at,hold_until,combine FROM {} WHERE desk=? AND expires_at>? AND pause_until<=? AND pause_retry_at<=? AND (paused_items<>'[]' OR paused_pending<>'{{}}')",
+            "SELECT session_digest,paused_items,paused_pending,paused_overflow,pause_retry_at,hold_until,combine FROM {} WHERE desk=? AND expires_at>? AND pause_until<=? AND pause_retry_at<=? AND (paused_items<>'[]' OR paused_pending<>'{{}}' OR paused_overflow=1)",
             table.name()
         );
         let rows: Vec<Paused> = stmt(db, &sql, &[desk.into(), ms(at), ms(at), ms(at)])?
@@ -512,7 +545,9 @@ async fn resume(
             let remain_pending = if ordinary_due { json!({}) } else { pending };
             let count = summary.as_object().map_or(0, |items| items.len()) as u64;
             let mut retry = 0;
-            if !deferred.is_empty() {
+            let held_overflow = row.paused_overflow != 0 && quiet.is_some();
+            let overflow = row.paused_overflow != 0 && quiet.is_none();
+            if !deferred.is_empty() || held_overflow {
                 retry = quiet.unwrap_or(at + 1);
             }
             if remain_pending.as_object().is_some_and(|m| !m.is_empty()) {
@@ -538,6 +573,11 @@ async fn resume(
                 "accepted"
             };
             let encoded = kiana_json::stringify_native(&Value::Array(items.clone()));
+            let waiting = super::items::bounded_items(
+                "items", "item_overflow", "max(item_overflow,?28)",
+                "SELECT value,0 AS age,CAST(key AS INTEGER) AS position FROM json_each(CASE WHEN ?16=1 THEN ?17 ELSE '[]' END)
+                 UNION ALL SELECT value,1,CAST(key AS INTEGER) FROM json_each(items)",
+            );
             let sql = format!("UPDATE {} SET paused_items=?,paused_pending=?,pause_retry_at=?,
                 pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?)) ORDER BY key LIMIT 20)),
                 pause_recover=CASE WHEN due_at IS NULL THEN 0 ELSE pause_recover END,
@@ -547,11 +587,14 @@ async fn resume(
                 event=CASE WHEN ?=1 THEN ? ELSE event END,
                 urgent=CASE WHEN ?=1 AND ?<>'accepted' THEN ? ELSE urgent END,
                 urgent_until=CASE WHEN ?=1 AND ?<>'accepted' THEN ? ELSE urgent_until END,
-                items=CASE WHEN ?=1 THEN (SELECT json_group_array(json(value)) FROM (SELECT value FROM json_each(?) UNION SELECT value FROM json_each(items) LIMIT 20)) ELSE items END,
-                delivered_count=CASE WHEN ?=1 THEN ? ELSE delivered_count END
-                WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND pause_retry_at=? AND paused_items=? AND paused_pending=?
+                {waiting},
+                delivered_count=CASE WHEN ?18=1 THEN ?19 ELSE delivered_count END,
+                paused_overflow=?27
+                WHERE session_digest=?20 AND desk=?21 AND expires_at>?22 AND pause_until<=?23 AND pause_retry_at=?24 AND paused_items=?25 AND paused_pending=?26 AND paused_overflow=?29
                 RETURNING endpoint,session_digest,{} AS trusted", table.name(), table.trusted());
-            let nonempty = u64::from(!items.is_empty() || count != 0);
+            let has_items = u64::from(!items.is_empty());
+            let work = u64::from(has_items != 0 || count != 0);
+            let deliver = u64::from(work != 0 || overflow);
             let claimed: Vec<Target> = stmt(
                 db,
                 &sql,
@@ -560,20 +603,20 @@ async fn resume(
                     remain_json.as_str().into(),
                     ms(retry),
                     summary_json.as_str().into(),
-                    ms(nonempty),
-                    ms(nonempty),
+                    ms(deliver),
+                    ms(deliver),
                     ms(at + 30_000),
-                    ms(nonempty),
+                    ms(has_items),
                     event.into(),
-                    ms(nonempty),
+                    ms(work),
                     event.into(),
                     event.into(),
-                    ms(nonempty),
+                    ms(work),
                     event.into(),
                     ms(at + 120_000),
-                    ms(nonempty),
+                    ms(work),
                     encoded.as_str().into(),
-                    ms(nonempty),
+                    ms(has_items),
                     ms(items.len() as u64),
                     row.session_digest.as_str().into(),
                     desk.into(),
@@ -582,12 +625,15 @@ async fn resume(
                     ms(row.pause_retry_at),
                     row.paused_items.as_str().into(),
                     row.paused_pending.as_str().into(),
+                    ms(u64::from(held_overflow)),
+                    ms(u64::from(overflow)),
+                    ms(row.paused_overflow as u64),
                 ],
             )?
             .all()
             .await?
             .results()?;
-            if nonempty != 0 {
+            if deliver != 0 {
                 targets.extend(claimed);
             }
         }
@@ -611,10 +657,8 @@ fn live_items(raw: &str, current: &Desk, at: u64) -> Vec<Value> {
                     item.get("requestId")
                         .and_then(Value::as_str)
                         .is_some_and(|id| {
-                            ticket
-                                .approvals
-                                .iter()
-                                .any(|card| card.request_id == id && card.expires_at > at)
+                            super::items::find_approval(ticket, id, item["instanceId"].as_str())
+                                .is_some_and(|card| card.expires_at > at)
                         })
                 }
                 Some("accepted") => true,
@@ -641,7 +685,7 @@ fn item_allowed(item: &Value, current: &Desk, prefs: &super::filter::Prefs) -> b
     let project = ticket.project.as_deref().or_else(|| {
         item["requestId"]
             .as_str()
-            .and_then(|id| ticket.approvals.iter().find(|card| card.request_id == id))
+            .and_then(|id| super::items::find_approval(ticket, id, item["instanceId"].as_str()))
             .map(|card| card.project.as_str())
             .filter(|project| !project.is_empty())
     });
@@ -690,8 +734,9 @@ async fn prune_due(
             "review"
         };
         let updated = kiana_json::stringify_native(&json!({"urgent": urgent, "items": items}));
+        let held = super::items::paused_items("?3", "paused_overflow");
         let sql = format!(
-            "UPDATE {} SET deferred=?, deferred_until=CASE WHEN ?=0 THEN NULL ELSE deferred_until END, paused_items=(SELECT json_group_array(json(value)) FROM (SELECT value FROM (SELECT value,0 AS age FROM json_each(?) UNION ALL SELECT value,1 FROM json_each(paused_items)) GROUP BY value ORDER BY min(age),value LIMIT 20)), pause_retry_at=CASE WHEN ?=1 THEN max(pause_retry_at,?) ELSE pause_retry_at END WHERE session_digest=? AND desk=? AND deferred=? AND pause_until<=?",
+            "UPDATE {} SET deferred=?, deferred_until=CASE WHEN ?=0 THEN NULL ELSE deferred_until END, {held}, pause_retry_at=CASE WHEN ?=1 THEN max(pause_retry_at,?) ELSE pause_retry_at END WHERE session_digest=? AND desk=? AND deferred=? AND pause_until<=?",
             table.name()
         );
         let changed = run(
@@ -725,7 +770,20 @@ fn legacy_summary(
     items_empty: bool,
     prefs: &super::filter::Prefs,
 ) -> bool {
-    let old_accepted = map.get("event").and_then(Value::as_str) == Some("accepted") && items_empty;
+    let named_summary = ["pauseSummary", "heldSummary"].iter().any(|key| {
+        map.get(*key)
+            .and_then(Value::as_object)
+            .is_some_and(|items| !items.is_empty())
+    });
+    // Older paused rows could synthesize `accepted` for the named summary
+    // alone. That marker did not represent another delivery.
+    let old_accepted = map.get("event").and_then(Value::as_str) == Some("accepted")
+        && items_empty
+        && (!named_summary
+            || map
+                .get("deliveryCount")
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count > 0));
     prefs.accepted
         && prefs.projects.is_empty()
         && (old_accepted
@@ -736,6 +794,18 @@ fn legacy_summary(
 #[cfg(test)]
 mod pause_legacy_tests {
     use super::*;
+
+    #[test]
+    fn a_named_pause_summary_does_not_generate_anonymous_delivery() {
+        let prefs = super::super::filter::Prefs::default();
+        let mut body = json!({"event":"accepted","items":[],"deliveryCount":0,
+            "pauseSummary":{"a":"A","b":"B"}});
+        assert!(!legacy_summary(body.as_object().unwrap(), true, &prefs));
+        body.as_object_mut().unwrap().remove("deliveryCount");
+        assert!(!legacy_summary(body.as_object().unwrap(), true, &prefs));
+        body["pauseLegacySummary"] = json!(true);
+        assert!(legacy_summary(body.as_object().unwrap(), true, &prefs));
+    }
 
     #[test]
     fn old_anonymous_delivery_obeys_current_category_and_project_scope() {
@@ -1018,7 +1088,13 @@ async fn filter_inflight(
                 held_summary.extend(summary);
                 summary = serde_json::Map::new();
             }
-            let is_held = !held.is_empty() || !held_summary.is_empty() || held_legacy;
+            let overflow = map.get("overflow") == Some(&Value::Bool(true))
+                || map.get("heldOverflow") == Some(&Value::Bool(true));
+            let held_overflow = overflow && quiet.is_some();
+            map.insert("overflow".into(), json!(overflow && !held_overflow));
+            map.insert("heldOverflow".into(), json!(held_overflow));
+            let is_held =
+                !held.is_empty() || !held_summary.is_empty() || held_legacy || held_overflow;
             let held_json = kiana_json::stringify_native(&json!(held));
             let held_summary_json = kiana_json::stringify_native(&json!(held_summary));
             if visible.is_empty()
@@ -1053,12 +1129,14 @@ async fn filter_inflight(
                 || body["test"] == true
                 || body["notice"] == true
                 || body["quota"] == true
-                || body["event"].as_str().is_some();
+                || body["event"].as_str().is_some()
+                || body["overflow"] == true;
             if !has_content {
                 // Nothing may be shown now. Return held content to the regular
                 // queues in the same CAS that clears the claim; new producers survive.
+                let parked = super::items::paused_items("?1", "max(paused_overflow,?19)");
                 let sql = format!(
-                    "UPDATE {} SET paused_items=(SELECT json_group_array(json(value)) FROM (SELECT value FROM (SELECT value,0 AS age FROM json_each(?) UNION ALL SELECT value,1 FROM json_each(paused_items)) GROUP BY value ORDER BY min(age),value LIMIT 20)), paused_pending=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(paused_pending,?)) ORDER BY key LIMIT 20)), pause_retry_at=CASE WHEN ?=1 THEN max(pause_retry_at,?) ELSE pause_retry_at END, pause_legacy_summary=max(pause_legacy_summary,?), pause_due_retry_at=CASE WHEN ?=1 THEN max(pause_due_retry_at,?) ELSE pause_due_retry_at END, inflight_id=NULL,inflight_body=NULL,inflight_version=NULL,inflight_attempts=0,inflight_until=CASE WHEN ?=1 OR event IS NOT NULL OR items<>'[]' OR pause_summary<>'{{}}' OR test_pending=1 THEN ? ELSE 0 END,inflight_ready=CASE WHEN ?=1 OR event IS NOT NULL OR items<>'[]' OR pause_summary<>'{{}}' OR test_pending=1 THEN 1 ELSE 0 END WHERE session_digest=? AND desk=? AND pause_until<=? AND inflight_id=? AND inflight_body=? AND inflight_version IS ? AND notice_generation=? AND quota_generation=?",
+                    "UPDATE {} SET {parked}, paused_pending=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(paused_pending,?2)) ORDER BY key LIMIT 20)), pause_retry_at=CASE WHEN ?3=1 THEN max(pause_retry_at,?4) ELSE pause_retry_at END, pause_legacy_summary=max(pause_legacy_summary,?5), pause_due_retry_at=CASE WHEN ?6=1 THEN max(pause_due_retry_at,?7) ELSE pause_due_retry_at END, inflight_id=NULL,inflight_body=NULL,inflight_version=NULL,inflight_attempts=0,inflight_retry=0,inflight_until=CASE WHEN ?8=1 OR event IS NOT NULL OR items<>'[]' OR pause_summary<>'{{}}' OR test_pending=1 OR item_overflow=1 THEN ?9 ELSE 0 END,inflight_ready=CASE WHEN ?10=1 OR event IS NOT NULL OR items<>'[]' OR pause_summary<>'{{}}' OR test_pending=1 OR item_overflow=1 THEN 1 ELSE 0 END WHERE session_digest=?11 AND desk=?12 AND pause_until<=?13 AND inflight_id=?14 AND inflight_body=?15 AND inflight_version IS ?16 AND notice_generation=?17 AND quota_generation=?18",
                     table.name()
                 );
                 let update = stmt(
@@ -1085,6 +1163,7 @@ async fn filter_inflight(
                             .map_or(JsValue::NULL, JsValue::from_str),
                         ms(row.notice_generation),
                         ms(row.quota_generation),
+                        ms(u64::from(held_overflow)),
                     ],
                 )?;
                 if clear_quota {

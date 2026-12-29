@@ -115,6 +115,16 @@ enum Change {
         #[serde(rename = "ackVersion")]
         ack_version: String,
     },
+    PartialAck {
+        #[serde(rename = "partialClaim")]
+        claim: String,
+        #[serde(rename = "partialVersion")]
+        version: String,
+        #[serde(rename = "retryItems")]
+        retry_items: Vec<Value>,
+        #[serde(rename = "retryOverflow", default)]
+        retry_overflow: bool,
+    },
     Filters {
         filters: filter::Filters,
     },
@@ -141,6 +151,8 @@ struct StatusRow {
     inflight_id: Option<String>,
     inflight_body: Option<String>,
     inflight_ready: i64,
+    inflight_retry: i64,
+    item_overflow: i64,
     delivered_count: u64,
     urgent: Option<String>,
     urgent_until: u64,
@@ -492,7 +504,25 @@ async fn apply_post(
             ack_claim,
             ack_version,
         } => {
-            acknowledge_claim(db, &selection, &ack_claim, &ack_version).await?;
+            acknowledge_claim(db, &selection, &ack_claim, &ack_version, None, false).await?;
+            let _ = schedule_pause(env, user).await;
+            Ok((selection, CookieAction::Refresh))
+        }
+        Change::PartialAck {
+            claim,
+            version,
+            retry_items,
+            retry_overflow,
+        } => {
+            acknowledge_claim(
+                db,
+                &selection,
+                &claim,
+                &version,
+                Some(&retry_items),
+                retry_overflow,
+            )
+            .await?;
             let _ = schedule_pause(env, user).await;
             Ok((selection, CookieAction::Refresh))
         }
@@ -531,9 +561,10 @@ async fn wake_status(
     user: &Principal,
     desk: &str,
     selection: &Selection,
+    partial: bool,
 ) -> Api<Value> {
     let sql = format!(
-        "SELECT event,revision,combine,hold_until,pause_until,pause_summary,pause_legacy_summary,inflight_id,inflight_body,inflight_ready,delivered_count,urgent,urgent_until, ticket_hint,items,resolved,resolved_at,last_delivered_at,last_failure_at,failure_count,test_pending FROM {} WHERE session_digest=? AND desk=? AND expires_at>?",
+        "SELECT event,revision,combine,hold_until,pause_until,pause_summary,pause_legacy_summary,inflight_id,inflight_body,inflight_ready,inflight_retry,item_overflow,delivered_count,urgent,urgent_until, ticket_hint,items,resolved,resolved_at,last_delivered_at,last_failure_at,failure_count,test_pending FROM {} WHERE session_digest=? AND desk=? AND expires_at>?",
         selection.table.name()
     );
     loop {
@@ -580,7 +611,7 @@ async fn wake_status(
             {
                 continue;
             }
-            return validate_claim(env, user, selection, id, row.pause_until).await;
+            return validate_claim(env, user, selection, id, row.pause_until, partial).await;
         }
         let alerts = device::peek_alerts(db, selection).await?;
         let summary: Value = serde_json::from_str(&row.pause_summary).unwrap_or_else(|_| json!({}));
@@ -588,7 +619,17 @@ async fn wake_status(
             row.pause_legacy_summary != 0 || summary.as_object().is_some_and(|s| !s.is_empty());
         let has_work =
             row.event.is_some() || row.items != "[]" || row.test_pending != 0 || has_summary;
-        if !has_work && alerts.notice == 0 && alerts.quota == 0 {
+        let has_alerts = alerts.notice != 0 || alerts.quota != 0;
+        // Retry-only work waits until the alarm marks it ready. New producer
+        // writes, a summary or an alert may wake it earlier.
+        let backoff = row.inflight_retry != 0
+            && row.inflight_ready == 0
+            && row.event.is_none()
+            && row.test_pending == 0
+            && !has_summary
+            && !has_alerts;
+        let overflow = row.item_overflow != 0 && (partial || !(has_work || has_alerts));
+        if backoff || (!has_work && !has_alerts && !overflow) {
             return Ok(
                 json!({"enabled":true,"pauseUntil":row.pause_until,"wakeClaimed":false,
                 "resolved":notify::clean_items(&row.resolved)}),
@@ -604,13 +645,13 @@ async fn wake_status(
             "event":row.event.clone(),"deliveryCount":row.delivered_count,
             "urgent":if row.urgent_until > at {row.urgent.as_deref()} else {None},
             "ticketId":row.ticket_hint.clone(),"revision":row.revision,"items":notify::clean_items(&row.items),
-            "resolved":resolved,"test":row.test_pending!=0,"quota":alerts.quota!=0,"notice":alerts.notice!=0,
+            "resolved":resolved,"overflow":overflow,"test":row.test_pending!=0,"quota":alerts.quota!=0,"notice":alerts.notice!=0,
             "noticeGeneration":alerts.notice_generation,"quotaGeneration":alerts.quota_generation,
             "pauseSummary":summary,"pauseLegacySummary":row.pause_legacy_summary!=0});
         let raw = kiana_json::stringify_native(&body);
         let version = crate::domain::digest(&raw);
         let claim = format!(
-            "UPDATE {} SET items='[]',event=NULL,test_pending=0,pause_summary='{{}}',pause_legacy_summary=0,inflight_id=?,inflight_body=?,inflight_version=?,inflight_until=?,inflight_ready=0,inflight_attempts=0 WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND inflight_id IS NULL AND revision=? AND items=? AND event IS ? AND test_pending=? AND pause_summary=? AND pause_legacy_summary=? AND notice_generation=? AND quota_generation=? AND delivered_count=? AND urgent IS ? AND urgent_until=? AND ticket_hint IS ? AND resolved=? AND resolved_at=?",
+            "UPDATE {} SET items='[]',event=NULL,test_pending=0,pause_summary='{{}}',pause_legacy_summary=0,inflight_id=?,inflight_body=?,inflight_version=?,inflight_until=?,inflight_ready=0,inflight_attempts=CASE WHEN inflight_retry=1 THEN inflight_attempts ELSE 0 END,inflight_retry=0,item_overflow=CASE WHEN ? THEN 0 ELSE item_overflow END WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND inflight_id IS NULL AND revision=? AND items=? AND event IS ? AND test_pending=? AND pause_summary=? AND pause_legacy_summary=? AND notice_generation=? AND quota_generation=? AND delivered_count=? AND urgent IS ? AND urgent_until=? AND ticket_hint IS ? AND resolved=? AND resolved_at=? AND item_overflow=? AND inflight_retry=? AND inflight_ready=?",
             selection.table.name()
         );
         let changed = run(
@@ -621,6 +662,7 @@ async fn wake_status(
                 raw.as_str().into(),
                 version.as_str().into(),
                 ms(at + 30_000),
+                ms(u64::from(overflow)),
                 selection.sid.as_str().into(),
                 desk.into(),
                 ms(at),
@@ -645,6 +687,9 @@ async fn wake_status(
                     .map_or(JsValue::NULL, JsValue::from_str),
                 row.resolved.as_str().into(),
                 ms(row.resolved_at),
+                ms(row.item_overflow as u64),
+                ms(row.inflight_retry as u64),
+                ms(row.inflight_ready as u64),
             ],
         )
         .await?;
@@ -653,7 +698,7 @@ async fn wake_status(
         }
         // The DO retries an unacknowledged claim even if this response is lost.
         let _ = schedule_pause(env, user).await;
-        return validate_claim(env, user, selection, &id, row.pause_until).await;
+        return validate_claim(env, user, selection, &id, row.pause_until, partial).await;
     }
 }
 
@@ -663,6 +708,7 @@ async fn validate_claim(
     selection: &Selection,
     claim: &str,
     pause_until: u64,
+    partial: bool,
 ) -> Api<Value> {
     let payload = kiana_json::stringify_native(&json!({
         "trusted":selection.table==Table::Device,"sid":selection.sid.as_str(),"claim_id":claim
@@ -676,10 +722,14 @@ async fn validate_claim(
     if value["claim"].is_null() {
         return Ok(json!({"enabled":true,"pauseUntil":pause_until,"wakeClaimed":false}));
     }
-    public_claim(&kiana_json::stringify_native(&value["claim"]), pause_until)
+    public_claim(
+        &kiana_json::stringify_native(&value["claim"]),
+        pause_until,
+        partial,
+    )
 }
 
-fn public_claim(raw: &str, pause_until: u64) -> Api<Value> {
+fn public_claim(raw: &str, pause_until: u64, partial: bool) -> Api<Value> {
     let version = crate::domain::digest(raw);
     let mut body: Value =
         serde_json::from_str(raw).map_err(|_| Fault(503, "push_claim_invalid"))?;
@@ -700,7 +750,27 @@ fn public_claim(raw: &str, pause_until: u64) -> Api<Value> {
     map.remove("heldItems");
     map.remove("heldSummary");
     map.remove("heldUntil");
+    map.remove("heldOverflow");
     map.insert("claimVersion".into(), json!(version));
+    if partial {
+        map.insert("partialAck".into(), json!(true));
+    } else if map.remove("overflow").is_some_and(|value| value == true) {
+        let has_regular = count > 0
+            || map
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|v| !v.is_empty())
+            || ["test", "notice", "quota"]
+                .iter()
+                .any(|key| map.get(*key).is_some_and(|v| v == true))
+            || map.get("event").and_then(Value::as_str).is_some();
+        if !has_regular {
+            // A legacy worker can display a generic category without a ticket ID.
+            map.insert("event".into(), json!("overflow"));
+            map.insert("urgent".into(), Value::Null);
+            map.insert("ticketId".into(), Value::Null);
+        }
+    }
     map.insert("pauseSummaryCount".into(), json!(count));
     map.insert("pauseUntil".into(), json!(pause_until));
     Ok(body)
@@ -711,6 +781,8 @@ async fn acknowledge_claim(
     selection: &Selection,
     claim: &str,
     version: &str,
+    retry_items: Option<&[Value]>,
+    retry_overflow: bool,
 ) -> Api<()> {
     let valid = |value: &str| {
         value.len() == 43
@@ -721,7 +793,7 @@ async fn acknowledge_claim(
     if !valid(claim) || !valid(version) {
         return Err(INVALID);
     }
-    if !device::ack_claim(db, selection, claim, version).await? {
+    if !device::ack_claim(db, selection, claim, version, retry_items, retry_overflow).await? {
         return Err(Fault(409, "push_claim_changed"));
     }
     Ok(())
@@ -736,7 +808,7 @@ async fn status(
 ) -> Api<Value> {
     let at = now();
     let sql = format!(
-        "SELECT event,revision,combine,hold_until,pause_until,pause_summary,pause_legacy_summary,inflight_id,inflight_body,inflight_ready,delivered_count,urgent,urgent_until,
+        "SELECT event,revision,combine,hold_until,pause_until,pause_summary,pause_legacy_summary,inflight_id,inflight_body,inflight_ready,inflight_retry,item_overflow,delivered_count,urgent,urgent_until,
         ticket_hint,items,resolved,resolved_at,last_delivered_at,last_failure_at,
         failure_count,test_pending FROM {} WHERE session_digest=? AND desk=? AND expires_at>?",
         selection.table.name()
@@ -844,7 +916,9 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
                 return json(json!({"pauseUntil": row.ok_or(NOT_FOUND)?.pause_until}));
             }
             let mut body = if wake {
-                wake_status(&db, env, user, &desk, &selection).await?
+                let partial = wake_mode.as_deref() == Some("2")
+                    && query(&url, "partial").as_deref() == Some("1");
+                wake_status(&db, env, user, &desk, &selection, partial).await?
             } else {
                 status(&db, user, &desk, &selection, keys.as_ref()).await?
             };
@@ -890,7 +964,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
                     }
                     if let Some(claim) = body["claimId"].as_str() {
                         let version = body["claimVersion"].as_str().ok_or(INVALID)?;
-                        acknowledge_claim(&db, &selection, claim, version).await?;
+                        acknowledge_claim(&db, &selection, claim, version, None, false).await?;
                         let _ = schedule_pause(env, user).await;
                     }
                     if let Some(map) = body.as_object_mut() {
@@ -915,7 +989,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
         }
         Method::Post => {
             let change = body::<Change>(req, 8192).await?;
-            if push && !matches!(&change, Change::Ack { .. }) {
+            if push && !matches!(&change, Change::Ack { .. } | Change::PartialAck { .. }) {
                 return Err(DENIED);
             }
             let ctx = Ctx {
