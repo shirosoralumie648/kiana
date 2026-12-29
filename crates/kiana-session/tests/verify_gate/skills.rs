@@ -192,7 +192,13 @@ fn revision_needs_verified_pairs_and_owner_then_rolls_back_on_the_wire() {
         let log = script(&h, true);
         propose(&h).await;
         assert!(log.lock().unwrap().is_empty());
+        let list_before = command(&h, "list").await;
         turn(&h, &log, false).await;
+        let list_after = command(&h, "list").await;
+        assert_eq!(
+            list_before, list_after,
+            "first PM turn changed candidate dependencies"
+        );
         approve(&h, &log).await;
         command(&h, "rollback v1").await;
         turn(&h, &log, false).await;
