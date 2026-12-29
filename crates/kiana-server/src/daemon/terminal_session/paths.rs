@@ -82,6 +82,24 @@ pub(super) fn terminal_dir() -> io::Result<PathBuf> {
     )
 }
 
+/// Include the old per-name primary location when the longest name uses fallback.
+pub(super) fn terminal_dirs() -> io::Result<Vec<PathBuf>> {
+    let selected = terminal_dir()?;
+    let primary = kiana_core::config::get_agent_dir().join("terminals");
+    let mut dirs = vec![selected];
+    match fs::symlink_metadata(&primary) {
+        Ok(_) => {
+            let primary = ensure_private_terminal_dir(primary)?;
+            if !dirs.contains(&primary) {
+                dirs.push(primary);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(dirs)
+}
+
 pub(super) fn session_path(name: &str) -> io::Result<PathBuf> {
     Ok(terminal_dir_for(name)?.join(format!("{name}.sock")))
 }
@@ -104,6 +122,17 @@ mod tests {
         assert!(!socket_path_fits(&socket_dir(63), max_name));
         assert!(!socket_path_fits(&socket_dir(120), max_name));
         assert!(!socket_path_fits(&socket_dir(200), max_name));
+    }
+
+    #[test]
+    fn medium_home_can_split_max_and_automatic_names() {
+        let auto = "auto-0123456789abcdef";
+        let max = "abcdefghijklmnopqrstuvwxyz123456";
+        assert!((40..=60).any(|len| {
+            let dir =
+                PathBuf::from(format!("/{}", "h".repeat(len - 1))).join(".kiana/agent/terminals");
+            socket_path_fits(&dir, auto) && !socket_path_fits(&dir, max)
+        }));
     }
 
     #[test]

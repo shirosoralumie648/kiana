@@ -5,7 +5,7 @@ mod frames;
 mod meta;
 mod paths;
 
-use paths::{meta_path, session_path, terminal_dir, validate_name};
+use paths::{meta_path, session_path, terminal_dirs, validate_name};
 
 use super::unix::bind_private_listener;
 use crate::signal::SignalKind;
@@ -491,25 +491,35 @@ fn print_row(name: &str, info: Option<&meta::Meta>, note: &str) -> io::Result<()
     writeln!(out, "  停止  kiana terminal --stop --name {name}")
 }
 
-fn list() -> io::Result<()> {
-    let dir = terminal_dir()?;
-    let mut names: Vec<String> = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let file = entry.file_name();
-        let Some(file) = file.to_str() else { continue };
-        let name = file
-            .strip_suffix(".json")
-            .or_else(|| file.strip_suffix(".sock"))
-            .unwrap_or("");
-        if !name.is_empty() && !names.iter().any(|known| known == name) {
-            names.push(name.to_owned());
+fn list_entries(dirs: Vec<PathBuf>) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(file) = file.to_str() else { continue };
+            let name = file
+                .strip_suffix(".json")
+                .or_else(|| file.strip_suffix(".sock"))
+                .unwrap_or("");
+            if !name.is_empty()
+                && !entries
+                    .iter()
+                    .any(|(known, location)| known == name && location == &dir)
+            {
+                entries.push((name.to_owned(), dir.clone()));
+            }
         }
     }
-    names.sort();
+    entries.sort();
+    Ok(entries)
+}
+
+fn list() -> io::Result<()> {
+    let entries = list_entries(terminal_dirs()?)?;
     let mut shown = 0;
     let deadline = Instant::now() + Duration::from_secs(5);
-    for name in names {
+    for (name, dir) in entries {
         let path = dir.join(format!("{name}.sock"));
         let info = meta::read(&dir.join(format!("{name}.json")));
         let note = if Instant::now() >= deadline {
@@ -569,6 +579,19 @@ fn decode_size(bytes: &[u8]) -> Winsize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_entries_finds_sessions_in_both_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("primary");
+        let fallback = temp.path().join("fallback");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::write(primary.join("auto-0123456789abcdef.json"), "").unwrap();
+        std::fs::write(fallback.join("long-name.json"), "").unwrap();
+        let entries = super::list_entries(vec![fallback.clone(), primary.clone()]).unwrap();
+        assert!(entries.contains(&("auto-0123456789abcdef".into(), primary)));
+        assert!(entries.contains(&("long-name".into(), fallback)));
+    }
     use super::*;
 
     #[test]
