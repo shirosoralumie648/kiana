@@ -1,0 +1,47 @@
+name: One-off 707 offline review trial
+on:
+  push:
+    branches: [diag/d29-review707-offline]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.99.1'
+      - name: Verify source and workflow-only diagnostic commit
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = e203aee73ec640bda1573792e1ce4272241bd972
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/diag-review707.yml
+      - name: Run deterministic tests without a model
+        run: cargo test --locked -p kiana-evals --features review-trial --bin kiana-ultra-review-trial
+      - name: Build reviewed trial binary
+        run: cargo build --locked -p kiana-evals --features review-trial --bin kiana-ultra-review-trial
+      - name: Package executable and source identity
+        run: |
+          set -eu
+          mkdir -p review707-artifact
+          cp target/debug/kiana-ultra-review-trial review707-artifact/
+          git rev-parse HEAD^ > review707-artifact/SOURCE_COMMIT
+          cd review707-artifact
+          sha256sum kiana-ultra-review-trial SOURCE_COMMIT > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review707-linux-22.04
+          path: review707-artifact/
+          if-no-files-found: error
