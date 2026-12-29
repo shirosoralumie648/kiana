@@ -803,3 +803,207 @@ fn deny_requires_safe_reason_before_removing_either_card() {
         assert_eq!(duplicate.revision, applied.revision);
     });
 }
+
+#[test]
+fn progress_quick_reply_separates_queued_running_and_attention() {
+    block_on(async {
+        let unavailable = {
+            let mut device = device("runner", "gallery");
+            device.ceiling.ready = Some(false);
+            device
+        };
+        let no_device_store = Memory::default();
+        let (waiting, out) = apply(
+            &no_device_store,
+            std::slice::from_ref(&unavailable),
+            say("no-device", "@gallery 检查 README.md 是否存在"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            waiting.tickets[0].attention.as_deref(),
+            Some("no_eligible_device")
+        );
+        let (progress, out) = apply(
+            &no_device_store,
+            std::slice::from_ref(&unavailable),
+            say("no-device-progress", "进度"),
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.is_empty(),
+            "quick progress must not dispatch or consult a model"
+        );
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 0 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）1 张"), "{reply}");
+        assert!(reply.contains("需要你处理 1 张"), "{reply}");
+        assert!(reply.contains("没有符合要求的在线设备"), "{reply}");
+        assert!(reply.contains("检查执行者和权限后选择设备"), "{reply}");
+
+        let alternative_devices = [device("runner-a", "gallery"), device("runner-b", "gallery")];
+        let alternative_store = Memory::default();
+        let unavailable_request: Request = serde_json::from_value(json!({
+            "id":"specific-device-unavailable",
+            "action":{"type":"message","text":"@gallery 检查 README.md 是否存在","device":"offline-runner"}
+        }))
+        .unwrap();
+        let (waiting, out) = apply(
+            &alternative_store,
+            &alternative_devices,
+            unavailable_request,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            waiting.tickets[0].attention.as_deref(),
+            Some("device_unavailable")
+        );
+        assert_eq!(waiting.tickets[0].choices(&alternative_devices).len(), 2);
+        let (progress, out) = apply(
+            &alternative_store,
+            &alternative_devices,
+            say("alternative-progress", "进度"),
+            4,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("原指定设备不可用"), "{reply}");
+        assert!(reply.contains("从可选设备中重新选择"), "{reply}");
+        assert!(!reply.contains("没有符合要求的在线设备"), "{reply}");
+
+        let store = Memory::default();
+        let devices = [device("runner", "gallery")];
+        let (queued, frames) = apply(
+            &store,
+            &devices,
+            say("first", "@gallery 检查 README.md 是否存在"),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        let first_id = queued.tickets[0].task_id.clone();
+        let (progress, out) = apply(&store, &devices, say("queued", "进度"), 11)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 0 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）1 张"), "{reply}");
+
+        let status = WorkMessage::TaskStatus {
+            ticket_id: "local".into(),
+            project: "gallery".into(),
+            state: WorkState::Running,
+        }
+        .frame(&first_id)
+        .unwrap();
+        let running = receive(&store, "runner", &status, 12).await.unwrap();
+        assert_eq!(running.tickets[0].state, State::Running);
+        let duplicate = receive(&store, "runner", &status, 13).await.unwrap();
+        assert_eq!(duplicate.revision, running.revision);
+        let (progress, out) = apply(&store, &devices, say("running", "进度"), 14)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 1 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）0 张"), "{reply}");
+
+        let (_, frames) = apply(
+            &store,
+            &devices,
+            say("second", "@gallery 核对 README.md 内容"),
+            15,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        let (progress, out) = apply(&store, &devices, say("mixed", "进度"), 16)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 1 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）1 张"), "{reply}");
+        assert!(reply.contains("需要你处理 0 张"), "{reply}");
+        let (english, out) = apply(&store, &devices, say("english", "status"), 17)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(
+            english
+                .conversation
+                .last()
+                .unwrap()
+                .text
+                .contains("Running: 1; not started")
+        );
+
+        let completed = Frame::TaskResult {
+            task_id: first_id.clone(),
+            status: MeshTaskStatus::Completed,
+            output: Some(
+                json!({"ticketId":"local","state":"accepted","receipt":{"checks":"passed"}}),
+            ),
+            error_message: None,
+        };
+        let done = receive(&store, "runner", &completed, 18).await.unwrap();
+        assert_eq!(done.ticket(&first_id).unwrap().state, State::NeedsReview);
+        let (progress, out) = apply(&store, &devices, say("review-needed", "进度"), 19)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 0 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）1 张"), "{reply}");
+        assert!(reply.contains("需要你处理 1 张"), "{reply}");
+
+        let accepted: Request = serde_json::from_value(json!({
+            "id":"manual-accept",
+            "action":{"type":"review","taskId":first_id,"decision":"accept","confirmed":true,
+                "actor":"alice","actorKind":"device","actorDevice":"phone"}
+        }))
+        .unwrap();
+        let (accepted, out) = apply(&store, &devices, accepted, 20).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(accepted.tickets[0].state, State::AcceptedManual);
+        let (progress, out) = apply(&store, &devices, say("accepted", "进度"), 21)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 0 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）1 张"), "{reply}");
+        assert!(reply.contains("需要你处理 0 张"), "{reply}");
+
+        let second_id = progress
+            .tickets
+            .iter()
+            .find(|t| t.state == State::Queued)
+            .unwrap()
+            .task_id
+            .clone();
+        let cancelled: Request = serde_json::from_value(json!({
+            "id":"cancel-second","action":{"type":"cancel","taskId":second_id}
+        }))
+        .unwrap();
+        apply(&store, &devices, cancelled, 22).await.unwrap();
+        let (progress, out) = apply(&store, &devices, say("cancelled", "进度"), 23)
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        let reply = &progress.conversation.last().unwrap().text;
+        assert!(reply.contains("正在执行 0 张"), "{reply}");
+        assert!(reply.contains("尚未开始（排队或等待接单）0 张"), "{reply}");
+    });
+}

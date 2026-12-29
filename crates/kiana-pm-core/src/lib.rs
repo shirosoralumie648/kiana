@@ -6,6 +6,7 @@
 mod advice;
 mod brief;
 mod planner;
+mod progress;
 pub use advice::{Advice, Proposal};
 pub use brief::WorkProposal;
 pub use planner::PlanReview;

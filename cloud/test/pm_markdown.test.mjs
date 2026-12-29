@@ -184,3 +184,74 @@ test('LF, CRLF, and CR table rows stay distinct in live replies and serialized h
   await copy.click();assert.equal(copy.textContent,'已复制');
   assert.deepEqual(writes,['const ready = false;']);
 });
+
+test('message submission renders a new intent separately and labels retries without guessing from history',async()=>{
+  const h=await harness(), c=h.context;
+  const pm=await readFile(new URL('../web/pm.js',import.meta.url),'utf8');
+  const conversation=await readFile(new URL('../web/pm-conversation.js',import.meta.url),'utf8');
+  const slice=(s,a,b)=>s.slice(s.indexOf(a),s.indexOf(b));
+  let resolve, requests=[];
+  Object.assign(c,{usable:()=>true,ready:true,busy:false,retry:null,crypto:{randomUUID:()=>`id-${requests.length+1}`},
+    markDraftPending:()=>{},clearTime:()=>{},chatLatest:()=>{},phase:()=>({textContent:''}),stopButton:()=>({hidden:false}),
+    refresh:request=>{requests.push(request);return new Promise(done=>{resolve=done;});},
+    input:{value:'继续'},saveDraft:()=>{},fresh:()=>({}),scopeLabel:()=>{},controls:()=>{},showTab:()=>{},waiting:()=>false,options:{}});
+  vm.runInContext(slice(conversation,'function startPlanning(', 'async function stopPlanning('),c);
+  vm.runInContext(slice(pm,'async function send(', 'function currentTask('),c);
+  c.view={conversation:[{role:'user',text:'继续',at:Date.now()+10000},{role:'pm',text:'第一步好了',at:Date.now()}],tickets:[]};
+  const action={type:'message',text:'继续'};
+  const first=c.send(action);
+  assert.equal(h.thread.children.length,3);
+  assert.equal(h.thread.children[2].dataset.pending,'true');
+  assert.equal(h.thread.children[2].textContent,'继续本次正在提交…');
+  c.view.conversation.push({role:'user',text:'继续',at:Date.now()+20000});
+  c.renderChat();
+  assert.equal(h.thread.children.length,4,'a same-text message from another device is not a receipt');
+  c.view.conversation.pop();
+  resolve({ok:false});await first;
+  assert.equal(h.thread.children.length,2);
+  assert.equal(c.input.value,'继续');
+  const second=c.send(action);
+  assert.equal(requests[1].id,requests[0].id);
+  assert.equal(h.thread.children.length,3);
+  assert.equal(h.thread.children[2].textContent,'正在核对上次提交…');
+  resolve({ok:true});await second;
+  assert.equal(h.thread.children.length,2);
+  assert.equal(c.input.value,'');
+  c.input.value='继续';
+  const third=c.send(action);
+  assert.notEqual(requests[2].id,requests[1].id);
+  assert.equal(h.thread.children[2].textContent,'继续本次正在提交…');
+  resolve({ok:true});await third;
+});
+
+test('real refresh waits for an in-flight submission before reading again',async()=>{
+  const h=await harness(), c=h.context;
+  const pm=await readFile(new URL('../web/pm.js',import.meta.url),'utf8');
+  const conversation=await readFile(new URL('../web/pm-conversation.js',import.meta.url),'utf8');
+  const slice=(s,a,b)=>s.slice(s.indexOf(a),s.indexOf(b));
+  const requests=[];let pending=false;
+  const snapshot={revision:2,conversation:[{role:'user',text:'继续',at:1}],tickets:[]};
+  const reply=()=>({ok:true,status:200,json:async()=>snapshot,headers:{get:key=>key==='X-Kiana-Account'?'alice':key==='X-Kiana-Expires'?String(Date.now()+600000):null}});
+  Object.assign(c,{AbortController,AbortSignal,Date,clearTimeout:()=>{},clearTime:()=>{},setTimeout:()=>0,
+    fetch:(url,options)=>new Promise(resolve=>requests.push({options,resolve})),
+    accountHeaders:()=>({}),usable:()=>true,controls:()=>{},warn:()=>{},connection:()=>{},
+    markDraftPending:value=>{pending=value;},chatLatest:()=>{},phase:()=>({textContent:''}),stopButton:()=>({hidden:false}),
+    retain:next=>{c.view=next;c.renderChat();},leave:()=>{},clearDecision:()=>{},
+    input:{value:'继续'},saveDraft:()=>{},fresh:()=>({}),scopeLabel:()=>{},showTab:()=>{},waiting:()=>false,
+    crypto:{randomUUID:()=> 'request-1'},document:{...c.document,hidden:false}});
+  vm.runInContext("let timer,expiry,sequence=0,reading=false,dirty=false,busy=false,ready=true,account='alice',deadline=0,submissionAbort=null,socket=null,retry=null,options={};",c);
+  vm.runInContext(slice(conversation,'function startPlanning(', 'async function stopPlanning('),c);
+  vm.runInContext(slice(pm,'async function refresh(', 'function currentTask('),c);
+  c.view={revision:1,conversation:[],tickets:[]};
+  const post=c.send({type:'message',text:'继续'});
+  assert.equal(requests.length,1);
+  await c.refresh();
+  assert.equal(requests.length,1,'a read must not supersede the submission');
+  assert.equal(pending,true);
+  assert.equal(await c.send({type:'message',text:'新任务'}),false);
+  requests[0].resolve(reply());
+  assert.equal(await post,true);
+  assert.equal(pending,false);
+  assert.equal(c.input.value,'');
+  assert.equal(h.thread.children.length,1);
+});

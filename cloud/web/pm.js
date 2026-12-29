@@ -157,6 +157,7 @@ function retain(next){
   controls();
 }
 async function refresh(request=null){
+  if(!request&&busy){dirty=true;return {ok:false,status:0};}
   clearTimeout(timer);
   const turn=++sequence;
   reading=true;
@@ -231,17 +232,19 @@ async function refresh(request=null){
 async function send(action){
   if(!usable()||busy||!ready)return false;
   const key=JSON.stringify(action);
-  const id=retry?.key===key?retry.id:crypto.randomUUID();
+  const isRetry=retry?.key===key;
+  const id=isRetry?retry.id:crypto.randomUUID();
   retry={key,id};
-  if(action.type==='message'){markDraftPending(true);chatLatest();startPlanning(id,action.text);}
+  if(action.type==='message'){markDraftPending(true);chatLatest();startPlanning(id,action.text,isRetry);}
+  const currentPlanning=action.type==='message'?planning:null;
   const result=await refresh({id,action});
   if(action.type==='message'&&result.ok)markDraftPending(false);
   if(!result.ok){
-    if(planning?.id===id)endPlanning(pmText('尚未确认提交。','Submission not confirmed.'));
+    if(currentPlanning&&planning===currentPlanning)endPlanning(pmText('尚未确认提交。','Submission not confirmed.'));
     if(action.type==='decide')reportDecisionFailure(action,result);
     return false;
   }
-  if(action.type==='message'&&planning?.id===id){
+  if(currentPlanning&&planning===currentPlanning){
     const created=view.tickets.filter(ticket=>ticket.taskId.startsWith('pm-'+id+'-'));
     endPlanning(created.some(waiting)?pmText(`已拆成 ${created.length} 项，等待确认。`,`${created.length} tasks ready for confirmation.`):
       created.length?pmText(`已建立 ${created.length} 项工单。`,`Created ${created.length} tasks.`):pmText('已收到回复。','Reply received.'));

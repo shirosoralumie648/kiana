@@ -471,9 +471,8 @@ impl Desk {
         match text.trim_end_matches(['。','？','?','！','!']).to_ascii_lowercase().as_str(){
             "你好"|"hello"|"hi"|"帮助"|"/help"=>Some("告诉我项目和验收条件，例如「@gallery 请检查 README.md 是否存在」。多项工作可以分行写，每行以 @项目名 开头。".into()),
             "进度"|"查看进度"|"现在进度怎么样"|"status"|"/status"|"进行中"=>{
-                let active=self.tickets.iter().filter(|t|t.state.active()).count();
-                let waiting=self.tickets.iter().filter(|t|t.attention.is_some()||!t.approvals.is_empty()).count();
-                Some(format!("有 {active} 张工单进行中，{waiting} 张需要你处理。"))
+                let english=matches!(text.trim_end_matches(['。','？','?','！','!']).to_ascii_lowercase().as_str(),"status"|"/status");
+                Some(super::progress::reply(&self.tickets, english))
             }
             "有哪些项目"|"项目列表"|"/projects"=>{
                 let labels=devices.iter().filter(|d|d.online).flat_map(|d|d.ceiling.projects.iter().cloned()).collect::<BTreeSet<_>>();
