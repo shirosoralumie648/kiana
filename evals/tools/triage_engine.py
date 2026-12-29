@@ -338,6 +338,9 @@ def discover_trials(agent: str, root: Path, wiretap_root: Path | None) -> list[T
 
 
 def summarize_agent(outcomes: list[TrialOutcome], k: int) -> dict[str, Any]:
+    if k < 1:
+        raise ValueError("k must be >= 1")
+
     by_task: dict[str, list[TrialOutcome]] = defaultdict(list)
     for o in outcomes:
         by_task[o.task_id].append(o)
@@ -349,19 +352,26 @@ def summarize_agent(outcomes: list[TrialOutcome], k: int) -> dict[str, Any]:
 
     pass_at_1 = (len(passed_trials) / len(valid_trials)) if valid_trials else None
 
-    # Strict pass^k: requires every task to have >= k valid trials (else None / UNVERIFIED)
-    tasks_with_k = [tid for tid, ts in by_task.items() if sum(1 for t in ts if t.status in ("Passed", "AgentFailed")) >= k]
-    if by_task and len(tasks_with_k) == len(by_task):
+    # Estimate drawing k trials without replacement from each task's full scored set.
+    # Directory traversal order must not choose the sample. Any under-sampled task
+    # keeps both aggregate metrics unverified rather than silently shrinking the set.
+    task_counts = {
+        tid: (
+            sum(t.status in ("Passed", "AgentFailed") for t in ts),
+            sum(t.status == "Passed" for t in ts),
+        )
+        for tid, ts in by_task.items()
+    }
+    if by_task and all(n >= k for n, _ in task_counts.values()):
+        denominator = lambda n: math.comb(n, k)
         pass_pow_k = sum(
-            1
-            for tid in tasks_with_k
-            if all(t.status == "Passed" for t in [x for x in by_task[tid] if x.status in ("Passed", "AgentFailed")][:k])
-        ) / len(tasks_with_k)
+            math.comb(c, k) / denominator(n) if c >= k else 0.0
+            for n, c in task_counts.values()
+        ) / len(task_counts)
         pass_at_k_ref = sum(
-            1
-            for tid in tasks_with_k
-            if any(t.status == "Passed" for t in [x for x in by_task[tid] if x.status in ("Passed", "AgentFailed")][:k])
-        ) / len(tasks_with_k)
+            1.0 - (math.comb(n - c, k) / denominator(n) if n - c >= k else 0.0)
+            for n, c in task_counts.values()
+        ) / len(task_counts)
     else:
         pass_pow_k = None
         pass_at_k_ref = None
@@ -617,11 +627,21 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _positive_k(value: str) -> int:
+    try:
+        k = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer >= 1") from exc
+    if k < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return k
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Differential triage & Kiana-MAST-18 root-cause engine")
     parser.add_argument("--agent", action="append", required=True, help="name=/path/to/harbor/jobs")
     parser.add_argument("--primary", default="kiana", help="primary agent name")
-    parser.add_argument("--k", type=int, default=3, help="required k for pass^k")
+    parser.add_argument("--k", type=_positive_k, default=3, help="required k for pass^k (must be >= 1)")
     parser.add_argument("--wiretap-root", default=None, help="optional wiretap capture root directory")
     parser.add_argument("--counterfactuals", default=None, help="optional JSON file of CF-1..CF-6 results")
     parser.add_argument("--out-dir", required=True, help="output directory for triage report")

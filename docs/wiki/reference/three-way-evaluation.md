@@ -1252,6 +1252,7 @@ kiana pass_at_1 = 0.0
 - `termination_reason` 映射：属于 cap/budget 名称 → `budget_exhausted`；`startup_error` / 以 `nonzero_exit_` 开头 / 以 `error_` 开头 → `product_error`；非 `completed`、`success` 或非 `None` 的其他值 → `unclassified_error`。
 - `discover_trials` 映射到 outcome `status`：状态为 `budget_exhausted` / `product_error` / `agent_timeout` → `AgentFailed`；`infra_error` → `InfraError`；非 `completed` 或 `reward is None` → `Invalid`；`reward == 1.0` → `Passed`；其余 → `AgentFailed`。普通 `TimeoutError` 被归为 `unclassified_error` 进而归到 `Invalid`（会被踢出有效试次分母）。
 - 因此 `pass_at_1 = passed / valid_trials`（分母是有效试次数）与原生账本 `success_rate_lower_bound = passed / 900`（分母是 900 计划席）口径不同，不能混比。
+- **#805（最后核对 2026-12-29）**：`triage_engine.py` 的 `pass^k` 与 `pass_at_k_ref` 按每题全部有效试次，用无放回的组合估计（分别为 `C(c,k)/C(n,k)` 和 `1-C(n-c,k)/C(n,k)`），与 `crates/kiana-evals/src/metrics.rs` 口径一致；无效与基础设施失败不进入 `n`，任何题有效试次少于 `k` 时报告 `UNVERIFIED`。CLI 与 `summarize_agent` 都拒绝 `k < 1`。目录名和遍历顺序不参与样本选择。估计真实可靠性仍要求试次可比且独立。
 
 **`triage_engine.py` 成本字段与 `three_way_final.py` 费用渲染**：
 
