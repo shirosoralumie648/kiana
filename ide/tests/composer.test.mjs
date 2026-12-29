@@ -573,8 +573,9 @@ test('an unconfigured session exposes no placeholder model', async (t) => {
 });
 
 test('saving a default model refreshes the current session model', async (t) => {
-  const { host, state, receive } = await open(t, { activateModel: true });
-  await waitFor(() => state().model === 'local-chat', 'Initial session model did not load');
+  const { host, state, receive } = await open(t, { activateModel: true, noModel: true });
+  await waitFor(() => host.modelGetCalls > 0, 'Initial session model did not load');
+  assert.equal(state().model, '');
   await receive({ action: 'providers', op: 'list', seq: 1, id: 'fixture' });
   await receive({
     action: 'providers',
@@ -615,7 +616,6 @@ test('saving a default preserves the session model returned by the Host', async 
     activate: true,
   });
   assert.equal(host.activeBodies[0].apply_to, 'unconfigured');
-  const after = posted.length;
   await waitFor(
     () => host.modelGetCalls > reads && posted.length > after,
     'Session model was not refreshed',
