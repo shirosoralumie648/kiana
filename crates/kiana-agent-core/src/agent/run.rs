@@ -104,22 +104,34 @@ impl Agent {
             ..Default::default()
         }));
 
-        self.process_events(AgentEvent::MessageStart {
-            message: failure_message.clone(),
-        })
+        self.process_events(
+            AgentEvent::MessageStart {
+                message: failure_message.clone(),
+            },
+            None,
+        )
         .await?;
-        self.process_events(AgentEvent::MessageEnd {
-            message: failure_message.clone(),
-        })
+        self.process_events(
+            AgentEvent::MessageEnd {
+                message: failure_message.clone(),
+            },
+            None,
+        )
         .await?;
-        self.process_events(AgentEvent::TurnEnd {
-            message: failure_message.clone(),
-            tool_results: Vec::new(),
-        })
+        self.process_events(
+            AgentEvent::TurnEnd {
+                message: failure_message.clone(),
+                tool_results: Vec::new(),
+            },
+            None,
+        )
         .await?;
-        self.process_events(AgentEvent::AgentEnd {
-            messages: vec![failure_message],
-        })
+        self.process_events(
+            AgentEvent::AgentEnd {
+                messages: vec![failure_message],
+            },
+            None,
+        )
         .await?;
         Ok(())
     }

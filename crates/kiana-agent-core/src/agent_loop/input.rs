@@ -7,6 +7,36 @@ use crate::types::{AgentEvent, AgentLoopConfig, AgentMessage, BoxFuture, GetMess
 
 type OnDelivery = Box<dyn FnOnce(&AgentMessage, bool) + Send + Sync>;
 
+/// An acknowledgment held by the session persistence listener for one queued message.
+pub struct QueuedMessageDelivery {
+    on_delivery: OnDelivery,
+    edited: bool,
+}
+
+impl QueuedMessageDelivery {
+    /// Confirm only after the corresponding canonical message has been appended.
+    pub fn confirm(self, original_message: &AgentMessage) {
+        (self.on_delivery)(original_message, self.edited);
+    }
+}
+
+pub(crate) type DeliveryEventSink =
+    Arc<dyn Fn(AgentEvent, Option<QueuedMessageDelivery>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+pub(crate) struct RunEventSink {
+    pub(crate) event: AgentEventSink,
+    pub(crate) with_delivery: Option<DeliveryEventSink>,
+}
+
+impl From<AgentEventSink> for RunEventSink {
+    fn from(event: AgentEventSink) -> Self {
+        Self {
+            event,
+            with_delivery: None,
+        }
+    }
+}
+
 pub(crate) struct RunInput {
     pub(crate) message: AgentMessage,
     pub(crate) edited: bool,
@@ -34,17 +64,25 @@ impl RunInput {
         }
     }
 
-    pub(super) async fn deliver(self, emit: &AgentEventSink) -> AgentMessage {
-        emit(AgentEvent::MessageStart {
+    pub(super) async fn deliver(self, emit: &RunEventSink) -> AgentMessage {
+        (emit.event)(AgentEvent::MessageStart {
             message: self.message.clone(),
         })
         .await;
-        emit(AgentEvent::MessageEnd {
+        let end = AgentEvent::MessageEnd {
             message: self.message.clone(),
-        })
-        .await;
-        if let Some(on_delivery) = self.on_delivery {
-            on_delivery(&self.message, self.edited);
+        };
+        if let (Some(dispatch), Some(on_delivery)) = (&emit.with_delivery, self.on_delivery) {
+            dispatch(
+                end,
+                Some(QueuedMessageDelivery {
+                    on_delivery,
+                    edited: self.edited,
+                }),
+            )
+            .await;
+        } else {
+            (emit.event)(end).await;
         }
         self.message
     }

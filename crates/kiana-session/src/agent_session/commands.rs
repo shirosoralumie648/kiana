@@ -259,14 +259,10 @@ impl Core {
                     let Some(core) = weak.upgrade() else {
                         return;
                     };
-                    // MessageEnd listeners report canonical write failure through this slot.
-                    let persistence_failed = lock(&core.persistence_error).is_some();
+                    // The persistence listener confirms this exact message after its append.
                     // Dispose removes this subscription before returning.
                     let subscription = lock(&core.subscription);
-                    if persistence_failed
-                        || subscription.is_none()
-                        || core.session_id() != session_id
-                    {
+                    if subscription.is_none() || core.session_id() != session_id {
                         return;
                     }
                     let text = if edited {

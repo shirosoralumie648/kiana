@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use super::request::{reminder_message, stream_assistant_response};
 use super::run_control::RunControl;
 use super::{
-    AgentEventSink, AgentLoopError, LOOP_STOP_REASON, RunInput, RunQueues, declare_tool_changes,
+    AgentLoopError, LOOP_STOP_REASON, RunEventSink, RunInput, RunQueues, declare_tool_changes,
     emit_skipped_tool_result, execute_tool_calls, fail_tool_calls_from_truncated_message,
     is_aborted, lock, model_level_to_ai, now_unix_ms, reasoning_or_off, sync_assistant_message,
 };
@@ -39,7 +39,7 @@ pub(super) async fn run_loop(
     new_messages: &mut Vec<AgentMessage>,
     config: AgentLoopConfig,
     signal: Option<CancellationToken>,
-    emit: AgentEventSink,
+    emit: RunEventSink,
     stream_fn: StreamFn,
     queues: RunQueues,
 ) -> Result<(), AgentLoopError> {
@@ -77,7 +77,7 @@ struct Run<'a> {
     new_messages: &'a mut Vec<AgentMessage>,
     config: AgentLoopConfig,
     control: RunControl,
-    emit: AgentEventSink,
+    emit: RunEventSink,
     stream_fn: StreamFn,
     queues: RunQueues,
     last_turn: Option<AgentTurnContext>,
@@ -97,7 +97,7 @@ enum NextTurn {
 
 impl Run<'_> {
     fn emit(&self, event: AgentEvent) -> BoxFuture<'static, ()> {
-        (self.emit)(event)
+        (self.emit.event)(event)
     }
 
     async fn turns(&mut self) -> Result<(), AgentLoopError> {
@@ -136,7 +136,7 @@ impl Run<'_> {
             &mut self.context,
             &self.config,
             &self.control,
-            &self.emit,
+            &self.emit.event,
             &self.stream_fn,
             final_turn,
             reminders,
@@ -452,9 +452,13 @@ impl Run<'_> {
     ) -> Vec<ToolResultMessage> {
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            let result =
-                emit_skipped_tool_result(call.clone(), explanation.to_owned(), true, &self.emit)
-                    .await;
+            let result = emit_skipped_tool_result(
+                call.clone(),
+                explanation.to_owned(),
+                true,
+                &self.emit.event,
+            )
+            .await;
             self.append_result(&result);
             results.push(result);
         }
@@ -471,7 +475,7 @@ impl Run<'_> {
         }
         let (batch, timed_out) = if message.stop_reason == StopReason::Length {
             (
-                fail_tool_calls_from_truncated_message(calls, &self.emit).await,
+                fail_tool_calls_from_truncated_message(calls, &self.emit.event).await,
                 false,
             )
         } else {
@@ -482,7 +486,7 @@ impl Run<'_> {
                     &self.config,
                     &self.queues,
                     self.control.signal.clone(),
-                    &self.emit,
+                    &self.emit.event,
                 ))
                 .await
         };

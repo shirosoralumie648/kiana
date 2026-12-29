@@ -76,7 +76,7 @@ use crate::memory_wiring::{
     MemoryModelBridge, MemoryWiringOptions, ProviderMemoryModel, SessionMemory,
 };
 use indexmap::{IndexMap, IndexSet};
-use kiana_agent_core::agent::{Agent, AgentError, AgentListener, Subscription};
+use kiana_agent_core::agent::{Agent, AgentError, Subscription};
 pub use kiana_agent_core::agent::{PendingMessageId, PendingMessageKind};
 use kiana_agent_core::agent_loop::{RunToolCallOptions, run_tool_call};
 use kiana_agent_core::context_report::{

@@ -132,8 +132,8 @@ use kiana_ai::utils::transcript::{
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_loop::{
-    AgentEventSink, AgentLoopError, GetRunInputs, RunInput, RunQueues,
-    run_agent_loop_continue_with_queues, run_agent_loop_with_queues,
+    AgentLoopError, DeliveryEventSink, GetRunInputs, QueuedMessageDelivery, RunEventSink, RunInput,
+    RunQueues, run_agent_loop_continue_with_queues, run_agent_loop_with_queues,
 };
 use crate::stream_fn::{DefaultStreamFnError, require_default_stream_fn};
 use crate::types::{
@@ -144,9 +144,12 @@ use crate::types::{
 };
 
 pub mod custom_projection;
+mod listener;
 mod pending_queue;
 mod run;
 
+use listener::ListenerEntry;
+pub use listener::{AgentListener, AgentPersistenceListener, Subscription};
 use pending_queue::PendingMessageQueue;
 pub use pending_queue::{PendingMessageId, PendingMessageKind};
 
@@ -451,10 +454,6 @@ pub type AgentPrepareNextTurnWithContextFn = Arc<
         + Sync,
 >;
 
-/// An asynchronous event subscriber with access to the current cancellation token.
-pub type AgentListener =
-    Arc<dyn for<'a> Fn(AgentEvent, &'a CancellationToken) -> BoxFuture<'a, ()> + Send + Sync>;
-
 /// Configuration for [`Agent::new`]. The constructor resolves the process-wide
 /// fallback if [`Self::stream_fn`] is absent.
 #[derive(Clone, Default)]
@@ -592,15 +591,6 @@ struct ActiveRun {
     assistant_ended_this_turn: bool,
     /// `promise`：`finishRun` 里 resolve（多等待者共享）。
     done: tokio::sync::watch::Sender<bool>,
-}
-
-/// listener 注册表条目（TS 的 `Set` 条目）。
-///
-/// `seq` 是单调递增的订阅序号：`Set` 语义是插入序，删除后重新 `add` 会追加到末尾，
-/// 因此每次真正插入都分配新序号；派发时用“已访问到的最大序号”模拟活迭代。
-struct ListenerEntry {
-    seq: u64,
-    listener: AgentListener,
 }
 
 /// 构造期固定的 Agent 配置（TS 的公开可写字段）。
@@ -741,35 +731,6 @@ impl Agent {
     pub fn downgrade(&self) -> WeakAgent {
         WeakAgent {
             inner: Arc::downgrade(&self.inner),
-        }
-    }
-
-    // -- 订阅 ---------------------------------------------------------------
-
-    /// `subscribe(listener) → unsubscribe`。
-    ///
-    /// TS 的 `listeners` 是 `Set`：同一个 listener（Rust 里是同一个 `Arc` 指针，对应 JS 的
-    /// 函数引用身份）重复订阅只保留一个条目；listener 按订阅顺序**串行 await**；派发使用 TS
-    /// 的活 Set 迭代语义（见 `processEvents`）。订阅本身不发事件。
-    ///
-    /// 返回的 [`Subscription`] **不会**在 drop 时退订——TS 丢弃 `subscribe` 的返回值时
-    /// listener 仍然有效；退订必须显式调用 [`Subscription::unsubscribe`]。
-    pub fn subscribe(&self, listener: AgentListener) -> Subscription {
-        let mut listeners = lock(&self.inner.listeners);
-        if !listeners
-            .iter()
-            .any(|entry| Arc::ptr_eq(&entry.listener, &listener))
-        {
-            let seq = self.inner.next_listener_seq.fetch_add(1, Ordering::SeqCst);
-            listeners.push(ListenerEntry {
-                seq,
-                listener: Arc::clone(&listener),
-            });
-        }
-        drop(listeners);
-        Subscription {
-            inner: Arc::downgrade(&self.inner),
-            listener,
         }
     }
 
@@ -1602,16 +1563,16 @@ impl Agent {
     ///
     /// `error_slot` 只保留第一个 `processEvents` 错误（后续错误被丢弃），并且**不会**中断
     /// 循环：sink 始终返回 `()`，错误留给 `finish_executor` 在循环返回后统一处理。
-    fn event_sink(&self, error_slot: Arc<Mutex<Option<AgentError>>>) -> AgentEventSink {
+    fn event_sink(&self, error_slot: Arc<Mutex<Option<AgentError>>>) -> RunEventSink {
         let agent = self.clone();
         let first_event = Arc::new(AtomicBool::new(true));
-        Arc::new(move |event| {
+        let dispatch: DeliveryEventSink = Arc::new(move |event, delivery| {
             let agent = agent.clone();
             let error_slot = error_slot.clone();
             let first_event = Arc::clone(&first_event);
             Box::pin(async move {
                 let is_first = first_event.swap(false, Ordering::SeqCst);
-                let dispatch = agent.process_events(event);
+                let dispatch = agent.process_events(event, delivery);
                 let mut dispatch = std::pin::pin!(dispatch);
                 // TS 的 `await emit(event)`：先同步执行派发（到第一个内部 await），再挂起一次。
                 let (result, completed_synchronously) = match poll_once(dispatch.as_mut()) {
@@ -1628,7 +1589,12 @@ impl Agent {
                     YieldOnce::new().await;
                 }
             })
-        })
+        });
+        let events = Arc::clone(&dispatch);
+        RunEventSink {
+            event: Arc::new(move |event| events(event, None)),
+            with_delivery: Some(dispatch),
+        }
     }
 
     fn create_run_queues(&self, skip: Arc<AtomicBool>) -> RunQueues {
@@ -1892,7 +1858,11 @@ impl Agent {
     /// 两个阶段刻意分开：状态更新在 `state` 锁内完成并立即释放，listener 在锁外逐个
     /// `await`，因此慢 listener 不会阻塞 `Agent::state` / `steer` 等调用。
     ///
-    async fn process_events(&self, event: AgentEvent) -> Result<(), AgentError> {
+    async fn process_events(
+        &self,
+        event: AgentEvent,
+        mut delivery: Option<QueuedMessageDelivery>,
+    ) -> Result<(), AgentError> {
         let (signal, assistant_ended_this_turn) = {
             let mut active_run = lock(&self.inner.active_run);
             let run = active_run
@@ -1963,7 +1933,7 @@ impl Agent {
                     .iter()
                     .filter(|entry| last_seq.is_none_or(|seq| entry.seq > seq))
                     .min_by_key(|entry| entry.seq)
-                    .map(|entry| (entry.seq, Arc::clone(&entry.listener)))
+                    .map(|entry| (entry.seq, entry.listener.clone()))
             };
             let Some((seq, listener)) = next else {
                 break;
@@ -1971,7 +1941,9 @@ impl Agent {
             last_seq = Some(seq);
             // 每个 listener 拿到事件的独立克隆（listener 按值拥有事件）；取消令牌以借用传入，
             // 避免每个 listener 克隆一次句柄。
-            listener(event.clone(), &signal).await;
+            listener
+                .dispatch(event.clone(), &mut delivery, &signal)
+                .await;
         }
         Ok(())
     }
@@ -2133,29 +2105,6 @@ fn create_mutable_agent_state(initial_state: Option<AgentInitialState>) -> Agent
 // ---------------------------------------------------------------------------
 // Subscription
 // ---------------------------------------------------------------------------
-
-/// [`Agent::subscribe`] 返回的订阅句柄。
-///
-/// 对应 TS `subscribe` 返回的 `unsubscribe` 闭包：**只有**显式调用
-/// [`Subscription::unsubscribe`] 才退订（幂等），drop 不会退订——TS 调用方丢弃该闭包时
-/// listener 仍然有效（agent.test.ts 里大量 `agent.subscribe(...)` 语句依赖这一点）。
-/// 内部持 `Weak`，不会延长 `Agent` 的生命周期。
-pub struct Subscription {
-    inner: Weak<AgentInner>,
-    listener: AgentListener,
-}
-
-impl Subscription {
-    /// 退订：从 listener 集合中删除该监听器。
-    ///
-    /// 同一个 listener `Arc` 只可能对应一个 Set 条目（订阅时按指针去重），因此退订按
-    /// `Arc::ptr_eq` 删除；重复调用幂等。
-    pub fn unsubscribe(&self) {
-        if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.listeners).retain(|entry| !Arc::ptr_eq(&entry.listener, &self.listener));
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // WeakAgent

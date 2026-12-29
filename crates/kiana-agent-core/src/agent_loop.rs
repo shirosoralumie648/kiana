@@ -47,7 +47,8 @@ use crate::types::{
 
 mod argument_repair;
 mod input;
-pub(crate) use input::{GetRunInputs, RunInput, RunQueues};
+pub use input::QueuedMessageDelivery;
+pub(crate) use input::{DeliveryEventSink, GetRunInputs, RunEventSink, RunInput, RunQueues};
 mod tool_scheduler;
 mod tool_scope;
 mod tool_suggestions;
@@ -464,7 +465,7 @@ pub async fn run_agent_loop(
         prompts.into_iter().map(RunInput::from).collect(),
         context,
         config,
-        emit,
+        emit.into(),
         signal,
         stream_fn,
         queues,
@@ -476,7 +477,7 @@ pub(crate) async fn run_agent_loop_with_queues(
     mut prompts: Vec<RunInput>,
     mut context: AgentContext,
     config: AgentLoopConfig,
-    emit: AgentEventSink,
+    emit: RunEventSink,
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
     queues: RunQueues,
@@ -490,8 +491,8 @@ pub(crate) async fn run_agent_loop_with_queues(
     declare_tool_changes(&context, &mut prompts);
     let mut new_messages = Vec::with_capacity(prompts.len());
 
-    emit(AgentEvent::AgentStart).await;
-    emit(AgentEvent::TurnStart).await;
+    (emit.event)(AgentEvent::AgentStart).await;
+    (emit.event)(AgentEvent::TurnStart).await;
     for input in prompts {
         new_messages.push(input.deliver(&emit).await);
     }
@@ -525,13 +526,14 @@ pub async fn run_agent_loop_continue(
     stream_fn: Option<StreamFn>,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
     let queues = RunQueues::from_config(&config);
-    run_agent_loop_continue_with_queues(context, config, emit, signal, stream_fn, queues).await
+    run_agent_loop_continue_with_queues(context, config, emit.into(), signal, stream_fn, queues)
+        .await
 }
 
 pub(crate) async fn run_agent_loop_continue_with_queues(
     context: AgentContext,
     config: AgentLoopConfig,
-    emit: AgentEventSink,
+    emit: RunEventSink,
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
     queues: RunQueues,
@@ -539,8 +541,8 @@ pub(crate) async fn run_agent_loop_continue_with_queues(
     validate_continue(&context)?;
     let mut new_messages = Vec::new();
 
-    emit(AgentEvent::AgentStart).await;
-    emit(AgentEvent::TurnStart).await;
+    (emit.event)(AgentEvent::AgentStart).await;
+    (emit.event)(AgentEvent::TurnStart).await;
 
     let stream_fn = resolve_stream_fn(stream_fn)?;
     run_loop(

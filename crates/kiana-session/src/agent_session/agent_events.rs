@@ -2,9 +2,11 @@
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
 use super::*;
+use kiana_agent_core::agent_loop::QueuedMessageDelivery;
 use session_thread::log_bridge_error;
 
 mod context_bridge;
+mod subscription;
 mod telemetry;
 
 impl Core {
@@ -184,24 +186,7 @@ impl Core {
 
         self.install_context_hooks(session_id, bridge.clone());
 
-        // 订阅 agent 事件。
-        let listener: AgentListener = Arc::new(move |event, _signal| {
-            let bridge = bridge.clone();
-            Box::pin(async move {
-                if let Err(error) = bridge
-                    .dispatch_detached(move || async move {
-                        if let Some(core) = lookup_core(session_id) {
-                            core.handle_agent_event(event).await;
-                        }
-                    })
-                    .await
-                {
-                    log_bridge_error("session event dispatch failed", error);
-                }
-            })
-        });
-        let subscription = self.agent.subscribe(listener);
-        *lock(&self.subscription) = Some(subscription);
+        self.subscribe_agent_events(session_id, bridge);
     }
 
     /// 记录运行指标和用量。遥测错误不影响会话。
@@ -261,7 +246,7 @@ impl Core {
         }
     }
 
-    async fn handle_agent_event(&self, event: AgentEvent) {
+    async fn handle_agent_event(&self, event: AgentEvent, delivery: Option<QueuedMessageDelivery>) {
         // TS 里 `message_end` 的替换是原地改对象，因此 `agent_end.messages` 也看到替换后的
         // 消息；Rust 的消息是值，这里用一张 run 内映射把替换应用到 agent_end 的快照。
         let mut event = match event {
@@ -433,7 +418,10 @@ impl Core {
         // 会话持久化。
         if let AgentEvent::MessageEnd { message } = &event {
             let final_message = replaced_message.clone().unwrap_or_else(|| message.clone());
-            if self.persist_message_end(message, &final_message).is_none() {
+            if self
+                .persist_message_end(message, &final_message, delivery)
+                .is_none()
+            {
                 return;
             }
             self.record_assistant_end(&final_message);
@@ -451,6 +439,7 @@ impl Core {
         &self,
         message: &AgentMessage,
         final_message: &AgentMessage,
+        delivery: Option<QueuedMessageDelivery>,
     ) -> Option<()> {
         let mut entry_id: Option<String> = None;
         // 召回注入的 `<memory-context>` 只参与当前请求，不写会话文件。
@@ -548,9 +537,14 @@ impl Core {
         }
         self.note_message_persisted(entry_id.as_deref(), final_message);
         if let Some(entry_id) = entry_id {
-            let mut ids = lock(&self.entry_ids_by_message);
-            ids.insert(message_key(message), entry_id.clone());
-            ids.insert(message_key(final_message), entry_id);
+            {
+                let mut ids = lock(&self.entry_ids_by_message);
+                ids.insert(message_key(message), entry_id.clone());
+                ids.insert(message_key(final_message), entry_id);
+            }
+            if let Some(delivery) = delivery {
+                delivery.confirm(message);
+            }
         }
         Some(())
     }

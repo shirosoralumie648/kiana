@@ -648,6 +648,76 @@ async fn harness_does_not_record_a_queued_requirement_when_its_message_write_fai
     .await;
 }
 
+#[test]
+fn harness_keeps_persisted_queued_requirement_when_later_listener_is_cancelled() {
+    let temp = tempfile::tempdir().expect("temporary session directory");
+    let dir = temp.path().to_str().expect("UTF-8 test directory");
+    let manager = SessionManager::create(dir, Some(dir), None).expect("session manager");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let queued = "queued message before listener cancellation";
+    let (harness, subscription) = runtime.block_on(run(async {
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(manager),
+            ..Default::default()
+        })
+        .await;
+        prompt_and_capture(&harness, "materialize the transcript").await;
+        let session = &harness.session;
+        session.steer(queued.into(), None, None).await.unwrap();
+
+        let blocked = Arc::new(tokio::sync::Notify::new());
+        let reached_listener = Arc::clone(&blocked);
+        let agent = session.agent();
+        let subscription = agent.subscribe(Arc::new(move |event, _| {
+            let reached_listener = Arc::clone(&reached_listener);
+            Box::pin(async move {
+                if matches!(event, AgentEvent::MessageEnd { message } if get_message_text(&message) == queued) {
+                    reached_listener.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+        harness.set_responses(vec![faux_text_response("unexpected response")]);
+        let session = session.clone();
+        let prompt = tokio::task::spawn_local(async move {
+            session.prompt("begin the next turn".into(), Default::default()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), blocked.notified())
+            .await
+            .expect("later listener entered after session persistence");
+        assert!(!prompt.is_finished(), "later listener must still be suspended");
+        assert!(harness.session_entries().iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message(message) if get_message_text(&message.message) == queued
+        )));
+        agent.abort();
+        prompt.abort();
+        (harness, subscription)
+    }));
+    // Agent runs on a spawned runtime task even when its caller stops waiting.
+    // Shutting down the runtime drops that task with MessageEnd still suspended.
+    drop(runtime);
+    subscription.unsubscribe();
+
+    let transcript = harness.session.session_file().expect("transcript");
+    let reader = SessionManager::open_read_only(&transcript, Some(dir), None)
+        .expect("reopen transcript after cancellation");
+    let requirements = RequirementList::fold(&reader.get_branch(None));
+    let mut queued_entries = requirements
+        .entries()
+        .iter()
+        .filter(|entry| entry.text == queued);
+    assert_eq!(
+        queued_entries.next().map(|entry| entry.source),
+        Some(RequirementSource::User)
+    );
+    assert!(queued_entries.next().is_none());
+    harness.cleanup();
+}
+
 #[tokio::test]
 async fn harness_three_compactions_keep_first_round_requirement() {
     run(async {
