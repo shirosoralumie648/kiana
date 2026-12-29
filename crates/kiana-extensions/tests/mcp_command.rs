@@ -297,10 +297,12 @@ async fn lists_tools_in_normalized_order() {
 async fn list_json_is_byte_stable() {
     require_node();
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join(".kiana");
+    let cwd_dir = tempfile::tempdir_in(dir.path()).unwrap();
+    let cwd = cwd_dir.path();
+    let project = cwd.join(".kiana");
     std::fs::create_dir(&project).unwrap();
     ProjectTrustStore::new(dir.path().to_str().unwrap())
-        .set(dir.path().to_str().unwrap(), Some(true))
+        .set(cwd.to_str().unwrap(), Some(true))
         .unwrap();
     write_config(
         &project.join("mcp.json"),
@@ -311,16 +313,15 @@ async fn list_json_is_byte_stable() {
         &settings,
         json!({"deniedMcpServers": [{"serverName": "blocked"}]}),
     );
-    let with_denied = run_in(
-        dir.path(),
-        &["list", "--json"],
-        Some(json!({
+    write_config(
+        &dir.path().join("mcp.json"),
+        json!({"mcpServers": {
             "global": fixture_server(),
             "blocked": {"command": "node", "args": ["--token=secret-value"]},
-        })),
-    )
-    .await;
-    let repeated = run_in(dir.path(), &["list", "--json"], None).await;
+        }}),
+    );
+    let with_denied = run_cli(cwd, dir.path(), &["list", "--json"]).await;
+    let repeated = run_cli(cwd, dir.path(), &["list", "--json"]).await;
     assert_eq!(with_denied.exit_code, 1);
     assert_eq!(repeated.exit_code, 1);
     assert_eq!(with_denied.stderr, "");
@@ -341,13 +342,17 @@ async fn list_json_is_byte_stable() {
     insta::assert_snapshot!(
         "mcp_list_json",
         first
+            .replace(cwd.to_str().unwrap(), "<test-dir>")
             .replace(dir.path().to_str().unwrap(), "<test-dir>")
             .replace(&fixture(), "<fixture-dir>/stdio-server.mjs")
     );
 
-    let global = json!({"global": fixture_server()});
+    write_config(
+        &dir.path().join("mcp.json"),
+        json!({"mcpServers": {"global": fixture_server()}}),
+    );
     std::fs::remove_file(&settings).unwrap();
-    let pending = run_in(dir.path(), &["list", "--json"], Some(global)).await;
+    let pending = run_cli(cwd, dir.path(), &["list", "--json"]).await;
     assert_eq!(pending.exit_code, 0, "{}", pending.output);
     let report: Value = serde_json::from_str(&pending.output).unwrap();
     assert_eq!(report["servers"][1]["approval"], "pending");
@@ -358,17 +363,24 @@ async fn list_json_is_byte_stable() {
         &approvals,
         json!({"permissions": {"enabledMcpjsonServers": ["pending"]}}),
     );
-    let allowed = run_in(dir.path(), &["list", "--json"], None).await;
-    assert_eq!(allowed.exit_code, 0, "{}", allowed.output);
-    let report: Value = serde_json::from_str(&allowed.output).unwrap();
-    assert_eq!(report["servers"][1]["approval"], "allowed");
-    assert_eq!(report["servers"][1]["state"], "connected");
+    let legacy = run_cli(cwd, dir.path(), &["list", "--json"]).await;
+    assert_eq!(legacy.exit_code, 0, "{}", legacy.output);
+    let report: Value = serde_json::from_str(&legacy.output).unwrap();
+    assert_eq!(report["servers"][1]["approval"], "pending");
+    assert_eq!(report["servers"][1]["state"], "pending approval");
 
+    let login = run_cli(cwd, dir.path(), &["login", "pending"]).await;
+    assert_eq!(login.exit_code, 1);
+    assert!(
+        login
+            .stderr
+            .contains("Review it in the terminal's /mcp panel.")
+    );
     write_config(
         &approvals,
         json!({"permissions": {"disabledMcpjsonServers": ["pending"]}}),
     );
-    let rejected = run_in(dir.path(), &["list", "--json"], None).await;
+    let rejected = run_cli(cwd, dir.path(), &["list", "--json"]).await;
     assert_eq!(rejected.exit_code, 1, "{}", rejected.output);
     let report: Value = serde_json::from_str(&rejected.output).unwrap();
     assert_eq!(report["servers"][1]["approval"], "denied");

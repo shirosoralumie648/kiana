@@ -98,6 +98,9 @@ impl Ui {
         y: usize,
     ) -> Vec<String> {
         if cap == 0 {
+            if kind == Picker::Resources {
+                self.hide_resource_details();
+            }
             return vec![];
         }
         if kind == Picker::Panel(super::Panel::Authorize) {
@@ -166,6 +169,9 @@ impl Ui {
             items.len()
         );
         let mut lines = vec![];
+        if cap <= 1 && kind == Picker::Resources {
+            self.hide_resource_details();
+        }
         if cap > 1 && matches!(kind, Picker::Resources | Picker::Skills) {
             return self.resource_lines(&title, w, cap, hits, y);
         }

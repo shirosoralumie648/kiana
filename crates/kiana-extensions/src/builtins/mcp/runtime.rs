@@ -68,7 +68,10 @@
 //! `with_client`、`open`、`close`）→ `McpToolCaller`/`McpResourceServer` 两个实现。
 
 mod tool_dispatch;
+pub(super) const PROJECT_APPROVAL_CHANGED: &str = "McpProjectApprovalChanged";
+
 mod transport_setup;
+use transport_setup::oauth_settings_for;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -85,7 +88,7 @@ use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use kiana_config::resolve_config_value::resolve_config_value_or_throw;
 use kiana_core::config::VERSION;
-use kiana_core::mcp_servers::{McpClientRegistration, McpServerConfig};
+use kiana_core::mcp_servers::McpServerConfig;
 use kiana_json::js_string::{is_truthy, js_string};
 use kiana_mcp::auth_provider::{AuthProvider, McpTransportError};
 use kiana_mcp::client::{ConnectionState, Roots};
@@ -915,6 +918,7 @@ struct ConnectionInner {
     log: Option<Arc<McpServerLog>>,
     client: Mutex<Option<Arc<McpClient>>>,
     opening: tokio::sync::Mutex<Option<ConnectFuture>>,
+    project_access: OnceLock<super::approval::ProjectAccess>,
     shutdown: CancellationToken,
     stderr_tail: Mutex<Option<String>>,
     oauth_provider: Option<Arc<McpAuthProvider>>,
@@ -982,87 +986,6 @@ impl AuthProvider for ProviderTokenAuth {
             None => None,
         }
     }
-}
-
-/// 服务器的 OAuth 设置（clientSecret 每次调用重新解析）。
-///
-/// TS: `"url" in config ? config.oauth : undefined`——stdio 条目带 `url` 时，`oauth` 也来自
-/// 未校验的输入对象。
-fn oauth_settings_for(entry: &McpServerEntry) -> Result<McpOAuthSettings, String> {
-    let config = config_to_value(&entry.config);
-    if !config.contains_key("url") {
-        return Ok(McpOAuthSettings::default());
-    }
-    oauth_settings_from_value(&entry.name, config.get("oauth"))
-}
-
-/// `oauthSettings()` 的字段读取（`oauth` 已按 JS truthiness/属性语义处理）。
-fn oauth_settings_from_value(
-    name: &str,
-    oauth: Option<&Value>,
-) -> Result<McpOAuthSettings, String> {
-    let Some(oauth) = oauth else {
-        return Ok(McpOAuthSettings::default());
-    };
-    // TS: `if (!oauth) return {}`；truthy 的非对象值上所有字段都是 `undefined`。
-    if !is_truthy(Some(oauth)) {
-        return Ok(McpOAuthSettings::default());
-    }
-    let Some(oauth) = oauth.as_object() else {
-        return Ok(McpOAuthSettings::default());
-    };
-    let client_secret = match oauth.get("clientSecret") {
-        None => None,
-        // TS 只跳过 `undefined`；`null`/非字符串会进 `resolveConfigValueOrThrow`，在
-        // `config.startsWith` 抛 TypeError。
-        Some(Value::String(secret)) => Some(
-            resolve_config_value_or_throw(
-                secret,
-                &format!("MCP server \"{name}\" oauth.clientSecret"),
-                None,
-            )
-            .map_err(|error| error.to_string())?,
-        ),
-        Some(_) => return Err("config.startsWith is not a function".to_string()),
-    };
-    // TS: `authServerMetadataUrl ? new URL(...) : undefined`。
-    let auth_server_metadata_url = match oauth.get("authServerMetadataUrl") {
-        Some(url) if is_truthy(Some(url)) => {
-            Some(Url::parse(&js_string(Some(url))).map_err(|_| "Invalid URL".to_string())?)
-        }
-        _ => None,
-    };
-    // 其余字段只有类型匹配才生效：字符串字段用 `as_str`；`callbackPort` 用 `as_u64` 且必须
-    // 能放进 `u16`；`clientRegistration` 只识别 "dcr"/"cimd"，其它值等价于未设置。
-    Ok(McpOAuthSettings {
-        client_id: oauth
-            .get("clientId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        client_secret,
-        callback_port: oauth
-            .get("callbackPort")
-            .and_then(Value::as_u64)
-            .and_then(|port| u16::try_from(port).ok()),
-        callback_url: oauth
-            .get("callbackUrl")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        scope: oauth
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        client_name: oauth
-            .get("clientName")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        client_registration: match oauth.get("clientRegistration").and_then(Value::as_str) {
-            Some("dcr") => Some(McpClientRegistration::Dcr),
-            Some("cimd") => Some(McpClientRegistration::Cimd),
-            _ => None,
-        },
-        auth_server_metadata_url,
-    })
 }
 
 /// 服务器 URL（仅当它用 OAuth 时，按 JS truthiness 取值）。
@@ -1174,6 +1097,7 @@ impl McpServerConnection {
                 log: options.log.map(Arc::new),
                 client: Mutex::new(None),
                 opening: tokio::sync::Mutex::new(None),
+                project_access: OnceLock::new(),
                 shutdown: CancellationToken::new(),
                 stderr_tail: Mutex::new(None),
                 oauth_provider,
@@ -1271,6 +1195,41 @@ impl McpServerConnection {
     /// 最近一次 OAuth 挑战（快照）。
     pub fn challenge(&self) -> Option<OAuthChallenge> {
         read_lock(&self.fields.challenge).clone()
+    }
+
+    /// Install before exposing a project connection to request dispatch.
+    pub(super) fn protect_project_requests(
+        &self,
+        agent_dir: &Path,
+        cwd: &Path,
+    ) -> std::io::Result<()> {
+        if self.entry.scope != Some(super::config::McpServerScope::Project) {
+            return Ok(());
+        }
+        let access = super::approval::ProjectAccess::new(&self.entry, agent_dir, cwd)?;
+        self.inner
+            .project_access
+            .set(access)
+            .map_err(|_| std::io::Error::other("project guard already installed"))
+    }
+
+    pub(super) fn shutdown_signal(&self) -> CancellationToken {
+        self.inner.shutdown.clone()
+    }
+
+    fn require_project_access(&self) -> Result<(), McpTransportError> {
+        if self
+            .inner
+            .project_access
+            .get()
+            .is_some_and(|access| !access.allowed(&self.entry.name))
+        {
+            return Err(McpTransportError::named(
+                PROJECT_APPROVAL_CHANGED,
+                "Project MCP approval was revoked or changed. Open /mcp to review.",
+            ));
+        }
+        Ok(())
     }
 
     fn closed(&self) -> bool {
@@ -1384,6 +1343,7 @@ impl McpServerConnection {
                 self.entry.name
             )));
         }
+        self.require_project_access()?;
         // 快路径：连接仍然可用时直接复用，不碰 opening 锁。
         if let Some(client) = self.current_client()
             && client.connection_state() == ConnectionState::Connected
@@ -1394,7 +1354,9 @@ impl McpServerConnection {
         let mut guard = self.inner.opening.lock().await;
         if let Some(flight) = guard.clone() {
             drop(guard);
-            return flight.await;
+            let client = flight.await?;
+            self.require_project_access()?;
+            return Ok(client);
         }
         // 新建 flight；future 自己负责在结束（成功或失败）时清空槽，让后续调用可以重试。
         let this = self.clone();
@@ -1415,7 +1377,9 @@ impl McpServerConnection {
                 let _ = driver.await;
             });
         }
-        flight.await
+        let client = flight.await?;
+        self.require_project_access()?;
+        Ok(client)
     }
 
     /// 用新凭据重新连接（例如登录之后）。
@@ -1548,6 +1512,8 @@ impl McpServerConnection {
         };
         let mut attempt = 0usize;
         loop {
+            self.require_project_access()
+                .map_err(|error| self.connect_failed(error))?;
             // 清掉上一轮的 stderr 尾部，避免失败文案混入旧输出。
             self.set_stderr_tail(None);
             match self.connect_once().await {
@@ -1770,12 +1736,7 @@ impl McpServerConnection {
             .tools_refresh_generation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.closed() {
-            return Err(McpTransportError::new("shut down while connecting"));
-        }
-        if client.connection_state() != ConnectionState::Connected {
-            return Err(McpTransportError::new("connection closed during setup"));
-        }
+        self.check_ready_to_publish(client)?;
         // 4) 先登记 current_client（后续请求才能复用），再发布其余字段。
         self.set_current_client(Some(Arc::clone(client)));
         self.set_tools(tools);
@@ -1820,6 +1781,11 @@ impl McpServerConnection {
         } else {
             ServerState::Failed
         });
+        if error.name() == PROJECT_APPROVAL_CHANGED {
+            self.set_error(Some(error.to_string()));
+            self.changed();
+            return error;
+        }
         let message = match self.stderr_tail() {
             Some(tail) => format!("{}\n{}", error_message(&error), tail),
             None => error_message(&error),
@@ -1854,6 +1820,10 @@ impl McpServerConnection {
     ///
     /// 只有当前客户端的最新刷新可以更新工具或错误。回调在释放锁后触发。
     async fn refresh_tools(&self, client: Arc<McpClient>, generation: u64) {
+        if self.require_project_access().is_err() {
+            return;
+        }
+
         let result = client.list_tools(&McpRequestOptions::new()).await;
         let tools_changed = {
             let latest = self
@@ -1897,6 +1867,10 @@ impl McpServerConnection {
     /// 不改 state；成功后复用 `on_tools` 回调，让扩展重新注册 prompt 命令（命令按名字覆盖，
     /// 已删除的 prompt 由命令处理器在调用时判定“不再可用”）。
     async fn refresh_prompts(&self, client: Arc<McpClient>) {
+        if self.require_project_access().is_err() {
+            return;
+        }
+
         match client.list_prompts(&McpRequestOptions::new()).await {
             Ok(prompts) => {
                 if !self.is_current_client(&client) || self.closed() {

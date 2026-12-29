@@ -77,6 +77,37 @@ fn redact_stdio_args(args: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<Str
         .collect()
 }
 
+fn redact_review_url(arg: String) -> String {
+    if !arg.contains("://") {
+        return arg;
+    }
+    let (prefix, url) = match arg.split_once('=') {
+        Some((flag, url)) if flag.starts_with('-') => (Some(flag), url),
+        _ => (None, arg.as_str()),
+    };
+    let url = redact_url_for_display(url);
+    prefix.map_or_else(|| url.clone(), |flag| format!("{flag}={url}"))
+}
+
+/// Review preserves the boundary between the command and each argument.
+pub(super) fn review_transport(entry: &McpServerEntry) -> String {
+    match &entry.config {
+        McpServerConfig::Stdio(config) => {
+            let command = if config.command.starts_with('!') {
+                REDACTED_CONFIG_VALUE.to_owned()
+            } else {
+                redact_secrets(&config.command).0
+            };
+            let argv: Vec<_> = std::iter::once(command)
+                .chain(redact_stdio_args(config.args.iter().flatten()))
+                .map(redact_review_url)
+                .collect();
+            kiana_json::js_object::stringify(&serde_json::json!(argv))
+        }
+        McpServerConfig::Http(config) => redact_url_for_display(&config.url),
+    }
+}
+
 pub(super) fn describe_transport(entry: &McpServerEntry, config: &Map<String, Value>) -> Value {
     if let Some(url) = config.get("url") {
         return match url {
@@ -120,7 +151,17 @@ pub(super) fn display_config(config: &Map<String, Value>) -> Map<String, Value> 
 
 pub(super) fn safe_diagnostic(entry: &McpServerEntry, error: String) -> String {
     let config = config_to_value(&entry.config);
-    redact_connection_error(error, entry, &config, &display_config(&config))
+    let mut display = display_config(&config);
+    if entry.scope == Some(super::config::McpServerScope::Project) {
+        for field in ["headers", "env"] {
+            if let Some(values) = display.get_mut(field).and_then(Value::as_object_mut) {
+                for value in values.values_mut() {
+                    *value = Value::String(REDACTED_CONFIG_VALUE.into());
+                }
+            }
+        }
+    }
+    redact_connection_error(error, entry, &config, &display)
 }
 
 /// 连接错误可能重复远端地址，或包含子进程写到 stderr 的配置值。
