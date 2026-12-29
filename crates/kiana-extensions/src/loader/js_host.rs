@@ -2804,10 +2804,6 @@ mod child {
         }
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "JS 宿主子进程需保留 stdio、环境与生命周期管理语义"
-    )]
     fn spawn_managed(
         program: &str,
         args: &[String],
@@ -2824,6 +2820,7 @@ mod child {
                 StdioMode::Pipe => Stdio::piped(),
                 StdioMode::Inherit => Stdio::inherit(),
             };
+            #[expect(clippy::disallowed_methods, reason = "子进程需管理进程组")]
             let mut command = tokio::process::Command::new(program);
             command
                 .args(args)
