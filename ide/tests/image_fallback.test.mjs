@@ -1253,4 +1253,24 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
   assert.ok(element('modelSwitchError').textContent.includes('支持图片的模型'));
   element('modelBack').onclick();
   assert.equal(posted.at(-1).action, 'switchModelBack');
+
+  for (const [id, typed] of [
+    [101, ''],
+    [102, 'B 的新草稿'],
+  ]) {
+    emit({ conversationId: 's1' });
+    element('prompt').value = 'A 的原文 ' + id;
+    element('send').onclick();
+    assert.equal(posted.at(-1).action, 'send');
+    assert.equal(posted.at(-1).conversationId, 's1');
+    assert.equal(posted.at(-1).mode, 'agent');
+    emit({ conversationId: 's2' });
+    element('prompt').value = typed;
+    emit({ conversationId: 's2' });
+    assert.equal(element('prompt').value, typed);
+    emit({ conversationId: 's1', unsent: { id, text: 'A 的原文 ' + id } });
+    assert.equal(element('prompt').value, 'A 的原文 ' + id);
+    emit({ conversationId: 's2' });
+    assert.equal(element('prompt').value, typed);
+  }
 });
