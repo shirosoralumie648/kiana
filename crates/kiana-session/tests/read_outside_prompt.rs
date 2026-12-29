@@ -599,13 +599,13 @@ async fn reject_with_reason_continues_turn_and_skips_later_modifying_calls() {
 async fn continue_after_reject_keeps_running_and_asks_model_to_stop_or_ask() {
     run(async {
         let h = create_harness(HarnessOptions::default()).await;
-        h.session.set_permission_mode(PermissionMode::Workspace);
+        h.session.set_permission_mode(PermissionMode::Default);
         assert!(!h.session.continue_after_reject());
         h.session.set_continue_after_reject(true);
         assert!(h.session.continue_after_reject());
         let outside = tempfile::tempdir().unwrap();
         let p1 = outside.path().join("blocked.txt");
-        let p2 = outside.path().join("allowed.txt");
+        let p2 = h.temp_dir.path().join("allowed.txt");
         let p1_str = p1.to_string_lossy().into_owned();
         let p2_str = p2.to_string_lossy().into_owned();
         let ui = CardUi::new(vec![
@@ -643,6 +643,19 @@ async fn continue_after_reject_keeps_running_and_asks_model_to_stop_or_ask() {
         assert_eq!(h.faux.state().call_count(), 2, "开启拒绝后继续不应停本轮");
         assert_eq!(ui.calls(), 2, "开启后同批后面的调用照常询问");
         assert!(!p1.exists());
+        let is_error = h
+            .session
+            .messages()
+            .into_iter()
+            .find_map(|message| match message {
+                AgentMessage::Standard(Message::ToolResult(result))
+                    if result.tool_call_id == "call-allowed" =>
+                {
+                    Some(result.is_error)
+                }
+                _ => None,
+            });
+        assert_eq!(is_error, Some(false), "获批的合法写入应成功");
         assert_eq!(
             std::fs::read_to_string(&p2).unwrap(),
             "allowed content",

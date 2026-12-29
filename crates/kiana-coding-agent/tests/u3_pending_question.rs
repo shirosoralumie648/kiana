@@ -240,8 +240,15 @@ async fn pending_default_question_stays_out_of_the_way_until_the_user_answers() 
     assert!(
         requests
             .iter()
-            .map(|request| kiana_json::stringify(&body_text(request)))
-            .any(|text| text.contains("usedDefaults") && text.contains("pending\":true")),
+            .map(body_text)
+            .flat_map(|body| body["messages"].as_array().cloned().unwrap_or_default())
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| {
+                message["content"]
+                    .as_str()
+                    .and_then(|content| serde_json::from_str::<Value>(content).ok())
+            })
+            .any(|result| result["usedDefaults"] == true && result["pending"] == true),
         "the model saw the pending default result"
     );
     terminal.quit();

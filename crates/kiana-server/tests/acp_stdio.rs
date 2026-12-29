@@ -160,6 +160,7 @@ async fn v1_file_tools_carry_diffs_locations_and_chinese_permission_options() {
             "write",
             json!({"path": "created.txt", "content": "permission test"}),
         ),
+        tool_call_step("read-1", "read", json!({"path": "note.txt"})),
         tool_call_step(
             "edit-1",
             "edit",
@@ -229,9 +230,13 @@ async fn v1_file_tools_carry_diffs_locations_and_chinese_permission_options() {
                 let mut announced = 0;
                 let mut in_progress = 0;
                 let mut completed_count = 0;
+                let mut read_completed = false;
                 for update in &collected {
                     match update {
                         SessionUpdate::ToolCall(call) => {
+                            if call.tool_call_id.0.as_ref() == "edit-1" {
+                                assert!(read_completed, "edit must follow a successful read");
+                            }
                             let Some((path, old_text, new_text)) =
                                 tool_diff_expectation(call.tool_call_id.0.as_ref(), &check_cwd)
                             else {
@@ -248,6 +253,12 @@ async fn v1_file_tools_carry_diffs_locations_and_chinese_permission_options() {
                             announced += 1;
                         }
                         SessionUpdate::ToolCallUpdate(update) => {
+                            if update.tool_call_id.0.as_ref() == "read-1" {
+                                if update.fields.status == Some(ToolCallStatus::Completed) {
+                                    read_completed = true;
+                                }
+                                continue;
+                            }
                             let Some((path, old_text, new_text)) =
                                 tool_diff_expectation(update.tool_call_id.0.as_ref(), &check_cwd)
                             else {
@@ -280,6 +291,7 @@ async fn v1_file_tools_carry_diffs_locations_and_chinese_permission_options() {
                         _ => {}
                     }
                 }
+                assert!(read_completed, "edit must follow a successful read");
                 assert_eq!(announced, 2);
                 assert_eq!(in_progress, 2);
                 assert_eq!(completed_count, 2);

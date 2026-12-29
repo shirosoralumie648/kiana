@@ -1019,6 +1019,9 @@ async fn ask_user_default_mode_keeps_at_most_sixteen_pending_questions() {
 async fn ask_user_default_answer_does_not_grant_permissions() {
     common::run(async {
         let harness = common::create_harness(common::HarnessOptions::default()).await;
+        // Default asks for a workspace write; without a UI it is denied unless
+        // the answer incorrectly created an approval. ReadOnly would mask that bug.
+        harness.session.set_permission_mode(PermissionMode::Default);
         let tool = harness.session.ask_user_tool_definition();
         let result = execute(
             &tool,
