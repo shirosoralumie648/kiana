@@ -5,7 +5,7 @@ use super::store::valid_id;
 use super::*;
 use kiana_protocol::mesh_sync::relay::{
     MeshTaskStatus,
-    work::{WorkDecision, WorkMessage, WorkResult, WorkState},
+    work::{WorkDecision, WorkMessage, WorkResult, WorkState, valid_deny_reason},
 };
 
 impl Ticket {
@@ -317,13 +317,11 @@ impl Desk {
             .position(|a| a.request_id == request && a.expires_at > now)
             .ok_or(Error::Conflict)?;
         let card = &ticket.approvals[pos];
-        if reason.as_deref().is_some_and(|s| !text_ok(s, 512))
-            || !match decision {
-                WorkDecision::Deny => true,
-                WorkDecision::Once => confirmed && card.allow_once,
-                WorkDecision::Ticket => confirmed && card.allow_ticket,
-            }
-        {
+        if !match decision {
+            WorkDecision::Deny => reason.as_deref().is_some_and(valid_deny_reason),
+            WorkDecision::Once => reason.is_none() && confirmed && card.allow_once,
+            WorkDecision::Ticket => reason.is_none() && confirmed && card.allow_ticket,
+        } {
             return Err(Error::Invalid);
         }
         let device = ticket.device.clone().ok_or(Error::Conflict)?;

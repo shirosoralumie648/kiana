@@ -2,7 +2,7 @@
 //! loopback admission, bearer validation, bounded HTTP reader and WP21
 //! approval.decide. It never exposes pairing, other RPCs or project output.
 use super::*;
-use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
+use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision, valid_deny_reason};
 use kiana_session::personal_home::portfolio::approvals::EditorOwner;
 use kiana_session::{
     agent_session::{AgentSession, AgentSessionEvent, AgentSessionUnsubscribe},
@@ -111,7 +111,7 @@ fn parse_decision(bytes: &[u8]) -> Option<(String, ApprovalDecide)> {
             && decision
                 .reason
                 .as_deref()
-                .is_none_or(|reason| reason.trim().is_empty()))
+                .is_none_or(|reason| !valid_deny_reason(reason)))
     {
         return None;
     }
@@ -440,4 +440,38 @@ async fn bind_channel(
         stop,
         unsubscribe,
     })
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+
+    #[test]
+    fn device_parser_and_relay_validator_accept_the_same_reason() {
+        for (reason, expected) in [
+            ("这次只留草稿", true),
+            ("请检查 sk-test", true),
+            ("sk-123456789012", false),
+            ("sk-\u{feff}12345678901", false),
+            ("token=secret", false),
+            (" ", false),
+            ("\u{feff}", false),
+            ("带\u{202e}方向", false),
+            ("两行\n文字", false),
+        ] {
+            let params = ApprovalDecide {
+                approval_id: "request".into(),
+                decision_seq: 0,
+                decision: ApprovalDecision::Deny,
+                scope: None,
+                reason: Some(reason.into()),
+                idempotency_key: None,
+            };
+            let request = json!({"v":TRANSPORT_VERSION,"schema_version":SCHEMA_VERSION,
+                "method":"approval.decide","id":"request","params":params});
+            let bytes = kiana_json::stringify_native(&request).into_bytes();
+            assert_eq!(valid_deny_reason(reason), expected, "{reason:?}");
+            assert_eq!(parse_decision(&bytes).is_some(), expected, "{reason:?}");
+        }
+    }
 }

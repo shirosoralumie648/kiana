@@ -185,6 +185,8 @@ Work v3 的 `BeginTopLevelRun` 与 `FinishTopLevelRun` 将活动 Run 和终态�
 
 ### 工具审批
 
+**在做**（#784，最后核对 2026-12-29）：手机拒绝须填写用户自己的理由；账号在移除待决卡前按设备相同规则校验，拒绝空白、超长、控制字符和疑似凭据。设备接收与实际应用状态的可靠回执仍待实现。
+
 **已实现**。Worker 的操作请求由普通工具权限层判定。交互会话有可用审批通道时，PM 委派使用 Interactive approval。没有通道时走 Headless 策略，不会无限等待一个不可见的用户界面。待决、批准待执行、拒绝与过期的审批状态按 Work UID、会话内 Work ID 和 Run ID 关联。
 
 审批批准仅允许操作继续，不表示操作已执行。实际 dispatch、工具结果和终态回执分别记录。`:work runs` 的文本输出会显示当前会话分支中可以同时匹配工作和运行的审批投影。见 [approval.rs](../../crates/kiana-session/src/agent_session/approval.rs) 与 [run_approvals.rs](../../crates/kiana-session/src/work_engine/run_approvals.rs)。
