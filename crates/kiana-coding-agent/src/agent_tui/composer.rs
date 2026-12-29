@@ -20,6 +20,9 @@ impl Ui {
                 self.notice.clear();
                 return self.queue.toggle();
             }
+            Action::Swap if self.recovered_steer => {
+                return Err("请先发送或清空取回的追加，再暂存文字。".into());
+            }
             Action::Swap if !self.images.is_empty() => {
                 return Err("请先发送或移除图片，再暂存文字。".into());
             }
@@ -102,6 +105,9 @@ impl Ui {
             return Ok(());
         }
         let text = self.draft.text.clone();
+        if self.reclaim_paths && (files::has_inline_mention(&text) || self.images.is_empty()) {
+            return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
+        }
         if self.keep_text_path.as_ref() != Some(&text) && text.trim_start().starts_with('/')
             || matches!(text.split_whitespace().next(), Some(":work" | ":runtime"))
         {
@@ -142,6 +148,9 @@ impl Ui {
 
     pub(super) fn enqueue(&mut self) -> Result<(), String> {
         self.ensure_writable()?;
+        if self.reclaim_paths {
+            return Err("请先移除路径引用并重新附图，不能排队这条消息。".into());
+        }
         self.queue.sync_edit(self.draft.was_cleared());
         let body = self.draft.text.trim();
         if self.references.iter().any(|r| r.included(body)) {
@@ -189,8 +198,12 @@ impl Ui {
         // send 会读取当前附件。先移出再无条件还原，既防止把新草稿的图片误发给旧请求，
         // 也保证发送失败时用户仍能继续编辑这份草稿。
         let images = std::mem::take(&mut self.images);
+        let reclaim_paths = std::mem::take(&mut self.reclaim_paths);
+        let recovered_steer = std::mem::take(&mut self.recovered_steer);
         let result = self.send(rpc, &body).await;
         self.images = images;
+        self.reclaim_paths = reclaim_paths;
+        self.recovered_steer = recovered_steer;
         if let Err(e) = result {
             self.queue.pause();
             self.notice = e;

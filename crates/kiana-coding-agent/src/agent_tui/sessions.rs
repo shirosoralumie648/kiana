@@ -14,6 +14,9 @@ pub(super) struct Inputs {
     images: Vec<Value>,
     queue: Queue,
     references: Vec<files::Reference>,
+    rejected_steering: VecDeque<turn::SteerDraft>,
+    reclaim_paths: bool,
+    recovered_steer: bool,
 }
 
 #[derive(Default)]
@@ -37,11 +40,33 @@ impl Sessions {
                 || !input.images.is_empty()
                 || !input.references.is_empty()
                 || !input.queue.is_empty()
+                || !input.rejected_steering.is_empty()
+                || input.recovered_steer
                 || input
                     .stash
                     .as_ref()
                     .is_some_and(|draft| !draft.text.is_empty())
         })
+    }
+
+    pub(super) fn steer_usage(&self) -> (usize, usize) {
+        self.drafts
+            .values()
+            .fold((0usize, 0usize), |(count, bytes), input| {
+                let count = count
+                    .saturating_add(input.rejected_steering.len())
+                    .saturating_add(usize::from(input.recovered_steer));
+                let bytes = input
+                    .rejected_steering
+                    .iter()
+                    .fold(bytes, |sum, draft| sum.saturating_add(draft.bytes()));
+                let bytes = if input.recovered_steer {
+                    bytes.saturating_add(turn::snapshot_bytes(&input.images))
+                } else {
+                    bytes
+                };
+                (count, bytes)
+            })
     }
 
     pub(super) fn cancel(&mut self) {
@@ -95,6 +120,8 @@ impl Ui {
             || self.stash.is_some()
             || !self.images.is_empty()
             || !self.queue.is_empty()
+            || !self.rejected_steering.is_empty()
+            || self.recovered_steer
         {
             self.queue.pause();
             self.sessions.drafts.insert(
@@ -105,6 +132,9 @@ impl Ui {
                     images: std::mem::take(&mut self.images),
                     queue: std::mem::take(&mut self.queue),
                     references: std::mem::take(&mut self.references),
+                    rejected_steering: std::mem::take(&mut self.rejected_steering),
+                    reclaim_paths: std::mem::take(&mut self.reclaim_paths),
+                    recovered_steer: std::mem::take(&mut self.recovered_steer),
                 },
             );
         }
@@ -115,6 +145,9 @@ impl Ui {
         self.images = inputs.images;
         self.queue = inputs.queue;
         self.references = inputs.references;
+        self.rejected_steering = inputs.rejected_steering;
+        self.reclaim_paths = inputs.reclaim_paths;
+        self.recovered_steer = inputs.recovered_steer;
         self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();
         self.bash.mode = false;
