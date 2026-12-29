@@ -194,6 +194,8 @@ cargo test -p kiana-ai --tests -- <相关测试>:: --nocapture
 
 ### 10.4 看不到日志
 
+启动和退出、诊断计数及无界面记忆回执使用 tracing；记忆回执只记录发生事件，不记录正文。其他旧调用点仍待迁移（#523）。
+
 代码只用 `tracing` 打点。进程启动后，`kiana.log` 是 tracing 的默认输出：警告和错误不设环境变量
 就会写进 `<agentDir>/logs/kiana.log`，格式仍是 `<时间> <级别> <target>: <消息>`，沿用 8 MiB × 5 份
 轮转和只写元数据的隐私规则。`KIANA_LOG` 只控制这个文件的级别（`off`/`error`/`warn`/`info`/`debug`/`trace`，

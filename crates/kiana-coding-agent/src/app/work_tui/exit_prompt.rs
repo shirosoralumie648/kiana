@@ -111,10 +111,9 @@ impl Ui {
             1 => {
                 let session = self.session.clone();
                 if !crate::terminal_ui::signals::settle_after_abort(&session).await {
-                    kiana_config::logging::log(
-                        kiana_config::logging::LogLevel::Warn,
-                        "kiana::terminal",
-                        "停止时等待任务收尾超时，直接退出。",
+                    kiana_core::tracing::warn!(
+                        target: "kiana::terminal",
+                        "停止时等待任务收尾超时，直接退出。"
                     );
                 }
                 self.quit = true;
