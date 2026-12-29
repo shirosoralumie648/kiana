@@ -359,7 +359,7 @@ fn echo_response() -> FauxResponseStep {
 /// TS: "routes each request, including retries, while the selection stays virtual"
 #[tokio::test]
 async fn routes_each_request_including_retries_while_the_selection_stays_virtual() {
-    run(async {
+    run(Box::pin(async {
         let routed = create_routed_harness(
             Arc::new(default_route),
             HarnessOptions {
@@ -418,7 +418,7 @@ async fn routes_each_request_including_retries_while_the_selection_stays_virtual
                 .context_window,
             50_000
         );
-    })
+    }))
     .await;
 }
 
@@ -526,7 +526,7 @@ fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
 /// TS: "routes requests after extension messages as continuations"
 #[tokio::test]
 async fn routes_requests_after_extension_messages_as_continuations() {
-    run(async {
+    run(Box::pin(async {
         let continued = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&continued);
         let routed = create_routed_harness(
@@ -578,14 +578,14 @@ async fn routes_requests_after_extension_messages_as_continuations() {
             routed.reasons(),
             vec![ModelRouteReason::User, ModelRouteReason::Continuation]
         );
-    })
+    }))
     .await;
 }
 
 /// TS: "routes the first request of a prompt as a user turn when extension messages follow the prompt"
 #[tokio::test]
 async fn routes_the_first_request_of_a_prompt_as_user_when_extension_messages_follow() {
-    run(async {
+    run(Box::pin(async {
         let routed = create_routed_harness(
             Arc::new(default_route),
             HarnessOptions {
@@ -624,16 +624,34 @@ async fn routes_the_first_request_of_a_prompt_as_user_when_extension_messages_fo
         routed.prompt("again").await;
 
         let messages = routed.harness.session.messages();
-        assert_eq!(
-            messages[messages.len() - 2].role(),
-            "custom",
-            "context ends with the extension message"
-        );
+        let user_index = messages
+            .iter()
+            .rposition(|message| message.role() == "user" && get_message_text(message) == "again")
+            .expect("second user prompt");
+        let extension_index = messages
+            .iter()
+            .enumerate()
+            .skip(user_index + 1)
+            .find_map(|(index, message)| match message {
+                kiana_agent_core::types::AgentMessage::Custom(object)
+                    if object.get("customType").and_then(Value::as_str) == Some("context") =>
+                {
+                    Some(index)
+                }
+                _ => None,
+            })
+            .expect("extension context follows the second user prompt");
+        assert_eq!(messages.last().expect("response").role(), "assistant");
+        // #473 may append a prompt snapshot note after the extension message.
+        assert!(messages[extension_index + 1..messages.len() - 1]
+            .iter()
+            .all(|message| message.role() == "user"
+                && get_message_text(message).starts_with("Session context changed (the earlier system prompt and messages are unchanged):")));
         assert_eq!(
             routed.reasons(),
             vec![ModelRouteReason::User, ModelRouteReason::User]
         );
-    })
+    }))
     .await;
 }
 
@@ -966,7 +984,7 @@ fn large_window_control_between_turns() {
 /// TS: "stores router state on the branch and passes it to later requests"
 #[tokio::test]
 async fn stores_router_state_on_the_branch_and_passes_it_to_later_requests() {
-    run(async {
+    run(Box::pin(async {
         let states: Arc<Mutex<Vec<Option<Value>>>> = Arc::new(Mutex::new(Vec::new()));
         let states_for_route = Arc::clone(&states);
         let route: RouteFn = Arc::new(move |request, ctx| {
@@ -1051,14 +1069,14 @@ async fn stores_router_state_on_the_branch_and_passes_it_to_later_requests() {
             ]
         );
         assert_eq!(stored().len(), 2);
-    })
+    }))
     .await;
 }
 
 /// TS: "does not route compactions that an extension supplies"
 #[tokio::test]
 async fn does_not_route_compactions_that_an_extension_supplies() {
-    run(async {
+    run(Box::pin(async {
         let route: RouteFn = Arc::new(|request, ctx| {
             if request.reason == ModelRouteReason::Direct {
                 return Box::pin(async { Err(VirtualModelRouteError::new("router unavailable")) });
@@ -1090,14 +1108,14 @@ async fn does_not_route_compactions_that_an_extension_supplies() {
             routed.reasons(),
             vec![ModelRouteReason::User, ModelRouteReason::User]
         );
-    })
+    }))
     .await;
 }
 
 /// TS: "routes compaction summaries to the resolved model"
 #[tokio::test]
 async fn routes_compaction_summaries_to_the_resolved_model() {
-    run(async {
+    run(Box::pin(async {
         let routed = create_routed_harness(
             Arc::new(default_route),
             HarnessOptions {
@@ -1148,6 +1166,6 @@ async fn routes_compaction_summaries_to_the_resolved_model() {
             lock(&summaries).clone(),
             vec!["large:low".to_string(), "large:low".to_string()]
         );
-    })
+    }))
     .await;
 }
