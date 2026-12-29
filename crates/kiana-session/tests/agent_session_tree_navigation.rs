@@ -75,7 +75,10 @@ async fn should_navigate_to_user_message_and_put_text_in_editor() {
             .unwrap();
         let tree = harness.session_manager().get_tree();
         assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].entry.kind(), "message");
+        assert!(matches!(
+            &tree[0].entry,
+            SessionEntry::Custom(entry) if entry.custom_type == "kiana.prompt.snapshot"
+        ));
         let root = user_entries(&harness)
             .into_iter()
             .next()

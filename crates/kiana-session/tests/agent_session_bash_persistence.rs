@@ -530,6 +530,7 @@ async fn persists_user_assistant_tool_result_and_custom_messages_in_order() {
                 "custom_message",
                 "custom",
                 "custom",
+                "custom", // frozen prompt snapshot
                 "message",
                 "message",
                 "message",

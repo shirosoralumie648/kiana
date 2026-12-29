@@ -689,6 +689,7 @@ async fn readonly_json_keys_and_values_are_stable() {
                         "cacheWrite",
                         "total",
                         "cacheHitRate",
+                        "cacheReadEvidence",
                         "contextPercent",
                     ][..],
                 ),
@@ -749,7 +750,10 @@ async fn readonly_json_keys_and_values_are_stable() {
                         value,
                         json!({
                             "input": 20, "output": 50, "cacheRead": 80, "cacheWrite": 40,
-                            "total": 190, "cacheHitRate": "57%", "contextPercent": null
+                            "total": 190, "cacheHitRate": "n/a",
+                            "cacheReadEvidence": {"reportedRead": 0, "reportedPrompt": 0,
+                                "reportedRequests": 0, "unreportedRequests": 0, "legacyUnknown": true},
+                            "contextPercent": null
                         })
                     ),
                     "/context --json" => assert_eq!(

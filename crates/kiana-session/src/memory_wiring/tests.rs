@@ -1653,9 +1653,21 @@ async fn phase1_caps_the_transcript_at_the_last_two_hundred_messages() {
     extractor.extract(&transcript).await.unwrap();
     let users = lock(&bridge.users);
     assert_eq!(users.len(), 1);
+    let timed = TimedTranscript {
+        transcript,
+        spoken_at: Vec::new(),
+    };
+    let rendered = phase1::render_messages(&timed, 100_000);
+    let expected: String = (50..250)
+        .map(|index| format!("[{index}] u (spoken_at: unknown): \n"))
+        .collect();
+    assert_eq!(rendered, expected);
+    let last_two = "[248] u (spoken_at: unknown): \n[249] u (spoken_at: unknown): \n";
+    let budget = json_escaped_len(last_two);
+    assert_eq!(phase1::render_messages(&timed, budget), last_two);
     assert!(users[0].contains("[249] u (spoken_at: unknown): "));
-    assert!(users[0].contains("[50] u (spoken_at: unknown): "));
     assert!(!users[0].contains("[49] u (spoken_at: unknown): "));
+    assert!(json_escaped_len(&users[0]) < MAX_BACKGROUND_CONTEXT_BYTES);
 }
 
 #[tokio::test]

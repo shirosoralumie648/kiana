@@ -201,19 +201,32 @@ impl SourceView {
         wait: &ReplyWait,
         id: Option<&str>,
     ) -> Option<&ParsedMessage> {
-        let human = self.matching_kind_id(wait, Some(ReplyKind::Human), id)?;
-        let id = Some(human.id.as_str());
-        if self
-            .matching_kind_id(wait, Some(ReplyKind::Automatic), id)
-            .is_some()
-            || self
-                .matching_kind_id(wait, Some(ReplyKind::Unknown), id)
-                .is_some()
-        {
-            Some(human)
-        } else {
-            None
+        if !self.targets_wait(wait) {
+            return None;
         }
+        let mut kinds =
+            std::collections::HashMap::<&str, (Option<(usize, &ParsedMessage)>, bool)>::new();
+        for (index, msg) in self.messages.iter().enumerate() {
+            if id.is_some_and(|id| msg.id != id) || !self.message_matches(wait, msg) {
+                continue;
+            }
+            let entry = kinds.entry(&msg.id).or_default();
+            if msg.reply_kind == ReplyKind::Human {
+                if entry
+                    .0
+                    .is_none_or(|(_, old)| precise_time(&msg.sent_at) < precise_time(&old.sent_at))
+                {
+                    entry.0 = Some((index, msg));
+                }
+            } else {
+                entry.1 = true;
+            }
+        }
+        kinds
+            .into_values()
+            .filter_map(|(human, other)| other.then_some(human).flatten())
+            .min_by_key(|(index, msg)| (precise_time(&msg.sent_at), *index))
+            .map(|(_, msg)| msg)
     }
 
     pub(super) fn matching_kind(
@@ -239,21 +252,7 @@ impl SourceView {
             {
                 continue;
             }
-            let account = msg.account.as_deref().unwrap_or(self.account.as_str());
-            if !same_address(account, &wait.account) {
-                continue;
-            }
-            let thread = msg.thread_id.as_deref().or(self.thread_id.as_deref());
-            if thread != Some(wait.thread_id.as_str()) {
-                continue;
-            }
-            if !same_address(&msg.from, &wait.from) || same_address(&msg.from, &wait.account) {
-                continue;
-            }
-            if !msg.to.is_empty() && !msg.to.iter().any(|to| same_address(to, &wait.account)) {
-                continue;
-            }
-            if msg.sent_at_unix < wait.since {
+            if !self.message_matches(wait, msg) {
                 continue;
             }
             if best
@@ -263,6 +262,17 @@ impl SourceView {
             }
         }
         best
+    }
+
+    fn message_matches(&self, wait: &ReplyWait, msg: &ParsedMessage) -> bool {
+        let account = msg.account.as_deref().unwrap_or(self.account.as_str());
+        let thread = msg.thread_id.as_deref().or(self.thread_id.as_deref());
+        same_address(account, &wait.account)
+            && thread == Some(wait.thread_id.as_str())
+            && same_address(&msg.from, &wait.from)
+            && !same_address(&msg.from, &wait.account)
+            && (msg.to.is_empty() || msg.to.iter().any(|to| same_address(to, &wait.account)))
+            && msg.sent_at_unix >= wait.since
     }
 
     pub(super) fn coverage(&self, wait: &ReplyWait, zone: FixedOffset) -> Result<(), String> {

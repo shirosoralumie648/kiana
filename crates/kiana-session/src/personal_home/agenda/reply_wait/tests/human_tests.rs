@@ -331,6 +331,98 @@ fn conflicting_classifications_of_same_message_never_close_human_wait() {
 }
 
 #[test]
+fn conflicting_classification_is_reported_even_with_another_human_reply() {
+    for reverse in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        prepare(root).unwrap();
+        let source = root.join("source.json");
+        let mut messages = vec![
+            classified("other", "T", &iso(6, 16, 40), Some("human")),
+            classified("same", "T", &iso(6, 16, 45), Some("human")),
+            classified("same", "T", &iso(6, 16, 45), Some("automatic")),
+        ];
+        if reverse {
+            messages.reverse();
+        }
+        write_json(
+            &source,
+            &snapshot(
+                "me@example.com",
+                Some("T"),
+                Some(&iso(6, 17, 0)),
+                true,
+                None,
+                messages,
+            ),
+        );
+        assert!(add_human(root, &source).contains("矛盾分类"));
+    }
+}
+
+#[test]
+fn unrelated_classifications_do_not_conflict_with_many_human_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    prepare(root).unwrap();
+    let source = root.join("source.json");
+    let mut messages: Vec<_> = (0..2000)
+        .map(|i| classified(&format!("id-{i}"), "T", &iso(6, 16, 40), Some("human")))
+        .collect();
+    messages.push(classified(
+        "id-0",
+        "other-thread",
+        &iso(6, 16, 40),
+        Some("automatic"),
+    ));
+    let mut wrong_account = classified("id-1", "T", &iso(6, 16, 40), Some("automatic"));
+    wrong_account["account"] = json!("another@example.com");
+    messages.push(wrong_account);
+    write_json(
+        &source,
+        &snapshot(
+            "me@example.com",
+            Some("T"),
+            Some(&iso(6, 17, 0)),
+            true,
+            None,
+            messages,
+        ),
+    );
+    assert!(add_human(root, &source).contains("显式分类"));
+}
+
+#[test]
+fn equal_time_conflicts_choose_first_human_in_source_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    prepare(root).unwrap();
+    let source = root.join("source.json");
+    let at = iso(6, 16, 45);
+    let messages = vec![
+        classified("first", "T", &at, Some("human")),
+        classified("second", "T", &at, Some("human")),
+        classified("second", "T", &at, Some("automatic")),
+        classified("first", "T", &at, Some("automatic")),
+    ];
+    write_json(
+        &source,
+        &snapshot(
+            "me@example.com",
+            Some("T"),
+            Some(&iso(6, 17, 0)),
+            true,
+            None,
+            messages,
+        ),
+    );
+    add_human(root, &source);
+    let wait = read_wait(root, 1);
+    let view = super::super::source::read_source(source.to_str().unwrap());
+    assert_eq!(view.conflicting_human_id(&wait, None).unwrap().id, "first");
+}
+
+#[test]
 fn manual_confirmation_rejects_changed_evidence_with_same_id() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
