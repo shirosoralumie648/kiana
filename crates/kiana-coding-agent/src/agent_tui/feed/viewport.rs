@@ -53,6 +53,7 @@ impl Feed {
         let mut total = 0usize;
         let mut groups = Vec::new();
         let mut after_tool = false;
+        let mut after_summary = false;
         let mut pinned = None;
         for (id, row) in self.rows.iter().enumerate().rev() {
             if !self.visible(id) {
@@ -78,10 +79,11 @@ impl Feed {
                 row,
                 Entry::Tool(_) | Entry::Group(_) | Entry::Thinking(_) | Entry::Bash(_)
             );
-            if total > 0 && !(after_tool && tool) {
+            if total > 0 && !after_summary && !(after_tool && tool) {
                 block.push(String::new())
             }
             after_tool = tool;
+            after_summary = matches!(row, Entry::Summary(_));
             let count = block.len();
             total += count;
             groups.push((id, tool, block));

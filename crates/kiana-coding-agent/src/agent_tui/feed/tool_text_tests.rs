@@ -62,6 +62,22 @@ fn turn_keeps_a_single_speaker_header() {
 }
 
 #[test]
+fn summary_follows_content_without_spending_a_blank_row() {
+    let mut feed = Feed::default();
+    feed.user("检查排版".into());
+    let body = (0..50)
+        .map(|i| format!("ROW-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    say(&mut feed, "m1", &body, 0);
+    feed.update("turn/completed", &json!({"turn":{"status":"completed"}}));
+    let lines = feed.viewport(Theme::Plain, 80, 21, &mut 0).lines;
+    let text = lines.join("\n");
+    assert_eq!(text.matches("ROW-").count(), 20, "{text}");
+    assert!(text.contains("用了 不到 1 秒"), "{text}");
+}
+
+#[test]
 fn steer_stays_in_the_same_turn_and_the_summary_counts_everything() {
     let mut feed = Feed::default();
     feed.user("先看看这个项目".into());

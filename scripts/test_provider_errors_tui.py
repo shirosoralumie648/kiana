@@ -95,6 +95,7 @@ class Display(mouse.Mouse):
     def test_80_by_24_reserves_twenty_lines_for_content(self):
         frame = self.reply("检查排版")
         self.assertGreaterEqual(frame.count("ROW-"), 20, frame)
+        self.assertIn("用了", frame)
         self.assertIn("会话占用", frame)
         self.assertIn("Shift+拖动", frame)
         self.quit()
