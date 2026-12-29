@@ -77,6 +77,8 @@ PM 的固定提示在 [templates.rs](../../crates/kiana-resources/src/system_pro
 
 `kiana work auto` 把这条流水线合成一条命令：给一句目标，先拆单（带依赖），再按依赖逐张派工，独立验收，不合格退回并写明原因，直到全部通过或到上限。它用状态目录下的一份空白个人档案运行，状态写在 `--state-dir`，杀掉进程后重跑同一条命令会跳过已通过的单。不加 `--unattended` 只拆单并打印确认步骤，不派工。权限在派工前用 `--allow-cmd`、`--write-scope`、`--network` 声明，没声明的命令不执行并记进汇报的「没做」。详见[使用 Agent 和 Work](user/agent-and-work.md#无人值守跑一组-work)。
 
+启动派工子进程前，状态文件记录工单和本次启动的令牌。一个状态目录同时只允许一个 `work auto` 管理进程。子进程持有执行锁，并在原管理进程退出时停止。重跑同一条命令会在有限时间内等待执行锁，再按账本继续。已经认领的工单先对账，仍未认领的工单可以派工。重启后迟到的子进程不能再使用作废的启动令牌。遇到会话写锁竞争时会短暂重试，等待计入时间预算，仍被占用则保留工单状态和重试次数。状态文件从 v1 升到 v2。若旧版状态显示已尝试派工但当时仍待认领，或记为执行中，先核对该次运行的旧进程都已退出，再用原命令加 `--confirm-legacy-workers-stopped` 继续。
+
 每次 Work 运行可以另存一份完整回执，记录工单、选人、验收与退回、各次尝试的用量与花费、事件、用户打扰和最终汇报。回执保存在 Personal PM 目录的 `work-runs/<runId>/work-run.json`，用 `kiana work export <runId>` 导出脱敏的规范 JSON，用 `kiana work export --verify <path>` 复核摘要、结构和花费不变量。字段和未知用量的写法见[Work 运行回执](reference/work-run-receipt.md)。
 
 在 `kiana work` 的首页，Personal PM 按用户原始输入选择派工回执，仅向已登记项目提交请求。项目所在进程负责检查目录、写租约、任务权限和验收。跨端提议还需用户在目标工作台接收。项目内的 `--app work` 仍可使用下文的 `task`。批量运行、设备交接与回执格式见[工作台与现场的交接](15-personal-pm-and-work-architecture.md#工作台与现场的交接)。

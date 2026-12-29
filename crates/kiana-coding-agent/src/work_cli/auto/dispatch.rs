@@ -3,7 +3,52 @@
 
 use super::*;
 use crate::work_cli::batch;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Called under the worker lease, so a delayed child cannot pass its token
+/// check while recovery revokes its authorization.
+pub(super) fn prepare_resume(
+    options: &args::Options,
+    root: &Path,
+    state_dir: &Path,
+    state: &mut state::AutoState,
+) -> Result<(), String> {
+    if state.version == 1 {
+        // The legacy controller wrote the attempt before launch. A newer
+        // portfolio projection, even a terminal one, cannot prove that the
+        // old child has released its writer lease.
+        let unknown_launch = state.tickets.iter().any(|ticket| {
+            !ticket.exhausted
+                && (ticket.state == "running"
+                    || ticket.state == "queued" && ticket.attempts > ticket.reworks)
+        });
+        if unknown_launch && !options.confirm_legacy_workers_stopped {
+            return Err(
+                "An older work auto take may still be active. Verify all processes from that run have exited, then rerun with --confirm-legacy-workers-stopped."
+                    .into(),
+            );
+        }
+        sync(state, &read_views(root)?);
+        state.version = STATE_VERSION;
+        return state::save(state_dir, state);
+    }
+    let Some(pending) = state.pending_take.take() else {
+        return Ok(());
+    };
+    let views = read_views(root)?;
+    let view = view_of_id(&views, &pending.ticket)
+        .ok_or("Cannot recover the pending take: its handoff is missing.")?;
+    let ticket = state
+        .tickets
+        .iter_mut()
+        .find(|ticket| ticket.id == pending.ticket)
+        .ok_or("Cannot recover the pending take: its handoff is absent from auto state.")?;
+    if view.state == "queued" {
+        ticket.attempts = ticket.attempts.saturating_sub(1);
+    }
+    sync(state, &views);
+    state::save(state_dir, state)
+}
 
 pub(super) async fn run(
     options: &args::Options,
@@ -15,6 +60,7 @@ pub(super) async fn run(
     output: &Output,
 ) -> Result<i32, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut busy_since = None;
     loop {
         let views = read_views(root)?;
         sync(state, &views);
@@ -32,26 +78,48 @@ pub(super) async fn run(
             state.limit_reached = true;
             return super::finish(options, state, state_dir, output, 3, "limit");
         }
-        if let Some(index) = state
+        let step_started = Instant::now();
+        let outcome = if let Some(index) = state
             .tickets
             .iter()
             .position(|ticket| ticket.state == "running" && !ticket.exhausted)
         {
-            reconcile(options, profile, &exe, state_dir, state, index, output).await?;
-            continue;
-        }
-        if rework_unresolved(root, state, &views)? {
-            continue;
-        }
-        if let Some(index) = next_ready(state, &views) {
+            reconcile(options, profile, &exe, state_dir, state, index, output).await?
+        } else if rework_unresolved(root, state, &views)? {
+            DispatchOutcome::Advanced
+        } else if let Some(index) = next_ready(state, &views) {
             take(
                 options, profile, &exe, root, boundary, state_dir, state, index, output,
             )
-            .await?;
-            continue;
+            .await?
+        } else {
+            return super::finish(options, state, state_dir, output, 1, "stopped");
+        };
+        match outcome {
+            DispatchOutcome::Advanced => busy_since = None,
+            DispatchOutcome::Busy => {
+                let started = busy_since.get_or_insert(step_started);
+                let wait = remaining(state)
+                    .min(Duration::from_secs(2))
+                    .saturating_sub(started.elapsed());
+                if wait.is_zero() {
+                    return Err(
+                        "Work Home is busy. Run the same work auto command after its writer exits."
+                            .into(),
+                    );
+                }
+                let started_waiting = Instant::now();
+                tokio::time::sleep(wait.min(Duration::from_millis(250))).await;
+                state.elapsed_ms += started_waiting.elapsed().as_millis() as u64;
+                state::save(state_dir, state)?;
+            }
         }
-        return super::finish(options, state, state_dir, output, 1, "stopped");
     }
+}
+
+enum DispatchOutcome {
+    Advanced,
+    Busy,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -308,9 +376,15 @@ async fn take(
     state: &mut state::AutoState,
     index: usize,
     output: &Output,
-) -> Result<(), String> {
+) -> Result<DispatchOutcome, String> {
     let id = state.tickets[index].id.clone();
     kiana_session::personal_home::portfolio::apply_boundary(root, &id, &boundary.text)?;
+    let _parent = worker::parent(state_dir)?;
+    let token = uuid::Uuid::new_v4().to_string();
+    state.pending_take = Some(state::PendingTake {
+        ticket: id.clone(),
+        token: token.clone(),
+    });
     state.tickets[index].attempts += 1;
     state::save(state_dir, state)?;
     let attempt = state.tickets[index].attempts;
@@ -318,21 +392,27 @@ async fn take(
         .join("logs")
         .join(format!("take-{}-{attempt}.log", short_id(&id)));
     let mut command = profile.command(exe, &options.project, options.offline, options.no_config);
-    command.args(["work", "take"]).arg(&id);
+    command
+        .arg(worker::ARG)
+        .arg(state_dir)
+        .arg(token)
+        .args(["work", "take"])
+        .arg(&id);
     command.args(["--tools", "+task"]);
     command.args(boundary.permission_args());
-    let result = batch::run_logged(
-        command,
-        &log,
-        Some(output),
-        Some(remaining(state)),
-        Some(&state_dir.join("child.pid")),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    state.tickets[index].log = log.to_string_lossy().into_owned();
-    state.tickets[index].elapsed_ms += result.elapsed_ms;
+    let result = batch::run_logged(command, &log, Some(output), Some(remaining(state)))
+        .await
+        .map_err(|error| error.to_string())?;
     state.elapsed_ms += result.elapsed_ms;
+    state.tickets[index].elapsed_ms += result.elapsed_ms;
+    if result.code == Some(super::WORK_HOME_BUSY) {
+        // The child could not open its worker or PM Home lease. It never claimed.
+        state.pending_take = None;
+        state.tickets[index].attempts -= 1;
+        state::save(state_dir, state)?;
+        return Ok(DispatchOutcome::Busy);
+    }
+    state.tickets[index].log = log.to_string_lossy().into_owned();
 
     for line in result.stderr.lines() {
         let Some(command) = line.trim().strip_prefix("Command: ") else {
@@ -350,6 +430,7 @@ async fn take(
     let views = read_views(root)?;
     sync(state, &views);
     let ticket = &mut state.tickets[index];
+    state.pending_take = None;
     if ticket.state == "queued" {
         ticket.exhausted = true;
         ticket.failure_reason = if result.timed_out {
@@ -360,7 +441,7 @@ async fn take(
         ticket.not_done.push("派工没有认领这张单".into());
     }
     state::save(state_dir, state)?;
-    Ok(())
+    Ok(DispatchOutcome::Advanced)
 }
 
 async fn reconcile(
@@ -371,27 +452,31 @@ async fn reconcile(
     state: &mut state::AutoState,
     index: usize,
     output: &Output,
-) -> Result<(), String> {
+) -> Result<DispatchOutcome, String> {
     let id = state.tickets[index].id.clone();
     let log = state_dir
         .join("logs")
         .join(format!("reconcile-{}.log", short_id(&id)));
     let mut command = profile.command(exe, &options.project, options.offline, options.no_config);
     command.args(["work", "reconcile"]).arg(&id);
-    let result = batch::run_logged(command, &log, Some(output), Some(remaining(state)), None)
+    let result = batch::run_logged(command, &log, Some(output), Some(remaining(state)))
         .await
         .map_err(|error| error.to_string())?;
+    state.elapsed_ms += result.elapsed_ms;
     let ticket = &mut state.tickets[index];
-    ticket.log = log.to_string_lossy().into_owned();
     ticket.elapsed_ms += result.elapsed_ms;
+    if result.code == Some(super::WORK_HOME_BUSY) {
+        state::save(state_dir, state)?;
+        return Ok(DispatchOutcome::Busy);
+    }
+    ticket.log = log.to_string_lossy().into_owned();
     if !result.success {
         ticket.exhausted = true;
         ticket.failure_reason = format!("对账失败：{}", last_line(&result.stderr));
         ticket.not_done.push("对账失败，未能确认结果".into());
     }
-    state.elapsed_ms += result.elapsed_ms;
     state::save(state_dir, state)?;
-    Ok(())
+    Ok(DispatchOutcome::Advanced)
 }
 
 fn last_line(text: &str) -> String {

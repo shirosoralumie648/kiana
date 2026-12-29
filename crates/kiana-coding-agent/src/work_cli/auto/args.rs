@@ -12,6 +12,7 @@ pub(super) struct Options {
     pub max_rework: u32,
     pub max_parallel: u32,
     pub unattended: bool,
+    pub confirm_legacy_workers_stopped: bool,
     pub allow_cmd: Vec<String>,
     pub write_scope: Vec<PathBuf>,
     pub network: Vec<String>,
@@ -33,6 +34,7 @@ struct Raw {
     max_rework: u32,
     max_parallel: u32,
     unattended: bool,
+    confirm_legacy_workers_stopped: bool,
     allow_cmd: Vec<String>,
     write_scope: Vec<PathBuf>,
     network: Vec<String>,
@@ -88,6 +90,9 @@ fn parse_flags(args: &[String], out: &mut Raw) -> Result<(), String> {
                     .map_err(|_| format!("invalid --max-parallel: {text}"))?;
             }
             "--unattended" => out.unattended = true,
+            "--confirm-legacy-workers-stopped" if inline.is_none() => {
+                out.confirm_legacy_workers_stopped = true;
+            }
             "--allow-cmd" => out
                 .allow_cmd
                 .push(value_of(args, &mut index, inline, flag)?),
@@ -196,6 +201,7 @@ fn validate(raw: Raw, cwd: &Path) -> Result<Options, String> {
         max_rework: raw.max_rework,
         max_parallel: raw.max_parallel,
         unattended: raw.unattended,
+        confirm_legacy_workers_stopped: raw.confirm_legacy_workers_stopped,
         allow_cmd: raw.allow_cmd,
         write_scope: scopes,
         network: raw.network,
