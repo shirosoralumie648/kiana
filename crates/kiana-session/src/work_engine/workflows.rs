@@ -27,6 +27,8 @@ use crate::workflow::{
 
 use super::{WorkEngine, WorkEngineError, storage};
 
+mod resume;
+
 type LiveRuns = BTreeMap<(PathBuf, String), (String, WeakWorkflowRun)>;
 
 thread_local! {
@@ -265,20 +267,7 @@ impl WorkEngine {
     /// advancing. Interactive clients use `resume_workflow_checked` below.
     pub fn resume_workflow(&self, fleet: &Fleet, id: &str) -> Result<WorkflowRun, WorkEngineError> {
         let run = self.attach_workflow(fleet, id)?;
-        run.resume_downstream();
-        Ok(run)
-    }
-
-    /// Only a deliberate resume may release the paused downstream nodes.
-    pub async fn resume_workflow_checked(
-        &self,
-        fleet: &Fleet,
-        id: &str,
-    ) -> Result<WorkflowRun, WorkEngineError> {
-        let run = self.attach_workflow(fleet, id)?;
-        run.authorize().await?;
-        self.require_saved_owner(run.id(), &self.load_run(run.id())?)?;
-        run.resume_downstream();
+        run.resume_downstream_at(None)?;
         Ok(run)
     }
 

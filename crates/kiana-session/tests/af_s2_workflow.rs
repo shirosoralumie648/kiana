@@ -397,14 +397,15 @@ nodes:
     let (paused, ()) = tokio::join!(run.run_until_blocked(), async {
         host.started.notified().await;
         assert!(matches!(run.status(), WorkflowStatus::Running { node_id } if node_id == "plan"));
-        run.pause_downstream();
+        run.try_pause_downstream().unwrap();
         host.release.notify_one();
     });
     assert_eq!(paused.unwrap(), WorkflowStatus::Paused);
     assert!(run.checkpoint("plan").unwrap().is_some());
     assert!(run.checkpoint("signoff").unwrap().is_none());
 
-    run.resume_downstream();
+    let pause_id = run.pause_id().unwrap();
+    run.resume_downstream_at(pause_id.as_deref()).unwrap();
     assert!(matches!(
         run.run_until_blocked().await.unwrap(),
         WorkflowStatus::AwaitingHuman(_)

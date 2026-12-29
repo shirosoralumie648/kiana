@@ -79,7 +79,7 @@ impl WorkflowRun {
                             "returning a gate requires a comment and a passed upstream node",
                         ));
                     }
-                    self.replay(&mut state, &node_id)?;
+                    self.replay(&mut state, &node_id, None)?;
                     state.feedback = Some((node_id, comment));
                     let rev = state.revision;
                     drop(state);
@@ -147,14 +147,18 @@ impl WorkflowRun {
     /// Only a passed node or the current node may be replayed.
     pub fn replay_node(&self, node_id: &str) -> Result<(), WorkflowError> {
         self.require_sync_host()?;
-        self.apply_replay(node_id)
+        self.apply_replay(node_id, None)
     }
 
-    pub(super) fn apply_replay(&self, node_id: &str) -> Result<(), WorkflowError> {
+    pub(super) fn apply_replay(
+        &self,
+        node_id: &str,
+        expected_pause: Option<&str>,
+    ) -> Result<(), WorkflowError> {
         self.ensure_not_cancelled()?;
         let rev = {
             let mut state = self.0.state.borrow_mut();
-            self.replay(&mut state, node_id)?;
+            self.replay(&mut state, node_id, expected_pause)?;
             state.revision
         };
         self.emit(WorkflowEvent::Replayed {

@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 mod format;
 use format::*;
 
-const USAGE: &str = "用法：/flow list | preview <name> | run <name> [key=value ...] | run --yes <name> [key=value ...] | status [run] | resume <run> [--retry] | approve <run> | stop <run>";
+const USAGE: &str = "用法：/flow list | preview <name> | run <name> [key=value ...] | run --yes <name> [key=value ...] | status [run] | resume <run> [--pause-id ID] [--retry] | approve <run> | stop <run>";
 
 /// 执行一条 `/flow` 子命令，返回要展示给用户的文本；`/flow run` 执行到一半时可以被取消令牌中断。
 pub(crate) async fn execute_with_cancel(
@@ -242,22 +242,29 @@ async fn resume(
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     let id = require_run_arg(rest, "resume")?;
-    let retry = match rest
-        .split_whitespace()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [] => false,
-        ["--retry"] => true,
-        _ => return Err(USAGE.into()),
-    };
+    let mut args = rest.split_whitespace().skip(1);
+    let mut retry = false;
+    let mut pause_id = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--retry" if !retry => retry = true,
+            "--pause-id" if pause_id.is_none() => {
+                pause_id = Some(args.next().ok_or_else(|| USAGE.to_string())?);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
     require_trusted(session)?;
     let fleet = engine.fleet().map_err(error_text)?;
-    let run = engine
-        .resume_workflow_checked(&fleet, id)
-        .await
-        .map_err(error_text)?;
+    let run = match pause_id {
+        Some(pause_id) => {
+            engine
+                .resume_workflow_checked_at(&fleet, id, Some(pause_id))
+                .await
+        }
+        None => engine.resume_workflow_checked(&fleet, id).await,
+    }
+    .map_err(error_text)?;
     let retry_target = match run.status() {
         WorkflowStatus::Finished { .. } => return Err(format!("流程 {id} 已经结束，不能继续。")),
         WorkflowStatus::Failed { node_id, .. } if retry => Some(node_id),

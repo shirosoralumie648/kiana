@@ -16,6 +16,7 @@ impl WorkflowRun {
         cancel: &CancellationToken,
     ) -> Result<WorkflowStatus, WorkflowError> {
         loop {
+            self.0.state.borrow_mut().paused = self.0.store.pause_id(self.id())?.is_some();
             if matches!(
                 self.status(),
                 WorkflowStatus::Running { .. }
@@ -100,6 +101,16 @@ impl WorkflowRun {
             }
             Ok(())
         };
+        match journal.begin_step(&record).map_err(WorkflowError::from) {
+            Ok(()) => {}
+            Err(WorkflowError::Checkpoint(
+                kiana_core::storage::workflow_checkpoint::WorkflowCheckpointError::Paused(_),
+            )) => {
+                self.0.state.borrow_mut().paused = true;
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
         let result = self
             .dispatch_step(&step, &record.operation_id, cancel, &begin_dispatch)
             .await;

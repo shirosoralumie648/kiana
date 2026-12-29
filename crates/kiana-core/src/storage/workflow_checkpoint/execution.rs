@@ -91,6 +91,19 @@ impl WorkflowCheckpointStore {
 }
 
 impl ExecutionJournal {
+    /// Serialize the start of a step with a concurrent pause request. Once
+    /// this returns, the step is allowed to finish even if a pause follows.
+    pub fn begin_step(&self, record: &ExecutionRecord) -> Result<()> {
+        let _writer = lock_manifest(&self.manifest_path)?;
+        let manifest = read_manifest(&self.manifest_path)?;
+        if manifest.replay_id != record.replay_id {
+            return Err(WorkflowCheckpointError::ReplayChanged(self.run_id.clone()));
+        }
+        if manifest.pause_id.is_some() {
+            return Err(WorkflowCheckpointError::Paused(self.run_id.clone()));
+        }
+        Ok(())
+    }
     pub fn check_replay(&self, expected: &str) -> Result<()> {
         if read_manifest(&self.manifest_path)?.replay_id != expected {
             return Err(WorkflowCheckpointError::ReplayChanged(self.run_id.clone()));
@@ -132,12 +145,24 @@ impl ExecutionJournal {
     }
 
     pub fn invalidate(&self, node_ids: &[String], expected: Option<&str>) -> Result<String> {
+        self.invalidate_for_pause(node_ids, expected, None)
+    }
+
+    pub fn invalidate_for_pause(
+        &self,
+        node_ids: &[String],
+        expected: Option<&str>,
+        expected_pause: Option<&str>,
+    ) -> Result<String> {
         for node_id in node_ids {
             validate_id(node_id, "node ID")?;
         }
         let path = &self.manifest_path;
         let _writer = lock_manifest(path)?;
         let mut manifest = read_manifest(path)?;
+        if manifest.pause_id.as_deref() != expected_pause {
+            return Err(WorkflowCheckpointError::PauseChanged(self.run_id.clone()));
+        }
         if expected.is_some_and(|id| id != manifest.replay_id) {
             return Err(WorkflowCheckpointError::ReplayChanged(self.run_id.clone()));
         }

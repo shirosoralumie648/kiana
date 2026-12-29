@@ -1,8 +1,10 @@
 //! `/flow` 的文本渲染与输入解析（纯函数，不读写 WorkEngine 状态）。
 
 use super::*;
+mod snapshot;
 use crate::panel_commands::sanitize_status_text;
 use crate::workflow::{Outcome, WorkflowSnapshot};
+pub(super) use snapshot::snapshot_text;
 
 /// 逐行清洗来自仓库文本的自由文本：保留换行和行首缩进，去掉控制序列。
 pub(super) fn sanitize_multiline(text: &str) -> String {
@@ -58,72 +60,6 @@ pub(super) fn outcome_label(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Passed => "通过",
         Outcome::Failed => "失败",
-    }
-}
-
-pub(super) fn snapshot_text(run_id: &str, snapshot: &WorkflowSnapshot, cancelled: bool) -> String {
-    let mut lines = vec![format!(
-        "流程 {run_id}：{}",
-        if cancelled {
-            "已取消".to_string()
-        } else {
-            status_label(&snapshot.status)
-        }
-    )];
-    let current = match &snapshot.status {
-        WorkflowStatus::Running { node_id } => Some(node_id.as_str()),
-        WorkflowStatus::Failed { node_id, .. } => Some(node_id.as_str()),
-        WorkflowStatus::AwaitingHuman(gate) => Some(gate.node_id.as_str()),
-        _ => None,
-    };
-    let nodes = definition_nodes(&snapshot.definition);
-    snapshot_node_lines(&mut lines, nodes, snapshot, current, 1);
-    if cancelled {
-        lines.push("这个流程已取消。".to_string());
-    } else if let WorkflowStatus::AwaitingHuman(gate) = &snapshot.status {
-        lines.push(format!("确认：{}", gate.prompt));
-        lines.push(format!("确认后运行：/flow approve {run_id}"));
-    } else if let WorkflowStatus::Failed { node_id, message } = &snapshot.status {
-        lines.push(format!("在节点 {node_id} 失败：{message}"));
-        lines.push(format!("核对：/flow resume {run_id}"));
-        lines.push(format!("重试：/flow resume {run_id} --retry"));
-    } else if let WorkflowStatus::Finished { output, .. } = &snapshot.status
-        && !output.is_null()
-    {
-        lines.push(format!("结果：{}", kiana_json::stringify_native(output)));
-    }
-    lines.join("\n")
-}
-
-fn snapshot_node_lines(
-    lines: &mut Vec<String>,
-    nodes: &[Value],
-    snapshot: &WorkflowSnapshot,
-    current: Option<&str>,
-    depth: usize,
-) {
-    for node in nodes {
-        let id = node_id(node);
-        let mark = if snapshot.completed.iter().any(|done| done == id) {
-            "[x]"
-        } else if current == Some(id) {
-            "[>]"
-        } else {
-            "[ ]"
-        };
-        lines.push(format!(
-            "{}{mark} {id} · {}",
-            "  ".repeat(depth),
-            node_type(node)
-        ));
-        if node_type(node) == "loop" {
-            let body = node
-                .get("body")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            snapshot_node_lines(lines, body, snapshot, current, depth + 1);
-        }
     }
 }
 
