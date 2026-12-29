@@ -4,10 +4,12 @@ fn wait_status_label(wait: &ReplyWait) -> &'static str {
     match wait.status {
         ReplyWaitStatus::Waiting => match wait.outcome {
             Some(ReplyWaitOutcome::Inconclusive) => "暂时无法确认",
+            Some(ReplyWaitOutcome::NoReply) if wait.mode == ReplyMode::Human => "已提醒无人工回复",
             Some(ReplyWaitOutcome::NoReply) => "已提醒无回复",
             _ => "等待中",
         },
         ReplyWaitStatus::Answered => "已回复",
+        ReplyWaitStatus::Completed => "事项已确认",
         ReplyWaitStatus::Cancelled => "已取消",
     }
 }
@@ -26,9 +28,81 @@ pub(super) fn wait_line(wait: &ReplyWait) -> String {
     )
 }
 
+fn add_goal_details(parts: &mut Vec<String>, wait: &ReplyWait, zone: FixedOffset) {
+    if !wait.goals.is_empty() {
+        for goal in &wait.goals {
+            parts.push(format!(
+                "事项 #{} {}：{}",
+                goal.id,
+                if goal.confirmed() {
+                    "用户已确认"
+                } else {
+                    "待确认"
+                },
+                goal.text
+            ));
+            for event in &goal.events {
+                parts.push(format!(
+                    "事项 #{}：用户{}（版本 {}，时间 {}）",
+                    goal.id,
+                    if event.confirmed {
+                        "确认"
+                    } else {
+                        "恢复待确认"
+                    },
+                    event.revision,
+                    format_at(event.at, zone)
+                ));
+            }
+        }
+        if let Some(evidence) = &wait.goal_reply {
+            parts.push(format!(
+                "收到回复线索：消息 {}，来源时间 {}；不自动确认事项",
+                evidence.message_id, evidence.sent_at
+            ));
+        }
+        for evidence in &wait.prior_evidence {
+            parts.push(format!(
+                "此前回复依据：消息 {}，来源时间 {}",
+                evidence.message_id, evidence.sent_at
+            ));
+        }
+    }
+}
+
 pub(super) fn wait_detail(wait: &ReplyWait) -> String {
     let zone = zone_of(wait);
     let mut parts = vec![format!("来源 {}", wait.source)];
+    if wait.mode == ReplyMode::Human {
+        parts.push("等待人工回复".into());
+        if let Some(evidence) = &wait.automatic_reply {
+            parts.push(format!(
+                "自动回复线索：消息 {}，来源时间 {}",
+                evidence.message_id, evidence.sent_at
+            ));
+        }
+        if let Some(evidence) = &wait.uncertain_reply {
+            let action = if wait.status == ReplyWaitStatus::Waiting {
+                format!("；可用 :work agenda wait confirm {} 手动结案", wait.id)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "来信类型未知：消息 {}{}",
+                evidence.message_id, action
+            ));
+        }
+        for evidence in &wait.prior_uncertain {
+            parts.push(format!(
+                "此前待分类来信：消息 {}，来源时间 {}",
+                evidence.message_id, evidence.sent_at
+            ));
+        }
+        if wait.manually_confirmed {
+            parts.push("由用户手动确认结案，不代表事项已完成".into());
+        }
+    }
+    add_goal_details(&mut parts, wait, zone);
     if let Some(subject) = &wait.subject {
         parts.push(format!("主题 {subject}"));
     }
@@ -86,6 +160,7 @@ pub(super) fn wait_detail(wait: &ReplyWait) -> String {
                 ));
             }
         }
+        ReplyWaitStatus::Completed => parts.push("全部事项由用户确认；不代表已授权后续操作".into()),
         ReplyWaitStatus::Cancelled => parts.push("旧触发不会重新激活".into()),
     }
     if let Some(reminder) = &wait.reminder {
@@ -197,6 +272,7 @@ pub(super) fn format_report(report: &CheckReport) -> String {
             ReplyWaitStatus::Cancelled => {
                 format!("回信等待 #{} 已取消，旧触发不会重新激活。", wait.id)
             }
+            ReplyWaitStatus::Completed => format!("回信等待 #{} 的事项均由用户确认。", wait.id),
             ReplyWaitStatus::Waiting => {
                 if let Some(next) = wait.next_check_at.filter(|next| report.now < *next) {
                     format!(
@@ -212,6 +288,14 @@ pub(super) fn format_report(report: &CheckReport) -> String {
                 }
             }
         };
+    }
+    if !wait.goals.is_empty() {
+        return format!(
+            "回信等待 #{}：待用户确认 {}。来源：{}。",
+            wait.id,
+            goals::pending(wait).join("、"),
+            wait.last_reason.as_deref().unwrap_or("已核查")
+        );
     }
     match wait.outcome {
         Some(ReplyWaitOutcome::Answered) => format_answered(wait),
@@ -231,17 +315,26 @@ pub(super) fn format_report(report: &CheckReport) -> String {
             } else {
                 "确认无回复。".into()
             };
-            format!(
+            let text = format!(
                 "回信等待 #{} 已确认无回复（来源完整覆盖截止时间 {}）。{}{}",
                 wait.id,
                 wait.deadline_local,
                 reminder,
                 correction_note(wait)
-            )
+            );
+            if wait.mode == ReplyMode::Human {
+                text.replace("无回复", "无人工回复")
+            } else {
+                text
+            }
         }
         Some(ReplyWaitOutcome::Inconclusive) => {
             let notified = if report.notice.is_some() {
-                "已按打扰偏好通知。"
+                if wait.mode == ReplyMode::Human && wait.uncertain_reply.is_some() {
+                    "已提示未知类型来信。"
+                } else {
+                    "已按打扰偏好通知。"
+                }
             } else if wait
                 .reminder
                 .as_ref()
@@ -272,6 +365,15 @@ pub(super) fn format_report(report: &CheckReport) -> String {
 pub(super) fn format_banner(notice: &ReplyWaitNotice) -> String {
     let what = notice.subject.as_deref().unwrap_or(&notice.text);
     match notice.kind {
+        ReplyNoticeKind::GoalsDue => format!(
+            "事项到期待确认：{} · :work agenda 查看 #{}",
+            notice.pending_goals.join("、"),
+            notice.id
+        ),
+        ReplyNoticeKind::NoReply if notice.mode == ReplyMode::Human => format!(
+            "{} 到截止时间还没人工回信 · {what} · 截止 {} · :work agenda 查看 #{}",
+            notice.from, notice.deadline_local, notice.id
+        ),
         ReplyNoticeKind::NoReply => format!(
             "{} 到截止时间还没回信 · {what} · 截止 {} · :work agenda 查看 #{}",
             notice.from, notice.deadline_local, notice.id
@@ -290,9 +392,26 @@ pub(super) fn format_notice(notice: &ReplyWaitNotice) -> String {
         .map(|(zone, _)| zone)
         .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"));
     match notice.kind {
-        ReplyNoticeKind::NoReply => format!(
-            "回信提醒 #{}（已确认无回复，附原线程）：账号 {} · 线程 {} · 主题 {} · 最后消息 {} · 等 {} 的回复 · 截止 {}（{}） · 事项 {} · 来源 {}",
+        ReplyNoticeKind::GoalsDue => format!(
+            "回信等待 #{} 事项到期待用户确认：{} · 账号 {} · 原线程 {} · 来源 {} · {}",
             notice.id,
+            notice.pending_goals.join("、"),
+            notice.account,
+            notice.thread_id,
+            notice.source,
+            notice
+                .reason
+                .as_deref()
+                .unwrap_or("已核查来源；来信不会自动确认事项")
+        ),
+        ReplyNoticeKind::NoReply => format!(
+            "回信提醒 #{}（{}，附原线程）：账号 {} · 线程 {} · 主题 {} · 最后消息 {} · 等 {} 的回复 · 截止 {}（{}） · 事项 {} · 来源 {}",
+            notice.id,
+            if notice.mode == ReplyMode::Human {
+                "已确认无人工回复"
+            } else {
+                "已确认无回复"
+            },
             notice.account,
             notice.thread_id,
             notice.subject.as_deref().unwrap_or("未知"),

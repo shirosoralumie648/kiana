@@ -1,7 +1,8 @@
 use super::check::{
-    add_at, cancel_at, check_at, command_at, poll_at, poll_replies, reschedule_at, set_prefer_at,
+    add_at, cancel_at, check_at, poll_at, poll_replies, reschedule_at, set_prefer_at,
     trigger_candidates,
 };
+use super::commands::command_at;
 use super::display::{format_notice, format_report};
 use super::source::parse_source_bytes;
 use super::*;
@@ -1948,3 +1949,7 @@ fn legacy_fractional_deadline_classification_is_migrated() {
 }
 
 mod archive_tests;
+
+mod human_tests;
+
+mod goals_tests;

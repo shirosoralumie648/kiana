@@ -5,17 +5,21 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 mod archive;
 mod check;
+mod commands;
 mod display;
+mod goals;
+use goals::ReplyGoal;
+mod human;
 mod source;
-pub(super) use check::command;
 pub(crate) use check::poll_replies;
+pub(super) use commands::command;
 pub(super) use display::list;
 
 const FILE: &str = "personal-reply-waits.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 64;
 
-pub(super) const USAGE: &str = "用法 :work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | change <编号> <YYYY-MM-DD> <HH:MM> <时区> | cancel <编号> | archive [编号] | history <编号> | check [编号] | prefer notify|recheck | help。时区用 +08:00、-05:00 或 UTC；来源是只读的本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限。";
+pub(super) const USAGE: &str = "用法 :work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | change <编号> <YYYY-MM-DD> <HH:MM> <时区> | add-human <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | confirm <编号> | goal add <编号> <事项> | goal done|reopen <编号> <事项编号> | cancel <编号> | archive [编号] | history <编号> | check [编号] | prefer notify|recheck | help。时区用 +08:00、-05:00 或 UTC；来源是只读的本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,11 +33,28 @@ struct Waits {
     waits: Vec<ReplyWait>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReplyMode {
+    #[default]
+    Any,
+    Human,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn any_mode(mode: &ReplyMode) -> bool {
+    *mode == ReplyMode::Any
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReplyWaitStatus {
     Waiting,
     Answered,
+    Completed,
     Cancelled,
 }
 
@@ -48,6 +69,7 @@ enum ReplyWaitOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReplyNoticeKind {
+    GoalsDue,
     NoReply,
     Inconclusive,
 }
@@ -76,6 +98,20 @@ struct ReplyWait {
     timezone: String,
     deadline_at: i64,
     since: i64,
+    #[serde(default, skip_serializing_if = "any_mode")]
+    mode: ReplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_reply: Option<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncertain_reply: Option<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_uncertain: Vec<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    manually_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    goals: Vec<ReplyGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_reply: Option<ReplyEvidence>,
     status: ReplyWaitStatus,
     outcome: Option<ReplyWaitOutcome>,
     evidence: Option<ReplyEvidence>,
@@ -126,6 +162,7 @@ struct ReplyCorrection {
 #[derive(Clone, Debug)]
 struct ReplyWaitNotice {
     id: u32,
+    mode: ReplyMode,
     kind: ReplyNoticeKind,
     account: String,
     thread_id: String,
@@ -138,6 +175,7 @@ struct ReplyWaitNotice {
     timezone: String,
     last_verified_at: Option<i64>,
     reason: Option<String>,
+    pending_goals: Vec<String>,
 }
 
 struct CheckReport {
@@ -355,9 +393,28 @@ impl ReplyWait {
                     && self.outcome == Some(ReplyWaitOutcome::Answered)
                     && self.next_check_at.is_none()
             }
+            ReplyWaitStatus::Completed => {
+                !self.goals.is_empty()
+                    && self.goals.iter().all(ReplyGoal::confirmed)
+                    && self.evidence.is_none()
+                    && self.outcome.is_none()
+                    && self.next_check_at.is_none()
+            }
             ReplyWaitStatus::Cancelled => self.evidence.is_none() && self.next_check_at.is_none(),
         };
         state
+            && goals::valid(self)
+            && (self.mode == ReplyMode::Human
+                || (self.automatic_reply.is_none()
+                    && self.uncertain_reply.is_none()
+                    && self.prior_uncertain.is_empty()
+                    && !self.manually_confirmed))
+            && (!self.manually_confirmed || self.status == ReplyWaitStatus::Answered)
+            && self.goal_reply.as_ref().is_none_or(|e| e.valid(self))
+            && self.automatic_reply.as_ref().is_none_or(|e| e.valid(self))
+            && self.uncertain_reply.as_ref().is_none_or(|e| e.valid(self))
+            && self.prior_uncertain.len() <= 64
+            && self.prior_uncertain.iter().all(|e| e.valid(self))
             && self.evidence.as_ref().is_none_or(|e| e.valid(self))
             && self.prior_evidence.len() <= 64
             && self.prior_evidence.iter().all(|e| e.valid(self))
@@ -431,7 +488,21 @@ impl Waits {
             Err(_) => return Err("无法读取回信等待。".into()),
         };
         let mut ids = BTreeSet::new();
-        if !matches!(data.schema_version, 1 | 2)
+        if !matches!(data.schema_version, 1 | 2 | 3 | 4)
+            || (data.schema_version < 4
+                && data.waits.iter().any(|w| {
+                    !w.goals.is_empty()
+                        || w.goal_reply.is_some()
+                        || w.status == ReplyWaitStatus::Completed
+                }))
+            || (data.schema_version < 3
+                && data.waits.iter().any(|w| {
+                    w.mode != ReplyMode::Any
+                        || w.automatic_reply.is_some()
+                        || w.uncertain_reply.is_some()
+                        || !w.prior_uncertain.is_empty()
+                        || w.manually_confirmed
+                }))
             || (data.schema_version == 1
                 && data.waits.iter().any(|w| {
                     !w.prior_evidence.is_empty()
@@ -480,15 +551,19 @@ impl Waits {
 }
 
 fn save(root: &Path, data: &Waits) -> Result<(), String> {
-    if data.schema_version == 2 {
+    if data.schema_version >= 2 {
         let path = directory(root).join(FILE);
-        let backup = directory(root).join("personal-reply-waits.v1.backup.json");
+
         match private_bytes(&path, BYTES) {
             Ok(old) => {
                 let version = serde_json::from_slice::<Value>(&old)
                     .ok()
                     .and_then(|v| v.get("schema_version").and_then(Value::as_u64));
-                if version == Some(1) {
+                if let Some(version @ (1 | 2 | 3)) =
+                    version.filter(|v| *v < u64::from(data.schema_version))
+                {
+                    let backup = directory(root)
+                        .join(format!("personal-reply-waits.v{version}.backup.json"));
                     match private_bytes(&backup, BYTES) {
                         Ok(saved) if saved == old => {}
                         Ok(_) => return Err("旧版备份已存在且内容不同，请先保管备份。".into()),
