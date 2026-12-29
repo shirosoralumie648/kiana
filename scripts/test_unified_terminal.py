@@ -3,6 +3,7 @@
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -58,6 +59,8 @@ class Streams(agent.Model):
                 self.chunk({"content": "AGENT_FIRST · "})
                 self.server.release.wait(timeout=40)
                 self.chunk({"content": "AGENT_LAST"}, "stop")
+            elif "SECOND_AUTO_TURN" in text:
+                self.chunk({"content": "AUTO_SECOND_REPLY"}, "stop")
             elif "PM_ONLY" in text:
                 self.chunk({"content": "PM_REPLY_COMPLETE"}, "stop")
             elif "CHECK_WRITE" in text:
@@ -362,8 +365,12 @@ class AutoSessionBase(Shell):
 
     def start(self):
         self.terminals = self.root / "agent" / "terminals"
-        self.reopening = False
+        self.reopening = None
         self.addCleanup(self.stop_broker)
+        settings = self.root / "agent" / "settings.json"
+        config = json.loads(settings.read_text())
+        config["permissions"] = {"mode": "default"}
+        settings.write_text(json.dumps(config))
         super().start()
 
     def auto_name(self):
@@ -371,20 +378,54 @@ class AutoSessionBase(Shell):
         self.assertEqual(len(socks), 1, socks)
         return socks[0].stem
 
-    def expect_startup(self):
-        if self.reopening:
-            self.expect("上次的任务还在进行")
-            self.press("\r")
-            self.expect("Kiana Agent")
-        else:
-            super().expect_startup()
+    def expect(self, needle, timeout=12, *, raw=False):
+        needles = (needle,) if isinstance(needle, str) else needle
+        deadline = time.monotonic() + timeout
+        data = bytearray()
+        last_view = ""
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            if not select.select([self.master], [], [], 0.1)[0]:
+                continue
+            try:
+                part = os.read(self.master, 65536)
+            except OSError:
+                break
+            if not part:
+                break
+            self.output += part
+            data.extend(part)
+            if raw:
+                while (end := data.find(b"\n")) >= 0:
+                    last_view = data[:end].decode(errors="replace")
+                    if all(text in last_view for text in needles):
+                        return last_view
+                    del data[:end + 1]
+                continue
+            while (end := data.find(b"\x1b[?2026l")) >= 0:
+                start = data.rfind(b"\x1b[?2026h", 0, end)
+                if start >= 0:
+                    frame = data[start:end].decode(errors="replace")
+                    last_view = re.sub(r"\x1b\[[?0-9;>]*[A-Za-z~]", "", frame)
+                    if all(text in last_view for text in needles):
+                        return last_view
+                del data[:end + len(b"\x1b[?2026l")]
+        self.fail(f"Missing {needle!r} with exit {self.proc.poll()}. Last output: {last_view[-1000:]!r}")
 
-    def reconnect(self):
-        self.reopening = True
+    def expect_startup(self):
+        if self.reopening is None:
+            super().expect_startup()
+        else:
+            self.expect(("上次的任务还在进行", "按 Enter 接上"), raw=True)
+            self.press("\r")
+            self.reconnected_view = self.expect(self.reopening)
+
+    def reconnect(self, expected="Kiana Agent"):
+        self.reopening = expected
         try:
             self.launch_agent()
+            return self.reconnected_view
         finally:
-            self.reopening = False
+            self.reopening = None
 
     def close_window(self):
         self.proc.kill()
@@ -445,7 +486,6 @@ class AutoSessionBase(Shell):
         return brokers, children
 
     def approve_sleep_command(self, timeout=10):
-        self.expect("运行命令前确认")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.press("1")
@@ -563,8 +603,7 @@ class AutoSession(AutoSessionBase):
     def test_close_window_keeps_draft(self):
         self.key("关窗草稿", "关窗草稿")
         self.close_window()
-        self.reconnect()
-        self.assertIn("关窗草稿", "".join(self.rows().values()))
+        self.reconnect(("Kiana Agent", "关窗草稿"))
         self.assertFalse(self.requests)
         self.key("\x15", "描述任务")
         self.quit()
@@ -572,10 +611,7 @@ class AutoSession(AutoSessionBase):
     def test_close_window_keeps_message_and_reply(self):
         self.send("NEW_TURN", "AGENT_NEW_COMPLETE")
         self.close_window()
-        self.reconnect()
-        view = "".join(self.rows().values())
-        self.assertIn("NEW_TURN", view)
-        self.assertIn("AGENT_NEW_COMPLETE", view)
+        self.reconnect(("Kiana Agent", "NEW_TURN", "AGENT_NEW_COMPLETE"))
         self.assertEqual(len(self.requests), 1)
         self.wait_meta(self.auto_name(), "status", "done")
         self.quit()
@@ -586,8 +622,7 @@ class AutoSession(AutoSessionBase):
         self.assertIn("OUTPUT_SENTINEL", "".join(self.rows().values()))
         self.assertEqual(len(self.requests), 2)
         self.close_window()
-        self.reconnect()
-        self.assertIn("OUTPUT_SENTINEL", "".join(self.rows().values()))
+        self.reconnect(("Kiana Agent", "OUTPUT_SENTINEL"))
         self.assertEqual(len(self.requests), 2)
         self.wait_meta(self.auto_name(), "status", "done")
         self.quit()
@@ -596,10 +631,7 @@ class AutoSession(AutoSessionBase):
         self.send("CHECK_COMMAND", "请求运行命令")
         self.approve("1", "已收到工具结果")
         self.close_window()
-        self.reconnect()
-        view = "".join(self.rows().values())
-        self.assertIn("OUTPUT_SENTINEL", view)
-        self.assertIn("已收到工具结果", view)
+        view = self.reconnect(("Kiana Agent", "OUTPUT_SENTINEL", "已收到工具结果"))
         self.assertNotIn("结果未知", view)
         self.assertNotIn("工具报错", view)
         self.assertNotIn("未执行", view)
@@ -625,10 +657,10 @@ class AutoSession(AutoSessionBase):
 
     def test_interrupted_auto_session_after_command_shows_unknown(self):
         name = self.auto_name()
-        self.send("SLEEP_COMMAND", "请求运行命令")
+        self.send("SLEEP_COMMAND", ("请求运行命令", "运行命令前确认"))
         self.approve_sleep_command()
         sleep_pid = self.wait_sleep_pid()
-        self.wait_session_record("kiana.tool-dispatch")
+        self.wait_session_record(b"kiana.tool-dispatch")
         self.kill_child(name)
         self.args = ["--continue"]
         self.launch_agent()
@@ -664,8 +696,7 @@ class AutoSession(AutoSessionBase):
         listed = self.terminal("--list")
         self.assertIn("等你确认", listed.stdout)
         self.assertIn("未连接", listed.stdout)
-        self.reconnect()
-        self.assertIn("APPROVAL_SENTINEL", "".join(self.rows().values()))
+        self.reconnect("APPROVAL_SENTINEL")
         self.assertFalse((self.project / "approval.txt").exists())
         self.approve("1", "已收到工具结果")
         self.assertEqual((self.project / "approval.txt").read_text(), "APPROVAL_SENTINEL")
@@ -692,7 +723,7 @@ class AutoSession(AutoSessionBase):
 
     def test_stop_after_sleep_command_leaves_no_process(self):
         name = self.auto_name()
-        self.send("SLEEP_COMMAND", "请求运行命令")
+        self.send("SLEEP_COMMAND", ("请求运行命令", "运行命令前确认"))
         self.approve_sleep_command()
         sleep_pid = self.wait_sleep_pid()
         child = self.session_meta(name)["child_pid"]
@@ -708,8 +739,7 @@ class AutoSession(AutoSessionBase):
         for turn in range(10):
             self.key(f"轮次{turn}", f"轮次{turn}")
             self.close_window()
-            self.reconnect()
-            self.assertIn(f"轮次{turn}", "".join(self.rows().values()))
+            self.reconnect(("Kiana Agent", f"轮次{turn}"))
             self.assertEqual(self.session_processes(name), (1, 1), f"第 {turn} 轮")
             self.assertEqual(self.session_zombies(name), [], f"第 {turn} 轮僵尸")
         self.key("\x15", "描述任务")
@@ -728,8 +758,7 @@ class AutoSession(AutoSessionBase):
     def test_ctrl_d_busy_continue_in_background(self):
         self.send("LONG_AGENT", "AGENT_FIRST")
         self.press("\x04")
-        self.expect("还有任务在运行")
-        self.expect("在后台继续")
+        self.expect(("还有任务在运行", "在后台继续"))
         self.press("\r")
         code, _ = work.wait_for_pty_exit(self.proc, self.master, 8)
         self.assertEqual(code, 0)
@@ -741,7 +770,7 @@ class AutoSession(AutoSessionBase):
         self.quit()
 
     def test_ctrl_d_busy_stop_choice_ends_the_session(self):
-        self.send("SLEEP_COMMAND", "请求运行命令")
+        self.send("SLEEP_COMMAND", ("请求运行命令", "运行命令前确认"))
         self.approve_sleep_command()
         sleep_pid = self.wait_sleep_pid()
         self.press("\x04")
@@ -773,9 +802,7 @@ class AutoSession(AutoSessionBase):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
         self.wait_meta(name, "status", "waiting")
         self.press("\x04")
-        view = self.expect("还有任务在运行")
-        self.assertIn("在后台继续", view)
-        self.assertIn("取消", view)
+        self.expect(("还有任务在运行", "在后台继续", "取消"))
         self.press("\x1b")
         self.expect("APPROVAL_SENTINEL")
         self.assertFalse((self.project / "approval.txt").exists())
@@ -796,9 +823,7 @@ class AutoSession(AutoSessionBase):
         self.press("?")
         self.expect("帮助 · 输入搜索")
         self.press("\x04")
-        view = self.expect("还有任务在运行")
-        self.assertIn("在后台继续", view)
-        self.assertIn("取消", view)
+        self.expect(("还有任务在运行", "在后台继续", "取消"))
         self.press("\x1b")
         self.expect("帮助 · 输入搜索")
         self.press("\x04")
@@ -854,7 +879,8 @@ class AutoSessionArgs(AutoSessionBase):
         self.wait_meta(name, "status", "done")
         self.close_window()
         self.reconnect()
-        self.send("NEW_TURN", "AGENT_NEW_COMPLETE")
+        self.send("SECOND_AUTO_TURN", "AUTO_SECOND_REPLY")
+        self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.requests[-1]["model"], "local-second")
         self.wait_meta(name, "status", "done")
         self.quit()
