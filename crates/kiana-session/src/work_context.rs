@@ -18,7 +18,7 @@
 
 mod home;
 mod project;
-mod projection;
+pub(crate) mod projection;
 use home::home_marker;
 pub(crate) use home::{home_attachment, home_checkpoint_uid, personal_home};
 pub use project::ProjectBlocker;

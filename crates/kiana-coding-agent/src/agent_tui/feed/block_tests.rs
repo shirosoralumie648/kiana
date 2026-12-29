@@ -1,6 +1,17 @@
 use super::*;
 use kiana_config::settings::schema::ThinkingDisplay;
 
+#[test]
+fn plan_reminder_info_is_visible_as_a_notice() {
+    let mut feed = Feed::default();
+    let index = feed.hook_notification(&json!({
+        "type": "hook_notification", "hookEvent": "plan_reminder", "level": "info",
+        "message": "计划仍有步骤；发送继续原计划"
+    }));
+    assert_eq!(index, Some(0));
+    assert!(matches!(&feed.rows[0], Entry::Notice(false, body) if body.contains("继续原计划")));
+}
+
 fn screen(feed: &mut Feed) -> String {
     feed.viewport(Theme::Plain, 80, 24, &mut 0).lines.join("\n")
 }

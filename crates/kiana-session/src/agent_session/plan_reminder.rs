@@ -5,11 +5,83 @@
 //! 避免模型拒绝继续时反复催收。
 
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::types::{Message, ToolResultMessage, UserContent};
+use kiana_ai::types::{Message, ToolResultMessage, UserContent, UserContentBlock};
 use kiana_config::settings::PlanningSettings;
+use kiana_session_core::session_manager::SessionEntry;
 
+use super::super::plan_intent::{self, Intent};
 use super::super::plan_tools::plan_prompt;
 use super::super::{AgentSessionEvent, Core, PlanStep, PlanStepStatus, SessionPlanState, lock};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::agent_session) enum Relevance {
+    #[default]
+    Active,
+    Cancelled,
+    Paused,
+    Unknown,
+}
+
+fn relevance(messages: &[AgentMessage], initially_active: bool) -> Relevance {
+    let mut state = if initially_active {
+        Relevance::Active
+    } else {
+        Relevance::Unknown
+    };
+    for message in messages {
+        let AgentMessage::Standard(Message::User(user)) = message else {
+            continue;
+        };
+        let text = match &user.content {
+            UserContent::Text(text) => text.as_str(),
+            UserContent::Blocks(blocks) => match blocks.as_slice() {
+                [UserContentBlock::Text(text)] => text.text.as_str(),
+                _ => {
+                    if !matches!(state, Relevance::Paused | Relevance::Cancelled) {
+                        state = Relevance::Unknown;
+                    }
+                    continue;
+                }
+            },
+        };
+        if is_synthetic_note(text) {
+            continue;
+        }
+        state = match plan_intent::classify(text) {
+            Intent::Continue => Relevance::Active,
+            Intent::Cancel => Relevance::Cancelled,
+            Intent::Pause => Relevance::Paused,
+            Intent::FollowUp => state,
+            Intent::Unknown if matches!(state, Relevance::Paused | Relevance::Cancelled) => state,
+            Intent::Unknown => Relevance::Unknown,
+        };
+    }
+    state
+}
+
+/// Replay only messages after this plan's first persisted generation.
+pub(in crate::agent_session) fn branch_relevance(
+    branch: &[SessionEntry],
+    plan: &SessionPlanState,
+    fallback: &[AgentMessage],
+) -> Relevance {
+    let start = plan.plan_id.as_deref().and_then(|id| branch.iter().position(|entry| {
+        matches!(entry, SessionEntry::Custom(custom)
+            if custom.custom_type == "kiana.plan.state"
+                && custom.data.as_ref().and_then(|data| data.get("planId")).and_then(|id| id.as_str()) == Some(id))
+    }));
+    let Some(start) = start else {
+        return relevance(fallback, false);
+    };
+    let messages = branch[start + 1..]
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message(entry) => Some(entry.message.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    relevance(&messages, true)
+}
 
 /// 连续多少次请求或工具调用没有更新计划后，发一次中途提醒。
 const STALE_INTERVAL: usize = 8;
@@ -27,6 +99,8 @@ pub(in crate::agent_session) struct State {
     stale_reminders_sent: usize,
     wrap_up_pending: bool,
     wrap_up_sent: bool,
+    relevance: Relevance,
+    plan: SessionPlanState,
 }
 
 impl State {
@@ -37,14 +111,23 @@ impl State {
         plan: &SessionPlanState,
         declared: impl Fn(&str) -> bool,
         user_messages: usize,
+        relevance: Relevance,
     ) -> Option<String> {
         let Some(tool) = active_tool(settings, &declared) else {
-            *self = Self::default();
+            *self = Self {
+                plan: plan.clone(),
+                relevance,
+                ..Default::default()
+            };
             return None;
         };
         let unfinished = unfinished_steps(plan);
         if unfinished.is_empty() {
-            *self = Self::default();
+            *self = Self {
+                plan: plan.clone(),
+                relevance,
+                ..Default::default()
+            };
             return None;
         }
         let key = fingerprint(plan);
@@ -54,11 +137,19 @@ impl State {
             *self = Self {
                 fingerprint: Some(key),
                 user_messages,
+                relevance,
+                plan: plan.clone(),
                 ..Default::default()
             };
             return None;
         }
         self.user_messages = user_messages;
+        self.relevance = relevance;
+        self.plan = plan.clone();
+        if relevance != Relevance::Active {
+            self.wrap_up_pending = false;
+            return None;
+        }
         if self.wrap_up_pending {
             self.wrap_up_pending = false;
             self.wrap_up_sent = true;
@@ -78,18 +169,16 @@ impl State {
     pub(in crate::agent_session) fn note_tool_results(
         &mut self,
         settings: &PlanningSettings,
-        plan: &SessionPlanState,
         declared: impl Fn(&str) -> bool,
         tool_results: usize,
     ) {
         if tool_results == 0 {
             return;
         }
-        if active_tool(settings, &declared).is_none() || unfinished_steps(plan).is_empty() {
-            *self = Self::default();
+        if active_tool(settings, &declared).is_none() || unfinished_steps(&self.plan).is_empty() {
             return;
         }
-        let key = fingerprint(plan);
+        let key = fingerprint(&self.plan);
         if self.fingerprint.as_deref() == Some(key.as_str()) {
             self.stale_tool_calls = self.stale_tool_calls.saturating_add(tool_results);
         }
@@ -99,18 +188,18 @@ impl State {
     pub(in crate::agent_session) fn request_wrap_up(
         &mut self,
         settings: &PlanningSettings,
-        plan: &SessionPlanState,
         declared: impl Fn(&str) -> bool,
     ) -> bool {
         if active_tool(settings, &declared).is_none() {
-            *self = Self::default();
             return false;
         }
-        if unfinished_steps(plan).is_empty() {
-            *self = Self::default();
+        if self.relevance != Relevance::Active {
             return false;
         }
-        let key = fingerprint(plan);
+        if unfinished_steps(&self.plan).is_empty() {
+            return false;
+        }
+        let key = fingerprint(&self.plan);
         if self.fingerprint.as_deref() != Some(key.as_str()) {
             return false;
         }
@@ -237,11 +326,9 @@ impl Core {
             return;
         }
         let settings = self.settings_manager.get_planning_settings();
-        let plan = self.plan_state_snapshot();
         let declared = self.plan_tracking_declared();
         lock(&self.request_notes).reminder.note_tool_results(
             &settings,
-            &plan,
             declared,
             tool_results.len(),
         );
@@ -250,11 +337,10 @@ impl Core {
     /// 模型没有工具调用、准备结束时，按计划状态请求一次收尾前提醒。
     pub(in crate::agent_session) fn request_plan_wrap_up(&self) -> bool {
         let settings = self.settings_manager.get_planning_settings();
-        let plan = self.plan_state_snapshot();
         let declared = self.plan_tracking_declared();
         lock(&self.request_notes)
             .reminder
-            .request_wrap_up(&settings, &plan, declared)
+            .request_wrap_up(&settings, declared)
     }
 
     /// 结束时若计划仍有未完成步骤，发一条用户可见的提醒事件。
@@ -262,15 +348,33 @@ impl Core {
         if aborted {
             return;
         }
-        let plan = self.plan_state_snapshot();
-        let remaining = unfinished_count(&plan);
+        let notes = lock(&self.request_notes);
+        let remaining = unfinished_count(&notes.reminder.plan);
         if remaining == 0 {
             return;
         }
+        let relevance = notes.reminder.relevance;
+        drop(notes);
+        let message = match relevance {
+            Relevance::Active => format!("计划还有 {remaining} 步没完成"),
+            Relevance::Paused => format!(
+                "计划提醒已搁置，仍保留 {remaining} 个未完成步骤；发送“继续原计划”可恢复提醒"
+            ),
+            Relevance::Cancelled => format!(
+                "已停止催办已取消的原计划，仍保留 {remaining} 个未完成步骤；发送“继续原计划”可恢复提醒"
+            ),
+            Relevance::Unknown => {
+                format!("计划还有 {remaining} 步未完成；如要继续，请发送“继续原计划”")
+            }
+        };
         self.emit(AgentSessionEvent::HookNotification {
-            message: format!("计划还有 {remaining} 步没完成"),
+            message,
             level: "info".to_owned(),
             hook_event: "plan_reminder".to_owned(),
         });
     }
 }
+
+#[cfg(test)]
+#[path = "plan_reminder_tests.rs"]
+mod tests;
