@@ -19,13 +19,20 @@ fn required_text(raw: &str, field: &str) -> Result<String, WorkEngineError> {
             "{field} must not be empty."
         )));
     }
-    if trimmed.chars().count() > MAX_TEXT_CHARS {
+    if raw.chars().count() > MAX_TEXT_CHARS {
         return Err(WorkEngineError::Invalid(format!(
             "{field} exceeds {MAX_TEXT_CHARS} characters."
         )));
     }
-    let clean = safe_text(trimmed, MAX_TEXT_CHARS).trim().to_owned();
-    if clean.is_empty() {
+    // Preserve ordinary formatting while retaining the existing secret and terminal-control protections.
+    let clean: String = super::super::redact_secrets(raw)
+        .0
+        .chars()
+        .filter(|ch| *ch == '\n' || !ch.is_control())
+        .take(MAX_TEXT_CHARS)
+        .collect();
+    let clean = super::super::redact_secrets(&clean).0;
+    if clean.trim().is_empty() {
         return Err(WorkEngineError::Invalid(format!(
             "{field} must contain visible text."
         )));
@@ -148,8 +155,8 @@ pub(in crate::work_engine::rework_handoff) fn prepare_feedback_submission(
         &target.run_id.0,
         &delivery_version,
         kind,
-        &expected,
-        &actual,
+        safe_text(request.expected.trim(), MAX_TEXT_CHARS).trim(),
+        safe_text(request.actual.trim(), MAX_TEXT_CHARS).trim(),
     );
     let runs = terminal_runs(header);
     let latest = runs.last().copied();
