@@ -520,7 +520,9 @@ async fn harness_three_compactions_keep_first_round_requirement() {
             .session_entries()
             .into_iter()
             .find_map(|entry| match entry {
-                SessionEntry::Message(message) => Some(message.id),
+                SessionEntry::Message(message) if message.message.role() == "user" => {
+                    Some(message.id)
+                }
                 _ => None,
             })
             .expect("first user message");

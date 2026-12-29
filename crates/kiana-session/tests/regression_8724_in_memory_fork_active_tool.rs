@@ -225,7 +225,16 @@ async fn does_not_append_the_aborted_turn_to_the_replacement_session() {
             let captured = captured.lock().unwrap();
             let request = captured.as_ref().expect("next model request");
             let users = common::user_texts_in_context(request);
-            assert_eq!(users.len(), 1, "{users:?}");
+            assert_eq!(users.len(), 2, "{users:?}");
+            assert_eq!(
+                users
+                    .iter()
+                    .filter(|text| text.starts_with("Session context changed")
+                        && text.contains("Tools removed: block"))
+                    .count(),
+                1,
+                "{users:?}"
+            );
             assert_eq!(
                 users
                     .iter()
