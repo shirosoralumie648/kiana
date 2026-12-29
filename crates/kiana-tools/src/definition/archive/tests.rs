@@ -407,13 +407,19 @@ fn failed_archive_still_marks_each_omission_and_redacts_cross_block_secret() {
         image("A"),
         block(format!("TOKEN=example_{}", "x".repeat(1000))),
         image("B"),
-        block(format!("{}tail", "y".repeat(1000))),
+        block(format!(
+            "secret_tail_marker{}\n{}",
+            "y".repeat(1000),
+            "tail ".repeat(1000)
+        )),
     ];
     assert!(archive.budget("example", &mut result));
     assert!(
         matches!(&result.content[1], UserContentBlock::Text(t) if t.text.contains("存档失败") && !t.text.contains("example_"))
     );
-    assert!(matches!(&result.content[3], UserContentBlock::Text(t) if t.text.contains("[…]")));
+    assert!(
+        matches!(&result.content[3], UserContentBlock::Text(t) if t.text.contains("[…]") && !t.text.contains("secret_tail_marker"))
+    );
     assert!(result.details.get("outputArchive").is_none());
 }
 
