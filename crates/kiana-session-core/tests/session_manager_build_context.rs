@@ -458,10 +458,16 @@ fn session_projection_cache_tracks_mutations_and_clone() {
     );
 
     manager.branch(&second_id).unwrap();
+    // 克隆共享已经构建的缓存；空缓存仍按需构建，避免 clone 增加投影计算。
+    let before_clone = manager.build_session_projection_shared();
     let mut cloned = manager.clone();
     assert!(Arc::ptr_eq(
         &cloned.build_session_projection_shared(),
-        &manager.build_session_projection_shared()
+        &before_clone
+    ));
+    assert!(Arc::ptr_eq(
+        &manager.build_session_projection_shared(),
+        &before_clone
     ));
     cloned.append_message(user_message("branch", 4)).unwrap();
     assert_ne!(

@@ -202,13 +202,35 @@ fn backup_rotation_keeps_only_the_five_most_recent_backups() {
     assert!(dir.join("v2.jsonl.bak-dir").is_dir());
 }
 
-/// 备份失败（文件名超长 → ENAMETOOLONG）必须中止迁移：返回错误且原文件逐字节不变。
+/// 备份失败必须中止迁移：返回错误且原文件逐字节不变。
+#[cfg(any(unix, windows))]
 #[test]
 fn backup_failure_aborts_migration_and_preserves_the_original() {
     let temp = TempProject::with_prefix("kiana-session-backup-fail-");
     let dir = temp.scratch_dir();
-    // 246 字节的文件名 + `.bak-<24 字节时间戳>` 超过 NAME_MAX(255)，备份必然失败。
-    let session_file = dir.join(format!("{}.jsonl", "a".repeat(240)));
+    // 原子备份拒绝符号链接父目录，而 writer lease 使用规范化后的真实路径。
+    // 因此可先取得锁，再确定地在备份阶段失败，不依赖权限或文件名长度。
+    let linked_dir = temp.root().join("linked-scratch");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir, &linked_dir).unwrap();
+    #[cfg(windows)]
+    {
+        // Junction 不需要创建符号链接的特权；失败时明确报错，不跳过用例。
+        let command = format!(
+            "mklink /J \"{}\" \"{}\"",
+            linked_dir.display(),
+            dir.display()
+        );
+        let status = std::process::Command::new("cmd")
+            .args(["/C", &command])
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "failed to create directory junction: {status}"
+        );
+    }
+    let session_file = linked_dir.join("v2.jsonl");
     write_file(&session_file, V2_SESSION);
 
     let error = SessionManager::open(session_file.to_str().unwrap(), None, None).unwrap_err();
