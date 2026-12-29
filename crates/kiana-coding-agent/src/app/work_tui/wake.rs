@@ -49,15 +49,17 @@ impl Ui {
     }
 
     pub(super) fn refresh_due(&mut self) -> bool {
+        let chat_changed = self.sync_chat();
         let before = self.refresh_error.clone();
-        match self.refresh() {
+        let changed = match self.refresh() {
             Ok(changed) => changed || self.refresh_error != before,
             Err(e) => {
                 let changed = self.refresh_error.as_deref() != Some(e.as_str());
                 self.refresh_error = Some(e);
                 changed
             }
-        }
+        };
+        chat_changed || changed
     }
 }
 
