@@ -274,7 +274,10 @@ class Errors(agent.Terminal):
         self.assertEqual(self.server.urls, ["/check1"])
         # 只管这一次：下一条照样先问，拒绝就不联网。
         self.send("二次", "仅允许这一次")
-        self.key("\x1b", "处理完毕2")
+        view = self.key("\x1b", "本轮已停止")
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        self.assertEqual(len(self.requests), 3)
         self.assertEqual(self.server.urls, ["/check1"])
         self.quit()
 

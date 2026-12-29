@@ -113,7 +113,8 @@ class SessionGrants(mouse.Mouse):
         self.send("再次测试", "请求运行命令")
         view = self.key("\x1b", "本轮已停止")
         self.assertIn("This turn has stopped at step 1", view)
-        self.assertIn("描述任务", view)
+        if "描述任务" not in view:
+            self.expect("描述任务")
         self.assertEqual(len(self.requests), 7)
         self.quit()
 
@@ -123,7 +124,8 @@ class SessionGrants(mouse.Mouse):
         self.assertNotIn("本会话允许同类命令", view)
         view = self.confirm("本轮已停止")
         self.assertIn("This turn has stopped at step 1", view)
-        self.assertIn("描述任务", view)
+        if "描述任务" not in view:
+            self.expect("描述任务")
         self.assertEqual(len(self.requests), 1)
         self.quit()
 
@@ -173,7 +175,8 @@ class ApprovalHistory(mouse.Mouse):
         self.assertNotIn("命令可能有危险", view)
         view = self.key("\x1b", "本轮已停止")
         self.assertIn("This turn has stopped at step 1", view)
-        self.assertIn("描述任务", view)
+        if "描述任务" not in view:
+            self.expect("描述任务")
         self.assertEqual(len(self.requests), 3)
         self.quit()
 

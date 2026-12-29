@@ -51,7 +51,10 @@ fn rendered_tools_json_value(rendered_tools: &IndexMap<String, RenderedToolHtml>
 /// ```
 ///
 /// `undefined` 的键（`None`）省略；`header` 恒写出（无 header 时为 `null`）。
-pub(super) fn session_data_json_string(session_data: &SessionData) -> String {
+pub(super) fn session_data_json_string(
+    session_data: &SessionData,
+    hide_prompt_notes: bool,
+) -> String {
     let mut out = String::new();
     out.push_str("{\"header\":");
     out.push_str(&kiana_json::js_object::stringify(&session_data.header));
@@ -60,7 +63,29 @@ pub(super) fn session_data_json_string(session_data: &SessionData) -> String {
         if index > 0 {
             out.push(',');
         }
-        out.push_str(&kiana_json::js_object::stringify(entry));
+        if hide_prompt_notes
+            && entry.get("type").and_then(JsonValue::as_str) == Some("custom_message")
+            && entry.get("customType").and_then(JsonValue::as_str) == Some("kiana.prompt.note.v1")
+        {
+            let mut placeholder = serde_json::Map::new();
+            for key in [
+                "type",
+                "customType",
+                "id",
+                "parentId",
+                "timestamp",
+                "display",
+            ] {
+                if let Some(value) = entry.get(key) {
+                    placeholder.insert(key.to_string(), value.clone());
+                }
+            }
+            out.push_str(&kiana_json::js_object::stringify(&JsonValue::Object(
+                placeholder,
+            )));
+        } else {
+            out.push_str(&kiana_json::js_object::stringify(entry));
+        }
     }
     out.push(']');
     if let Some(leaf_id) = &session_data.leaf_id {

@@ -554,10 +554,16 @@ async fn result_without_assistant_text() {
             "write",
         ])
         .await;
-    assert_exit(&output, 0);
+    assert_exit(&output, 1);
     let result = result(&output);
-    assert_result(&result, "success", "stop");
-    assert_eq!(result["result"], "");
+    assert_result(&result, "error_during_execution", "stop");
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .contains("模型没有给出回答")
+    );
+    assert_eq!(requests(&server).await.len(), 2);
     assert_eq!(
         fs::read(project.root().join("project/out.txt")).unwrap(),
         b"tool output"

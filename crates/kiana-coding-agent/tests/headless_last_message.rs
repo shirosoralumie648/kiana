@@ -320,22 +320,21 @@ async fn last_message_failure_empty_and_warning() {
             "empty",
         ])
         .await;
-    assert_exit(&empty, 0);
+    assert_exit(&empty, 1);
     let result = result(&empty);
-    assert_result(&result, "success", "stop");
-    assert_eq!(result["result"], "");
+    assert_result(&result, "error_during_execution", "stop");
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .contains("模型没有给出回答")
+    );
     assert_eq!(
         fs::read(project.root().join("project/only-tool.txt")).unwrap(),
         b"written"
     );
-    assert!(fs::read(&last).unwrap().is_empty());
-    assert_eq!(
-        stderr(&empty).trim_end(),
-        format!(
-            "Warning: no last agent message; wrote empty content to {}",
-            last.display()
-        )
-    );
+    assert_eq!(fs::read(&last).unwrap(), b"old");
+    assert_eq!(requests(&server).await.len(), 3);
 }
 
 #[tokio::test]

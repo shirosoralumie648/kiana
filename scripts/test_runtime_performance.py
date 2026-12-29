@@ -78,7 +78,7 @@ class MockModel(BaseHTTPRequestHandler):
                                 type="function",
                                 function=dict(
                                     name="read",
-                                    arguments=json.dumps({"path": "README.md"}),
+                                    arguments=json.dumps({"path": f"read-{step:03d}.txt"}),
                                 ),
                             )
                         ]
@@ -125,7 +125,8 @@ class RuntimePerformance(unittest.TestCase):
         agent.mkdir(mode=0o700)
         self.project = root / "kiana-project"
         self.project.mkdir()
-        (self.project / "README.md").write_text("LOCAL_READ_RESULT\n", encoding="utf-8")
+        for step in range(1, STEPS + 1):
+            (self.project / f"read-{step:03d}.txt").write_text("LOCAL_READ_RESULT\n", encoding="utf-8")
 
         self.server = server = ThreadingHTTPServer(("127.0.0.1", 0), MockModel)
         self.requests = server.requests = []
@@ -258,7 +259,7 @@ class RuntimePerformance(unittest.TestCase):
         self.assertNotIn(b"test-key", self.output)
 
     def test_idle_cpu_and_per_step_overhead_after_160_tool_calls(self):
-        self.send("连续读取 README 160 次", "PERF_DONE", timeout=180)
+        self.send("连续读取 160 个文件", "PERF_DONE", timeout=180)
         self.wait_idle()
         self.assertEqual(len(self.requests), STEPS + 1)
         self.assertEqual(len(self.tool_ids), STEPS)

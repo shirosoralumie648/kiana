@@ -84,8 +84,8 @@ pub(super) fn generate_html_with_theme(
     );
 
     // The base64 alphabet contains no HTML delimiters.
-    let session_data_base64 =
-        base64::engine::general_purpose::STANDARD.encode(session_data_json_string(session_data));
+    let session_data_base64 = base64::engine::general_purpose::STANDARD
+        .encode(session_data_json_string(session_data, true));
     Ok(fill_template(
         &template_html,
         [

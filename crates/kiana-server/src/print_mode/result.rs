@@ -12,6 +12,27 @@ use tokio_util::sync::CancellationToken;
 
 use super::{PrintSession, lock};
 
+pub(super) fn last_stop_reason(session: &super::AgentSessionPrintSession) -> Option<StopReason> {
+    use kiana_agent_core::AgentMessage;
+    use kiana_ai::types::Message;
+    session.0.last_invocation_stop_reason().or_else(|| {
+        session
+            .messages()
+            .iter()
+            .rev()
+            .find(|message| message.role() == "assistant")
+            .and_then(|message| match message {
+                AgentMessage::Standard(Message::Assistant(assistant)) => {
+                    Some(assistant.stop_reason)
+                }
+                AgentMessage::Custom(object) => {
+                    serde_json::from_value(object.get("stopReason")?.clone()).ok()
+                }
+                _ => None,
+            })
+    })
+}
+
 #[derive(Default)]
 pub(super) struct ResultContext {
     pub(super) query_id: Option<String>,
@@ -229,6 +250,9 @@ impl InvocationTerminal {
                 extract_structured_output(&text, schema)
             })
         });
+        if structured_output.is_some() {
+            no_answer = None;
+        }
         let max_retries = session.structured_output_max_retries_exceeded()
             || (reminders == STRUCTURED_OUTPUT_MAX_ATTEMPTS
                 && !prompt_error

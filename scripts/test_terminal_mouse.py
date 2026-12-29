@@ -288,7 +288,8 @@ class ApprovalMouse(Mouse):
         self.assertFalse((self.project / "approval.txt").exists())
         self.point("拒绝", "仅允许这一次", index=0)
         view = self.point("Enter 确认", "本轮已停止", index=-1)
-        self.assertIn("描述任务", view)
+        if "描述任务" not in view:
+            self.expect("描述任务")
         self.assertFalse((self.project / "approval.txt").exists())
         self.assertEqual(len(self.requests), 1)
         self.quit()

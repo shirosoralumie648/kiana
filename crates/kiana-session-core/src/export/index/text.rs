@@ -45,7 +45,7 @@ pub(super) fn generate_text(data: &SessionData, markdown: bool) -> String {
     push_heading(&mut output, 2, "Session data", markdown);
     push_block(
         &mut output,
-        &session_data_json_string(data),
+        &session_data_json_string(data, false),
         "json",
         markdown,
     );

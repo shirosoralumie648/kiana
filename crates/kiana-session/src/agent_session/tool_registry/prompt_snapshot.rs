@@ -295,9 +295,15 @@ impl Core {
                 continue;
             }
             if !canonical_keys.contains(&key) {
-                match self
-                    .with_session_mut(|manager| manager.append_message(pending.message.clone()))
-                {
+                let stored = if pending.message_key.starts_with("prompt-note:") {
+                    let Some(result) = self.persist_prompt_note(&pending.message) else {
+                        continue;
+                    };
+                    result
+                } else {
+                    self.with_session_mut(|manager| manager.append_message(pending.message.clone()))
+                };
+                match stored {
                     Ok(_) => {
                         canonical_keys.insert(key.clone());
                     }
