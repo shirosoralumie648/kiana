@@ -80,7 +80,12 @@ fn verifiers_accept_the_repository_and_stripped_source() {
     let stripped = tempfile::tempdir().unwrap();
     let scripts = stripped.path().join("scripts");
     fs::create_dir(&scripts).unwrap();
-    for script in [COMMAND_MAP, ENTRY_MATRIX, "check_architecture.py"] {
+    for script in [
+        COMMAND_MAP,
+        ENTRY_MATRIX,
+        "check_architecture.py",
+        "rust_lex.py",
+    ] {
         fs::copy(root.join("scripts").join(script), scripts.join(script)).unwrap();
     }
 
