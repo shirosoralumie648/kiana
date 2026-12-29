@@ -724,3 +724,107 @@ async fn system_prompt_includes_loaded_context_files() {
     })
     .await;
 }
+
+/// A prompt prepared during a cancelled run must not be stranded after it ends.
+/// Both runs stop at before_agent_start; no provider request is made.
+#[tokio::test]
+async fn late_input_after_cancelled_run_is_admitted() {
+    run(async {
+        use kiana_ext_api::events::BeforeAgentStartEvent;
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+
+        let first_started = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+        let input_started = Arc::new(Notify::new());
+        let input_release = Arc::new(Notify::new());
+        let late_started = Arc::new(Notify::new());
+        let late_release = Arc::new(Notify::new());
+        let harness = create_harness(HarnessOptions {
+            extension_factories: vec![factory({
+                let first_started = Arc::clone(&first_started);
+                let first_release = Arc::clone(&first_release);
+                let input_started = Arc::clone(&input_started);
+                let input_release = Arc::clone(&input_release);
+                let late_started = Arc::clone(&late_started);
+                let late_release = Arc::clone(&late_release);
+                move |kiana| {
+                    let input_started = Arc::clone(&input_started);
+                    let input_release = Arc::clone(&input_release);
+                    let _ = kiana.on(ExtensionEventKind::Input, standard(move |event, _ctx| {
+                        let input_started = Arc::clone(&input_started);
+                        let input_release = Arc::clone(&input_release);
+                        Box::pin(async move {
+                            if matches!(&event, ExtensionEvent::Input(input) if input.text == "late") {
+                                input_started.notify_one();
+                                input_release.notified().await;
+                            }
+                            Ok(None)
+                        })
+                    }));
+                    let first_started = Arc::clone(&first_started);
+                    let first_release = Arc::clone(&first_release);
+                    let late_started = Arc::clone(&late_started);
+                    let late_release = Arc::clone(&late_release);
+                    let _ = kiana.on(ExtensionEventKind::BeforeAgentStart, standard(move |event, _ctx| {
+                        let first_started = Arc::clone(&first_started);
+                        let first_release = Arc::clone(&first_release);
+                        let late_started = Arc::clone(&late_started);
+                        let late_release = Arc::clone(&late_release);
+                        Box::pin(async move {
+                            if let ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent::User(user)) = &event {
+                                if user.prompt == "first" {
+                                    first_started.notify_one();
+                                    first_release.notified().await;
+                                } else if user.prompt == "late" {
+                                    late_started.notify_one();
+                                    late_release.notified().await;
+                                }
+                            }
+                            Ok(None)
+                        })
+                    }));
+                }
+            })],
+            ..Default::default()
+        }).await;
+
+        let first_session = harness.session.clone();
+        let first = tokio::task::spawn_local(async move {
+            first_session.prompt("first".into(), PromptOptions::default()).await
+        });
+        timeout(Duration::from_secs(10), first_started.notified())
+            .await
+            .expect("first run did not reach before_agent_start");
+        let late_session = harness.session.clone();
+        let late = tokio::task::spawn_local(async move {
+            late_session.prompt("late".into(), PromptOptions {
+                streaming_behavior: Some(StreamingBehavior::Steer),
+                ..Default::default()
+            }).await
+        });
+        timeout(Duration::from_secs(10), input_started.notified())
+            .await
+            .expect("late input did not reach its handler");
+        harness.session.request_abort();
+        first_release.notify_one();
+        timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first run did not finish")
+            .unwrap()
+            .unwrap();
+        input_release.notify_one();
+        let admitted = timeout(Duration::from_secs(10), late_started.notified()).await;
+        assert!(admitted.is_ok(), "late input was not admitted to a new run");
+        assert_eq!(harness.session.pending_message_count(), 0);
+        harness.session.request_abort();
+        late_release.notify_one();
+        timeout(Duration::from_secs(10), late)
+            .await
+            .expect("late run did not finish after cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(harness.faux.state().call_count(), 0);
+        harness.cleanup();
+    }).await;
+}
