@@ -16,7 +16,7 @@ use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations
 use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_tools::bash::{
     BashToolOptions, TimeoutPolicy, create_bash_tool_definition, create_local_bash_operations,
-    resolve_timeout_ms, resolve_timeout_ms_with_policy,
+    resolve_timeout_ms, resolve_timeout_ms_with_policy, with_managed_timeout,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -403,37 +403,41 @@ fn timeout_unit_conversion() {
 }
 
 #[tokio::test]
-async fn internal_no_timeout_marker_skips_timeout_but_keeps_validation() {
+async fn managed_timeout_scope_skips_tool_timeout_but_keeps_validation() {
     let fixture = policy_fixture(1_000, 600_000);
     let recorded = Arc::new(RecordingOps::new());
     let definition = fixture_definition(&fixture, recorded.clone());
     let ctx = TestContext::new(&fixture.cwd);
-    // 默认 1 秒；带内部标记后运行 1.3 秒仍成功，ops 收到 None。
-    let result = execute(
+    // 默认 1 秒；宿主管理超时时运行 1.3 秒仍成功，ops 收到 None。
+    let result = with_managed_timeout(execute(
         &definition,
-        json!({ "command": "sleep 1.3; echo finished", "_kiana_no_timeout": true }),
+        json!({ "command": "sleep 1.3; echo finished" }),
         &ctx,
-    )
+    ))
     .await
-    .expect("marker disables tool timeout");
+    .expect("scope disables tool timeout");
     assert_ne!(result.is_error, Some(true));
     assert!(text_output(&result).contains("finished"));
     assert_eq!(recorded.timeouts(), vec![None]);
 
-    // 不带标记时同样命令仍按默认超时被杀。
-    let error = execute(&definition, json!({ "command": "sleep 2" }), &ctx)
-        .await
-        .expect_err("without marker default timeout still applies");
+    // 模型参数中的旧标记不能接管超时。
+    let error = execute(
+        &definition,
+        json!({ "command": "sleep 2", "_kiana_no_timeout": true }),
+        &ctx,
+    )
+    .await
+    .expect_err("tool arguments cannot disable the default timeout");
     assert!(error.message.contains("Command timed out after 1 seconds"));
     assert_eq!(recorded.timeouts(), vec![None, Some(1.0)]);
 
-    // 标记不会绕过 timeout 参数校验，也不会调用 ops。
+    // 宿主管理超时仍会验证 timeout 参数，且不会调用 ops 执行无效请求。
     for timeout in [json!(0), Value::Null, json!("5")] {
-        let error = execute(
+        let error = with_managed_timeout(execute(
             &definition,
-            json!({ "command": "true", "timeout": timeout, "_kiana_no_timeout": true }),
+            json!({ "command": "true", "timeout": timeout }),
             &ctx,
-        )
+        ))
         .await
         .expect_err("invalid timeout still rejected");
         assert_eq!(
