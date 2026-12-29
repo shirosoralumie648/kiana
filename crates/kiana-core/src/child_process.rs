@@ -736,7 +736,6 @@ impl<R: ReadPipe> PipePump<R> {
         }
         #[cfg(not(unix))]
         {
-            let mut ended = false;
             loop {
                 let next = match self.receiver.as_ref() {
                     Some(receiver) => receiver.try_recv(),
@@ -746,15 +745,11 @@ impl<R: ReadPipe> PipePump<R> {
                     Ok(chunk) => on_data(&chunk),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        ended = true;
-                        break;
+                        self.receiver = None;
+                        return true;
                     }
                 }
             }
-            if ended {
-                self.receiver = None;
-            }
-            ended
         }
     }
 
