@@ -64,7 +64,8 @@ function renderAgenda(data, agenda, {body,node,button,input,field,save,status,cl
     const entry = node('div',undefined,'topic agenda-item');
     const when = row.due === today ? '今天' : row.due ?? '日期未定';
     const state = row.done ? '已完成' : (row.due && row.due<today ? '已过期' : '待办');
-    const repeat = series.find(value=>value.id===row.id && value.active);
+    const seriesForItem = series.find(value=>value.id===row.id);
+    const repeat = seriesForItem?.active ? seriesForItem : null;
     if (repeat) {
       const seconds = Math.abs(repeat.offset), hours = String(Math.floor(seconds/3600)).padStart(2,'0'), minutes = String(Math.floor(seconds%3600/60)).padStart(2,'0');
       entry.append(node('small', '重复待办 · 固定时区 '+(repeat.offset<0?'-':'+')+hours+':'+minutes+'；改期和撤销请用终端预览'));
@@ -78,7 +79,8 @@ function renderAgenda(data, agenda, {body,node,button,input,field,save,status,cl
       actions.replaceChildren(toggle,button('更正',()=>edit(row)),button('删除',confirmRemoval,'danger'));
     }
     function confirmRemoval() {
-      actions.replaceChildren(button('取消',normal),button('确认删除',()=>change({op:'remove',id:row.id}),'danger'));
+      if (seriesForItem && !seriesForItem.active) status('删除事项会同时删除系列历史；删除前可在终端用 :work agenda repeat show '+row.id+' 查看。');
+      actions.replaceChildren(button('取消',()=>{ status(); normal(); }),button('确认删除',()=>change({op:'remove',id:row.id}),'danger'));
     }
     normal();
     entry.append(actions);

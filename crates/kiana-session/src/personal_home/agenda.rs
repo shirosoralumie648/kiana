@@ -231,8 +231,10 @@ impl Agenda {
                 id
             }
             AgendaEdit::Remove { id } => {
-                if self.series.iter().any(|series| series.id() == id) {
-                    return Err("系列历史须保留；请使用 repeat end 结束。".into());
+                if let Some(revision) = recurring::active_revision(self, id) {
+                    return Err(format!(
+                        "重复事项仍在进行，请先执行 :work agenda repeat end {id} {revision}。"
+                    ));
                 }
                 let index = self
                     .items
@@ -240,6 +242,7 @@ impl Agenda {
                     .position(|i| i.id == id)
                     .ok_or("未找到这项安排。")?;
                 self.items.remove(index);
+                self.series.retain(|series| series.id() != id);
                 id
             }
         };
