@@ -255,4 +255,15 @@ async fn probe_models_reports_line_for_broken_json_and_wrong_field() {
     };
     assert!(error.contains("providers.bad.models"), "{error}");
     assert!(error.contains("(line 3 column "), "{error}");
+
+    std::fs::write(
+        &file,
+        "{\n  \"providers\": {\n    \"bad\": {\n      \"api\": 42\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let ModelsState::Invalid(error) = probe_models(&file).await else {
+        panic!("expected invalid models state");
+    };
+    assert!(error.contains("providers.bad.api"), "{error}");
+    assert!(error.contains("(line 4 column "), "{error}");
 }

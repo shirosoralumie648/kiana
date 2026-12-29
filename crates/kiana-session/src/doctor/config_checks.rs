@@ -374,13 +374,11 @@ pub(super) async fn probe_models(path: &Path) -> ModelsState {
             .iter()
             .take(3)
             .map(|diagnostic| {
-                let location = diagnostic
-                    .location
-                    .replace("[\"", ".")
-                    .replace("\"]", "")
-                    .replace('[', ".")
-                    .replace(']', "");
-                format!("  - {location}: {}", diagnostic.message)
+                format!(
+                    "  - {}: {}",
+                    overlay_diagnostic_path(&diagnostic.location, &diagnostic.message),
+                    diagnostic.message
+                )
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -397,6 +395,23 @@ pub(super) async fn probe_models(path: &Path) -> ModelsState {
         .and_then(Value::as_object)
         .map_or(0, serde_json::Map::len);
     ModelsState::Loaded(providers)
+}
+
+fn overlay_diagnostic_path(location: &str, message: &str) -> String {
+    let mut path = location
+        .replace("[\"", ".")
+        .replace("\"]", "")
+        .replace('[', ".")
+        .replace(']', "");
+    if let Some((field, _)) = message.split_once(": ")
+        && !field.is_empty()
+        && !field.contains(' ')
+        && field != "root"
+    {
+        path.push('.');
+        path.push_str(field);
+    }
+    path
 }
 
 // ---------------------------------------------------------------------------
