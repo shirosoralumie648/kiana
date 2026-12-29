@@ -89,6 +89,7 @@ pub(super) struct Executor<'a> {
     pub allowed_scope: &'a [String],
     pub feedback: Option<&'a str>,
     pub cancel: &'a CancellationToken,
+    pub begin_dispatch: &'a dyn Fn() -> Result<(), WorkflowError>,
 }
 
 impl Executor<'_> {
@@ -130,6 +131,7 @@ impl Executor<'_> {
                             timeout_ms: spec.timeout_ms,
                         };
                         let seq = self.command_seq.get() + 1;
+                        (self.begin_dispatch)()?;
                         let step = run_with_timeout_and_cancel(
                             spec.timeout_ms,
                             self.cancel,
@@ -198,6 +200,7 @@ impl Executor<'_> {
         context: &Map<String, Value>,
     ) -> Result<Value, WorkflowError> {
         let agent = self.invocation(spec, inputs.clone(), node.output_schema.clone(), context)?;
+        (self.begin_dispatch)()?;
         invoke_agent_with_cancel(self.host, agent, self.cancel)
             .await
             .map_err(|error| failure(node, error))
@@ -301,6 +304,7 @@ impl Executor<'_> {
                 invocation.output_schema.clone_from(&node.output_schema);
             }
         }
+        (self.begin_dispatch)()?;
         let step = self
             .host
             .fleet_step(&node.id, invocations, first_pass, self.cancel)

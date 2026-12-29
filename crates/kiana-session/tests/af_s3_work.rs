@@ -78,6 +78,13 @@ impl FleetExecutor for RecordingExecutor {
 }
 
 fn fixture(strategy: WorkStrategy) -> (tempfile::TempDir, WorkProject, Rc<RecordingExecutor>) {
+    fixture_with_executor(strategy, Rc::new(RecordingExecutor::default()))
+}
+
+fn fixture_with_executor<T: FleetExecutor + 'static>(
+    strategy: WorkStrategy,
+    executor: Rc<T>,
+) -> (tempfile::TempDir, WorkProject, Rc<T>) {
     let temporary = tempfile::tempdir().unwrap();
     let workspace = temporary.path().join("source");
     std::fs::create_dir_all(workspace.join("src")).unwrap();
@@ -97,7 +104,6 @@ fn fixture(strategy: WorkStrategy) -> (tempfile::TempDir, WorkProject, Rc<Record
             "base",
         ],
     );
-    let executor = Rc::new(RecordingExecutor::default());
     let authority = FleetAuthority {
         issuer: "master-pm".into(),
         model: "faux/model".into(),
@@ -341,4 +347,73 @@ async fn worker_change_request_blocks_new_dispatch_and_is_idempotent() {
             ));
         })
         .await;
+}
+
+struct WaitingMembers {
+    started: tokio::sync::mpsc::UnboundedSender<(String, AgentId)>,
+    release_long: tokio::sync::Notify,
+}
+
+impl FleetExecutor for WaitingMembers {
+    fn run(&self, context: FleetContext) -> LocalBoxFuture<'_, Result<FleetRead, FleetError>> {
+        Box::pin(async move {
+            let role = context.configuration().role;
+            self.started
+                .send((role.clone(), context.agent_id()))
+                .unwrap();
+            if role == "builder" {
+                context.cancel_token().cancelled().await;
+            } else {
+                self.release_long.notified().await;
+            }
+            Ok(FleetRead::default())
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn governed_fleet_cancels_a_timed_out_member_while_its_peer_is_still_running() {
+    use kiana_session::fleet::AgentStatus;
+    use std::time::Duration;
+
+    LocalSet::new().run_until(async {
+        let (started, mut members) = tokio::sync::mpsc::unbounded_channel();
+        let executor = Rc::new(WaitingMembers { started, release_long: Default::default() });
+        let (temporary, work, executor) = fixture_with_executor(WorkStrategy::Standard, executor);
+        let definition = WorkflowDefinition::from_yaml(r#"
+schema_version: 1
+id: bounded-fanout
+entry: gather
+nodes:
+  - id: gather
+    type: fleet
+    aggregate: all
+    fan_out:
+      - {role: builder, write_scope: [src/owned.txt], timeout_ms: 10, retries: 1}
+      - {role: reviewer}
+"#).unwrap();
+        let run = work.start_workflow(WorkActor::MasterPm, WorkWorkflowRequest {
+            definition,
+            run_id: "bounded-fanout".into(),
+            inputs: json!({}),
+            checkpoints: WorkflowCheckpointStore::new(temporary.path().join("runs")),
+            packages: vec![
+                package("builder", "master-pm", "builder", 0.25),
+                package("reviewer", "master-pm", "reviewer", 0.2),
+            ],
+        }).unwrap();
+        let fleet = work.fleet();
+        let (status, ()) = tokio::join!(run.run_until_blocked(), async {
+            let (first_role, first) = members.recv().await.unwrap();
+            let (_, second) = members.recv().await.unwrap();
+            let (short, long) = if first_role == "builder" {(first, second)} else {(second, first)};
+            let short = tokio::time::timeout(Duration::from_secs(1), fleet.wait(short))
+                .await.unwrap().unwrap();
+            assert_eq!(short.status, AgentStatus::Cancelled);
+            assert_eq!(fleet.inspect(long).unwrap().status, AgentStatus::Running);
+            executor.release_long.notify_one();
+        });
+        assert!(matches!(status.unwrap(), WorkflowStatus::Failed { message, .. } if message.contains("10 ms timeout")));
+        assert_eq!(fleet.list().len(), 2);
+    }).await;
 }

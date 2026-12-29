@@ -27,7 +27,7 @@ pub(super) fn describe_run(run_id: &str, status: &WorkflowStatus) -> String {
             gate.node_id, gate.prompt
         ),
         WorkflowStatus::Failed { node_id, message } => format!(
-            "流程 {run_id} 在节点 {node_id} 失败：{message}\n修复后运行：/flow resume {run_id}"
+            "流程 {run_id} 在节点 {node_id} 失败：{message}\n核对结果：/flow resume {run_id}\n确认需要重新执行：/flow resume {run_id} --retry"
         ),
         WorkflowStatus::Finished { outcome, output } => {
             let mut text = format!("流程 {run_id} 已结束 · {}", outcome_label(*outcome));
@@ -85,7 +85,8 @@ pub(super) fn snapshot_text(run_id: &str, snapshot: &WorkflowSnapshot, cancelled
         lines.push(format!("确认后运行：/flow approve {run_id}"));
     } else if let WorkflowStatus::Failed { node_id, message } = &snapshot.status {
         lines.push(format!("在节点 {node_id} 失败：{message}"));
-        lines.push(format!("修复后运行：/flow resume {run_id}"));
+        lines.push(format!("核对：/flow resume {run_id}"));
+        lines.push(format!("重试：/flow resume {run_id} --retry"));
     } else if let WorkflowStatus::Finished { output, .. } = &snapshot.status
         && !output.is_null()
     {

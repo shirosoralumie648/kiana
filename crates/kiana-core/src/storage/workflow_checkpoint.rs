@@ -16,6 +16,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::file_durability;
 
+mod execution;
+pub use execution::{ExecutionJournal, ExecutionRecord, ExecutionState};
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowCheckpointError {
     #[error("workflow {0} must not be empty")]
@@ -26,6 +29,10 @@ pub enum WorkflowCheckpointError {
     Json { path: PathBuf, detail: String },
     #[error("invalid or missing workflow artifact {0}")]
     InvalidArtifact(String),
+    #[error("workflow execution is active for run {0}; wait for it to stop before replaying")]
+    ExecutionActive(String),
+    #[error("workflow run {0} has been replayed; reopen the run before continuing")]
+    ReplayChanged(String),
     #[error("unsupported workflow checkpoint format version {0}")]
     FormatVersion(u64),
     #[error(
@@ -144,6 +151,13 @@ impl WorkflowCheckpointStore {
             artifact_sha256: artifact_sha256.clone(),
         };
         manifest.nodes.insert(node_id.into(), reference);
+        if manifest
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.node_id == node_id)
+        {
+            manifest.failure = None;
+        }
         write_manifest(&manifest_path, &manifest)?;
         Ok(WorkflowCheckpoint {
             graph_revision,
@@ -293,27 +307,12 @@ impl WorkflowCheckpointStore {
 
     /// Removes all specified references together. The CAS retains their immutable blobs.
     pub fn invalidate(&self, run_id: &str, node_ids: &[String]) -> Result<()> {
-        let path = self.manifest_path(run_id)?;
-        for node_id in node_ids {
-            validate_id(node_id, "node ID")?;
-        }
+        validate_id(run_id, "run ID")?;
         if node_ids.is_empty() {
             return Ok(());
         }
-        let _writer = lock_manifest(&path)?;
-        let mut manifest = read_manifest(&path)?;
-        manifest.replay_id = uuid::Uuid::new_v4().to_string();
-        if manifest
-            .failure
-            .as_ref()
-            .is_some_and(|failure| node_ids.contains(&failure.node_id))
-        {
-            manifest.failure = None;
-        }
-        for node_id in node_ids {
-            manifest.nodes.remove(node_id);
-        }
-        write_manifest(&path, &manifest)
+        self.lock_execution(run_id)?.invalidate(node_ids, None)?;
+        Ok(())
     }
 
     fn manifest_path(&self, run_id: &str) -> Result<PathBuf> {

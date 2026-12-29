@@ -17,6 +17,7 @@ use super::{
 pub(super) struct State {
     pub(super) definition: WorkflowDefinition,
     pub(super) revision: u64,
+    pub(super) replay_id: String,
     pub(super) trail: Vec<String>,
     pub(super) history: BTreeMap<String, Artifact>,
     pub(super) destination: Destination,
@@ -58,6 +59,7 @@ impl State {
         let mut state = Self {
             definition,
             revision,
+            replay_id: String::new(),
             destination,
             trail: Vec::new(),
             history: BTreeMap::new(),
@@ -77,7 +79,7 @@ impl State {
                 input_identity,
                 id,
                 state.trail.last().map(String::as_str),
-                checkpoint,
+                (checkpoint.graph_revision, &checkpoint.artifact),
             )?;
             let destination = artifact
                 .choice
@@ -179,11 +181,12 @@ pub(super) fn decode_artifact(
     input_identity: &str,
     id: &str,
     previous: Option<&str>,
-    checkpoint: &WorkflowCheckpoint,
+    checkpoint: (u64, &Value),
 ) -> Result<Artifact, WorkflowError> {
-    let artifact: Artifact = serde_json::from_value(checkpoint.artifact.clone())
+    let (graph_revision, artifact) = checkpoint;
+    let artifact: Artifact = serde_json::from_value(artifact.clone())
         .map_err(|error| state_error(format!("invalid checkpoint for `{id}`: {error}")))?;
-    if checkpoint.graph_revision > revision
+    if graph_revision > revision
         || artifact.input_identity != input_identity
         || artifact.config_identity != patch::execution_digest(definition, id)?
         || artifact.previous.as_deref() != previous

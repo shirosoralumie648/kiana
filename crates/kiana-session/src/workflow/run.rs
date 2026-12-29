@@ -7,7 +7,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use kiana_core::storage::workflow_checkpoint::{WorkflowCheckpoint, WorkflowCheckpointStore};
+use kiana_core::storage::workflow_checkpoint::{
+    ExecutionJournal, ExecutionRecord, ExecutionState, WorkflowCheckpoint, WorkflowCheckpointStore,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
@@ -165,12 +167,14 @@ struct Runtime {
     host: Rc<dyn WorkflowHost>,
     cancel: CancellationToken,
     state: RefCell<State>,
+    pending: RefCell<Option<ExecutionRecord>>,
     lease: RefCell<Option<WorkLease>>,
     events: broadcast::Sender<WorkflowEvent>,
     event_sinks: RefCell<Vec<WorkflowEventSink>>,
 }
 
 mod execution;
+mod recovery;
 
 mod editing;
 
@@ -226,11 +230,13 @@ impl WorkflowRun {
             definition = persisted;
             graph_revision = saved_graph.graph_revision;
         }
+        let replay_id = store.replay_id(&run_id)?;
         let saved = store.load_run(&run_id)?;
         let input_identity = patch::digest(&json!({
             "workflow_id": definition.id(), "inputs": inputs, "allowed_scope": allowed_scope,
         }));
         let mut state = State::restore(definition, graph_revision, &input_identity, saved)?;
+        state.replay_id = replay_id;
         if let Some(failure) = store.load_failure(&run_id)? {
             if failure.input_identity != input_identity {
                 return Err(state_error("failed workflow input identity changed"));
@@ -238,6 +244,9 @@ impl WorkflowRun {
             if state.destination == Destination::Node(failure.node_id.clone()) {
                 state.failure = Some((failure.node_id, failure.message));
             }
+        }
+        if let Some(record) = store.load_execution(&run_id, &state.replay_id)? {
+            recovery::project_execution(&mut state, &input_identity, &record)?;
         }
         Ok(Self(Rc::new(Runtime {
             run_id,
@@ -248,6 +257,7 @@ impl WorkflowRun {
             host,
             cancel: CancellationToken::new(),
             state: RefCell::new(state),
+            pending: RefCell::new(None),
             lease: RefCell::new(None),
             events: broadcast::channel(WORKFLOW_EVENT_CHANNEL_CAPACITY).0,
             event_sinks: RefCell::new(Vec::new()),
@@ -440,7 +450,22 @@ impl WorkflowRun {
         if position.is_none() && state.destination != Destination::Node(node_id.to_owned()) {
             return Err(state_error("replay target has not been reached"));
         }
+        let journal = self.0.store.lock_execution(self.id())?;
+        journal.check_replay(&state.replay_id)?;
+        self.check_graph_revision(state.revision)?;
         let ids = descendants(&state.definition.document.nodes, node_id)?;
+        let mut pending_result = self.0.pending.borrow().is_some();
+        if let Some(record) = self.0.store.load_execution(self.id(), &state.replay_id)?
+            && ids.contains(&record.node_id)
+            && matches!(record.state, ExecutionState::Completed { .. })
+        {
+            pending_result |= self.checkpoint(&record.node_id)?.is_none();
+        }
+        if pending_result {
+            return Err(state_error(
+                "resume to save the original node result before replaying",
+            ));
+        }
         let keep = position.unwrap_or(state.trail.len());
         let saved = self.0.store.load_run(&self.0.run_id)?;
         let mut passed = BTreeMap::new();
@@ -457,11 +482,11 @@ impl WorkflowRun {
                     .history
                     .get(id)
                     .and_then(|previous| previous.previous.as_deref()),
-                checkpoint,
+                (checkpoint.graph_revision, &checkpoint.artifact),
             )?;
             passed.insert(id.clone(), artifact);
         }
-        self.0.store.invalidate(&self.0.run_id, &ids)?;
+        state.replay_id = journal.invalidate(&ids, Some(&state.replay_id))?;
         state.trail.truncate(keep);
         state.history = passed;
         state.destination = Destination::Node(node_id.to_owned());
@@ -469,50 +494,6 @@ impl WorkflowRun {
         state.gate = None;
         state.feedback = None;
         Ok(())
-    }
-
-    fn validate_patch(
-        &self,
-        state: &State,
-        edits: &[GraphEdit],
-    ) -> Result<(WorkflowDefinition, u64, Destination), WorkflowError> {
-        let mut protected = state
-            .trail
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        protected.extend(state.active.as_deref());
-        protected.extend(state.gate.as_ref().map(|gate| gate.node_id.as_str()));
-        let candidate = patch::apply(&state.definition, edits, &self.0.allowed_scope, &protected)?;
-        if state
-            .trail
-            .first()
-            .is_some_and(|id| id != &candidate.document.entry)
-        {
-            return Err(state_error("patch changes the entry after it has run"));
-        }
-        for edge in state.trail.windows(2) {
-            let passed = find_node(&candidate.document.nodes, &edge[0])?;
-            if state.history[&edge[0]].choice.destination(passed)?
-                != Destination::Node(edge[1].clone())
-            {
-                return Err(state_error("patch reroutes an edge that has already run"));
-            }
-        }
-        let destination = state.successor(&candidate)?;
-        if let Some(active) = state
-            .active
-            .as_ref()
-            .or_else(|| state.gate.as_ref().map(|gate| &gate.node_id))
-            && destination != Destination::Node(active.clone())
-        {
-            return Err(state_error("patch reroutes the running or waiting node"));
-        }
-        let revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| state_error("graph_revision overflow"))?;
-        Ok((candidate, revision, destination))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -526,20 +507,9 @@ impl WorkflowRun {
         evaluation: Evaluation,
         save_graph: bool,
     ) -> Result<PassedStep, WorkflowError> {
-        let node = find_node(&definition.document.nodes, node_id)?;
-        let destination = evaluation.choice.destination(node)?;
-        let artifact = Artifact {
-            config_identity: patch::execution_digest(definition, node_id)?,
-            input_identity: self.0.input_identity.clone(),
-            previous: state.trail.last().cloned(),
-            inputs,
-            output: evaluation.output,
-            reviews: evaluation.reviews,
-            checks: evaluation.checks,
-            choice: evaluation.choice,
-        };
-        let payload =
-            serde_json::to_value(&artifact).map_err(|error| state_error(error.to_string()))?;
+        let passed = self.passed_step(state, definition, node_id, inputs, evaluation)?;
+        let payload = serde_json::to_value(&passed.artifact)
+            .map_err(|error| state_error(error.to_string()))?;
         if save_graph {
             self.0.store.save_with_graph(
                 &self.0.run_id,
@@ -553,11 +523,7 @@ impl WorkflowRun {
                 .store
                 .save(&self.0.run_id, node_id, revision, &payload)?;
         }
-        Ok(PassedStep {
-            node_id: node_id.to_owned(),
-            destination,
-            artifact,
-        })
+        Ok(passed)
     }
 }
 
