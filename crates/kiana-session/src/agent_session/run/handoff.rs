@@ -52,6 +52,14 @@ impl Drop for RunPromptDelivery<'_> {
 }
 
 impl Core {
+    pub(in crate::agent_session) async fn wait_for_custom_message_delivery(&self) {
+        // Settled handlers can send messages synchronously. The existing
+        // settled dispatch defers triggers and persists non-triggering input.
+        if !self.is_emitting_agent_settled.load(Ordering::SeqCst) {
+            self.prompt_queue_handoff.wait().await;
+        }
+    }
+
     pub(super) async fn wait_for_prompt_delivery(&self, new_turn: bool) {
         loop {
             self.prompt_queue_handoff.wait().await;
