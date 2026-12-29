@@ -122,6 +122,13 @@ impl Core {
             .await
     }
 
+    pub(super) fn selected_model(&self) -> Option<Model> {
+        // AgentState initializes absent models with this sentinel.
+        self.current_model().filter(|model| {
+            !(model.provider == "unknown" && model.id == "unknown" && model.api == "unknown")
+        })
+    }
+
     /// `setModel(model, options)`。
     pub(super) async fn set_model_impl(
         &self,
@@ -129,14 +136,31 @@ impl Core {
         explicit_thinking: Option<ModelThinkingLevel>,
         options: ModelMutationOptions,
     ) -> Result<(), AgentSessionError> {
-        // TS: `if (!(await checkAuth(provider))) throw ...`；checkAuth 的 rejection
-        // （OAuth 刷新/凭证读取失败）原样传播，而不是被当成“没有 API key”。
+        self.update_model(model, explicit_thinking, options, false)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn update_model(
+        &self,
+        model: Model,
+        explicit_thinking: Option<ModelThinkingLevel>,
+        options: ModelMutationOptions,
+        unconfigured_only: bool,
+    ) -> Result<bool, AgentSessionError> {
         let check = self
             .model_runtime
             .check_auth(&model.provider, Default::default())
-            .await
-            .map_err(|error| AgentSessionError::other(error.message))?;
-        if check.is_none() {
+            .await;
+        // Authentication can yield to an explicit session model switch on the host's LocalSet.
+        if unconfigured_only && self.selected_model().is_some() {
+            return Ok(false);
+        }
+        // Preserve provider errors, including credential refresh failures.
+        if check
+            .map_err(|error| AgentSessionError::other(error.message))?
+            .is_none()
+        {
             return Err(AgentSessionError::other(format!(
                 "No API key for {}/{}",
                 model.provider, model.id
@@ -177,7 +201,7 @@ impl Core {
         };
         self.emit_model_select(model, previous_model, ModelSelectSource::Set)
             .await;
-        default_result
+        default_result.map(|()| true)
     }
 
     pub(super) fn add_persisted_default_to_non_empty_scope(&self, model: &Model) {
