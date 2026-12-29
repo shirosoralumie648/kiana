@@ -78,6 +78,7 @@ pub(super) fn normalize(args: &mut Vec<String>) -> Result<(), &'static str> {
                         | "unlink"
                         | "charter"
                         | "portfolio"
+                        | "schedule-history"
                         | "team"
                         | "report"
                         | "dispatch"

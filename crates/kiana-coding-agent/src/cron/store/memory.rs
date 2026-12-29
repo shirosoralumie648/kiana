@@ -38,6 +38,9 @@ impl CronStore for MemoryCronStore {
         let saved = prepare_saved_job(job, jobs.get(&job.id), now_secs())
             .ok_or_else(|| stale_job_error(&job.id))?;
         jobs.insert(job.id.clone(), saved);
+        if let Some(current) = jobs.get_mut(&job.id) {
+            history::confirm_revisions(current, now_secs());
+        }
         Ok(())
     }
 
@@ -52,6 +55,9 @@ impl CronStore for MemoryCronStore {
             return Ok(false);
         };
         jobs.insert(job.id.clone(), updated);
+        if let Some(current) = jobs.get_mut(&job.id) {
+            history::confirm_revisions(current, now_secs());
+        }
         Ok(true)
     }
 

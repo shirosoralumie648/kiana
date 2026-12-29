@@ -4,6 +4,7 @@ pub(crate) mod auto;
 pub(crate) mod batch;
 mod current;
 pub(crate) mod portfolio;
+mod schedule_history;
 
 use crate::sessions_cli::headers::{belongs_to, open_regular, read_header};
 use crate::sessions_cli::legacy_work::{self, LEGACY_CONFLICT};
@@ -56,6 +57,7 @@ const HELP: &str = "Usage: kiana work [command]
   charter <alias> [--json]       Inspect the project's ongoing goal and boundaries
   charter <alias> --revision <n> --goal <goal> [--constraint <rule>] [--must-not <rule>] [--protect <path>]
   charter <alias> --revision <n> --clear
+  schedule-history <root> <job-id> <start> <end>  Compare a past UTC interval (ISO 8601)
   portfolio [<alias-or-handoff>] [--json]  Review local handoffs and receipts
   report <alias> [--json]        Compare this checkout with prior accepted versions
   dispatch <alias> <objective> --accept <criterion> [--accept ...] [--after <handoff-id> ...]

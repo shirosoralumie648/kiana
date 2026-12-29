@@ -10,6 +10,9 @@ pub(super) async fn dispatch(
     output: &Output,
 ) -> Option<i32> {
     let command = args.first()?.as_str();
+    if command == "schedule-history" {
+        return Some(schedule_history::run(&args[1..], output).await);
+    }
     if !matches!(
         command,
         "link"
