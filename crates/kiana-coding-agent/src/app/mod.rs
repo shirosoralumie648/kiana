@@ -127,7 +127,32 @@ pub struct MainOptions {
 /// 退出前还会 `await` 一次 `Output::process().flush()`；若嵌入方自行结束进程，应保持
 /// 同样的冲刷纪律（见 `kiana_core::output_guard` 的模块文档：raw stdout 队列不冲刷
 /// 就可能丢失未写出的字节）。
-pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
+pub async fn main(mut args: Vec<String>, options: Option<MainOptions>) -> i32 {
+    use crate::work_cli::auto::worker;
+    let (_, tail) = GlobalFlags::parse(&args);
+    if tail.first().is_some_and(|arg| arg == worker::ARG) {
+        let offset = args.len() - tail.len();
+        let output = crate::cli::setup::Output::process();
+        let guard = match worker::Worker::enter(&tail[1..]) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                output
+                    .write_line_stderr("Another worker or its recovery owns this work auto take.");
+                return crate::work_cli::auto::WORK_HOME_BUSY;
+            }
+            Err(error) => {
+                output.write_line_stderr(&error);
+                return 1;
+            }
+        };
+        let dir = std::path::PathBuf::from(&tail[1]);
+        args.drain(offset..offset + 3);
+        return guard.run(&dir, main_entry(args, options)).await;
+    }
+    main_entry(args, options).await
+}
+
+async fn main_entry(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     let mut args = ProcessArgs(args);
     if let Err(message) = personal_desk::normalize(&mut args.0) {
         crate::cli::setup::Output::process().write_line_stderr(message);

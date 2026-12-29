@@ -13,13 +13,16 @@ mod planning;
 mod profile;
 mod report;
 mod state;
+pub(crate) mod worker;
 
 use crate::cli::setup::Output;
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(super) const ALIAS: &str = "work-auto";
-pub(super) const STATE_VERSION: u32 = 1;
+pub(super) const STATE_VERSION: u32 = 2;
+pub(crate) const WORK_HOME_BUSY: i32 = 4;
 
 const HELP: &str = "Usage: kiana work auto --goal <goal> --project <dir> --max-cost <usd> --max-time <duration> [options]
 
@@ -33,6 +36,8 @@ Options:
   --max-cost <usd>         Stop before spending more than this (required)
   --max-time <duration>    Stop after this long: 30s, 20m, 2h (required)
   --unattended             Run without asking; otherwise stop after planning
+  --confirm-legacy-workers-stopped
+                           Resume an interrupted v1 run after verifying its old processes ended
   --max-rework <n>         Send a failed handoff back at most n times (default 2)
   --max-parallel <n>       Upper bound on handoffs in flight (default 4)
   --allow-cmd <rule>       Declare a command the worker may run (repeatable)
@@ -85,23 +90,48 @@ async fn execute(options: &args::Options, output: &Output) -> Result<i32, String
         .state_dir
         .canonicalize()
         .map_err(|error| error.to_string())?;
+    let _controller = worker::controller(&state_dir)?;
     let mut options = options.clone();
     options.state_dir = state_dir.clone();
     let options = &options;
 
-    let mut auto_state = match state::load(&state_dir)? {
+    let existing = state::load(&state_dir)?;
+    let can_wait = existing
+        .as_ref()
+        .is_some_and(|state| state.version == STATE_VERSION);
+    let mut auto_state = match existing {
         Some(existing) => {
             state::check_same(&existing, options)?;
             existing
         }
         None => state::new(options),
     };
+    // The controller alone writes state.json. A waiting child validates the
+    // unchanged launch token under its own lock.
+    // Guarded workers require v2 state. Before migration (or initial
+    // creation), probe the lock without waiting or overwriting legacy data.
+    let wait_limit = if can_wait {
+        options
+            .max_time
+            .saturating_sub(Duration::from_millis(auto_state.elapsed_ms))
+    } else {
+        Duration::ZERO
+    };
+    let (previous_worker, waited_ms) = worker::wait_for_worker(&state_dir, wait_limit).await?;
+    auto_state.elapsed_ms += waited_ms;
+    if waited_ms > 0 {
+        state::save(&state_dir, &mut auto_state)?;
+    }
+    let previous_worker = previous_worker
+        .ok_or("A previous work auto worker still owns this run. Retry after it exits.")?;
     auto_state.max_cost = options.max_cost;
     auto_state.max_time_ms = options.max_time.as_millis() as u64;
+    let root = profile::Profile::root(&state_dir);
+    dispatch::prepare_resume(options, &root, &state_dir, &mut auto_state)?;
     let profile = profile::Profile::create(&state_dir)?;
-    let root = profile.root.clone();
     kiana_session::personal_home::portfolio::link(&root, &options.project, ALIAS)?;
     let boundary = permissions::Boundary::from_options(options)?;
+    drop(previous_worker);
 
     if !auto_state.planning_done {
         if auto_state.limit_reached || state::over_limit(&auto_state) {
@@ -110,7 +140,8 @@ async fn execute(options: &args::Options, output: &Output) -> Result<i32, String
         }
         auto_state.phase = "planning".into();
         state::save(&state_dir, &mut auto_state)?;
-        let (tickets, elapsed_ms) = planning::plan(options, &profile, output).await?;
+        let remaining = Duration::from_millis(auto_state.max_time_ms - auto_state.elapsed_ms);
+        let (tickets, elapsed_ms) = planning::plan(options, &profile, remaining, output).await?;
         auto_state.tickets = tickets;
         auto_state.elapsed_ms += elapsed_ms;
         auto_state.planning_done = true;

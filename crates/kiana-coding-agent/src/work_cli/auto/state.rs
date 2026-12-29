@@ -30,7 +30,14 @@ pub(super) struct AutoState {
     pub cost_usd: f64,
     pub elapsed_ms: u64,
     pub tickets: Vec<TicketState>,
+    pub pending_take: Option<PendingTake>,
     pub assumptions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct PendingTake {
+    pub ticket: String,
+    pub token: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -111,10 +118,16 @@ pub(super) fn load(dir: &Path) -> Result<Option<AutoState>, String> {
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let value = kiana_json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-    let state: AutoState =
+    let mut state: AutoState =
         serde_json::from_value(value).map_err(|error| format!("{}: {error}", path.display()))?;
-    if state.version != STATE_VERSION {
-        return Err(format!("unsupported state version {}", state.version));
+    match state.version {
+        // V1 recorded attempts before spawn, but did not identify an in-flight
+        // launch. Its portfolio claims and PM Home writer lease still apply.
+        1 => {
+            state.pending_take = None;
+        }
+        STATE_VERSION => {}
+        version => return Err(format!("unsupported state version {version}")),
     }
     Ok(Some(state))
 }

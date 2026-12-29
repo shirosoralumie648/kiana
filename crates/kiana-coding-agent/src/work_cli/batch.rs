@@ -4,7 +4,6 @@
 //! directly required source directories selected by the host for this launch.
 
 use super::*;
-use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_core::config::{ENV_AGENT_DIR, ENV_SESSION_DIR, offline_override_enabled};
 use kiana_session::personal_home::portfolio::{BatchStep, inspect, review_batch};
@@ -293,7 +292,6 @@ pub(crate) async fn run_logged(
     log_path: &Path,
     forward: Option<&Output>,
     timeout: Option<Duration>,
-    pid_file: Option<&Path>,
 ) -> io::Result<RunResult> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -308,16 +306,6 @@ pub(crate) async fn run_logged(
     command.process_group(0);
     let started = Instant::now();
     let mut child = command.spawn()?;
-    if let Some(path) = pid_file {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_atomic(
-            path,
-            child.id().unwrap_or_default().to_string().as_bytes(),
-            AtomicWriteMode::Private,
-        )?;
-    }
     let mut err = Vec::new();
     let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
     let wait = async {
@@ -352,9 +340,6 @@ pub(crate) async fn run_logged(
             match tokio::time::timeout(limit.saturating_add(Duration::from_secs(2)), joined).await {
                 Ok(done) => done,
                 Err(_) => {
-                    if let Some(path) = pid_file {
-                        remove_pid_file(path)?;
-                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "child output pipes stayed open after the timeout",
@@ -364,9 +349,6 @@ pub(crate) async fn run_logged(
         }
         None => joined.await,
     };
-    if let Some(path) = pid_file {
-        remove_pid_file(path)?;
-    }
     let (status, timed_out) = waited?;
     Ok(RunResult {
         success: status.success(),
@@ -375,14 +357,6 @@ pub(crate) async fn run_logged(
         timed_out,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
-}
-
-fn remove_pid_file(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn kill_group(child: &mut tokio::process::Child) -> io::Result<()> {
