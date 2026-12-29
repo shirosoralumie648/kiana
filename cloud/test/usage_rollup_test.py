@@ -1,4 +1,5 @@
 """Validate the SQL migration, isolation, price snapshot, and full-day index."""
+from contextlib import closing
 from pathlib import Path
 import re
 import sqlite3
@@ -267,7 +268,7 @@ class UsageRollup(unittest.TestCase):
             connection.close()
 
             def attempt(index):
-                with sqlite3.connect(filename, timeout=30) as worker:
+                with closing(sqlite3.connect(filename, timeout=30)) as worker, worker:
                     result = worker.execute(
                         sql,
                         (f"quota-{index}", "owner", "demo", "openai-completions",
