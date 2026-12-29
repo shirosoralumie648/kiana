@@ -14,10 +14,14 @@ async fn replay(guarded: bool, startup: bool) -> Outcome {
     let sink = record.clone();
     let stream = stream_fn_with(move |_, context, _| {
         let mut log = sink.lock().unwrap();
-        let alarm = user_texts(&context)
+        // The transcript retains earlier user messages; count distinct injected
+        // reminders, rather than counting the same reminder on every request.
+        let warnings = user_texts(&context)
             .iter()
-            .any(|text| text.contains("cross_parameter_startup_failure"));
-        log.warnings += usize::from(alarm);
+            .filter(|text| text.contains("cross_parameter_startup_failure"))
+            .count();
+        let alarm = warnings > log.warnings;
+        log.warnings = warnings;
         if log.recovered || log.useless > 6 || (!startup && log.useless == 5) {
             return done_stream(create_assistant_message("done"));
         }

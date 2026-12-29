@@ -152,7 +152,10 @@ pub async fn sdk_fixture(settings: Option<Settings>) -> SdkFixture {
         name: Some(provider_id.clone()),
         base_url: Some(models[0].base_url.clone()),
         headers: None,
-        auth: kiana_ai::auth::types::ProviderAuth::default(),
+        auth: kiana_ai::auth::types::ProviderAuth {
+            api_key: Some(kiana_ai::auth::helpers::env_api_key_auth("faux key", &[])),
+            oauth: None,
+        },
         models: models
             .iter()
             .cloned()
@@ -166,7 +169,9 @@ pub async fn sdk_fixture(settings: Option<Settings>) -> SdkFixture {
         classifiers: None,
     })
     .expect("faux provider");
-    let _ = model_runtime.register_native_provider(provider);
+    model_runtime
+        .register_native_provider(provider)
+        .expect("register faux provider");
     for _ in 0..200 {
         let _ = model_runtime
             .refresh(ModelsRefreshOptions {
@@ -179,6 +184,11 @@ pub async fn sdk_fixture(settings: Option<Settings>) -> SdkFixture {
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
+
+    assert!(
+        model_runtime.has_configured_auth(&provider_id),
+        "faux credentials not configured"
+    );
 
     let settings_manager = SettingsManager::in_memory(settings.unwrap_or_default());
     SdkFixture {

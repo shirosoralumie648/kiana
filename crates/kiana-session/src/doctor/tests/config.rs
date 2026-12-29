@@ -241,7 +241,11 @@ async fn probe_models_reports_line_for_broken_json_and_wrong_field() {
         panic!("expected invalid models state");
     };
     assert!(
-        error.contains("JSON syntax error: unexpected end of input (line 3 column "),
+        error.contains("Failed to parse models.json: Expected property name or '}' in JSON at position 19 (line 3 column 1)"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("File: {}", file.display())),
         "{error}"
     );
 
