@@ -126,7 +126,7 @@ async fn first_turn_fixed_instructions_reject_before_compaction() {
             core.prepare_request_with_model(
                 PrepareRequestContext {
                     context: AgentContext::default(),
-                    model: Some(model.clone()),
+                    model: model.clone(),
                     thinking_level: core.agent.thinking_level(),
                 },
                 None,
@@ -151,7 +151,7 @@ async fn first_turn_fixed_instructions_reject_before_compaction() {
                     .await
                     .expect("post-run")
             );
-            assert_eq!(core.compaction_counts(), (0, 0));
+            assert_eq!(session.compaction_counts(), (0, 0));
             session.dispose();
         })
         .await;
