@@ -85,7 +85,7 @@ impl ToolDefinitionExecute for SessionBashExecute {
             let reason = retry.message();
             if let Some(kiana_ai::types::UserContentBlock::Text(text)) = result.content.first_mut()
             {
-                text.text = format!("{reason}\n{}", text.text);
+                text.text = format!("{}\n{reason}", text.text);
             }
             if !s.valid(&core, signal, retry.network())
                 || !s.can_retry(&retry)
@@ -158,7 +158,9 @@ impl Retry {
             Self::Write(Some(path)) => {
                 format!("沙箱拦下了这条命令：不允许写入目录 {}。", path.display())
             }
-            Self::Write(None) => "沙箱拦下了这条命令：写入路径受保护。".to_owned(),
+            Self::Write(None) => {
+                "命令报告写入失败，当前策略没有可用的重跑许可。展开可查看完整输出。".to_owned()
+            }
         }
     }
 }
@@ -196,7 +198,7 @@ impl Snapshot {
     fn classify(&self, result: &AgentToolResult<JsonValue>) -> Option<Retry> {
         let data = result.structured_content.as_ref()?;
         let code = i32::try_from(data["exit_code"].as_i64()?).ok()?;
-        if !(1..=125).contains(&code) {
+        if !(1..=125).contains(&code) && code != 128 {
             return None;
         }
         let text = data["output"].as_str()?;
@@ -223,7 +225,12 @@ impl Snapshot {
                         }
                         _ => None,
                     });
-            return Some(Retry::Write(dir));
+            // Git uses 128 for ordinary errors too. Never offer a wider retry
+            // solely because a child printed a matching diagnostic.
+            return Some(Retry::Write(if code == 128 { None } else { dir }));
+        }
+        if code == 128 {
+            return None;
         }
         if self.engine.shell_network_allowed(&self.request.cwd) {
             return None;
