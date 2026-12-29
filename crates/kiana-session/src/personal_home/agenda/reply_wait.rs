@@ -3,6 +3,7 @@
 use super::*;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
+mod archive;
 mod check;
 mod display;
 mod source;
@@ -14,7 +15,7 @@ const FILE: &str = "personal-reply-waits.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 64;
 
-pub(super) const USAGE: &str = "用法 :work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | change <编号> <YYYY-MM-DD> <HH:MM> <时区> | cancel <编号> | check [编号] | prefer notify|recheck | help。时区用 +08:00、-05:00 或 UTC；来源是只读的本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限。";
+pub(super) const USAGE: &str = "用法 :work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | change <编号> <YYYY-MM-DD> <HH:MM> <时区> | cancel <编号> | archive [编号] | history <编号> | check [编号] | prefer notify|recheck | help。时区用 +08:00、-05:00 或 UTC；来源是只读的本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +294,27 @@ fn parse_rfc3339(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp())
+}
+
+fn resolve_source(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("来源路径不能为空。".into());
+    }
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        raw.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "无法解析来源路径。")?
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if !valid_source(&resolved) {
+        return Err("来源路径过长或包含控制字符。".into());
+    }
+    Ok(resolved)
 }
 
 impl ReplyWait {
