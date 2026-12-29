@@ -21,6 +21,7 @@ kiana-agent-core = { workspace = true }
 kiana-session = { workspace = true, features = ["tui"] }
 kiana-coding-agent = { workspace = true }
 kiana-core = { workspace = true }
+kiana-config = { workspace = true }
 kiana-ext-api = { workspace = true, features = ["tui"] }
 kiana-policy = { workspace = true }
 kiana-resources = { workspace = true, features = ["tui"] }

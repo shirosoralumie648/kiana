@@ -3123,6 +3123,7 @@ dependencies = [
  "kiana-agent-core",
  "kiana-ai",
  "kiana-coding-agent",
+ "kiana-config",
  "kiana-core",
  "kiana-ext-api",
  "kiana-json",
