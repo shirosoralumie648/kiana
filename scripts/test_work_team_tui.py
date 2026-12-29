@@ -62,7 +62,7 @@ class Stub(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.server.requests.append(request)
         text = json.dumps(request["messages"], ensure_ascii=False)
-        answer = "终端确认稿" if "WEEKEND" in text else "已收到管家消息"
+        answer = "网页专属回复" if "WEB_ONLY" in text else ("终端确认稿" if "WEEKEND" in text else "已收到管家消息")
         if "Form a flat Work team" in text:
             answer = json.dumps(dict(reply="可并行交付", plan=dict(
                 name="发布小组", goal="发布说明", lead="编辑", packages=[
@@ -347,7 +347,8 @@ class Desk(unittest.TestCase):
         self.assertEqual(settled()["messages"][-1][0], "TERMINAL_ONLY")
         call("turn", dict(text="STALE_TAB", revision=start["revision"]), 409)
         call("turn", dict(text="WEB_ONLY", revision=call()["revision"]), 202)
-        self.expect("WEB_ONLY")
+        screen = self.expect("网页专属回复", 2)
+        self.assertIn("WEB_ONLY", screen)
         self.assertEqual([x[0] for x in settled()["messages"]], ["TERMINAL_ONLY", "WEB_ONLY"])
         self.create_team()
         self.assertEqual(call("work")["teams"][0]["name"], "产品研发组")

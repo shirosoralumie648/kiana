@@ -26,7 +26,7 @@ impl Group {
     }
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub struct Item {
     pub group: Group,
     pub id: String,
@@ -36,7 +36,7 @@ pub struct Item {
     pub at: u64,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, PartialEq, Eq, Serialize)]
 pub struct Progress {
     pub items: Vec<Item>,
     pub action: usize,

@@ -20,6 +20,7 @@ mod palette;
 mod pointer;
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use pointer::Target;
+mod chat_refresh;
 mod dispatch;
 mod handoff;
 mod progress;
@@ -331,24 +332,19 @@ impl Ui {
         list.sort_by_key(|(_, _, d)| std::cmp::Reverse(d.at));
         list
     }
-    fn sync_chat(&mut self) {
-        if self.chat_revision != self.client.revision() {
-            self.chat_revision = self.client.revision();
-            (self.history, self.waiting) = self.client.snapshot();
-            self.shortcut = None;
-        }
-    }
     fn refresh(&mut self) -> Result<bool> {
-        self.sync_chat();
         // The team file is optional. Keep its last readable view while the
         // project ledger advances. Office::apply still checks the file on disk.
         let board = self.office.board();
         self.refresh_error = board.as_ref().err().cloned();
         let board = board.unwrap_or_else(|_| Rc::clone(&self.board));
         let portfolio = self.session.desk_overview()?;
-        self.progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
+        let chat_changed = self.sync_chat();
+        let progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
+        let progress_changed = self.progress != progress;
+        self.progress = progress;
         if board.revision == self.board.revision && portfolio == self.portfolio {
-            return Ok(false);
+            return Ok(chat_changed || progress_changed);
         }
         self.board = board;
         self.portfolio = portfolio;
