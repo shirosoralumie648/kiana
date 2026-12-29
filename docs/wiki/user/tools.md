@@ -128,6 +128,12 @@ kiana --tools +find,-bash
 - 例外：只要对应 MCP 服务器启用，且 `codemode`/`tool_search` 没有被工具过滤排除，内置 MCP 扩展会自动激活它们（前者可用 `mcp.json` 顶层 `autoEnableCodemode: false` 关闭），见 [MCP 服务器](mcp.md)。
 - `codemode` 按模型默认开启的名单目前为空：未列入名单的模型默认不激活；可用 `--tools +codemode` 或 `defaultTools` 显式开启。`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 和不含 `codemode` 的 `defaultTools` 都会保持关闭。名单由真实模型对比结果决定，不是设置项。
 
+### 否定查询与重复候选
+
+`tool_search` 对含“不、未、没、無、无”或独立英文词 `not`、`without`、`excluding`、`exclude` 的查询，先按 BM25 排序，再优先保留每组检索文本、完整描述和完整参数 schema 一致的候选各一项，余位按原排名补满。比较检索文本时忽略工具名；参数约定不同时不会把它们归为一组。默认上限仍为 8，原有可信字段前置补位继续生效。普通查询和 codemode 排序不变。
+
+这只是对完全相同文本和约定的候选进行多样化，不理解否定的语义，也不能保证不同描述的相似工具被分组或正确入口一定入选；分组后的工具仍可能被上限截断。新增的中英文正反查询、目录反转及参数差异用例尚未运行，真实模型效果和额外开销尚未测量。
+
 ### `tool_search` 的可信字段前置提示
 
 宿主通过 SDK 提供可信输入/输出字段约定（`trusted_search_context`）时，`tool_search` 会在候选上限较小、首名工具缺少必填字段的情况下，尝试用最后一个候选位换入能直接产出缺失字段的前置工具（例如用 `build_list` 换掉缺 `run_id` 的 `build_log`）。宿主未提供可信字段（默认实现返回 `None`）时保持原 BM25 顺序，工具描述不参与字段推断。
