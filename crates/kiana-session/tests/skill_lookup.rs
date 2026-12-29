@@ -358,3 +358,44 @@ async fn skill_file_change_mid_session_reminds_once_on_the_next_turn() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn skill_change_reminder_is_not_duplicated_across_tool_rounds() {
+    run(async {
+        let h = skills_fixture(&[("mutable-skill", "version: 1.0.0\n", "ORIGINAL_BODY")], Vec::new()).await;
+        let file = h.temp_dir.path().join("fixtures/mutable-skill/SKILL.md");
+        h.set_responses(vec![faux_text_response("first")]);
+        h.session.prompt("turn one".into(), PromptOptions::default()).await.unwrap();
+        std::fs::write(&file, "---\nname: mutable-skill\ndescription: Skill mutable-skill\nversion: 2.0.0\n---\n\nCHANGED_BODY\n").unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let tool_response = match step(&[("name", "mutable-skill")]) {
+            FauxResponseStep::Message(message) => message,
+            FauxResponseStep::Factory(_) => unreachable!(),
+        };
+        let final_response = match faux_text_response("done") {
+            FauxResponseStep::Message(message) => message,
+            FauxResponseStep::Factory(_) => unreachable!(),
+        };
+        let responses = [tool_response, final_response].into_iter().map(|response| {
+            let captured = Arc::clone(&captured);
+            FauxResponseStep::message_factory(move |request| {
+                captured.lock().unwrap().push(request.context.0);
+                std::future::ready(response.clone())
+            })
+        }).collect();
+        h.set_responses(responses);
+        h.session.prompt("turn two".into(), PromptOptions::default()).await.unwrap();
+        let contexts = captured.lock().unwrap();
+        assert_eq!(contexts.len(), 2);
+        for context in contexts.iter() {
+            let reminders = user_texts_in_context(context).into_iter()
+                .filter(|text| text.contains("<skill_change_reminders>")).count();
+            assert_eq!(reminders, 1);
+        }
+        drop(contexts);
+        let reminders = capture_reminders(&h, "turn three").await;
+        assert_eq!(reminders.len(), 1);
+        h.cleanup();
+    }).await;
+}

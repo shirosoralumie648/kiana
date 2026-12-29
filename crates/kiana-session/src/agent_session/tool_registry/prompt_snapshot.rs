@@ -23,6 +23,7 @@ pub(crate) struct PromptSnapshotState {
     pub(crate) frozen: bool,
     pub(crate) revision: u64,
     pub(crate) snapshot: Option<PromptSnapshot>,
+    last_skill_reminder: Option<(u64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,10 +146,10 @@ fn update_skills_note(
     let (skills_base, skills_reminder) =
         split_skill_reminder(current.sections.get("skills").map(String::as_str));
     let old_skills = snapshot.skills_section.clone().unwrap_or_default();
+    if let Some(reminder) = skills_reminder {
+        notes.push(reminder);
+    }
     if skills_base == old_skills {
-        if let Some(reminder) = skills_reminder {
-            notes.push(reminder);
-        }
         return false;
     }
     if skills_base.is_empty() {
@@ -523,6 +524,20 @@ impl Core {
         let mut notes: Vec<String> = Vec::new();
         let mut changed = update_git_status_note(&mut snapshot, current, &mut notes);
         changed |= update_skills_note(&mut snapshot, current, &mut notes);
+        {
+            let run = self.run_sequence.load(Ordering::SeqCst);
+            let mut state = lock(&self.prompt_snapshot);
+            notes.retain(|note| {
+                if !note.starts_with("<skill_change_reminders>") {
+                    return true;
+                }
+                if state.last_skill_reminder.as_ref() == Some(&(run, note.clone())) {
+                    return false;
+                }
+                state.last_skill_reminder = Some((run, note.clone()));
+                true
+            });
+        }
         changed |= update_sections_notes(&mut snapshot, current, &mut notes);
         if self.resource_loader_id.and_then(lookup_loader).is_some() {
             changed |= self.update_instruction_notes(&mut snapshot, &mut notes);
@@ -565,3 +580,6 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
