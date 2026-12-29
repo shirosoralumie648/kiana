@@ -78,6 +78,8 @@ struct ReplyWait {
     status: ReplyWaitStatus,
     outcome: Option<ReplyWaitOutcome>,
     evidence: Option<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_evidence: Vec<ReplyEvidence>,
     reminder: Option<ReplyReminder>,
     last_checked_at: Option<i64>,
     last_success_at: Option<i64>,
@@ -278,6 +280,15 @@ fn last_verified_at(wait: &ReplyWait) -> Option<i64> {
     }
 }
 
+fn precise_time(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw.trim()).ok()
+}
+
+fn is_late(raw: &str, deadline: i64) -> bool {
+    precise_time(raw)
+        .is_some_and(|at| DateTime::<Utc>::from_timestamp(deadline, 0).is_some_and(|end| at > end))
+}
+
 fn parse_rfc3339(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
@@ -321,12 +332,13 @@ impl ReplyWait {
                 self.evidence.is_some()
                     && self.outcome == Some(ReplyWaitOutcome::Answered)
                     && self.next_check_at.is_none()
-                    && self.last_reason.is_none()
             }
             ReplyWaitStatus::Cancelled => self.evidence.is_none() && self.next_check_at.is_none(),
         };
         state
             && self.evidence.as_ref().is_none_or(|e| e.valid(self))
+            && self.prior_evidence.len() <= 64
+            && self.prior_evidence.iter().all(|e| e.valid(self))
             && self.reminder.as_ref().is_none_or(|r| r.valid(self))
             && self.correction.as_ref().is_none_or(|c| c.valid())
     }
@@ -340,7 +352,8 @@ impl ReplyEvidence {
             && self.sent_at.len() <= 64
             && parse_rfc3339(&self.sent_at) == Some(self.sent_at_unix)
             && self.sent_at_unix >= wait.since
-            && self.late == (self.sent_at_unix > wait.deadline_at)
+            && (self.late == (self.sent_at_unix > wait.deadline_at)
+                || self.late == is_late(&self.sent_at, wait.deadline_at))
             && self.subject.as_deref().is_none_or(valid_text)
     }
 }
@@ -396,7 +409,12 @@ impl Waits {
             Err(_) => return Err("无法读取回信等待。".into()),
         };
         let mut ids = BTreeSet::new();
-        if data.schema_version != 1
+        if !matches!(data.schema_version, 1 | 2)
+            || (data.schema_version == 1
+                && data.waits.iter().any(|w| {
+                    !w.prior_evidence.is_empty()
+                        || (w.status == ReplyWaitStatus::Answered && w.last_reason.is_some())
+                }))
             || data.profile != owner.profile_id
             || data.waits.len() > LIMIT
             || data
@@ -405,6 +423,21 @@ impl Waits {
                 .any(|w| !ids.insert(w.id) || !w.valid(&data))
         {
             return Err("回信等待与当前档案不符或数据有误。".into());
+        }
+        if data.schema_version == 1 {
+            let mut corrected = false;
+            for wait in &mut data.waits {
+                if let Some(evidence) = &mut wait.evidence {
+                    let late = is_late(&evidence.sent_at, wait.deadline_at);
+                    if evidence.late != late {
+                        evidence.late = late;
+                        corrected = true;
+                    }
+                }
+            }
+            if corrected {
+                data.schema_version = 2;
+            }
         }
         data.waits.sort_by_key(|w| w.id);
         Ok(data)
@@ -425,6 +458,30 @@ impl Waits {
 }
 
 fn save(root: &Path, data: &Waits) -> Result<(), String> {
+    if data.schema_version == 2 {
+        let path = directory(root).join(FILE);
+        let backup = directory(root).join("personal-reply-waits.v1.backup.json");
+        match private_bytes(&path, BYTES) {
+            Ok(old) => {
+                let version = serde_json::from_slice::<Value>(&old)
+                    .ok()
+                    .and_then(|v| v.get("schema_version").and_then(Value::as_u64));
+                if version == Some(1) {
+                    match private_bytes(&backup, BYTES) {
+                        Ok(saved) if saved == old => {}
+                        Ok(_) => return Err("旧版备份已存在且内容不同，请先保管备份。".into()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            write_atomic(&backup, &old, AtomicWriteMode::Private)
+                                .map_err(|_| "无法备份旧版回信等待。")?;
+                        }
+                        Err(_) => return Err("无法读取旧版回信等待备份。".into()),
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("无法备份旧版回信等待。".into()),
+        }
+    }
     let bytes = private_json(data).map_err(|_| "无法保存回信等待。")?;
     if bytes.len() as u64 > BYTES {
         return Err("回信等待文件已满。".into());

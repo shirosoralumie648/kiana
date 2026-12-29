@@ -42,7 +42,7 @@ fn apply_reply(
     previous: Option<ReplyWaitOutcome>,
     now: i64,
 ) {
-    let late = reply.sent_at_unix > wait.deadline_at;
+    let late = is_late(&reply.sent_at, wait.deadline_at);
     correct_reminder(
         wait,
         now,
@@ -66,7 +66,7 @@ fn apply_reply(
     if view.coverage(wait, zone).is_ok() {
         wait.last_success_at = Some(now);
     }
-    wait.last_reason = None;
+    wait.last_reason = view.coverage(wait, zone).err();
     wait.next_check_at = None;
     if let Some(prev) = previous
         && prev != ReplyWaitOutcome::Answered
@@ -110,7 +110,37 @@ fn inspect_and_apply(
         }
     }
     if let Some(reply) = view.matching_reply(wait) {
+        if let Some(old) = &wait.evidence {
+            if precise_time(&reply.sent_at) >= precise_time(&old.sent_at) {
+                wait.last_checked_at = Some(now);
+                wait.last_reason = view.coverage(wait, zone).err();
+                if wait.last_reason.is_none() {
+                    wait.last_success_at = Some(now);
+                }
+                return None;
+            }
+            if wait.prior_evidence.len() >= 64 {
+                wait.last_checked_at = Some(now);
+                wait.last_reason = Some("证据记录已满，无法保存更正".into());
+                return None;
+            }
+            wait.prior_evidence.push(old.clone());
+            if let Some(correction) = &mut wait.correction {
+                correction.at = now;
+                correction.sent_at = Some(reply.sent_at.clone());
+                correction.note = Some("发现更早的匹配回复，按来源时间更正".into());
+            }
+        }
         apply_reply(wait, &view, reply, zone, previous, now);
+        return None;
+    }
+    if wait.status == ReplyWaitStatus::Answered {
+        wait.last_checked_at = Some(now);
+        wait.last_reason = Some(
+            view.coverage(wait, zone)
+                .err()
+                .unwrap_or_else(|| "当前来源未包含已记录的回复".into()),
+        );
         return None;
     }
     wait.last_checked_at = Some(now);
@@ -205,6 +235,15 @@ pub(super) fn trigger_candidates(
         }
     }
     if changed {
+        if data.waits.iter().any(|w| {
+            w.status == ReplyWaitStatus::Answered
+                && (w.last_reason.is_some()
+                    || w.evidence
+                        .as_ref()
+                        .is_some_and(|e| e.late != (e.sent_at_unix > w.deadline_at)))
+        }) {
+            data.schema_version = 2;
+        }
         data.version = data.next_version()?;
         save(root, &data)?;
     }
@@ -246,7 +285,7 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     let mut data = Waits::read(root)?;
     let notify = data.notify_inconclusive;
     let wait = data.wait_mut(id)?;
-    if wait.status != ReplyWaitStatus::Waiting || now < wait.deadline_at {
+    if wait.status == ReplyWaitStatus::Cancelled || now < wait.deadline_at {
         return Ok(CheckReport {
             wait: wait.clone(),
             notice: None,
@@ -256,6 +295,16 @@ pub(super) fn check_at(root: &Path, id: u32, now: i64) -> Result<CheckReport, St
     }
     let notice = inspect_and_apply(wait, notify, now);
     let wait_clone = wait.clone();
+    if wait_clone.status == ReplyWaitStatus::Answered
+        && (wait_clone.last_reason.is_some()
+            || !wait_clone.prior_evidence.is_empty()
+            || wait_clone
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.late != (e.sent_at_unix > wait_clone.deadline_at)))
+    {
+        data.schema_version = 2;
+    }
     data.version = data.next_version()?;
     save(root, &data)?;
     Ok(CheckReport {
@@ -334,6 +383,7 @@ pub(super) fn add_at(root: &Path, input: NewWait, now: i64) -> Result<ReplyWait,
         status: ReplyWaitStatus::Waiting,
         outcome: None,
         evidence: None,
+        prior_evidence: Vec::new(),
         reminder: None,
         last_checked_at: None,
         last_success_at: None,

@@ -35,7 +35,9 @@
 
 **已交付**（#559，最后核对 2026-12-26）
 
-`:work agenda` 提供回信等待（数据存于私有文件 `personal-reply-waits.json`，`schema_version: 1`）。第一版只读本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限：
+已回复的等待可用 `wait check <编号>` 手动重查；选取见过的最早匹配来源时间，保留被替换的原依据并标明更正。来源未完整覆盖截止时间时，较晚回复的截止判断标为待核，不重复提醒。需要新版记录格式时会先将原版备份为 `personal-reply-waits.v1.backup.json`；旧版程序不能读取新版记录。
+
+`:work agenda` 提供回信等待（数据存于私有文件 `personal-reply-waits.json`，`schema_version: 1` 或 `2`）。第一版只读本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限：
 
 - `:work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明]`：登记等待，输出确认账号、线程、回复人、截止时间与时区。
 - `:work agenda wait change <编号> <YYYY-MM-DD> <HH:MM> <时区>`：改期；`wait cancel <编号>`：取消。改期或取消后旧触发失效。
