@@ -66,6 +66,20 @@ pub(super) struct CheckedPair {
     pub deviations: [Option<String>; 2],
 }
 
+impl CheckedPair {
+    pub(super) fn result(&self) -> Result<board::PairResult, String> {
+        Ok(board::PairResult {
+            task: self.task.clone(),
+            baseline: outcome(&self.baseline)?,
+            candidate: outcome(&self.candidate)?,
+            receipt: format!(
+                "{} · {} / {}",
+                self.task, self.baseline.id, self.candidate.id
+            ),
+        })
+    }
+}
+
 fn outcome(r: &VerificationReceipt) -> Result<bool, String> {
     // Same identity as IndependentHostVerifier::issue. No verifier or plan
     // execution on replay. Authenticated provenance was checked at admission.
@@ -205,6 +219,7 @@ impl Replay {
                     tasks: 0,
                     revision: spec.revision.clone(),
                     receipts: vec![],
+                    pairs: vec![],
                 };
                 value = Some(Self {
                     spec: *spec,
@@ -233,7 +248,8 @@ impl Replay {
                 {
                     return Err(INVALID.into());
                 }
-                let (a, b) = (outcome(&p.baseline)?, outcome(&p.candidate)?);
+                let pair = p.result()?;
+                let (a, b) = (pair.baseline, pair.candidate);
                 self.score.fixed += usize::from(!a && b);
                 self.score.broken += usize::from(a && !b);
                 self.score.tasks += 1;
@@ -248,6 +264,7 @@ impl Replay {
                 self.results
                     .push(format!("{} → {} · {key}", label(a, 0), label(b, 1)));
                 self.score.receipts.push(key);
+                self.score.pairs.push(pair);
                 for n in p.tokens {
                     self.tokens = self.tokens.saturating_add(n);
                 }
@@ -266,6 +283,22 @@ impl Replay {
         }
         Ok(())
     }
+}
+
+/// A historic, interrupted or corrupted attempt must not be used to choose
+/// required cases retrospectively. This is checked while the board is locked.
+pub(in crate::agent_session::pmp_skills) fn attempted(
+    repo: &Repository,
+    id: u64,
+) -> Result<bool, String> {
+    for journal in repo.journals()? {
+        let replay =
+            Replay::read(&journal).map_err(|_| "评测记录损坏，无法确认选题发生在评测前。")?;
+        if replay.spec.id == id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(in crate::agent_session::pmp_skills) fn report(

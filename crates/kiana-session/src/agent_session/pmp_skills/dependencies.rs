@@ -198,8 +198,16 @@ impl Board {
             }
             v.review = Some(reason.clone());
             v.status = Status::Retired;
-            let (entry, origin) = (v.entry, v.origin.clone());
-            self.propose(entry, origin, current, Some(reason.clone()));
+            let (entry, origin, plan) = (v.entry, v.origin.clone(), v.retention.clone());
+            if self.propose(entry, origin, current, Some(reason.clone()))
+                && let Some(mut plan) = plan
+            {
+                plan.started = false;
+                self.versions
+                    .last_mut()
+                    .expect("proposal creates a version")
+                    .retention = Some(plan);
+            }
             return Ok(reason);
         }
         if v.successful.is_empty()
