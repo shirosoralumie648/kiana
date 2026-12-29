@@ -35,6 +35,7 @@ uuid = { workspace = true, features = ["js"] }
 winapi-util = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 kiana-test-support = { workspace = true }
 insta = { workspace = true }
 regex = { workspace = true }

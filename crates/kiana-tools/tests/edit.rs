@@ -1538,3 +1538,25 @@ async fn edit_rejects_placeholder_omission_and_preserves_file_bytes() {
         "fn a() { let x = 1; }\n// ...\nfn b() {}\n"
     );
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 32, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
+    #[test]
+    fn edit_preserves_line_endings_and_failed_batch_preserves_file(
+        suffix in "[a-z]{1,20}", crlf in proptest::bool::ANY, trailing in proptest::bool::ANY,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("file.txt");
+        let newline = if crlf { "\r\n" } else { "\n" };
+        let ending = if trailing { newline } else { "" };
+        let original = format!("before{newline}tail {suffix}{ending}");
+        write(&path, &original);
+        runtime.block_on(edit(temp.path(), &path, vec![replace("before", "after")])).unwrap();
+        let changed = format!("after{newline}tail {suffix}{ending}");
+        proptest::prop_assert_eq!(read(&path), changed.clone());
+        let result = runtime.block_on(edit(temp.path(), &path, vec![replace("after", "again"), replace("absent marker", "x")]));
+        proptest::prop_assert!(result.is_err());
+        proptest::prop_assert_eq!(read(&path), changed);
+    }
+}
