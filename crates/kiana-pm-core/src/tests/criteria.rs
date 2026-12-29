@@ -64,6 +64,16 @@ fn rule_read_only_question_dispatches_answer_check_and_auto_accepts() {
         assert_eq!(ok.tickets[0].state, State::Accepted);
         assert_eq!(ok.tickets[0].attention, None);
         assert_eq!(ok.tickets[0].receipt.as_ref().unwrap()["checks"], "passed");
+        let notice = &ok.conversation.last().unwrap().text;
+        assert!(
+            notice.contains("第 1 项条件摘要“run_answered:non_empty”"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("family=run_answered、status=passed"),
+            "{notice}"
+        );
+        assert!(notice.contains("回答内容和完整性未核实"), "{notice}");
 
         // 一张新只读工单收到失败回执时进入 needs_review。
         let fail_store = Memory::default();
@@ -89,6 +99,162 @@ fn rule_read_only_question_dispatches_answer_check_and_auto_accepts() {
             failed.tickets[0].receipt.as_ref().unwrap()["checks"],
             "failed"
         );
+    });
+}
+
+#[test]
+fn mixed_success_receipt_reports_each_check_without_expanding_answer_claim() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let request = Request {
+            id: "mixed".into(),
+            action: Action::Message {
+                text: "@gallery 看看 README 并检查文件是否存在".into(),
+                project: None,
+                device: None,
+                acceptance_criteria: vec![
+                    RUN_ANSWERED_CRITERION.into(),
+                    "file:README.md exists".into(),
+                ],
+                access: Access::Read,
+                network: false,
+                timeout_seconds: None,
+            },
+        };
+        let (submitted, frames) = apply(&store, &pool, request, 1).await.unwrap();
+        assert_eq!(frames.len(), 1);
+        let result = Frame::TaskResult {
+            task_id: submitted.tickets[0].task_id.clone(),
+            status: MeshTaskStatus::Completed,
+            output: Some(json!({
+                "ticketId": "local-mixed",
+                "state": "accepted",
+                "receipt": {
+                    "workId": 42,
+                    "runId": "run-1",
+                    "checks": "passed",
+                    "checkResults": [
+                        {"family": "run_answered", "status": "passed"},
+                        {"family": "file_exists", "status": "passed"}
+                    ]
+                }
+            })),
+            error_message: None,
+        };
+        let done = receive(&store, "runner", &result, 2).await.unwrap();
+        assert_eq!(done.tickets[0].state, State::Accepted);
+        let notice = &done.conversation.last().unwrap().text;
+        assert!(
+            notice.contains("第 1 项条件摘要“run_answered:non_empty”：回答非空检查通过"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("第 2 项条件摘要“file:README.md exists”：文件存在检查通过"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("family=file_exists、status=passed"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("回执类型不证明其与条件语义相符"),
+            "{notice}"
+        );
+        assert!(!notice.contains("回答内容已核实"), "{notice}");
+    });
+}
+
+#[test]
+fn same_family_and_undecidable_receipt_rows_keep_each_condition_visible() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let criteria = vec![
+            "file:a.txt exists".to_owned(),
+            "file:b.txt exists".to_owned(),
+            "数量和来源都要核实，并标出行号".to_owned(),
+        ];
+        let request = Request {
+            id: "distinct-checks".into(),
+            action: Action::Message {
+                text: "@gallery 检查两份文件和清单".into(),
+                project: None,
+                device: None,
+                acceptance_criteria: criteria,
+                access: Access::Read,
+                network: false,
+                timeout_seconds: None,
+            },
+        };
+        let (submitted, frames) = apply(&store, &pool, request, 1).await.unwrap();
+        assert_eq!(frames.len(), 1);
+        let result = Frame::TaskResult {
+            task_id: submitted.tickets[0].task_id.clone(),
+            status: MeshTaskStatus::Completed,
+            output: Some(json!({
+                "ticketId": "local-distinct-checks",
+                "state": "needs_review",
+                "receipt": {
+                    "workId": 42,
+                    "runId": "run-1",
+                    "checks": "failed",
+                    "checkResults": [
+                        {"family": "file_exists", "status": "passed"},
+                        {"family": "file_exists", "status": "failed"},
+                        {"family": "undecidable", "status": "unverified"}
+                    ]
+                }
+            })),
+            error_message: None,
+        };
+        let done = receive(&store, "runner", &result, 2).await.unwrap();
+        assert_eq!(done.tickets[0].state, State::NeedsReview);
+        let notice = &done.conversation.last().unwrap().text;
+        let first = notice.find("第 1 项条件摘要“file:a.txt exists”").unwrap();
+        let second = notice.find("第 2 项条件摘要“file:b.txt exists”").unwrap();
+        let third = notice
+            .find("第 3 项条件摘要“数量和来源都要核实，并标出行号”")
+            .unwrap();
+        assert!(first < second && second < third, "{notice}");
+        assert!(notice.contains("文件存在检查通过（回执 family=file_exists、status=passed）"));
+        assert!(notice.contains("文件存在检查未通过（回执 family=file_exists、status=failed）"));
+        assert!(
+            notice
+                .contains("自动验收未能判定无法核实（回执 family=undecidable、status=unverified）")
+        );
+    });
+}
+
+#[test]
+fn legacy_pass_without_check_rows_does_not_gain_a_verified_delivery_message() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let (submitted, frames) = apply(
+            &store,
+            &pool,
+            say("legacy", "@gallery 看看 README 写了什么"),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        let result = Frame::TaskResult {
+            task_id: submitted.tickets[0].task_id.clone(),
+            status: MeshTaskStatus::Completed,
+            output: Some(json!({
+                "ticketId": "local-legacy",
+                "state": "accepted",
+                "receipt": {"workId": 42, "runId": "run-1", "checks": "passed"}
+            })),
+            error_message: None,
+        };
+        let done = receive(&store, "runner", &result, 2).await.unwrap();
+        assert_eq!(done.tickets[0].state, State::NeedsReview);
+        let notice = &done.conversation.last().unwrap().text;
+        assert!(notice.contains("需要复核"), "{notice}");
+        assert!(!notice.contains("验收通过"), "{notice}");
     });
 }
 
