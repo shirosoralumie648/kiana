@@ -39,7 +39,15 @@ export type AssistantStreamEvent = (KnownAssistantStreamEvent |
 });
 
 /** Budget dimension. Values are measured in turns, tokens, US dollars, or milliseconds. */
-export type BudgetKind = ("turn" | "token" | "cost" | "wallClock");
+export type BudgetKind = (
+/** 按回合数计量。 */
+"turn" | 
+/** 按 token 数计量。 */
+"token" | 
+/** 按美元费用计量。 */
+"cost" | 
+/** 按毫秒墙钟时间计量。 */
+"wallClock");
 
 export type CiExitCode = (0 | 2 | 3 | 4 | 5 | 130);
 
@@ -1223,10 +1231,58 @@ export type ProtocolCapabilities = {
 };
 
 /** Machine-readable category of a protocol or execution error. */
-export type ProtocolErrorCode = ("invalid_request" | "unsupported_version" | "line_too_long" | "authentication_failed" | "permission_denied" | "billing_exhausted" | "rate_limited" | "overloaded" | "context_limit_exceeded" | "timeout" | "disconnected" | "cancelled" | "internal_error");
+export type ProtocolErrorCode = (
+/** 请求本身不合法（缺字段、类型不对或取值越界）；重试不会改变结果。 */
+"invalid_request" | 
+/** 客户端要求的协议版本不受支持；需要升级或改用兼容版本。 */
+"unsupported_version" | 
+/** 单行超过读取器的字节上限，该行会被丢弃。 */
+"line_too_long" | 
+/** 凭据缺失、过期或校验失败；需要重新认证。 */
+"authentication_failed" | 
+/** 调用方没有执行该操作的权限。 */
+"permission_denied" | 
+/** 账户的计费额度已用尽；充值或等下一周期后可能恢复。 */
+"billing_exhausted" | 
+/** 触发了速率限制；可参考 `retry_after_ms` 稍后重试。 */
+"rate_limited" | 
+/** 服务端暂时过载；通常可退避后重试。 */
+"overloaded" | 
+/** 上下文超出模型上限，需要压缩或换更短的输入。 */
+"context_limit_exceeded" | 
+/** 操作在限定时间内没有完成。 */
+"timeout" | 
+/** 连接在操作完成前断开。 */
+"disconnected" | 
+/** 操作被调用方取消。 */
+"cancelled" | 
+/** 服务端内部错误，无法归入更具体的分类。 */
+"internal_error");
 
 /** Reason the last assistant response stopped. */
-export type ProtocolStopReason = ("pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred" | "turnCapped" | "tokenCapped" | "costCapped" | "timeCapped");
+export type ProtocolStopReason = (
+/** 还没有最终的停止原因（终态仍为 pending 时不能报告成功）。 */
+"pending" | 
+/** 模型自然停止。 */
+"stop" | 
+/** 达到输出长度上限。 */
+"length" | 
+/** 模型请求调用工具。 */
+"toolUse" | 
+/** 模型或上游报错。 */
+"error" | 
+/** 调用被中止。 */
+"aborted" | 
+/** 调用被推迟，稍后再处理。 */
+"deferred" | 
+/** 达到回合上限。 */
+"turnCapped" | 
+/** 达到 token 上限。 */
+"tokenCapped" | 
+/** 达到费用上限。 */
+"costCapped" | 
+/** 达到时间上限。 */
+"timeCapped");
 
 export type RequestIdAliasWire = {
   /** Compatibility spelling accepted when request_id is absent. */
@@ -1244,7 +1300,17 @@ export type ResultBudget = {
 };
 
 /** Broad classification of a headless failure for CI and SDK consumers. */
-export type ResultErrorCategory = (("usage_or_config_error" | "auth_error" | "permission_denied" | "budget_or_timeout_exceeded" | "interrupted") | 
+export type ResultErrorCategory = (
+/** 用法或配置错误（对应退出码 2）。 */
+"usage_or_config_error" | 
+/** 认证失败（对应退出码 3）。 */
+"auth_error" | 
+/** 权限被拒绝（对应退出码 4）。 */
+"permission_denied" | 
+/** 预算或时间耗尽（对应退出码 5）。 */
+"budget_or_timeout_exceeded" | 
+/** 被中断（对应退出码 130）。 */
+"interrupted" | 
 /** An execution failure without a more specific CI status. */
 "execution_error");
 
@@ -1287,7 +1353,15 @@ export type ResultObject = {
 };
 
 /** Outcome of a headless invocation. */
-export type ResultSubtype = ("success" | "error_during_execution" | "error_budget" | "error_max_structured_output_retries");
+export type ResultSubtype = (
+/** 调用正常结束。 */
+"success" | 
+/** 执行过程中出现错误。 */
+"error_during_execution" | 
+/** 预算（回合、token、费用或时间）用完。 */
+"error_budget" | 
+/** 结构化输出重试次数用尽。 */
+"error_max_structured_output_retries");
 
 /** Token counts and model cost for the scope described by the enclosing message. */
 export type ResultUsage = {
@@ -1349,11 +1423,15 @@ export type SummarizationRetrySource = (
 export type UserContent = (string | Array<UserTextBlockWire>);
 
 /** A typed user input block carried by a headless stream. */
-export type UserInputBlock = ({
+export type UserInputBlock = (
+/** 文本内容块。 */
+{
   /** Text carried by this block. */
   "text": string;
   "type": "text";
-} | {
+} | 
+/** 图片内容块，携带媒体类型与 base64 数据。 */
+{
   /** Base64 image data to decode in the host. */
   "data": string;
   /** Media type of the image. */
@@ -1362,7 +1440,11 @@ export type UserInputBlock = ({
 });
 
 /** User input as a string or a list of typed text and attachment blocks. */
-export type UserInputContent = (string | Array<UserInputBlock>);
+export type UserInputContent = (
+/** 纯文本形式的用户输入。 */
+string | 
+/** 按顺序排列的文本与图片内容块。 */
+Array<UserInputBlock>);
 
 /** User input and its optional correlation ID. */
 export type UserInputFrame = {
