@@ -52,11 +52,13 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   // service worker, Notification API and CDP push delivery in Chromium.
   await phone.addInitScript(({endpoint,publicKey})=>{
     let issued;
-    PushManager.prototype.getSubscription=async()=>issued;
+    const saved=()=>sessionStorage.getItem('kiana-push-fixture')==='1';
+    const subscription=()=>({endpoint,unsubscribe:async()=>{issued=null;sessionStorage.removeItem('kiana-push-fixture');return true;}});
+    PushManager.prototype.getSubscription=async()=>issued||(saved()?subscription():null);
     PushManager.prototype.subscribe=async options=>{
       const key=btoa(String.fromCharCode(...options.applicationServerKey)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
       if(key!==publicKey||!options.userVisibleOnly)throw Error('invalid subscription');
-      issued={endpoint,unsubscribe:async()=>{issued=null;return true;}};
+      issued=subscription();sessionStorage.setItem('kiana-push-fixture','1');
       return issued;
     };
   },{endpoint:server.endpoint,publicKey:server.publicKey});
@@ -107,6 +109,26 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   await p.locator('#settings').tap();
   await p.getByRole('button',{name:'开启浏览器通知'}).tap();
   await p.getByRole('button',{name:'关闭浏览器通知'}).waitFor();
+  // The real settings entry writes only this browser's pause, warns when no
+  // other subscription is known, and restores it after reconnect/cancellation.
+  const localUntil=await p.evaluate(()=>{
+    const d=new Date(Date.now()+3600000);
+    return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
+  });
+  await p.locator('#push-pause-until').fill(localUntil);
+  let warned=false;
+  p.once('dialog',async dialog=>{warned=/可能错过到期提醒/.test(dialog.message());await dialog.accept();});
+  await p.locator('#push-pause-start').click();
+  await p.waitForFunction(()=>document.querySelector('#push-pause-info')?.textContent.includes('通知暂停至'));
+  assert.equal(warned,true);
+  assert.ok((await p.evaluate(async()=>(await (await fetch('/api/pm/push')).json()).pauseUntil))>Date.now());
+  await p.reload();
+  await p.locator('#composer').waitFor();
+  await p.locator('#settings').tap();
+  await p.waitForFunction(()=>document.querySelector('#push-pause-info')?.textContent.includes('通知暂停至'));
+  await p.locator('#push-pause-end').click();
+  await p.waitForFunction(()=>document.querySelector('#push-pause-info')?.textContent.includes('通知未暂停'));
+  assert.equal((await p.evaluate(async()=>(await (await fetch('/api/pm/push')).json()).pauseUntil)),0);
   await p.locator('#close').tap();
   const objective='生成签收单 <b>保持纯文本</b>';
   const api=async (...args)=>JSON.parse(await site.call(['work','pm',...args,'--json']));

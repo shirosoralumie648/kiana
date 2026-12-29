@@ -228,67 +228,18 @@ class PushDeviceSchemaTest(unittest.TestCase):
 
 
 class PushDeviceTrustTest(unittest.TestCase):
-    def test_trust_moves_subscription_and_limits_devices(self):
+    def test_trust_does_not_replace_an_existing_subscription(self):
         conn = database()
         add_account(conn, "acct-a")
         add_account(conn, "acct-b")
-        add_session(conn, "session-1", "acct-a", 100)
-        add_legacy(conn, "session-1", "desk-a", "https://push.example/old", 100)
-        add_device(
-            conn, "old-token", "33333333-3333-4333-8333-333333333333",
-            "acct-a", "desk-a", "https://push.example/new", 10**12,
-        )
-        add_device(
-            conn, "other-account", "44444444-4444-4444-8444-444444444444",
-            "acct-b", "desk-b", "https://push.example/other-b", 10**12,
-        )
-
-        delete_endpoint = sql_of(PUSH / "device.rs", "DELETE FROM pm_push_device WHERE endpoint=?")
-        delete_old = sql_of(PUSH / "device.rs", "DELETE FROM pm_push_device WHERE session_digest=? AND account_id=?")
-        delete_legacy_sid = sql_of(PUSH / "device.rs", "DELETE FROM pm_push WHERE session_digest=?")
-        delete_legacy_endpoint = sql_of(PUSH / "device.rs", "DELETE FROM pm_push WHERE endpoint=?")
-        insert = sql_of(PUSH / "device.rs", "INSERT INTO pm_push_device(session_digest")
-
-        # 同一 endpoint 的旧设备、旧推送 cookie 对应设备、旧登录会话订阅都被替换。
-        conn.execute(delete_endpoint, ("https://push.example/new",))
-        conn.execute(delete_old, ("old-token", "acct-a"))
-        conn.execute(delete_legacy_sid, ("session-1",))
-        conn.execute(delete_legacy_endpoint, ("https://push.example/new",))
-        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push").fetchone()[0], 0)
-        # 另一个账号同 endpoint 的设备不归本次信任操作清理。
-        remaining = conn.execute("SELECT id FROM pm_push_device").fetchall()
-        self.assertEqual([row["id"] for row in remaining], ["44444444-4444-4444-8444-444444444444"])
-
-        insert_values = (
-            "new-token", "11111111-1111-4111-8111-111111111111", "acct-a", "desk-a",
-            "手机", "ios", "https://push.example/new", 100, 100, 10**12, None,
-        )
-        conn.execute(insert, insert_values)
-        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push_device").fetchone()[0], 2)
-
-        # 每账号最多 8 台有效设备（同 endpoint 重设不算新增）。
-        count_sql = sql_of(PUSH / "device.rs", "SELECT count(*) AS n FROM pm_push_device")
-        for index in range(7):
-            add_device(
-                conn, f"sid-{index}", f"5555555{index}-5555-4555-8555-555555555555",
-                "acct-a", "desk-a", f"https://push.example/{index}", 10**12,
-            )
-        add_device(
-            conn, "sid-expired", "66666666-6666-4666-8666-666666666666",
-            "acct-a", "desk-a", "https://push.example/expired", 50,
-        )
-        count = conn.execute(
-            count_sql, ("acct-a", 100, "https://push.example/candidate")
-        ).fetchone()["n"]
-        self.assertEqual(count, 8)
-        count = conn.execute(
-            count_sql, ("acct-a", 100, "https://push.example/new")
-        ).fetchone()["n"]
-        self.assertEqual(count, 7)
-        self.assertEqual(
-            conn.execute(count_sql, ("acct-b", 100, "https://push.example/candidate")).fetchone()["n"],
-            1,
-        )
+        add_session(conn, "session-1", "acct-a", 1000)
+        add_legacy(conn, "session-1", "desk-a", "https://push.example/old", 1000, pause_until=900)
+        add_device(conn, "other", "other-device", "acct-b", "desk-b", "https://push.example/new", 1000)
+        insert = sql_of(PUSH / "device.rs", "INSERT INTO pm_push_device")
+        args = ("new-token", "new-device", "acct-a", "desk-a", "手机", "ios", "https://push.example/new", 100, 1000, "session-1")
+        self.assertEqual(conn.execute(insert, args).fetchall(), [])
+        self.assertEqual(conn.execute("SELECT pause_until FROM pm_push WHERE session_digest='session-1'").fetchone()[0], 900)
+        self.assertEqual(conn.execute("SELECT account_id FROM pm_push_device WHERE session_digest='other'").fetchone()[0], "acct-b")
 
     def test_revoke_removes_target_and_writes_security_event(self):
         conn = database()
@@ -328,8 +279,8 @@ class PushDeviceTrustTest(unittest.TestCase):
             "pm_push_device", "1", waiting=fragment("waiting_items"),
         )
         rows = conn.execute(
-            urgent, ("approval", "approval", 120100, 1, '[{"kind":"approval","ticketId":"task-2","requestId":"req-2"}]',
-                     "task-2", "desk-a", 100, 1),
+            urgent, ("approval", "approval", 120100, 1, 30100, '[{"kind":"approval","ticketId":"task-2","requestId":"req-2"}]',
+                     "task-2", "desk-a", 100, 1, 100),
         ).fetchall()
         self.assertEqual(rows, [])
 
@@ -571,15 +522,15 @@ class PushDigestSqlTest(unittest.TestCase):
             conn.execute(queue, ('{"a":"A"}', 120, 500, 0, 1, "desk-a", 100, 1, 100, 500, 100))
             # Quiet is now disabled: B wakes immediate devices; digest/later stay queued.
             conn.execute(queue, ('{"b":"B"}', 150, 0, 0, 2, "desk-a", 110, 2, 110, 0, 110))
-            wakes = conn.execute(immediate, (2, 1, '[{"kind":"accepted","ticketId":"B"}]',
-                                            "B", "desk-a", 110, 2, 110)).fetchall()
+            wakes = conn.execute(immediate, (2, 1, 30110, '[{"kind":"accepted","ticketId":"B"}]',
+                                            "B", "desk-a", 110, 2, 110, 110)).fetchall()
             self.assertEqual({row["session_digest"] for row in wakes},
                              {"legacy"} if table == "pm_push" else {"phone"})
             # The old batch is still due only once, and immediate B is not in it.
-            due = conn.execute(flush, ("desk-a", 500, 500)).fetchall()
+            due = conn.execute(flush, (30500, "desk-a", 500, 500, 500)).fetchall()
             self.assertEqual({row["session_digest"] for row in due},
                              {"legacy"} if table == "pm_push" else {"phone", "digest"})
-            self.assertEqual(conn.execute(flush, ("desk-a", 500, 500)).fetchall(), [])
+            self.assertEqual(conn.execute(flush, (30500, "desk-a", 500, 500, 500)).fetchall(), [])
             if table == "pm_push_device":
                 rows = {row["session_digest"]: row for row in conn.execute(
                     "SELECT session_digest,pending,items,hold_until FROM pm_push_device")}
@@ -588,8 +539,8 @@ class PushDigestSqlTest(unittest.TestCase):
                 self.assertEqual(eval_json(rows["later"]["pending"]), {"a": "A", "b": "B"})
                 self.assertEqual(rows["later"]["hold_until"], 700)
                 self.assertEqual(eval_json(rows["other"]["pending"]), {})
-                self.assertEqual(len(conn.execute(flush, ("desk-a", 700, 700)).fetchall()), 1)
-                self.assertEqual(conn.execute(flush, ("desk-a", 700, 700)).fetchall(), [])
+                self.assertEqual(len(conn.execute(flush, (30700, "desk-a", 700, 700, 700)).fetchall()), 1)
+                self.assertEqual(conn.execute(flush, (30700, "desk-a", 700, 700, 700)).fetchall(), [])
 
     def test_flush_merges_deferred_and_pending(self):
         conn = database()
@@ -610,7 +561,7 @@ class PushDigestSqlTest(unittest.TestCase):
         )
         device_sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "1", name="pm_push_device")
         rows = conn.execute(
-            device_sql, (500 + 120000, 500, 500, 500, 500, 500, 500, "desk-a")
+            device_sql, (30500, 500 + 120000, 500, 500, 500, 500, 500, 500, 500, 500, "desk-a", 500, "sid-d", '{"urgent":"approval","items":[{"kind":"approval","ticketId":"task-a","requestId":"req-a"}]}')
         ).fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["endpoint"], "https://push.example/device")
@@ -627,10 +578,10 @@ class PushDigestSqlTest(unittest.TestCase):
         self.assertIsNone(row["deferred_until"])
 
         # 旧数据的 pending 值是 true：计入 delivered_count，但不进入 items。
-        legacy_sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "0", name="pm_push")
+        fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "0", name="pm_push")
         # 该行没有 deferred_until，不会被 deferred 分支处理，改用 pending_sql 验证。
         pending = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET event='accepted'"), "0", name="pm_push")
-        rows = conn.execute(pending, ("desk-a", 500, 500)).fetchall()
+        rows = conn.execute(pending, (30500, "desk-a", 500, 500, 500)).fetchall()
         self.assertEqual(len(rows), 1)
         row = conn.execute("SELECT * FROM pm_push").fetchone()
         self.assertEqual(row["event"], "accepted")
@@ -650,7 +601,7 @@ class PushDigestSqlTest(unittest.TestCase):
             delivered_count=2,
         )
         sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "1", name="pm_push_device")
-        rows = conn.execute(sql, (500 + 120000, 500, 500, 500, 500, 500, 500, "desk-a")).fetchall()
+        rows = conn.execute(sql, (30500, 500 + 120000, 500, 500, 500, 500, 500, 500, 500, 500, "desk-a", 500, "sid", '{"urgent":"review","items":[{"kind":"review","ticketId":"task-a"}]}')).fetchall()
         self.assertEqual(len(rows), 1)
         row = conn.execute("SELECT * FROM pm_push_device").fetchone()
         items = eval_json(row["items"])
@@ -667,9 +618,9 @@ class PushDigestSqlTest(unittest.TestCase):
             "acct-a", "desk-a", "https://push.example/other", 1000,
             deferred='{"urgent":"review","items":[]}', deferred_until=700,
         )
-        rows = conn.execute(sql, (500 + 120000, 500, 500, 500, 500, 500, 500, "desk-a")).fetchall()
+        rows = conn.execute(sql, (30500, 500 + 120000, 500, 500, 500, 500, 500, 500, 500, 500, "desk-a", 500, "sid", '{"urgent":"review","items":[{"kind":"review","ticketId":"task-a"}]}')).fetchall()
         self.assertEqual(rows, [])
-        rows = conn.execute(sql, (500 + 120000, 500, 500, 500, 500, 500, 2000, "desk-a")).fetchall()
+        rows = conn.execute(sql, (30500, 500 + 120000, 500, 500, 500, 500, 500, 500, 500, 2000, "desk-a", 500, "sid", '{"urgent":"review","items":[{"kind":"review","ticketId":"task-a"}]}')).fetchall()
         self.assertEqual(rows, [])
 
     def test_pending_sql_counts_and_ignores_non_text_values(self):
@@ -681,7 +632,7 @@ class PushDigestSqlTest(unittest.TestCase):
             pending='{"h1":"task-1","h2":"task-2","h3":true}', due_at=500,
         )
         sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET event='accepted'"), "1", name="pm_push_device")
-        rows = conn.execute(sql, ("desk-a", 500, 500)).fetchall()
+        rows = conn.execute(sql, (30500, "desk-a", 500, 500, 500)).fetchall()
         self.assertEqual(len(rows), 1)
         row = conn.execute("SELECT * FROM pm_push_device").fetchone()
         self.assertEqual(row["event"], "accepted")
@@ -692,6 +643,133 @@ class PushDigestSqlTest(unittest.TestCase):
         )
         self.assertEqual(row["pending"], "{}")
         self.assertIsNone(row["due_at"])
+        # A lost transport wake leaves a durable ready retry until a claim wins.
+        self.assertEqual((row["inflight_ready"], row["inflight_until"]), (1, 30500))
+
+    def test_pause_blocks_due_and_resumes_once_without_changing_later(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 1000,
+                   pause_until=500, pending='{"h":"task"}', due_at=200, hold_until=300)
+        add_device(conn, "phone", "22222222-2222-4222-8222-222222222222",
+                   "acct-a", "desk-a", "https://push.example/phone", 1000,
+                   pending='{"h":"task"}', due_at=200)
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET event='accepted'"), "1", name="pm_push_device")
+        rows = conn.execute(sql, (30200, "desk-a", 200, 200, 200)).fetchall()
+        self.assertEqual([row["session_digest"] for row in rows], ["phone"])
+        row = conn.execute("SELECT pending,hold_until FROM pm_push_device WHERE session_digest='computer'").fetchone()
+        self.assertEqual((row["pending"], row["hold_until"]), ('{"h":"task"}', 300))
+        rows = conn.execute(sql, (30500, "desk-a", 500, 500, 500)).fetchall()
+        self.assertEqual([row["session_digest"] for row in rows], ["computer"])
+        self.assertEqual(conn.execute(sql, (30500, "desk-a", 500, 500, 500)).fetchall(), [])
+
+    def test_paused_due_batch_moves_to_filterable_queue_once(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 1000,
+                   pause_recover=1, pending='{"h1":"task-1","h2":"task-2"}', due_at=200,
+                   paused_pending='{"later":"task-3"}', pause_retry_at=700)
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pause_due=(SELECT json_group_object"), "pm_push_device")
+        self.assertEqual(conn.execute(sql, (200, "desk-a", 200, 200, 200)).rowcount, 1)
+        row = conn.execute("SELECT items,paused_pending,pause_retry_at,pause_due,pause_due_retry_at,pause_recover FROM pm_push_device").fetchone()
+        self.assertEqual(eval_json(row["items"]), [])
+        self.assertEqual(eval_json(row["pause_due"]), {"h1":"task-1", "h2":"task-2"})
+        self.assertEqual(eval_json(row["paused_pending"]), {"later":"task-3"})
+        self.assertEqual((row["pause_due_retry_at"], row["pause_retry_at"]), (200, 700))
+        self.assertEqual(row["pause_recover"], 0)
+        self.assertEqual(conn.execute(sql, (200, "desk-a", 200, 200, 200)).rowcount, 0)
+
+    def test_held_claim_merge_preserves_concurrent_new_backlog(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 1000,
+                   paused_pending='{"new":"new-task"}', inflight_id="claim", inflight_body="snapshot")
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET paused_items=(SELECT json_group_array"), "pm_push_device")
+        args = ('[{"kind":"review","ticketId":"held"}]', '{"old":"old-task"}', 1, 400, 0, 0, 0, 0, 30200, 0,
+                "computer", "desk-a", 200, "claim")
+        self.assertEqual(conn.execute(sql, (*args, "stale", None, 0, 0)).rowcount, 0)
+        self.assertEqual(conn.execute(sql, (*args, "snapshot", None, 0, 0)).rowcount, 1)
+        row = conn.execute("SELECT paused_items,paused_pending,pause_retry_at,inflight_id,inflight_version FROM pm_push_device").fetchone()
+        self.assertEqual(eval_json(row["paused_pending"]), {"old":"old-task", "new":"new-task"})
+        self.assertEqual(eval_json(row["paused_items"])[0]["ticketId"], "held")
+        self.assertEqual(row["pause_retry_at"], 400)
+        self.assertIsNone(row["inflight_id"])
+        self.assertIsNone(row["inflight_version"])
+
+    def test_retiring_old_claim_rearms_newer_alert(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 1000,
+                   inflight_id="old", inflight_body="snapshot", notice_generation=2)
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET paused_items=(SELECT json_group_array"), "pm_push_device")
+        # Generation CAS must not retire a snapshot read before a newer alert.
+        args = ('[]', '{}', 0, 0, 0, 0, 0, 1, 30200, 1, "computer", "desk-a", 200, "old", "snapshot")
+        self.assertEqual(conn.execute(sql, (*args, None, 1, 0)).rowcount, 0)
+        self.assertEqual(conn.execute(sql, (*args, None, 2, 0)).rowcount, 1)
+        row = conn.execute("SELECT inflight_id,inflight_ready,inflight_until FROM pm_push_device").fetchone()
+        self.assertIsNone(row["inflight_id"])
+        self.assertEqual((row["inflight_ready"], row["inflight_until"]), (1, 30200))
+
+    def test_inflight_body_update_requires_current_version(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 1000,
+                   inflight_id="claim", inflight_body="old-body", inflight_version="old-version")
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET inflight_body=?,inflight_version=?"), "pm_push_device", "1")
+        same = ("old-body", "old-version", 300, 0, 0, "computer", "desk-a", 200, 200,
+                "claim", "old-body", "old-version", 0, 0, 0, 1, 200)
+        self.assertEqual(len(conn.execute(sql, same).fetchall()), 1)
+        self.assertEqual(conn.execute("SELECT inflight_version FROM pm_push_device").fetchone()[0], "old-version")
+        args = ("new-body", "new-version", 300, 0, 0, "computer", "desk-a", 200, 200,
+                "claim", "old-body")
+        self.assertEqual(conn.execute(sql, (*args, "wrong-version", 0, 0, 0, 1, 200)).fetchall(), [])
+        self.assertEqual(len(conn.execute(sql, (*args, "old-version", 0, 0, 0, 1, 200)).fetchall()), 1)
+        row = conn.execute("SELECT inflight_body,inflight_version FROM pm_push_device").fetchone()
+        self.assertEqual((row["inflight_body"], row["inflight_version"]), ("new-body", "new-version"))
+        self.assertEqual(conn.execute(sql, (*args, "old-version", 0, 0, 0, 1, 200)).fetchall(), [])
+
+    def test_deferred_claim_requires_validated_snapshot(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        original = '{"urgent":"approval","items":[{"kind":"approval","ticketId":"a","requestId":"r"}]}'
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 1000,
+                   deferred=original, deferred_until=200)
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {name} SET"), "1", name="pm_push_device")
+        args = (30200, 120200, 200, 200, 200, 200, 200, 200, 200, 200, "desk-a", 200, "computer")
+        self.assertEqual(conn.execute(sql, (*args, "stale snapshot")).fetchall(), [])
+        self.assertEqual(conn.execute("SELECT deferred FROM pm_push_device").fetchone()[0], original)
+        self.assertEqual(len(conn.execute(sql, (*args, original)).fetchall()), 1)
+        self.assertEqual(conn.execute(sql, (*args, original)).fetchall(), [])
+
+    def test_unclaimed_wake_retries_back_off_independent_of_transport_success(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_device(conn, "computer", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/computer", 10**12,
+                   inflight_ready=1, inflight_until=100, inflight_attempts=0)
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET inflight_until=?+min("), "pm_push_device", "1")
+        def run(at):
+            return conn.execute(sql, (at, "desk-a", at, at, at)).fetchall()
+        self.assertEqual(len(run(100)), 1)
+        row = conn.execute("SELECT inflight_attempts,inflight_until FROM pm_push_device").fetchone()
+        self.assertEqual((row["inflight_attempts"], row["inflight_until"]), (1, 60100))
+        self.assertEqual(run(100), [])
+        # A successful network POST resets failure_count, not the no-ACK counter.
+        conn.execute("UPDATE pm_push_device SET failure_count=0")
+        self.assertEqual(len(run(60100)), 1)
+        row = conn.execute("SELECT inflight_attempts,inflight_until FROM pm_push_device").fetchone()
+        self.assertEqual((row["inflight_attempts"], row["inflight_until"]), (2, 180100))
+        conn.execute("UPDATE pm_push_device SET inflight_attempts=7,inflight_until=200000,pause_until=300000")
+        self.assertEqual(run(200000), [])
+        self.assertEqual(len(run(300000)), 1)
+        row = conn.execute("SELECT inflight_attempts,inflight_until FROM pm_push_device").fetchone()
+        self.assertEqual((row["inflight_attempts"], row["inflight_until"]), (7, 3900000))
 
     def test_next_due_reads_both_tables(self):
         conn = database()
@@ -758,11 +836,12 @@ class PushNotifySqlTest(unittest.TestCase):
             revision=0, delivered_count=3, items='[{"kind":"accepted","ticketId":"old"}]',
         )
         sql = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET\n            deferred=CASE"), "pm_push_device", waiting=fragment("waiting_items"))
-        params = lambda event, items, until, at, revision: (
-            at, event, event, items, '{"urgent":"' + event + '","items":' + items + '}',
-            at, until, until, event, at, event, event, at, event, items, revision,
-            "desk-a", at, revision,
-        )
+        def params(event, items, until, at, revision):
+            return (
+                at, event, event, items, '{"urgent":"' + event + '","items":' + items + '}',
+                at, until, until, event, at, event, event, at, event, items, revision,
+                "desk-a", at, revision,
+            )
         review_items = '[{"kind":"review","ticketId":"task-1"}]'
         changed = conn.execute(sql, params("review", review_items, 2000, 100, 1)).rowcount
         self.assertEqual(changed, 1)
@@ -811,7 +890,7 @@ class PushNotifySqlTest(unittest.TestCase):
         urgent = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"), "pm_push_device", "1", waiting=fragment("waiting_items"))
         items = '[{"kind":"approval","ticketId":"task-1","requestId":"req-1"}]'
         rows = conn.execute(
-            urgent, ("approval", "approval", 120100, 1, items, "task-1", "desk-a", 100, 1)
+            urgent, ("approval", "approval", 120100, 1, 30100, items, "task-1", "desk-a", 100, 1, 100)
         ).fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["endpoint"], rows[0]["session_digest"], rows[0]["trusted"]),
@@ -823,21 +902,21 @@ class PushNotifySqlTest(unittest.TestCase):
         self.assertEqual(eval_json(row["items"]), eval_json(items))
         # 同一 revision 不会重复投递。
         self.assertEqual(conn.execute(
-            urgent, ("approval", "approval", 120100, 1, items, "task-1", "desk-a", 100, 1)
+            urgent, ("approval", "approval", 120100, 1, 30100, items, "task-1", "desk-a", 100, 1, 100)
         ).fetchall(), [])
 
         accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"), "pm_push_device", "1", waiting=fragment("waiting_items"))
         conn.execute("UPDATE pm_push_device SET revision=1,combine=1,hold_until=0")
         self.assertEqual(conn.execute(
-            accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
+            accepted, (2, 1, 30100, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100, 100)
         ).fetchall(), [])
         conn.execute("UPDATE pm_push_device SET combine=0,hold_until=500")
         self.assertEqual(conn.execute(
-            accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
+            accepted, (2, 1, 30100, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100, 100)
         ).fetchall(), [])
         conn.execute("UPDATE pm_push_device SET hold_until=0")
         rows = conn.execute(
-            accepted, (2, 1, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100)
+            accepted, (2, 1, 30100, '[{"kind":"accepted","ticketId":"task-2"}]', "task-2", "desk-a", 100, 2, 100, 100)
         ).fetchall()
         self.assertEqual(len(rows), 1)
         row = conn.execute("SELECT * FROM pm_push_device").fetchone()
@@ -858,12 +937,14 @@ class PushNotifySqlTest(unittest.TestCase):
                       "pm_push_device", "1", waiting=waiting)
         accepted = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"),
                         "pm_push_device", "1", waiting=waiting)
-        ask = lambda n: '[{"kind":"approval","requestId":"r%d","ticketId":"t%d"}]' % (n, n)
-        conn.execute(urgent, ("approval", "approval", 9, 1, ask(1), "t1", "desk-a", 100, 1)).fetchall()
-        conn.execute(urgent, ("approval", "approval", 9, 2, ask(2), "t2", "desk-a", 100, 2)).fetchall()
-        conn.execute(accepted, (3, 1, '[{"kind":"accepted","ticketId":"t3"}]', "t3", "desk-a", 100, 3, 100)).fetchall()
-        waits = lambda: [i["ticketId"] for i in eval_json(
-            conn.execute("SELECT items FROM pm_push_device").fetchone()["items"])]
+        def ask(n):
+            return '[{"kind":"approval","requestId":"r%d","ticketId":"t%d"}]' % (n, n)
+        conn.execute(urgent, ("approval", "approval", 9, 1, 30100, ask(1), "t1", "desk-a", 100, 1, 100)).fetchall()
+        conn.execute(urgent, ("approval", "approval", 9, 2, 30100, ask(2), "t2", "desk-a", 100, 2, 100)).fetchall()
+        conn.execute(accepted, (3, 1, 30100, '[{"kind":"accepted","ticketId":"t3"}]', "t3", "desk-a", 100, 3, 100, 100)).fetchall()
+        def waits():
+            return [i["ticketId"] for i in eval_json(
+                conn.execute("SELECT items FROM pm_push_device").fetchone()["items"])]
         self.assertEqual(sorted(waits()), ["t1", "t2", "t3"])
 
         # 在电脑上批掉 t1 后，手机醒来不再说它要审批。
@@ -874,7 +955,7 @@ class PushNotifySqlTest(unittest.TestCase):
 
         # 一直没人来取也不会越攒越多，留最新的 20 件。
         for n in range(4, 40):
-            conn.execute(urgent, ("approval", "approval", 9, n, ask(n), "t", "desk-a", 100, n)).fetchall()
+            conn.execute(urgent, ("approval", "approval", 9, n, 30100, ask(n), "t", "desk-a", 100, n, 100)).fetchall()
         self.assertEqual(len(waits()), 20)
         self.assertEqual(waits()[0], "t39")
 
@@ -941,37 +1022,28 @@ class PushDeviceAlertsTest(unittest.TestCase):
         rows = conn.execute(find, ("acct-a", 500)).fetchall()
         self.assertEqual(sorted((r["session_digest"], r["trusted"]) for r in rows), [("login", 0), ("sid", 1)])
         mark = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET notice_at=max")
-        conn.execute(mark, ("sid", 500))
-        conn.execute(mark, ("sid", 400))
-        self.assertEqual(self.row()["notice_at"], 500)
-        # 送不出去就撤掉，但不撤后来新的一条。
-        undo = sql_of(SERVICE / "push.rs", "UPDATE pm_push_device SET notice_at=NULL")
-        conn.execute(undo, ("sid", 400))
+        allowed = '[{"trusted":1,"sid":"sid","endpoint":"https://push.example/d"}]'
+        conn.execute(mark, (500, 500, "acct-a", allowed))
+        conn.execute(mark, (400, 500, "acct-a", allowed))
+        # A failed send does not discard the durable pending notice.
         self.assertEqual(self.row()["notice_at"], 500)
 
-        waiting = sql_of(PUSH / "device.rs", "SELECT quota_pending,notice_at")
-        take = sql_of(PUSH / "device.rs", "UPDATE pm_push_device SET quota_pending=0,notice_at=NULL")
-        self.assertIsNotNone(conn.execute(waiting, ("sid",)).fetchone())
-        # 读完又来了一条新的：这次不算取走，留给下一次。
-        self.assertEqual(conn.execute(take, ("sid", 0, 499)).rowcount, 0)
-        self.assertEqual(conn.execute(take, ("sid", 0, 500)).rowcount, 1)
-        self.assertIsNone(conn.execute(waiting, ("sid",)).fetchone())
-        conn.execute("UPDATE pm_push_device SET quota_pending=1 WHERE session_digest='sid'")
-        self.assertEqual(conn.execute(take, ("sid", 1, None)).rowcount, 1)
+        # A wake peeks without consuming; ACK is the only operation that
+        # clears this alert and is covered by the lease SQL tests.
+        peek = sql_of(PUSH / "device.rs", "SELECT CASE WHEN notice_at>?2")
+        snapshot = conn.execute(peek, ("sid", 100)).fetchone()
+        self.assertEqual((snapshot["notice"], snapshot["quota"]), (1, 0))
+        self.assertEqual(self.row()["notice_at"], 500)
 
-    def test_trusting_a_browser_keeps_its_quota_choice(self):
+    def test_rejected_legacy_trust_keeps_quota_choice(self):
         conn = self.conn
         add_legacy(conn, "login", "desk-a", "https://push.example/l", 10**12)
-        choice = sql_of(PUSH / "device.rs", "SELECT min(at) AS at")
-        self.assertIsNone(conn.execute(choice, ("login", "", "acct-a")).fetchone()["at"])
-        conn.execute("INSERT INTO model_quota_push(session_digest,opted_at) VALUES('login',300)")
-        self.assertEqual(conn.execute(choice, ("login", "", "acct-a")).fetchone()["at"], 300)
-        # 重新信任同一台设备时沿用它自己的选择，不拿别的账号的。
-        conn.execute("DELETE FROM model_quota_push")
-        conn.execute("UPDATE pm_push_device SET quota_opted_at=200 WHERE session_digest='sid-b'")
-        self.assertIsNone(conn.execute(choice, ("login", "sid-b", "acct-a")).fetchone()["at"])
-        conn.execute("UPDATE pm_push_device SET quota_opted_at=250 WHERE session_digest='sid'")
-        self.assertEqual(conn.execute(choice, ("login", "sid", "acct-a")).fetchone()["at"], 250)
+        conn.execute("INSERT INTO model_quota_push(session_digest,opted_at,pending) VALUES('login',300,1)")
+        insert = sql_of(PUSH / "device.rs", "INSERT INTO pm_push_device")
+        args = ("new-token", "new-device", "acct-a", "desk-a", "手机", "ios", "https://push.example/l", 100, 1000, "login")
+        self.assertEqual(conn.execute(insert, args).fetchall(), [])
+        row = conn.execute("SELECT opted_at,pending FROM model_quota_push WHERE session_digest='login'").fetchone()
+        self.assertEqual(tuple(row), (300, 1))
 
 
 class PushRouteSqlTest(unittest.TestCase):
@@ -991,17 +1063,17 @@ class PushRouteSqlTest(unittest.TestCase):
         self.assertEqual(row["last_delivered_at"], 800)
         self.assertIsNone(conn.execute(status, ("sid", "desk-a", 1000)).fetchone())
 
-        clear_test = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET test_pending=0"), "pm_push_device")
-        self.assertEqual(conn.execute(clear_test, ("sid", "desk-a")).rowcount, 1)
-        self.assertEqual(conn.execute(clear_test, ("sid", "desk-a")).rowcount, 0)
-
-        # 内容未被并发改写时清空 items。
-        ack = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET items='[]'"), "pm_push_device")
-        stale = '[{"kind":"review","ticketId":"task-9"}]'
-        self.assertEqual(conn.execute(ack, ("sid", "desk-a", 100, 0, stale, None)).rowcount, 0)
-        self.assertEqual(conn.execute("SELECT items FROM pm_push_device").fetchone()["items"], items)
-        self.assertEqual(conn.execute(ack, ("sid", "desk-a", 100, 0, items, None)).rowcount, 1)
-        self.assertEqual(conn.execute("SELECT items FROM pm_push_device").fetchone()["items"], "[]")
+        # A pause prevents the atomic snapshot claim from consuming either item
+        # or test flag; the claim stays recoverable until an ACK.
+        claim = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET items='[]',event=NULL"), "pm_push_device")
+        args = ("claim", "{}", "version", 30100, "sid", "desk-a", 100, 100, 0, items, None,
+                1, "{}", 0, 0, 0, 0, None, 0, None, "{}", 0)
+        conn.execute("UPDATE pm_push_device SET pause_until=500 WHERE session_digest='sid'")
+        self.assertEqual(conn.execute(claim, args).rowcount, 0)
+        conn.execute("UPDATE pm_push_device SET pause_until=0 WHERE session_digest='sid'")
+        self.assertEqual(conn.execute(claim, args).rowcount, 1)
+        row = conn.execute("SELECT items,test_pending,inflight_id,inflight_body FROM pm_push_device").fetchone()
+        self.assertEqual(tuple(row), ("[]", 0, "claim", "{}"))
 
     def test_wake_claim_has_one_winner_and_retries_changed_snapshot(self):
         conn = database()
@@ -1009,24 +1081,62 @@ class PushRouteSqlTest(unittest.TestCase):
         add_device(conn, "sid", "device", "acct-a", "desk-a", "https://push.example/a", 1000,
                    revision=1, event="accepted", items='[{"kind":"accepted","ticketId":"B"}]')
         claim = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET items='[]',event=NULL"), "pm_push_device")
-        before = conn.execute("SELECT revision,items,event FROM pm_push_device").fetchone()
-        # A arrives while an earlier wake is reading B: the stale claim cannot erase A.
+        def args(row):
+            return ("lease-id", "{}", "version", 30100, "sid", "desk-a", 100, 100,
+                    row["revision"], row["items"], row["event"], row["test_pending"],
+                    row["pause_summary"], row["pause_legacy_summary"], row["notice_generation"], row["quota_generation"],
+                    row["delivered_count"], row["urgent"], row["urgent_until"], row["ticket_hint"],
+                    row["resolved"], row["resolved_at"])
+        before = conn.execute("SELECT * FROM pm_push_device").fetchone()
         merged = '[{"kind":"accepted","ticketId":"A"},{"kind":"accepted","ticketId":"B"}]'
         conn.execute("UPDATE pm_push_device SET items=? WHERE session_digest='sid'", (merged,))
-        args = ("sid", "desk-a", 100, before["revision"], before["items"], before["event"])
-        self.assertEqual(conn.execute(claim, args).rowcount, 0)
-        current = conn.execute("SELECT revision,items,event FROM pm_push_device").fetchone()
-        args = ("sid", "desk-a", 100, current["revision"], current["items"], current["event"])
-        self.assertEqual(conn.execute(claim, args).rowcount, 1)
-        self.assertEqual(conn.execute(claim, args).rowcount, 0)
-        row = conn.execute("SELECT items,event FROM pm_push_device").fetchone()
-        self.assertEqual((row["items"], row["event"]), ("[]", None))
+        self.assertEqual(conn.execute(claim, args(before)).rowcount, 0)
+        current = conn.execute("SELECT * FROM pm_push_device").fetchone()
+        self.assertEqual(conn.execute(claim, args(current)).rowcount, 1)
+        self.assertEqual(conn.execute(claim, args(current)).rowcount, 0)
+        row = conn.execute("SELECT items,event,inflight_id FROM pm_push_device").fetchone()
+        self.assertEqual(tuple(row), ("[]", None, "lease-id"))
         self.assertEqual({v["ticketId"] for v in eval_json(current["items"])}, {"A", "B"})
-        # Upgraded legacy batches with only category data can also be claimed once.
-        conn.execute("UPDATE pm_push_device SET event='accepted',items='[]'")
-        legacy = ("sid", "desk-a", 100, 1, "[]", "accepted")
-        self.assertEqual(conn.execute(claim, legacy).rowcount, 1)
-        self.assertEqual(conn.execute(claim, legacy).rowcount, 0)
+
+    def test_endpoint_owner_change_is_rejected_without_touching_old_state(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_session(conn, "old", "acct-a", 1000)
+        add_session(conn, "new", "acct-b", 1000)
+        endpoint = "https://push.example/owned"
+        add_legacy(conn, "old", "desk-a", endpoint, 1000,
+                   pause_until=900, paused_items='[{"kind":"approval","ticketId":"task"}]',
+                   paused_pending='{"digest":"task"}', pause_summary='{"digest":"task"}',
+                   paused_notice_at=50, paused_quota=1, pause_due='{"digest":"task"}',
+                   inflight_id="old-claim", inflight_body='{"items":[]}', inflight_until=800,
+                   inflight_ready=1, inflight_attempts=4, notice_generation=7, quota_generation=9)
+        subscribe = sql_of(PUSH / "route.rs", "INSERT INTO pm_push(session_digest,desk,endpoint,expires_at)")
+        # Re-registering from the same session keeps the current pause.
+        conn.execute(subscribe, ("old", "desk-a", endpoint, 1000, 100))
+        self.assertEqual(conn.execute("SELECT pause_until FROM pm_push").fetchone()[0], 900)
+        # A different owner cannot take this endpoint or inherit its state.
+        changed = conn.execute(subscribe, ("new", "desk-b", endpoint, 1000, 100)).rowcount
+        self.assertEqual(changed, 0)
+        row = conn.execute("SELECT * FROM pm_push").fetchone()
+        self.assertEqual((row["session_digest"], row["desk"], row["pause_until"],
+                          row["inflight_id"], row["notice_generation"]),
+                         ("old", "desk-a", 900, "old-claim", 7))
+
+    def test_trusted_endpoint_update_does_not_delete_another_subscription(self):
+        conn = database()
+        add_account(conn, "acct-a")
+        add_account(conn, "acct-b")
+        add_device(conn, "one", "id-one", "acct-a", "desk-a", "https://push.example/one", 1000,
+                   pause_until=900)
+        add_legacy(conn, "other", "desk-b", "https://push.example/two", 1000, account_id="acct-b")
+        update = sql_of(PUSH / "route.rs", "UPDATE pm_push_device SET endpoint=?1,last_used_at=?2")
+        self.assertEqual(conn.execute(update, ("https://push.example/two", 100, 1000, "one", "desk-a")).rowcount, 0)
+        self.assertEqual(conn.execute("SELECT endpoint,pause_until FROM pm_push_device WHERE session_digest='one'").fetchone()[:],
+                         ("https://push.example/one", 900))
+        self.assertEqual(conn.execute("SELECT count(*) FROM pm_push WHERE session_digest='other'").fetchone()[0], 1)
+        self.assertEqual(conn.execute(update, ("https://push.example/new", 100, 1000, "one", "desk-a")).rowcount, 1)
+        self.assertEqual(conn.execute("SELECT pause_until FROM pm_push_device WHERE session_digest='one'").fetchone()[0], 900)
 
     def test_test_endpoint_lookup_and_test_pending(self):
         conn = database()
@@ -1040,7 +1150,7 @@ class PushRouteSqlTest(unittest.TestCase):
                          "https://push.example/device")
         self.assertIsNone(conn.execute(lookup, ("sid", "desk-b", 100)).fetchone())
         mark = fill(sql_of(PUSH / "route.rs", "UPDATE {} SET test_pending=1"), "pm_push_device")
-        self.assertEqual(conn.execute(mark, ("sid", "desk-a", 100)).rowcount, 1)
+        self.assertEqual(conn.execute(mark, ("sid", "desk-a", 100, 100)).rowcount, 1)
         self.assertEqual(conn.execute("SELECT test_pending FROM pm_push_device").fetchone()[0], 1)
 
     def test_browser_selection_uses_own_push_cookie_only(self):

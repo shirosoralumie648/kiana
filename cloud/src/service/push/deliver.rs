@@ -26,6 +26,12 @@ const ALERT_DEVICE: &str = "INSERT INTO account_security_events(account_id,at_ms
 
 pub(super) async fn send_ref(db: &D1Database, keys: &Keys, targets: Vec<Target>) {
     futures::future::join_all(targets.into_iter().map(|target| async move {
+        // A pause can start after a producer claimed this target. Leave its
+        // durable ready/lease state intact so the alarm can retry on resume.
+        let table = if target.trusted != 0 { "pm_push_device" } else { "pm_push" };
+        let sql = format!("SELECT 1 AS allowed FROM {table} WHERE session_digest=? AND endpoint=? AND expires_at>? AND pause_until<=?");
+        let args = [target.session_digest.as_str().into(), target.endpoint.as_str().into(), ms(now()), ms(now())];
+        if !matches!(one::<Value>(db, &sql, &args).await, Ok(Some(_))) { return; }
         let delivery = wake(&target.endpoint, &keys.secret, &keys.public, &keys.subject).await;
         crate::service::ops::dependency(
             crate::service::ops::Dependency::Push,

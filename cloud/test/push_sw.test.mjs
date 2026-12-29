@@ -12,16 +12,24 @@ function loadService(options={}){
   const opened=[];
   const posted=[];
   const replies={
+    '/api/pm/push?pause=1':options.pause??{pauseUntil:0},
     '/api/notices/wake':options.notices??{notification:false},
     '/api/usage/quota/alert':options.quota??{notification:false},
-    '/api/pm/push?wake=1':options.push??{enabled:false}
+    '/api/pm/push?wake=2':options.push??{enabled:false}
   };
   const sandbox={
     URL,URLSearchParams,AbortSignal,Response,
-    fetch:async url=>{
+    fetch:async (url,settings={})=>{
       const path=String(url);
       calls.push(path);
-      const reply=Array.isArray(replies[path])?replies[path].shift():replies[path];
+      if(path==='/api/pm/push?ack=1'){
+        posted.push(JSON.parse(settings.body));
+        return {ok:true,json:async()=>({})};
+      }
+      let reply=Array.isArray(replies[path])?replies[path].shift():replies[path];
+      if(path==='/api/pm/push?wake=2'&&reply?.enabled!==false){
+        reply={claimId:'claim-test',claimVersion:'version-test',wakeClaimed:true,...reply};
+      }
       return {ok:true,json:async()=>reply};
     },
     self:{
@@ -30,6 +38,7 @@ function loadService(options={}){
       location:{origin:'https://kiana.example'},
       registration:{
         showNotification:async(title,body)=>{
+          if(options.showError)throw new Error('notification failed');
           shown.push({title,...body,data:{...body.data}});
         },
         getNotifications:async()=>{
@@ -210,18 +219,12 @@ test('旧格式没有逐条事项时保留单类别通知和落地工单',async(
   assert.deepEqual(empty.shown[0].data,{tab:'chat',ticket:null});
 });
 
-test('通知中心或额度提醒命中后不再读取管家通知',async()=>{
-  const notices=loadService({notices:{notification:true},quota:disabled});
-  await notices.push();
-  assert.deepEqual(notices.calls,['/api/notices/wake']);
-  assert.equal(notices.shown.length,1);
-  assert.equal(notices.shown[0].tag,'kiana-notices');
-
-  const quota=loadService({notices:disabled,quota:{notification:true}});
-  await quota.push();
-  assert.deepEqual(quota.calls,['/api/notices/wake','/api/usage/quota/alert']);
-  assert.equal(quota.shown.length,1);
-  assert.equal(quota.shown[0].tag,'kiana-quota');
+test('通知中心和额度提醒纳入同一租约，展示后确认',async()=>{
+  const service=loadService({push:{enabled:true,event:null,notice:true,quota:true,items:[]}});
+  await service.push();
+  assert.deepEqual(service.calls,['/api/pm/push?pause=1','/api/pm/push?wake=2','/api/pm/push?pause=1','/api/pm/push?pause=1','/api/pm/push?pause=1','/api/pm/push?ack=1']);
+  assert.deepEqual(service.shown.map(n=>n.tag),['kiana-notices','kiana-quota']);
+  assert.deepEqual(service.posted,[{ackClaim:'claim-test',ackVersion:'version-test'}]);
 });
 
 test('点开通知直达对应工单，重新登录后回到处理页',async()=>{
@@ -263,4 +266,30 @@ test('常用设备登录过期后，额度和公告提醒随管家通知一起�
   ]}});
   await both.push();
   assert.deepEqual(both.shown.map(n=>n.tag),['kiana-quota','kiana-work-approval-task-1-ask-1']);
+});
+
+
+test('在途推送在暂停时不读取或显示提醒，恢复后重新检查',async()=>{
+  const service=loadService({pause:[{pauseUntil:Date.now()+60000},{pauseUntil:0},{pauseUntil:Date.now()+60000}],push:{enabled:true,items:[{kind:'approval',ticketId:'task-1'}]}});
+  await service.push();
+  assert.deepEqual(service.calls,['/api/pm/push?pause=1']);
+  await service.push();
+  assert.equal(service.shown.length,0);
+  assert.deepEqual(service.posted,[]);
+});
+
+test('展示失败不确认租约，允许服务端稍后重投',async()=>{
+  const service=loadService({showError:true,push:{enabled:true,event:'approval',
+    items:[{kind:'approval',ticketId:'task-1',requestId:'ask-1'}]}});
+  await assert.rejects(service.push());
+  assert.deepEqual(service.posted,[]);
+});
+
+test('暂停后恢复的普通交付只显示一份摘要，审批仍独立',async()=>{
+  const service=loadService({push:{enabled:true,event:'approval',pauseSummaryCount:3,
+    items:[{kind:'approval',ticketId:'task-1',requestId:'ask-1'}]}});
+  await service.push();
+  assert.deepEqual(service.shown.map(n=>n.tag),['kiana-work-approval-task-1-ask-1','kiana-work-pause-summary-claim-test']);
+  assert.equal(service.shown[1].body,'多项工单已完成并通过验收。');
+  assert.deepEqual(service.posted,[{ackClaim:'claim-test',ackVersion:'version-test'}]);
 });

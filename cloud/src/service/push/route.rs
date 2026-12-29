@@ -9,6 +9,67 @@ use worker::Response;
 
 const RESOLVED_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
 
+async fn reset_pause_retry(db: &D1Database, desk: &str, selection: Option<&Selection>) -> Api<()> {
+    for table in [Table::Legacy, Table::Device] {
+        if let Some(selected) = selection {
+            if table != selected.table {
+                continue;
+            }
+            let sql = format!(
+                "UPDATE {} SET pause_retry_at=0,pause_due_retry_at=0 WHERE desk=? AND session_digest=?",
+                table.name()
+            );
+            run(db, &sql, &[desk.into(), selected.sid.as_str().into()]).await?;
+        } else {
+            let sql = format!(
+                "UPDATE {} SET pause_retry_at=0,pause_due_retry_at=0 WHERE desk=?",
+                table.name()
+            );
+            run(db, &sql, &[desk.into()]).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn schedule_pause(env: &Env, user: &Principal) -> Api<()> {
+    let response =
+        crate::service::relay::internal(env, user, "/pm/push-alarm", Some("{}".into())).await?;
+    if response.status_code() != 204 {
+        return Err(Fault(503, "push_schedule_unavailable"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct OtherCount {
+    n: u64,
+}
+
+// This counts configured, unexpired subscriptions, not OS permission or live
+// connectivity. Never return their endpoint or private device identity here.
+async fn other_approval_devices(
+    db: &D1Database,
+    desk: &str,
+    selection: &Selection,
+    prefs: &filter::Prefs,
+    at: u64,
+) -> Api<u64> {
+    if !prefs.approval || (filter::quiet_until(at, prefs).is_some() && !prefs.urgent_exempt) {
+        return Ok(0);
+    }
+    let row: Option<OtherCount> = one(db,
+        "SELECT count(*) AS n FROM (
+          SELECT p.session_digest FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+            WHERE p.desk=?1 AND p.expires_at>?2 AND b.expires_at>?2
+              AND p.pause_until<=?2 AND p.session_digest<>?3
+          UNION ALL
+          SELECT session_digest FROM pm_push_device
+            WHERE desk=?1 AND expires_at>?2 AND pause_until<=?2 AND session_digest<>?3
+        )",
+        &[desk.into(), ms(at), selection.sid.as_str().into()]).await?;
+    Ok(row.map_or(0, |count| count.n))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustRequest {
@@ -44,6 +105,16 @@ enum Change {
     Preference {
         preference: coalesce::Preference,
     },
+    Pause {
+        #[serde(rename = "pauseUntil")]
+        pause_until: u64,
+    },
+    Ack {
+        #[serde(rename = "ackClaim")]
+        ack_claim: String,
+        #[serde(rename = "ackVersion")]
+        ack_version: String,
+    },
     Filters {
         filters: filter::Filters,
     },
@@ -64,6 +135,12 @@ struct StatusRow {
     revision: i64,
     combine: i64,
     hold_until: u64,
+    pause_until: u64,
+    pause_summary: String,
+    pause_legacy_summary: i64,
+    inflight_id: Option<String>,
+    inflight_body: Option<String>,
+    inflight_ready: i64,
     delivered_count: u64,
     urgent: Option<String>,
     urgent_until: u64,
@@ -109,7 +186,7 @@ async fn test_change(db: &D1Database, keys: &Keys, selection: &Selection) -> Api
     .await?;
     let row = row.ok_or(NOT_FOUND)?;
     let sql = format!(
-        "UPDATE {} SET test_pending=1 WHERE session_digest=? AND desk=? AND expires_at>?",
+        "UPDATE {} SET test_pending=1 WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=?",
         selection.table.name()
     );
     let changed = run(
@@ -119,11 +196,12 @@ async fn test_change(db: &D1Database, keys: &Keys, selection: &Selection) -> Api
             selection.sid.as_str().into(),
             selection.desk.as_str().into(),
             ms(now()),
+            ms(now()),
         ],
     )
     .await?;
     if changed == 0 {
-        return Err(NOT_FOUND);
+        return Err(Fault(409, "push_paused_or_missing"));
     }
     deliver::send_ref(
         db,
@@ -136,6 +214,13 @@ async fn test_change(db: &D1Database, keys: &Keys, selection: &Selection) -> Api
     )
     .await;
     Ok(())
+}
+
+async fn endpoint_in_use(db: &D1Database, endpoint: &str, selection: &Selection) -> Api<bool> {
+    let row: Option<Value> = one(db, "SELECT 1 AS present FROM pm_push WHERE endpoint=?1 AND NOT (?3=0 AND session_digest=?2)
+      UNION ALL SELECT 1 FROM pm_push_device WHERE endpoint=?1 AND NOT (?3=1 AND session_digest=?2) LIMIT 1",
+      &[endpoint.into(), selection.sid.as_str().into(), ms(selection.table.trusted() as u64)]).await?;
+    Ok(row.is_some())
 }
 
 async fn subscribe(
@@ -158,62 +243,42 @@ async fn subscribe(
             let at = now();
             match selection.table {
                 Table::Device => {
-                    run(
-                        db,
-                        "DELETE FROM pm_push_device WHERE endpoint=? AND session_digest<>?",
-                        &[url.as_str().into(), selection.sid.as_str().into()],
-                    )
-                    .await?;
-                    run(
-                        db,
-                        "DELETE FROM pm_push WHERE endpoint=? AND session_digest<>?",
-                        &[url.as_str().into(), selection.sid.as_str().into()],
-                    )
-                    .await?;
                     let changed = run(
                         db,
-                        "UPDATE pm_push_device SET endpoint=?,last_used_at=?,expires_at=max(expires_at,?)
-                        WHERE session_digest=? AND desk=? AND expires_at>?",
+                        "UPDATE pm_push_device SET endpoint=?1,last_used_at=?2,expires_at=max(expires_at,?3)
+                        WHERE session_digest=?4 AND desk=?5 AND expires_at>?2
+                        AND NOT EXISTS(SELECT 1 FROM pm_push_device p WHERE p.endpoint=?1 AND p.session_digest<>?4)
+                        AND NOT EXISTS(SELECT 1 FROM pm_push p WHERE p.endpoint=?1)",
                         &[
-                            url.into(),
-                            ms(at),
-                            ms(at + TRUST_TTL * 1000),
-                            selection.sid.as_str().into(),
-                            selection.desk.as_str().into(),
-                            ms(at),
+                            url.as_str().into(), ms(at), ms(at + TRUST_TTL * 1000),
+                            selection.sid.as_str().into(), selection.desk.as_str().into(),
                         ],
-                    )
-                    .await?;
+                    ).await?;
                     if changed == 0 {
+                        if endpoint_in_use(db, &url, &selection).await? {
+                            return Err(Fault(409, "push_endpoint_in_use"));
+                        }
                         return Err(NOT_FOUND);
                     }
                 }
                 Table::Legacy => {
                     let sid = selection.sid.as_str();
-                    // Repeated registration of the same subscription is harmless.
-                    // A device cannot read another device's endpoint.
+                    // Never take another subscription's endpoint or its state.
                     let changed = run(
                         db,
                         "INSERT INTO pm_push(session_digest,desk,endpoint,expires_at)
-                   SELECT ?,?,?,? WHERE (SELECT count(*) FROM pm_push WHERE desk=? AND expires_at>? AND session_digest!=?)<8
-                   ON CONFLICT(session_digest) DO UPDATE SET endpoint=excluded.endpoint
-                   ON CONFLICT(endpoint) DO UPDATE SET session_digest=excluded.session_digest,
-                        desk=excluded.desk,expires_at=excluded.expires_at,event=NULL,revision=0,
-                        combine=0,hold_until=0,pending='{}',due_at=NULL,delivered_count=0,urgent=NULL,urgent_until=0,ticket_hint=NULL,
-                        items='[]',resolved='{}',resolved_at=0,deferred='[]',deferred_until=NULL,
-                        last_delivered_at=NULL,last_failure_at=NULL,failure_count=0,test_pending=0",
-                        &[
-                            sid.into(),
-                            desk.into(),
-                            url.into(),
-                            ms(user.expires_at),
-                            desk.into(),
-                            ms(at),
-                            sid.into(),
-                        ],
-                    )
-                    .await?;
+                        SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM pm_push WHERE desk=?2 AND expires_at>?5 AND session_digest<>?1)<8
+                          AND NOT EXISTS(SELECT 1 FROM pm_push_device WHERE endpoint=?3)
+                        ON CONFLICT(session_digest) DO UPDATE SET endpoint=excluded.endpoint
+                          WHERE NOT EXISTS(SELECT 1 FROM pm_push p WHERE p.endpoint=excluded.endpoint AND p.session_digest<>excluded.session_digest)
+                            AND NOT EXISTS(SELECT 1 FROM pm_push_device p WHERE p.endpoint=excluded.endpoint)
+                        ON CONFLICT(endpoint) DO NOTHING",
+                        &[sid.into(), desk.into(), url.as_str().into(), ms(user.expires_at), ms(at)],
+                    ).await?;
                     if changed == 0 {
+                        if endpoint_in_use(db, &url, &selection).await? {
+                            return Err(Fault(409, "push_endpoint_in_use"));
+                        }
                         return Err(LIMIT);
                     }
                 }
@@ -249,6 +314,7 @@ async fn subscribe(
 
 async fn trust_change(
     ctx: &Ctx<'_>,
+    selection: Selection,
     endpoint: String,
     name: Option<String>,
     platform: Option<String>,
@@ -262,9 +328,27 @@ async fn trust_change(
     if ctx.keys.is_none() {
         return Err(Fault(503, "push_not_configured"));
     }
+    // Reconnecting this already authenticated trusted browser must not replace
+    // its identity, queued notices or delivery preferences.
+    if selection.table == Table::Device {
+        if name
+            .as_deref()
+            .is_some_and(|value| !crate::domain::safe_label(value, 64))
+            || platform
+                .as_deref()
+                .is_some_and(|value| !matches!(value, "ios" | "android" | "desktop" | "other"))
+        {
+            return Err(INVALID);
+        }
+        let (selection, action) = subscribe(ctx, selection, Value::String(endpoint)).await?;
+        run(db, "UPDATE pm_push_device SET name=coalesce(?,name),platform=coalesce(?,platform) WHERE session_digest=? AND account_id=? AND desk=?",
+            &[name.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+              platform.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+              selection.sid.as_str().into(), user.account_id.as_str().into(), desk.into()]).await?;
+        return Ok((selection, action));
+    }
     let session = cookie(req, COOKIE)?.ok_or(UNAUTHORIZED)?;
     let legacy_sid = crate::domain::digest(&session);
-    let old_push = device::push_sid(req)?;
     let trusted = device::trust(
         device::TrustContext {
             db,
@@ -272,7 +356,6 @@ async fn trust_change(
             user,
             desk,
             legacy_sid: &legacy_sid,
-            old_push_sid: old_push.as_deref(),
         },
         device::TrustInput {
             endpoint,
@@ -315,7 +398,11 @@ async fn apply_post(
     let user = ctx.user;
     let desk = ctx.desk;
     let keys = ctx.keys;
-    rate(db, &format!("push/{desk}"), 32).await?;
+    if matches!(&change, Change::Ack { .. }) {
+        rate(db, &format!("push-ack/{}", selection.sid), 32).await?;
+    } else {
+        rate(db, &format!("push/{desk}"), 32).await?;
+    }
     match change {
         Change::Subscription { endpoint } => subscribe(ctx, selection, endpoint).await,
         Change::Trust {
@@ -325,7 +412,7 @@ async fn apply_post(
             platform,
         } => {
             if trust {
-                trust_change(ctx, endpoint, name, platform).await
+                trust_change(ctx, selection, endpoint, name, platform).await
             } else {
                 user.browser()?;
                 let had = cookie(ctx.req, PUSH_COOKIE)?.is_some();
@@ -352,19 +439,76 @@ async fn apply_post(
             }
         }
         Change::TrustNested { trust } => {
-            trust_change(ctx, trust.endpoint, trust.name, trust.platform).await
+            trust_change(ctx, selection, trust.endpoint, trust.name, trust.platform).await
         }
         Change::DeviceNested { device } => {
-            trust_change(ctx, device.endpoint, device.name, device.platform).await
+            trust_change(
+                ctx,
+                selection,
+                device.endpoint,
+                device.name,
+                device.platform,
+            )
+            .await
         }
         Change::Preference { preference } => {
             coalesce::preference(db, env, selection.table, &selection.sid, desk, preference)
                 .await?;
+            reset_pause_retry(db, desk, Some(&selection)).await?;
+            let _ = schedule_pause(env, user).await;
+            Ok((selection, CookieAction::Refresh))
+        }
+        Change::Pause { pause_until } => {
+            user.browser()?;
+            let at = now();
+            // Dates are passed as local-time selections converted to Unix milliseconds.
+            // The upper bound is the last date representable by JavaScript Date.
+            if pause_until != 0 && (pause_until <= at || pause_until > 8_640_000_000_000_000) {
+                return Err(INVALID);
+            }
+            let sql = format!(
+                "UPDATE {} SET pause_until=?,pause_recover=CASE WHEN ?>0 THEN 1 ELSE pause_recover END WHERE session_digest=? AND desk=? AND expires_at>?",
+                selection.table.name()
+            );
+            let changed = run(
+                db,
+                &sql,
+                &[
+                    ms(pause_until),
+                    ms(pause_until),
+                    selection.sid.as_str().into(),
+                    desk.into(),
+                    ms(at),
+                ],
+            )
+            .await?;
+            if changed == 0 {
+                return Err(NOT_FOUND);
+            }
+            schedule_pause(env, user).await?;
+            Ok((selection, CookieAction::Refresh))
+        }
+        Change::Ack {
+            ack_claim,
+            ack_version,
+        } => {
+            acknowledge_claim(db, &selection, &ack_claim, &ack_version).await?;
+            let _ = schedule_pause(env, user).await;
             Ok((selection, CookieAction::Refresh))
         }
         Change::Filters { filters } => {
             user.browser()?;
-            filter::save(db, desk, &user.account_id, filters).await?;
+            // Serialize preference changes with claim filtering in the account DO.
+            let payload = kiana_json::stringify_native(&json!(filters));
+            let response =
+                crate::service::relay::internal(env, user, "/pm/push-filters", Some(payload))
+                    .await?;
+            if response.status_code() == 400 {
+                return Err(INVALID);
+            }
+            if response.status_code() != 204 {
+                return Err(Fault(503, "push_filter_unavailable"));
+            }
             Ok((selection, CookieAction::Refresh))
         }
         Change::Test { test } => {
@@ -379,113 +523,253 @@ async fn apply_post(
     }
 }
 
-async fn status(
+// A wake is leased to one reader until it acknowledges the exact claim. The
+// snapshot survives a pause between delivery and display or a worker restart.
+async fn wake_status(
     db: &D1Database,
+    env: &Env,
     user: &Principal,
     desk: &str,
     selection: &Selection,
-    keys: Option<&Keys>,
-    wake: bool,
 ) -> Api<Value> {
-    let at = now();
     let sql = format!(
-        "SELECT event,revision,combine,hold_until,delivered_count,urgent,urgent_until,
-        ticket_hint,items,resolved,resolved_at,last_delivered_at,last_failure_at,
-        failure_count,test_pending FROM {}
-        WHERE session_digest=? AND desk=? AND expires_at>?",
+        "SELECT event,revision,combine,hold_until,pause_until,pause_summary,pause_legacy_summary,inflight_id,inflight_body,inflight_ready,delivered_count,urgent,urgent_until, ticket_hint,items,resolved,resolved_at,last_delivered_at,last_failure_at,failure_count,test_pending FROM {} WHERE session_digest=? AND desk=? AND expires_at>?",
         selection.table.name()
     );
-    // Claim exactly the snapshot returned to this wake. If a producer or another
-    // wake wins the compare-and-swap, reread instead of returning stale items.
-    let mut claimed = false;
-    let mut item: Option<StatusRow>;
     loop {
-        item = one(
+        let at = now();
+        let Some(row): Option<StatusRow> = one(
             db,
             &sql,
             &[selection.sid.as_str().into(), desk.into(), ms(at)],
         )
-        .await?;
-        let Some(row) = &item else { break };
-        if !wake || (row.items == "[]" && row.event.is_none()) {
-            break;
+        .await?
+        else {
+            return Ok(json!({"enabled":false,"wakeClaimed":false}));
+        };
+        if row.pause_until > at {
+            return Ok(json!({"enabled":true,"pauseUntil":row.pause_until,"wakeClaimed":false}));
         }
+        if let Some(id) = &row.inflight_id {
+            let Some(raw) = &row.inflight_body else {
+                return Err(Fault(503, "push_claim_invalid"));
+            };
+            if row.inflight_ready == 0 {
+                return Ok(
+                    json!({"enabled":true,"pauseUntil":row.pause_until,"wakeClaimed":false}),
+                );
+            }
+            let claim = format!(
+                "UPDATE {} SET inflight_ready=0 WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND inflight_id=? AND inflight_body=? AND inflight_ready=1",
+                selection.table.name()
+            );
+            if run(
+                db,
+                &claim,
+                &[
+                    selection.sid.as_str().into(),
+                    desk.into(),
+                    ms(at),
+                    ms(at),
+                    id.as_str().into(),
+                    raw.as_str().into(),
+                ],
+            )
+            .await?
+                == 0
+            {
+                continue;
+            }
+            return validate_claim(env, user, selection, id, row.pause_until).await;
+        }
+        let alerts = device::peek_alerts(db, selection).await?;
+        let summary: Value = serde_json::from_str(&row.pause_summary).unwrap_or_else(|_| json!({}));
+        let has_summary =
+            row.pause_legacy_summary != 0 || summary.as_object().is_some_and(|s| !s.is_empty());
+        let has_work =
+            row.event.is_some() || row.items != "[]" || row.test_pending != 0 || has_summary;
+        if !has_work && alerts.notice == 0 && alerts.quota == 0 {
+            return Ok(
+                json!({"enabled":true,"pauseUntil":row.pause_until,"wakeClaimed":false,
+                "resolved":notify::clean_items(&row.resolved)}),
+            );
+        }
+        let id = crate::domain::nonce();
+        let resolved = if row.resolved_at.saturating_add(RESOLVED_KEEP_MS) > at {
+            notify::clean_items(&row.resolved)
+        } else {
+            Vec::new()
+        };
+        let body = json!({"enabled":true,"claimId":id.clone(),"wakeClaimed":true,
+            "event":row.event.clone(),"deliveryCount":row.delivered_count,
+            "urgent":if row.urgent_until > at {row.urgent.as_deref()} else {None},
+            "ticketId":row.ticket_hint.clone(),"revision":row.revision,"items":notify::clean_items(&row.items),
+            "resolved":resolved,"test":row.test_pending!=0,"quota":alerts.quota!=0,"notice":alerts.notice!=0,
+            "noticeGeneration":alerts.notice_generation,"quotaGeneration":alerts.quota_generation,
+            "pauseSummary":summary,"pauseLegacySummary":row.pause_legacy_summary!=0});
+        let raw = kiana_json::stringify_native(&body);
+        let version = crate::domain::digest(&raw);
         let claim = format!(
-            "UPDATE {} SET items='[]',event=NULL WHERE session_digest=? AND desk=? AND expires_at>? AND revision=? AND items=? AND event IS ?",
+            "UPDATE {} SET items='[]',event=NULL,test_pending=0,pause_summary='{{}}',pause_legacy_summary=0,inflight_id=?,inflight_body=?,inflight_version=?,inflight_until=?,inflight_ready=0,inflight_attempts=0 WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND inflight_id IS NULL AND revision=? AND items=? AND event IS ? AND test_pending=? AND pause_summary=? AND pause_legacy_summary=? AND notice_generation=? AND quota_generation=? AND delivered_count=? AND urgent IS ? AND urgent_until=? AND ticket_hint IS ? AND resolved=? AND resolved_at=?",
             selection.table.name()
         );
         let changed = run(
             db,
             &claim,
             &[
+                id.as_str().into(),
+                raw.as_str().into(),
+                version.as_str().into(),
+                ms(at + 30_000),
                 selection.sid.as_str().into(),
                 desk.into(),
+                ms(at),
                 ms(at),
                 JsValue::from_f64(row.revision as f64),
                 row.items.as_str().into(),
                 row.event
                     .as_deref()
                     .map_or(JsValue::NULL, JsValue::from_str),
+                ms(row.test_pending as u64),
+                row.pause_summary.as_str().into(),
+                ms(row.pause_legacy_summary as u64),
+                ms(alerts.notice_generation),
+                ms(alerts.quota_generation),
+                ms(row.delivered_count),
+                row.urgent
+                    .as_deref()
+                    .map_or(JsValue::NULL, JsValue::from_str),
+                ms(row.urgent_until),
+                row.ticket_hint
+                    .as_deref()
+                    .map_or(JsValue::NULL, JsValue::from_str),
+                row.resolved.as_str().into(),
+                ms(row.resolved_at),
             ],
         )
         .await?;
-        if changed == 1 {
-            claimed = true;
-            break;
+        if changed == 0 {
+            continue;
         }
+        // The DO retries an unacknowledged claim even if this response is lost.
+        let _ = schedule_pause(env, user).await;
+        return validate_claim(env, user, selection, &id, row.pause_until).await;
     }
-    let mut test = false;
-    if wake && item.as_ref().is_some_and(|row| row.test_pending != 0) {
-        let sql = format!(
-            "UPDATE {} SET test_pending=0 WHERE session_digest=? AND desk=? AND test_pending=1",
-            selection.table.name()
+}
+
+async fn validate_claim(
+    env: &Env,
+    user: &Principal,
+    selection: &Selection,
+    claim: &str,
+    pause_until: u64,
+) -> Api<Value> {
+    let payload = kiana_json::stringify_native(&json!({
+        "trusted":selection.table==Table::Device,"sid":selection.sid.as_str(),"claim_id":claim
+    }));
+    let mut response =
+        crate::service::relay::internal(env, user, "/pm/push-claim", Some(payload)).await?;
+    if response.status_code() != 200 {
+        return Err(Fault(503, "push_claim_unavailable"));
+    }
+    let value: Value = response.json().await?;
+    if value["claim"].is_null() {
+        return Ok(json!({"enabled":true,"pauseUntil":pause_until,"wakeClaimed":false}));
+    }
+    public_claim(&kiana_json::stringify_native(&value["claim"]), pause_until)
+}
+
+fn public_claim(raw: &str, pause_until: u64) -> Api<Value> {
+    let version = crate::domain::digest(raw);
+    let mut body: Value =
+        serde_json::from_str(raw).map_err(|_| Fault(503, "push_claim_invalid"))?;
+    let map = body
+        .as_object_mut()
+        .ok_or(Fault(503, "push_claim_invalid"))?;
+    let count = map
+        .remove("pauseSummary")
+        .and_then(|value| value.as_object().map(|items| items.len()))
+        .unwrap_or(0)
+        + usize::from(
+            map.remove("pauseLegacySummary")
+                .is_some_and(|value| value == true),
         );
-        let changed = run(db, &sql, &[selection.sid.as_str().into(), desk.into()]).await?;
-        test = changed == 1;
-    }
-    let alerts = if wake {
-        device::take_alerts(db, selection).await?
-    } else {
-        device::Alerts::default()
-    };
-    let items = item
-        .as_ref()
-        .map_or_else(Vec::new, |row| notify::clean_items(&row.items));
-    let resolved = item.as_ref().map_or_else(Vec::new, |row| {
-        if row.resolved_at.saturating_add(RESOLVED_KEEP_MS) > at {
-            notify::clean_items(&row.resolved)
-        } else {
-            Vec::new()
-        }
-    });
-    let mut body = json!({
-        "publicKey": keys.map(|k| k.public.clone()),
-        "enabled": item.is_some(),
-        "event": item.as_ref().and_then(|s| s.event.as_deref()),
-        "combine": item.as_ref().is_some_and(|s| s.combine != 0),
-        "holdUntil": item.as_ref().map(|s| s.hold_until),
-        "deliveryCount": item.as_ref().map(|s| s.delivered_count),
-        "urgent": item.as_ref().filter(|s| s.urgent_until > at).and_then(|s| s.urgent.as_deref()),
-        "ticketId": item.as_ref().and_then(|s| s.ticket_hint.as_deref()),
-        "revision": item.as_ref().map(|s| s.revision),
-        "items": items,
-        "resolved": resolved,
-        "lastDeliveredAt": item.as_ref().and_then(|s| s.last_delivered_at),
-        "lastFailureAt": item.as_ref().and_then(|s| s.last_failure_at),
-        "failureCount": item.as_ref().map_or(0, |s| s.failure_count),
-        "trusted": selection.table == Table::Device,
-        "test": test,
-        "wakeClaimed": claimed,
-        "quota": alerts.quota,
-        "notice": alerts.notice,
-    });
-    if !wake && let Some(map) = body.as_object_mut() {
-        let prefs = filter::load(db, desk).await?;
-        let devices = device::list(db, &user.account_id, selection.device_id.as_deref()).await?;
-        map.insert("filters".into(), filter::status_json(&prefs));
-        map.insert("devices".into(), json!(devices));
-    }
+    map.remove("heldLegacy");
+    map.remove("noticeGeneration");
+    map.remove("quotaGeneration");
+    map.remove("heldItems");
+    map.remove("heldSummary");
+    map.remove("heldUntil");
+    map.insert("claimVersion".into(), json!(version));
+    map.insert("pauseSummaryCount".into(), json!(count));
+    map.insert("pauseUntil".into(), json!(pause_until));
     Ok(body)
+}
+
+async fn acknowledge_claim(
+    db: &D1Database,
+    selection: &Selection,
+    claim: &str,
+    version: &str,
+) -> Api<()> {
+    let valid = |value: &str| {
+        value.len() == 43
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    if !valid(claim) || !valid(version) {
+        return Err(INVALID);
+    }
+    if !device::ack_claim(db, selection, claim, version).await? {
+        return Err(Fault(409, "push_claim_changed"));
+    }
+    Ok(())
+}
+
+async fn status(
+    db: &D1Database,
+    user: &Principal,
+    desk: &str,
+    selection: &Selection,
+    keys: Option<&Keys>,
+) -> Api<Value> {
+    let at = now();
+    let sql = format!(
+        "SELECT event,revision,combine,hold_until,pause_until,pause_summary,pause_legacy_summary,inflight_id,inflight_body,inflight_ready,delivered_count,urgent,urgent_until,
+        ticket_hint,items,resolved,resolved_at,last_delivered_at,last_failure_at,
+        failure_count,test_pending FROM {} WHERE session_digest=? AND desk=? AND expires_at>?",
+        selection.table.name()
+    );
+    let item: Option<StatusRow> = one(
+        db,
+        &sql,
+        &[selection.sid.as_str().into(), desk.into(), ms(at)],
+    )
+    .await?;
+    let prefs = filter::load(db, desk).await?;
+    let devices = device::list(db, &user.account_id, selection.device_id.as_deref()).await?;
+    let others = other_approval_devices(db, desk, selection, &prefs, at).await?;
+    Ok(json!({
+        "publicKey":keys.map(|k| k.public.clone()),
+        "enabled":item.is_some(),
+        "event":item.as_ref().and_then(|s| s.event.as_deref()),
+        "combine":item.as_ref().is_some_and(|s| s.combine != 0),
+        "holdUntil":item.as_ref().map(|s| s.hold_until),
+        "pauseUntil":item.as_ref().map_or(0, |s| s.pause_until),
+        "deliveryCount":item.as_ref().map(|s| s.delivered_count),
+        "urgent":item.as_ref().filter(|s| s.urgent_until > at).and_then(|s| s.urgent.as_deref()),
+        "ticketId":item.as_ref().and_then(|s| s.ticket_hint.as_deref()),
+        "revision":item.as_ref().map(|s| s.revision),
+        "items":item.as_ref().map_or_else(Vec::new, |s| notify::clean_items(&s.items)),
+        "resolved":item.as_ref().map_or_else(Vec::new, |s| if s.resolved_at.saturating_add(RESOLVED_KEEP_MS)>at {notify::clean_items(&s.resolved)} else {Vec::new()}),
+        "lastDeliveredAt":item.as_ref().and_then(|s| s.last_delivered_at),
+        "lastFailureAt":item.as_ref().and_then(|s| s.last_failure_at),
+        "failureCount":item.as_ref().map_or(0, |s| s.failure_count),
+        "trusted":selection.table==Table::Device,
+        "test":false,"wakeClaimed":false,"quota":false,"notice":false,
+        "otherApprovalDevices":others,"filters":filter::status_json(&prefs),"devices":devices,
+    }))
 }
 
 fn apply_cookie(
@@ -518,7 +802,10 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
     if user.device_id.is_some() && !push {
         return Err(DENIED);
     }
-    if push && req.method() != Method::Get {
+    if push
+        && req.method() != Method::Get
+        && !(req.method() == Method::Post && query(&req.url()?, "ack").as_deref() == Some("1"))
+    {
         return Err(DENIED);
     }
     let db = env.d1("DB")?;
@@ -533,8 +820,89 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
     match req.method() {
         Method::Get => {
             let url = req.url()?;
-            let wake = query(&url, "wake").as_deref() == Some("1");
-            let body = status(&db, user, &desk, &selection, keys.as_ref(), wake).await?;
+            let wake_mode = query(&url, "wake");
+            let wake = matches!(wake_mode.as_deref(), Some("1" | "2"));
+            if query(&url, "pause").as_deref() == Some("1") {
+                #[derive(Deserialize)]
+                struct PauseRow {
+                    pause_until: u64,
+                }
+                let sql = format!(
+                    "SELECT pause_until FROM {} WHERE session_digest=? AND desk=? AND expires_at>?",
+                    selection.table.name()
+                );
+                let row: Option<PauseRow> = one(
+                    &db,
+                    &sql,
+                    &[
+                        selection.sid.as_str().into(),
+                        desk.as_str().into(),
+                        ms(now()),
+                    ],
+                )
+                .await?;
+                return json(json!({"pauseUntil": row.ok_or(NOT_FOUND)?.pause_until}));
+            }
+            let mut body = if wake {
+                wake_status(&db, env, user, &desk, &selection).await?
+            } else {
+                status(&db, user, &desk, &selection, keys.as_ref()).await?
+            };
+            // Older service workers do not send an ACK. Preserve their original
+            // one-shot semantics so a legacy wake cannot occupy the lease forever.
+            // New workers opt into the recoverable protocol with wake=2.
+            if wake_mode.as_deref() == Some("1") {
+                let count = body["pauseSummaryCount"].as_u64().unwrap_or(0);
+                let other = body["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                    || body["test"] == true
+                    || body["notice"] == true
+                    || body["quota"] == true
+                    || body["event"]
+                        .as_str()
+                        .is_some_and(|event| event != "accepted");
+                if count > 0 && other {
+                    // An old worker displays per-item/alert content and then
+                    // returns. Retain the entire summary in the same claim for
+                    // a separate wake; never turn it into per-ticket notices.
+                    let claim = body["claimId"].as_str().ok_or(INVALID)?;
+                    let version = body["claimVersion"].as_str().ok_or(INVALID)?;
+                    if !device::advance_legacy_summary(&db, &selection, claim, version).await? {
+                        return json(
+                            json!({"enabled":true,"pauseUntil":body["pauseUntil"],"wakeClaimed":false}),
+                        );
+                    }
+                    let _ = schedule_pause(env, user).await;
+                    if let Some(map) = body.as_object_mut() {
+                        map.remove("claimId");
+                        map.remove("claimVersion");
+                        map.insert("pauseSummaryCount".into(), json!(0));
+                    }
+                } else {
+                    if count > 0
+                        && let Some(map) = body.as_object_mut()
+                    {
+                        map.insert("event".into(), json!("accepted"));
+                        map.insert("urgent".into(), Value::Null);
+                        map.insert("ticketId".into(), Value::Null);
+                        map.insert("deliveryCount".into(), json!(count));
+                    }
+                    if let Some(claim) = body["claimId"].as_str() {
+                        let version = body["claimVersion"].as_str().ok_or(INVALID)?;
+                        acknowledge_claim(&db, &selection, claim, version).await?;
+                        let _ = schedule_pause(env, user).await;
+                    }
+                    if let Some(map) = body.as_object_mut() {
+                        map.remove("claimId");
+                        map.remove("claimVersion");
+                    }
+                }
+            }
+            if !wake && body["enabled"] == true {
+                // Retry a failed or lost schedule when this browser reconnects.
+                let _ = schedule_pause(env, user).await;
+            }
             let mut response = json(body)?;
             apply_cookie(
                 &mut response,
@@ -547,6 +915,9 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
         }
         Method::Post => {
             let change = body::<Change>(req, 8192).await?;
+            if push && !matches!(&change, Change::Ack { .. }) {
+                return Err(DENIED);
+            }
             let ctx = Ctx {
                 req,
                 env,
@@ -561,7 +932,7 @@ pub async fn route(req: &mut Request, env: &Env, user: &Principal) -> Api {
             } else {
                 selection = next;
             }
-            let body = status(&db, user, &desk, &selection, keys.as_ref(), false).await?;
+            let body = status(&db, user, &desk, &selection, keys.as_ref()).await?;
             let mut response = json(body)?;
             apply_cookie(&mut response, req, &origin, &selection, &action)?;
             Ok(response)

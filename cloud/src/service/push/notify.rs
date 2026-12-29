@@ -217,8 +217,9 @@ async fn immediate_urgent(
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?,delivered_count=0,
+            inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL THEN 1 ELSE inflight_ready END,
             items={waiting},ticket_hint=?
-            WHERE desk=? AND expires_at>? AND revision<?
+            WHERE desk=? AND expires_at>? AND revision<? AND pause_until<=?
             RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
@@ -231,11 +232,13 @@ async fn immediate_urgent(
                 event.into(),
                 ms(at + 120_000),
                 ms(after.revision),
+                ms(at + 30_000),
                 items.as_str().into(),
                 js_hint(ticket_hint),
                 desk.into(),
                 ms(at),
                 ms(after.revision),
+                ms(at),
             ],
         )?
         .all()
@@ -261,8 +264,9 @@ async fn immediate_accepted(
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET event='accepted',revision=?,delivered_count=?,
+            inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL THEN 1 ELSE inflight_ready END,
             items={waiting},ticket_hint=?
-            WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=?
+            WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=? AND pause_until<=?
             RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
@@ -273,11 +277,13 @@ async fn immediate_accepted(
             &[
                 ms(after.revision),
                 ms(count),
+                ms(at + 30_000),
                 items.as_str().into(),
                 js_hint(ticket_hint),
                 desk.into(),
                 ms(at),
                 ms(after.revision),
+                ms(at),
                 ms(at),
             ],
         )?
@@ -318,6 +324,7 @@ async fn finish(
     if let Some(event) = urgent {
         let targets =
             immediate_urgent(&db, &desk, after, event, &urgent_json, hint.as_deref()).await?;
+        digest::arm(state, &db, &desk).await?;
         super::deliver::deliver(state, env, db, keys, targets);
         return Ok(());
     }
@@ -331,6 +338,7 @@ async fn finish(
             hint.as_deref(),
         )
         .await?;
+        digest::arm(state, &db, &desk).await?;
         super::deliver::deliver(state, env, db, keys, targets);
     }
     Ok(())
@@ -408,7 +416,7 @@ pub(in crate::service) async fn notify(
             db: &db,
             desk: &desk,
             after,
-            ids: &Value::Object(accepted),
+            ids: &Value::Object(accepted.clone()),
             has_urgent: urgent.is_some(),
             hold: quiet.unwrap_or(0),
         })
@@ -417,6 +425,46 @@ pub(in crate::service) async fn notify(
         if urgent.is_none() {
             result?;
         }
+    }
+    // Keep paused deliveries separate from the desk quiet-hours and Later queues.
+    // This allows an early resume without changing either original deadline.
+    let pause_urgent =
+        urgent.is_some_and(|event| quiet.is_none() || (event == "approval" && prefs.urgent_exempt));
+    let paused_items = if pause_urgent {
+        kiana_json::stringify_native(&Value::Array(urgent_items.clone()))
+    } else {
+        "[]".to_string()
+    };
+    let paused_pending = if quiet.is_none() {
+        kiana_json::stringify_native(&Value::Object(accepted.clone()))
+    } else {
+        "{}".to_string()
+    };
+    if pause_urgent || (count != 0 && quiet.is_none()) {
+        for table in [Table::Legacy, Table::Device] {
+            let sql = format!(
+                "UPDATE {} SET paused_items=(SELECT json_group_array(json(value)) FROM (
+                    SELECT value FROM (SELECT value,0 AS age FROM json_each(?) UNION ALL SELECT value,1 FROM json_each(paused_items)) GROUP BY value ORDER BY min(age),value LIMIT 20)),
+                paused_pending=CASE WHEN combine=0 AND hold_until<=? THEN (SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(paused_pending,?)) ORDER BY key LIMIT 20)) ELSE paused_pending END
+                WHERE desk=? AND expires_at>? AND pause_until>? AND revision<?",
+                table.name()
+            );
+            run(
+                &db,
+                &sql,
+                &[
+                    paused_items.as_str().into(),
+                    ms(at),
+                    paused_pending.as_str().into(),
+                    desk.as_str().into(),
+                    ms(at),
+                    ms(at),
+                    ms(after.revision),
+                ],
+            )
+            .await?;
+        }
+        digest::arm(state, &db, &desk).await?;
     }
     let hint = hint(before, after);
     if let Some(event) = urgent {

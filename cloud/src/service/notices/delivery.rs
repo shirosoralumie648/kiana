@@ -26,6 +26,55 @@ struct Quiet {
 pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
     let db = env.d1("DB")?;
     let at = now();
+    // Recover associations whose subscription disappeared and retire stale wakes.
+    // Retain acknowledged rows until the whole delivery reaches a terminal state.
+    db.batch(vec![
+        stmt(&db,"UPDATE notice_push_deferred SET state='invalid' WHERE state='pending' AND
+          (at_ms<=?2 OR (trusted=0 AND NOT EXISTS(SELECT 1 FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+             WHERE p.session_digest=notice_push_deferred.session_digest AND p.expires_at>?1 AND b.expires_at>?1))
+           OR (trusted=1 AND NOT EXISTS(SELECT 1 FROM pm_push_device p WHERE p.session_digest=notice_push_deferred.session_digest AND p.expires_at>?1)))",
+          &[ms(at),ms(at.saturating_sub(super::super::push::NOTICE_WAKE_MS))])?,
+        stmt(&db,"UPDATE notice_delivery SET state='sent',last_result='accepted',updated_at=?1,lease_until=0
+          WHERE state='pending' AND EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id AND d.state='acknowledged')
+          AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id AND d.state='pending')",
+          &[ms(at)])?,
+        stmt(&db,"UPDATE notice_delivery SET state='cancelled',last_result='expired',updated_at=?1,lease_until=0
+          WHERE state='pending' AND EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id)
+          AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id AND d.state<>'invalid')
+          AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=notice_delivery.id AND d.at_ms>?2)",
+          &[ms(at),ms(at.saturating_sub(super::super::push::NOTICE_WAKE_MS))])?,
+        stmt(&db,"DELETE FROM notice_push_deferred WHERE delivery_id IN (SELECT n.id FROM notice_delivery n
+          WHERE n.state='pending' AND EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=n.id)
+          AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=n.id AND d.state<>'invalid'))",&[])?,
+    ]).await?;
+    // Recover account alarms that could not be scheduled by the event path.
+    #[derive(Deserialize)]
+    struct DueAccount {
+        account_id: String,
+    }
+    let accounts: Vec<DueAccount>=stmt(&db,"SELECT account_id FROM (
+      SELECT b.account_id,min(p.alarm_retry_at) AS due FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
+      WHERE p.alarm_retry_at<=?1 AND p.expires_at>?1 AND b.expires_at>?1 AND
+        (p.inflight_id IS NOT NULL OR p.inflight_ready=1 OR p.paused_items<>'[]' OR p.paused_pending<>'{}'
+         OR p.pause_due<>'{}' OR p.pause_legacy_summary<>0 OR p.paused_notice_at IS NOT NULL OR p.paused_quota=1)
+      GROUP BY b.account_id UNION ALL SELECT account_id,min(alarm_retry_at) FROM pm_push_device
+      WHERE alarm_retry_at<=?1 AND expires_at>?1 AND
+        (inflight_id IS NOT NULL OR inflight_ready=1 OR paused_items<>'[]' OR paused_pending<>'{}'
+         OR pause_due<>'{}' OR pause_legacy_summary<>0 OR paused_notice_at IS NOT NULL OR paused_quota=1) GROUP BY account_id
+    ) GROUP BY account_id ORDER BY min(due),account_id LIMIT 100",&[ms(at)])?.all().await?.results()?;
+    for account in accounts {
+        let retry = at.saturating_add(900_000);
+        // Advance a separate recovery cursor on every attempt, including errors,
+        // so unhealthy early accounts cannot starve the rest of the queue.
+        db.batch(vec![
+            stmt(&db,"UPDATE pm_push SET alarm_retry_at=?2 WHERE alarm_retry_at<=?1 AND expires_at>?1
+              AND EXISTS(SELECT 1 FROM browser_sessions b WHERE b.digest=pm_push.session_digest AND b.account_id=?3)",
+              &[ms(at),ms(retry),account.account_id.as_str().into()])?,
+            stmt(&db,"UPDATE pm_push_device SET alarm_retry_at=?2 WHERE alarm_retry_at<=?1 AND expires_at>?1 AND account_id=?3",
+              &[ms(at),ms(retry),account.account_id.as_str().into()])?,
+        ]).await?;
+        let _ = super::super::relay::schedule_push(env, &account.account_id).await;
+    }
     run(
         &db,
         "UPDATE notice_delivery SET state='cancelled',last_result='expired',updated_at=?2
@@ -47,7 +96,8 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
         &db,
         "UPDATE notice_delivery SET lease_until=?2 WHERE id IN (
         SELECT candidate.id FROM notice_delivery candidate WHERE state='pending' AND due_at<=?1
-          AND lease_until<=?1 AND NOT EXISTS(SELECT 1 FROM account_deletions a
+          AND lease_until<=?1 AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=candidate.id)
+          AND NOT EXISTS(SELECT 1 FROM account_deletions a
               WHERE a.account_id=candidate.account_id AND a.started_at IS NOT NULL)
           ORDER BY due_at,id LIMIT 12
         ) RETURNING id,account_id,category,channel,address_id,attempts,closed_at",
@@ -91,10 +141,13 @@ async fn process(env: &Env, db: &D1Database, job: &Job, at: u64) -> Api<()> {
     }
     if job.channel == "push" {
         use super::super::push::{NoticeWake, notice_wake};
-        let outcome = match notice_wake(env, &job.account_id, at).await? {
+        let outcome = match notice_wake(env, &job.account_id, &job.id, at).await? {
             NoticeWake::Sent => ResultKind::Accepted,
             NoticeWake::Temporary => ResultKind::Temporary,
             NoticeWake::Rejected => ResultKind::Rejected,
+            NoticeWake::Deferred(until) => {
+                return postpone(db, job, at, until.max(at + 60_000)).await;
+            }
             NoticeWake::NoTarget => return finish(db, job, at, "cancelled", "no_target", at).await,
         };
         return finish_transport(db, job, at, outcome).await;

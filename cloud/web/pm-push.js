@@ -1,6 +1,6 @@
 'use strict';
 let registration, push;
-let ui=null;
+let ui=null, pauseTimer=null;
 const pushPlatform=(()=>{
   const ua=navigator.userAgent||'';
   if(/iPhone|iPad|iPod/i.test(ua)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1))return 'ios';
@@ -41,7 +41,7 @@ function ensureUi(){
   const options=$('#push-options');
   if(!options)return null;
   const note=options.querySelector('p');
-  if(note)note.textContent='审批、失败和待复核仍会立即提醒。设为常用设备后，登录过期仍可收到，可在通知设置中撤销。';
+  if(note)note.textContent='审批、失败和待复核默认立即提醒；暂停此浏览器时所有提醒暂缓。设为常用设备后，登录过期仍可收到，可在通知设置中撤销。';
   const guide=make('div',{id:'push-guide'});
   guide.append(make('strong',{text:'首次设置'}));
   const steps=make('ol');
@@ -95,9 +95,23 @@ function ensureUi(){
   const filterState=make('p',{id:'filter-state',role:'status'});
   filters.append(save,filterState);
   options.append(filters);
+  const pause=make('fieldset',{id:'push-pause'});
+  pause.append(make('legend',{text:'仅暂停此浏览器的通知'}));
+  const pauseInfo=make('p',{id:'push-pause-info',role:'status'});
+  const pauseLabel=make('label',{text:'恢复时间（本机日期和时间） '});
+  const pauseUntil=make('input',{type:'datetime-local',id:'push-pause-until'});
+  pauseLabel.append(pauseUntil);
+  const pauseStart=make('button',{type:'button',id:'push-pause-start',className:'action',text:'暂停此浏览器'});
+  const pauseEnd=make('button',{type:'button',id:'push-pause-end',className:'action',text:'提前结束暂停'});
+  pauseStart.onclick=()=>setPause(false);
+  pauseEnd.onclick=()=>setPause(true);
+  pause.append(pauseInfo,pauseLabel,pauseStart,pauseEnd);
+  options.append(pause);
   const devices=make('div',{id:'push-devices'});
-  options.append(devices);
-  ui={guide,test,last,cat,projectList,quiet,quietStart,quietEnd,urgentExempt,save,filterState,devices};
+  // Keep device management available even when this browser has no active
+  // subscription (for example after a registration response was lost).
+  options.after(devices);
+  ui={guide,test,last,cat,projectList,quiet,quietStart,quietEnd,urgentExempt,save,filterState,devices,pauseInfo,pauseUntil,pauseStart,pauseEnd};
   quiet.onchange=()=>{quietStart.disabled=quietEnd.disabled=!quiet.checked;};
   return ui;
 }
@@ -179,7 +193,12 @@ async function subscription(body){
   }
   const response=await fetch('/api/pm/push',settings);
   if(response.status===401||response.status===403)leave(pmText("登录已失效，请重新登录。","Your session expired. Sign in again."));
-  if(!response.ok)throw new Error();
+  if(!response.ok){
+    const detail=await response.json().catch(()=>({}));
+    const error=new Error('push request failed');
+    error.code=typeof detail.error==='string'?detail.error:'';
+    throw error;
+  }
   return response.json();
 }
 function report(text,label=pmText("通知不可用","Notifications unavailable")){
@@ -190,7 +209,7 @@ function renderPush(){
   const panel=ensureUi();
   if(!panel||!push)return;
   panel.guide.hidden=push.enabled;
-  panel.test.disabled=!push.enabled;
+  panel.test.disabled=!push.enabled||Number(push.pauseUntil)>Date.now();
   if(push.lastDeliveredAt){
     panel.last.textContent='最近送达：'+formatTime(push.lastDeliveredAt);
   }else if(push.lastFailureAt){
@@ -203,6 +222,42 @@ function renderPush(){
   }
   renderFilters(push.filters);
   renderDevices(push.devices);
+  const active=Number(push.pauseUntil)>Date.now();
+  const current=Array.isArray(push.devices)?push.devices.find(device=>device.current):null;
+  const name=current?.name||deviceName();
+  const count=Number.isInteger(push.otherApprovalDevices)?push.otherApprovalDevices:0;
+  panel.pauseInfo.textContent=(active?name+' 的通知暂停至 '+formatTime(push.pauseUntil)+'。':name+' 的通知未暂停。')+
+    ' 其他可能接收审批的已登记订阅：'+count+' 个（无法确认系统权限或实际送达）。暂停不会处理审批或标记已读。';
+  panel.pauseEnd.hidden=!active;
+  clearTimeout(pauseTimer);
+  if(active)pauseTimer=setTimeout(()=>{if(usable())pushSettings();},Math.min(push.pauseUntil-Date.now()+50,2147483647));
+}
+async function setPause(end){
+  if(!usable()||!push?.serverEnabled||!ui)return;
+  const panel=ui, login=account;
+  const until=end?0:new Date(panel.pauseUntil.value).getTime();
+  if(!end&&(!Number.isFinite(until)||until<=Date.now())){
+    panel.pauseInfo.textContent='请选择将来的本机日期和恢复时间。';return;
+  }
+  panel.pauseStart.disabled=panel.pauseEnd.disabled=true;
+  try{
+    if(!end){
+      const latest=await subscription();
+      if(account!==login)return;
+      if(!Number.isInteger(latest.otherApprovalDevices)||latest.otherApprovalDevices<1){
+        if(!window.confirm('没有发现其他可能接收审批的已登记订阅。暂停期间可能错过到期提醒，仍要暂停此浏览器吗？'))return;
+      }
+    }
+    const result=await subscription({pauseUntil:until});
+    if(account!==login)return;
+    // A server record can outlive the browser's local PushSubscription.
+    // Saving its pause must not claim the browser is receiving pushes again.
+    const localEnabled=push.enabled;
+    push={...push,...result,serverEnabled:result.enabled!==false,enabled:localEnabled&&result.enabled!==false};
+    renderPush();
+  }catch{
+    if(account===login)panel.pauseInfo.textContent='更新暂停状态失败，状态可能已改变，请刷新后确认。';
+  }finally{panel.pauseStart.disabled=panel.pauseEnd.disabled=false;}
 }
 async function pushSettings(){
   const button=$('#notify'), login=account;
@@ -218,13 +273,15 @@ async function pushSettings(){
     if(!result.publicKey)return report(pmText("账号服务尚未配置浏览器推送。","Push notifications are unavailable for this service."));
     if(!registration)registration=await navigator.serviceWorker.ready;
     const actual=await registration.pushManager.getSubscription();
-    push={...result,enabled:result.enabled&&!!actual};
+    push={...result,serverEnabled:!!result.enabled,legacyRegistered:!!result.enabled&&!result.trusted,
+      enabled:result.enabled&&!!actual};
     button.disabled=false;
-    $('#push-options').hidden=!push.enabled;
+    $('#push-options').hidden=!push.serverEnabled;
     $('#delivery-frequency').value=push.combine?'digest':'immediate';
     renderPush();
     const hold=push.holdUntil>Date.now()?'普通交付已推迟至 '+new Date(push.holdUntil).toLocaleTimeString(document.documentElement.lang)+'。':'';
-    const base=push.trusted?'已设为常用设备，登录过期后仍可收到提醒；可在通知设置中随时撤销。':
+    const base=push.serverEnabled&&!push.enabled?'本机推送订阅已失效，旧设置仍保留；可先结束暂停或处理事项，再关闭旧订阅并重新开启。':
+      push.trusted?'已设为常用设备，登录过期后仍可收到提醒；可在通知设置中随时撤销。':
       '仅在本次登录期间提醒审批、完成和需要复核的工单。锁屏通知不显示任务内容。';
     report([hold,base].filter(Boolean).join(' '),
       push.enabled?pmText("关闭浏览器通知","Disable browser notifications"):pmText("开启浏览器通知","Enable browser notifications"));
@@ -240,11 +297,11 @@ async function sendTest(){
   }catch{
     if(account===login&&$('#push-state'))$('#push-state').textContent='测试通知发送失败，请检查通知权限后重试。';
   }finally{
-    if(ui&&account===login)ui.test.disabled=!push?.enabled;
+    if(ui&&account===login)ui.test.disabled=!push?.enabled||Number(push.pauseUntil)>Date.now();
   }
 }
 async function revokeDevice(id){
-  if(!usable()||!push?.enabled||typeof id!=='string')return;
+  if(!usable()||!push||typeof id!=='string')return;
   const login=account;
   try{
     const result=await subscription({revoke:id});
@@ -257,7 +314,7 @@ async function revokeDevice(id){
   }
 }
 async function saveFilters(){
-  if(!usable()||!push?.enabled)return;
+  if(!usable()||!push?.serverEnabled)return;
   const panel=ensureUi();
   if(!panel)return;
   const start=timeToMinutes(panel.quietStart.value),end=timeToMinutes(panel.quietEnd.value);
@@ -287,16 +344,32 @@ async function saveFilters(){
     if(account===login&&ui)ui.filterState.textContent='保存失败，请稍后重试。';
   }finally{panel.save.disabled=false;}
 }
+async function clearLegacySubscription(){
+  if(!window.confirm('关闭旧订阅会清除本机未发送提醒和投递偏好，不会处理审批或标记已读。请先结束暂停并处理需要的事项。确定关闭旧订阅吗？'))return false;
+  await subscription({endpoint:null});
+  const old=await registration.pushManager.getSubscription();
+  if(old)await old.unsubscribe();
+  await pushSettings();
+  return true;
+}
 $('#notify').onclick=async()=>{
   if(!usable()||!push)return;
   const button=$('#notify'), login=account, wasEnabled=push.enabled;
   button.disabled=true;
   try{
     if(push.enabled){
+      if(push.legacyRegistered){
+        await clearLegacySubscription();
+        return;
+      }
       await subscription({endpoint:null});
       const actual=await registration.pushManager.getSubscription();
       if(actual)await actual.unsubscribe();
     }else{
+      if(push.legacyRegistered){
+        await clearLegacySubscription();
+        return;
+      }
       const permission=await Notification.requestPermission();
       if(permission!=='granted'){
         report('请在浏览器设置中允许通知后重试。',pmText("开启浏览器通知","Enable browser notifications"));
@@ -314,16 +387,22 @@ $('#notify').onclick=async()=>{
     }
     await pushSettings();
     if(!wasEnabled&&pushMobile&&push?.enabled)await sendTest();
-  }catch{
+  }catch(error){
     if(account===login){
       button.disabled=false;
-      $('#push-state').textContent='更新失败，请检查浏览器权限及网络后重试。';
+      $('#push-state').textContent=error?.code==='push_legacy_reset_required'
+        ?'旧订阅仍保留。请先处理提醒并结束暂停，再关闭旧订阅后重新开启。'
+        :error?.code==='push_endpoint_in_use'
+          ?'此浏览器的推送订阅已被其他设备登记，请先在原账号撤销。'
+          :'更新失败，请检查浏览器权限及网络后重试。';
     }
+  }finally{
+    if(account===login)button.disabled=false;
   }
 };
 async function setDeliveryPreference(preference){
   const login=account, frequency=$('#delivery-frequency'), later=$('#delivery-later');
-  if(!usable()||!push?.enabled||frequency.disabled)return;
+  if(!usable()||!push?.serverEnabled||frequency.disabled)return;
   frequency.disabled=later.disabled=true;
   try{
     await subscription({preference});
