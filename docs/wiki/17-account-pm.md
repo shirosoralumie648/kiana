@@ -65,6 +65,8 @@ flowchart TD
 
 普通派工及审批摘要对账号服务可见。不要把机密放入委托、验收条件或审批理由。这里的明文调度协议与[加密备份](user/backup.md)使用不同的数据和授权。
 
+手机审批按钮缺失时，浏览器测试还记录页面语言、当前快照的审批能力、队列是否对应当前审批、按钮语言及可见性和页面异常数量；诊断不输出用户内容或账号和请求标识。
+
 ## 可复现检查
 
 运行 `cargo test --locked -p kiana-pm-core` 和 `python3 scripts/check_wasm_portability.py --strict-all --compile`。按[账号服务说明](../../cloud/README.md)完成 Worker 和 CLI 构建后，设置 `KIANA_TEST_BIN`、`KIANA_PLAYWRIGHT`，在 `cloud` 执行 `npm test`。未设置这两个变量时，涉及终端或浏览器的测试会跳过。
