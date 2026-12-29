@@ -150,6 +150,8 @@ struct RangeHarness {
     faux: FauxCore,
     temp_dir: tempfile::TempDir,
     events: Arc<Mutex<Vec<AgentSessionEvent>>>,
+    // The dispatcher keeps only a weak reference to this thread-local engine.
+    _engine: crate::session_support::TestEngine,
 }
 impl RangeHarness {
     fn set_responses(&self, responses: Vec<FauxResponseStep>) {
@@ -161,6 +163,7 @@ impl RangeHarness {
 }
 
 async fn setup_with_provider(default_faux: bool) -> RangeHarness {
+    let engine = crate::session_support::install_engine();
     let temp_dir = tempfile::tempdir().unwrap();
     let cwd = temp_dir.path().to_string_lossy().into_owned();
     let provider_id = if default_faux {
@@ -246,6 +249,7 @@ async fn setup_with_provider(default_faux: bool) -> RangeHarness {
         faux,
         temp_dir,
         events,
+        _engine: engine,
     }
 }
 
