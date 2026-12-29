@@ -6,13 +6,13 @@ use super::super::schedule::ScheduleSpec;
 use super::super::store::{FileCronStore, MemoryCronStore, resolve_script_path};
 use super::*;
 
-fn at(text: &str) -> i64 {
+pub(super) fn at(text: &str) -> i64 {
     super::super::time::parse_iso8601(text).expect("timestamp")
 }
 
 #[derive(Default)]
-struct RecordingDispatcher {
-    seen: Mutex<Vec<DispatchRequest>>,
+pub(super) struct RecordingDispatcher {
+    pub(super) seen: Mutex<Vec<DispatchRequest>>,
     fail: bool,
 }
 
@@ -46,7 +46,7 @@ impl JobDispatcher for InspectingDispatcher {
     }
 }
 
-fn job(id: &str, spec: ScheduleSpec, next_run_at: i64) -> CronJob {
+pub(super) fn job(id: &str, spec: ScheduleSpec, next_run_at: i64) -> CronJob {
     let mut job = CronJob::new(id, "prompt", spec);
     job.next_run_at = Some(next_run_at);
     job.grace_minutes = 5;
@@ -67,7 +67,7 @@ fn scheduler(
     .with_clock(move || clock.load(Ordering::SeqCst))
 }
 
-fn fixed_scheduler(
+pub(super) fn fixed_scheduler(
     store: Arc<MemoryCronStore>,
     dispatcher: Arc<dyn JobDispatcher>,
     now: i64,

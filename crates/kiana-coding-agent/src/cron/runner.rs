@@ -24,6 +24,8 @@ use super::store::{
     resolve_script_path,
 };
 use super::time::now_secs;
+mod prompt;
+use prompt::cron_run_prompt_with_job;
 mod script_output;
 use script_output::{ScriptOutput, drain_script_streams, stdout_read_error};
 
@@ -406,7 +408,11 @@ impl JobDispatcher for SessionJobDispatcher {
             return Ok(outcome);
         }
         let turn_started_at = (self.turn_clock)();
-        let prompt = cron_run_prompt(&job.prompt, request.slot, turn_started_at, &job.timezone);
+        let prompt = if job.catch_up.is_none() {
+            cron_run_prompt(&job.prompt, request.slot, turn_started_at, &job.timezone)
+        } else {
+            cron_run_prompt_with_job(job, request.slot, turn_started_at)
+        };
         self.runner
             .run_turn(CronTurnRequest {
                 job_id: job.id.clone(),
@@ -424,20 +430,8 @@ impl JobDispatcher for SessionJobDispatcher {
     }
 }
 
-pub(super) fn cron_run_prompt(
-    prompt: &str,
-    slot: i64,
-    turn_started_at: i64,
-    timezone: &str,
-) -> String {
-    let slot_utc = super::time::format_iso8601(slot);
-    let started_utc = super::time::format_iso8601(turn_started_at);
-    let context = format!(
-        "scheduled_slot_epoch_seconds: {slot}\nscheduled_slot_utc: {slot_utc}\nturn_started_at_epoch_seconds: {turn_started_at}\nturn_started_at_utc: {started_utc}\nconfigured_job_timezone: {timezone}\nslot_provenance: scheduler slot; original scheduled time is unknown\ntime_interpretation: use the requested time basis; do not assume the slot is the original schedule"
-    );
-    let mut prompt = prompt.to_owned();
-    append_xml_data(&mut prompt, "cron-run-context", &context);
-    prompt
+pub(super) fn cron_run_prompt(prompt: &str, slot: i64, started: i64, timezone: &str) -> String {
+    prompt::cron_run_prompt(prompt, slot, started, timezone)
 }
 
 /// 兼容旧调用：不附加额外环境变量。

@@ -176,7 +176,16 @@ impl<S: CronStore> CronScheduler<S> {
             let mut updated = job.clone();
             updated.pending_slot = None;
             updated.pending_owner = None;
-            updated.next_run_at = self.advance(compiled, slot, now);
+            updated.next_run_at = if updated.catch_up.is_some() {
+                Self::grid_next_eligible(compiled, &updated, now)
+            } else {
+                self.advance(compiled, slot, now)
+            };
+            if let Some(policy) = &mut updated.catch_up {
+                policy.next_original = updated.next_run_at;
+                policy.pending_original = None;
+                policy.pending_catch_up = false;
+            }
             if compiled.is_one_shot() {
                 updated.enabled = false;
                 let (status, reason) = super::lifecycle::one_shot_terminal_state(final_status);
@@ -190,6 +199,18 @@ impl<S: CronStore> CronScheduler<S> {
             return Ok(());
         }
 
+        self.recover_unstarted(job, compiled, slot, now, report)
+            .await
+    }
+
+    async fn recover_unstarted(
+        &self,
+        job: CronJob,
+        compiled: &CompiledSchedule,
+        slot: i64,
+        now: i64,
+        report: &mut TickReport,
+    ) -> Result<(), CronError> {
         if let Some(owner) = &job.pending_owner
             && owner.is_alive()
         {
@@ -199,17 +220,32 @@ impl<S: CronStore> CronScheduler<S> {
         if self.enforce_stop_conditions(&job, now, report).await? {
             return Ok(());
         }
-        if Self::exceeded_grace(&job, slot, now) {
+        let catching_up = job
+            .catch_up
+            .as_ref()
+            .is_some_and(|policy| policy.pending_catch_up);
+        if !catching_up && Self::exceeded_grace(&job, slot, now) {
             self.record_missed(&job, slot, now, MissedReason::AtScan, report)
                 .await?;
             return Ok(());
         }
         // 崩在“持久化 pending”与“写 execution”之间：claim owner 后恰好 dispatch 一次。
         // 认领前先重新核对宽限，避免被前面的慢任务拖过截止时间。
-        let Some(claim_now) = self.check_claim_grace(&job, slot, now, report).await? else {
-            return Ok(());
+        let claim_now = if catching_up {
+            self.now()
+        } else {
+            let Some(claim_now) = self.check_claim_grace(&job, slot, now, report).await? else {
+                return Ok(());
+            };
+            claim_now
         };
         let mut updated = job.clone();
+        if catching_up && updated.next_run_at.is_some_and(|next| next <= claim_now) {
+            updated.next_run_at = Self::grid_next_eligible(compiled, &updated, claim_now);
+            if let Some(policy) = &mut updated.catch_up {
+                policy.next_original = updated.next_run_at;
+            }
+        }
         updated.pending_owner = Some(self.owner.clone());
         let Some(updated) = self.compare_and_swap_job(updated).await? else {
             report.skipped.push(job.id);

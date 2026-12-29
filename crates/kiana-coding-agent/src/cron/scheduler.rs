@@ -49,15 +49,17 @@ use serde::{Deserialize, Serialize};
 
 use super::schedule::CompiledSchedule;
 use super::store::{
-    CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore, CronStoreError,
-    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionSettlement, ExecutionStatus,
-    JobNotice, ProcessFingerprint,
+    CatchUpMode, CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore,
+    CronStoreError, DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionSettlement,
+    ExecutionStatus, JobNotice, ProcessFingerprint,
 };
 use super::time::{FixedOffset, now_secs};
 
+mod grid;
 mod lifecycle;
 mod local;
 mod maintenance;
+mod missed;
 
 /// missed 原因：扫描时已超宽限，或扫描时尚在宽限内、排队等待后被拖过截止时间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,12 +281,11 @@ impl<S: CronStore> CronScheduler<S> {
                     continue;
                 }
             };
-            if job.pending_slot.is_none()
-                && executions
-                    .iter()
-                    .any(|execution| execution.job_id == job.id && execution.status.is_active())
-            {
+            if Self::has_unreserved_active(&job, &executions) {
                 report.skipped.push(job.id);
+                continue;
+            }
+            if !Self::valid_grid_policy(&job, &compiled, &mut report) {
                 continue;
             }
             let Some(job) = self
@@ -294,6 +295,9 @@ impl<S: CronStore> CronScheduler<S> {
             else {
                 continue;
             };
+            if !Self::valid_grid_policy(&job, &compiled, &mut report) {
+                continue;
+            }
             if job.pending_slot.is_some() {
                 self.recover_pending(job, &compiled, now, &mut report)
                     .await
@@ -317,6 +321,9 @@ impl<S: CronStore> CronScheduler<S> {
                 }
                 let mut updated = job.clone();
                 updated.next_run_at = compiled.initial_next(now);
+                if let Some(policy) = &mut updated.catch_up {
+                    policy.next_original = updated.next_run_at;
+                }
                 Self::warn_if_no_next(&updated, &mut report);
                 updated.local_schedule = updated.local_snapshot(&compiled);
                 if self
@@ -334,13 +341,7 @@ impl<S: CronStore> CronScheduler<S> {
             if due > now {
                 continue;
             }
-            if Self::exceeded_grace(&job, due, now) {
-                self.record_missed(&job, due, now, MissedReason::AtScan, &mut report)
-                    .await
-                    .map_err(|e| Self::tick_error(e, &report.warnings))?;
-                continue;
-            }
-            self.claim_and_dispatch(job, compiled, due, now, &mut report, false)
+            self.dispatch_due(job, compiled, due, now, &mut report)
                 .await
                 .map_err(|e| Self::tick_error(e, &report.warnings))?;
         }
@@ -377,20 +378,44 @@ impl<S: CronStore> CronScheduler<S> {
         slot: i64,
         scan_now: i64,
         report: &mut TickReport,
-        recovered: bool,
+        catch_up: bool,
     ) -> Result<(), CronError> {
-        let Some(now) = self.check_claim_grace(&job, slot, scan_now, report).await? else {
-            return Ok(());
+        let now = if catch_up {
+            let now = self.now();
+            if !Self::exceeded_grace(&job, slot, now) {
+                report.skipped.push(job.id);
+                return Ok(());
+            }
+            if Self::grid_next_eligible(&compiled, &job, now).is_some_and(|next| next <= now) {
+                self.record_missed(&job, slot, now, MissedReason::AtScan, report)
+                    .await?;
+                return Ok(());
+            }
+            now
+        } else {
+            let Some(now) = self.check_claim_grace(&job, slot, scan_now, report).await? else {
+                return Ok(());
+            };
+            now
         };
         let mut updated = job.clone();
-        updated.next_run_at = self.advance(&compiled, slot, now);
+        updated.next_run_at = if job.catch_up.is_some() {
+            compiled.next_after(if catch_up { now.max(slot) } else { slot })
+        } else {
+            self.advance(&compiled, slot, now)
+        };
+        if let Some(policy) = &mut updated.catch_up {
+            policy.next_original = updated.next_run_at;
+            policy.pending_original = Some(slot);
+            policy.pending_catch_up = catch_up;
+        }
         updated.pending_slot = Some(slot);
         updated.pending_owner = Some(self.owner.clone());
         let Some(updated) = self.compare_and_swap_job(updated).await? else {
             report.skipped.push(job.id);
             return Ok(());
         };
-        self.dispatch_claimed(&updated, slot, now, report, recovered)
+        self.dispatch_claimed(&updated, slot, now, report, false)
             .await
     }
 
@@ -456,75 +481,6 @@ impl<S: CronStore> CronScheduler<S> {
             .await
     }
 
-    async fn record_missed(
-        &self,
-        job: &CronJob,
-        slot: i64,
-        now: i64,
-        reason: MissedReason,
-        report: &mut TickReport,
-    ) -> Result<(), CronError> {
-        // Reserve this slot before writing its missed ledger entry. If writing or
-        // finalizing fails, pending recovery can finish it without dispatching.
-        let mut reserved = job.clone();
-        reserved.pending_slot = Some(slot);
-        reserved.pending_owner = Some(self.owner.clone());
-        let Some(reserved) = self.compare_and_swap_job(reserved).await? else {
-            report.skipped.push(job.id.clone());
-            return Ok(());
-        };
-        let execution_id = self.execution_id(&job.id, slot, now);
-        let mut execution =
-            CronExecution::claimed(execution_id, &reserved, slot, self.owner.clone(), now);
-        execution.status = ExecutionStatus::Missed;
-        execution.finished_at = Some(now);
-        execution.error = Some(reason.message(&reserved, slot, now));
-        let write_job = reserved.clone();
-        let written = self
-            .store
-            .run_async(move |store| store.start_execution_if_current(&write_job, &execution))
-            .await;
-        if !matches!(written, Ok(true)) {
-            // A failed write may still have reached disk. Leave the pending slot
-            // in place and release its owner so recovery checks the ledger first.
-            self.release_pending_owner(&reserved.id, slot).await?;
-            return match written {
-                Err(error) => Err(error.into()),
-                Ok(false) => {
-                    report.skipped.push(job.id.clone());
-                    Ok(())
-                }
-                Ok(true) => unreachable!(),
-            };
-        }
-
-        let mut compiled = job.compile()?;
-        if job.timezone.trim().eq_ignore_ascii_case("local")
-            && let Some(snapshot) = &job.local_schedule
-            && snapshot.version == 1
-            && let Some(offset) = snapshot.offset_minutes.and_then(FixedOffset::from_minutes)
-            && let CompiledSchedule::Cron { timezone, .. } = &mut compiled
-        {
-            *timezone = offset;
-        }
-        let mut updated = reserved;
-        updated.pending_slot = None;
-        updated.pending_owner = None;
-        updated.next_run_at = self.advance(&compiled, slot, now);
-        if compiled.is_one_shot() {
-            updated.enabled = false;
-            updated.status = CronJobStatus::Finished;
-            updated.status_reason = Some(CronJobReason::Missed);
-            updated.stop_notified = true;
-        }
-        if self.compare_and_swap_job(updated).await?.is_some() {
-            report.missed.push(job.id.clone());
-        } else {
-            report.skipped.push(job.id.clone());
-        }
-        Ok(())
-    }
-
     /// Release only our own pending slot; recovery always inspects the ledger first.
     async fn release_pending_owner(&self, job_id: &str, slot: i64) -> Result<(), CronStoreError> {
         for _ in 0..16 {
@@ -569,8 +525,13 @@ impl<S: CronStore> CronScheduler<S> {
     }
 
     fn exceeded_grace(job: &CronJob, slot: i64, now: i64) -> bool {
-        let grace = job.grace_minutes.saturating_mul(60) as i64;
+        let grace = i64::try_from(job.grace_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
         now > slot.saturating_add(grace)
+    }
+
+    fn grid_next_eligible(compiled: &CompiledSchedule, job: &CronJob, now: i64) -> Option<i64> {
+        let grace = i64::try_from(job.grace_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
+        compiled.next_after(now.saturating_sub(grace).saturating_sub(1))
     }
 
     /// 计算下一槽位；若仍在过去则按半周期 clamp 到未来。
@@ -597,6 +558,8 @@ impl<S: CronStore> CronScheduler<S> {
     }
 }
 
+#[cfg(test)]
+mod catch_up_tests;
 #[cfg(test)]
 mod settlement_tests;
 #[cfg(test)]

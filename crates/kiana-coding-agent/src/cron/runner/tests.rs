@@ -1101,3 +1101,30 @@ fi"#;
             .is_err()
     );
 }
+
+#[test]
+fn trusted_schedule_context_is_separate_and_rejects_mismatched_pending() {
+    use crate::cron::store::{CatchUpMode, CatchUpV1};
+    let slot = 1_767_311_940;
+    let mut job = CronJob::new("daily", "按计划日汇总", ScheduleSpec::cron("59 23 * * *"));
+    job.pending_slot = Some(slot);
+    job.catch_up = Some(CatchUpV1 {
+        version: 1,
+        schedule: job.schedule.clone(),
+        timezone: job.timezone.clone(),
+        mode: CatchUpMode::Once,
+        reason: Some("需要补做 <报告>".into()),
+        next_original: Some(slot + 86_400),
+        pending_original: Some(slot),
+        pending_catch_up: true,
+        extra: Default::default(),
+    });
+    let message = cron_run_prompt_with_job(&job, slot, slot + 120);
+    assert!(message.contains("original_scheduled_utc: 2026-01-01T23:59:00Z"));
+    assert!(message.contains("turn_started_at_utc: 2026-01-02T00:01:00Z"));
+    assert!(message.contains("需要补做 &lt;报告&gt;"));
+    job.pending_slot = Some(slot + 1);
+    let unknown = cron_run_prompt_with_job(&job, slot, slot + 120);
+    assert!(!unknown.contains("original_scheduled_utc:"));
+    assert!(unknown.contains("original scheduled time is unknown"));
+}

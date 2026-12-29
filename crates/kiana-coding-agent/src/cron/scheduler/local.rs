@@ -63,6 +63,9 @@ impl<S: CronStore> CronScheduler<S> {
                             .push(format!("{}: Local slot overflow", job.id));
                         return Ok(None);
                     }
+                    if let Some(policy) = &mut updated.catch_up {
+                        policy.next_original = updated.next_run_at;
+                    }
                     updated.local_schedule = updated.local_snapshot(compiled);
                     let Some(saved) = self.compare_and_swap_job(updated).await? else {
                         report.skipped.push(job.id);

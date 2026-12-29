@@ -31,7 +31,6 @@ use kiana_session_core::work_protocol::sanitize::sanitize_display;
 use serde_json::{Value, json};
 
 use crate::cli::setup::Output;
-
 const HELP: &str = "Usage: kiana work [command]
 
   work (without a command)        Open the independent Personal PM desk
@@ -58,6 +57,7 @@ const HELP: &str = "Usage: kiana work [command]
   charter <alias> --revision <n> --goal <goal> [--constraint <rule>] [--must-not <rule>] [--protect <path>]
   charter <alias> --revision <n> --clear
   schedule-history <root> <job-id> <start> <end>  Compare a past UTC interval (ISO 8601)
+  schedule-policy <root> <job-id> [version skip|once [reason]]  Review or set grid recovery
   portfolio [<alias-or-handoff>] [--json]  Review local handoffs and receipts
   report <alias> [--json]        Compare this checkout with prior accepted versions
   dispatch <alias> <objective> --accept <criterion> [--accept ...] [--after <handoff-id> ...]

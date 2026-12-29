@@ -212,6 +212,10 @@ pub(super) fn settlement_for(
     let mut updated = job.clone();
     updated.pending_slot = None;
     updated.pending_owner = None;
+    if let Some(policy) = &mut updated.catch_up {
+        policy.pending_original = None;
+        policy.pending_catch_up = false;
+    }
     updated.last_run_at = Some(evidence.dispatched_at?);
     updated.run_count = job.run_count.saturating_add(1);
     updated.stop_notified = false;
