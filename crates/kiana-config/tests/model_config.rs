@@ -441,4 +441,12 @@ fn schema_errors_get_line_and_column_from_original_jsonc() {
     let primary = primary_models_json_error(&runtime_error).expect("primary error");
     assert!(primary.contains("(line 5 column 7)"));
     assert!(!primary.contains("skipped"));
+
+    let ambiguous = format!(
+        "Invalid models.json schema:\n  - providers[\"demo.with.dot\"].models: must be a model collection\n\nFile: {path_text}"
+    );
+    assert_eq!(
+        primary_models_json_error(&ambiguous).as_deref(),
+        Some(ambiguous.as_str())
+    );
 }

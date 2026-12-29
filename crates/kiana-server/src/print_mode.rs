@@ -135,8 +135,8 @@ use self::result::{
     InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
 };
 pub use guidance::{
-    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,
-    terminal_prompt_error_for_runtime,
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+    models_config_error_for_runtime, terminal_prompt_error, terminal_prompt_error_for_runtime,
 };
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -653,7 +653,8 @@ impl PrintSession for AgentSessionPrintSession {
     }
 
     fn model_runtime_error(&self) -> Option<String> {
-        self.0.model_runtime().get_error()
+        models_config_error_for_runtime(self.0.model_runtime())
+            .or_else(|| self.0.model_runtime().get_error())
     }
 
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {

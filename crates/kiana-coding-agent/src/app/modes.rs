@@ -34,7 +34,7 @@ use kiana_core::timings::{TimingLabel, print_timings, time};
 use kiana_ext_api::types::ExtensionFlag;
 use kiana_server::last_message::LastMessageWriter;
 use kiana_server::print_mode::{
-    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error_for_runtime,
 };
 use kiana_server::stdio_control::StdioControl;
 use kiana_server::{
@@ -205,7 +205,7 @@ fn startup_model_check(
         && !parsed.pm_web
         && session.model().is_none();
     let error = missing
-        .then(|| models_config_error(model_runtime.get_error().as_deref()))
+        .then(|| models_config_error_for_runtime(model_runtime))
         .flatten();
     (missing, error)
 }
