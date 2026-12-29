@@ -1,7 +1,7 @@
 use super::*;
 
 struct FileSnapshotStore {
-    inner: super::super::store::FileCronStore,
+    inner: super::super::super::store::FileCronStore,
     snapshot: std::path::PathBuf,
 }
 impl CronStore for FileSnapshotStore {
@@ -83,8 +83,8 @@ impl CronStore for FileSnapshotStore {
 
 #[tokio::test]
 async fn actual_file_boundary_reopens_with_history_and_settles_once() {
-    use super::super::store::FileCronStore;
-    let base = super::super::time::now_secs();
+    use super::super::super::store::FileCronStore;
+    let base = super::super::super::time::now_secs();
     let live_dir = tempfile::tempdir().expect("live");
     let snapshot_dir = tempfile::tempdir().expect("snapshot");
     drop(FileCronStore::new(snapshot_dir.path()).expect("initialize snapshot"));
