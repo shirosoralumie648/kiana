@@ -846,6 +846,7 @@ async fn configured_models_are_not_reported_as_unverified() {
             "e2e-model",
             "e2e-model-drop-in",
             "e2e-model-drop-in",
+            "e2e-model",
             "not-in-models-json",
         ],
     )
