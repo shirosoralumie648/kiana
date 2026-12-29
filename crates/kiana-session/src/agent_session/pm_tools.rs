@@ -443,9 +443,32 @@ impl ToolDefinitionExecute for Execution {
     }
 }
 
+// Normalize the legacy spelling before the model-facing schema validates it.
+// Leave duplicates intact so schema validation rejects ambiguous input.
+fn prepare_dispatch_arguments(args: &mut Value) -> Option<Value> {
+    fn normalize(value: &mut Value) {
+        let Some(map) = value.as_object_mut() else {
+            return;
+        };
+        if !map.contains_key("acceptanceCriteria") {
+            if let Some(legacy) = map.remove("acceptance_criteria") {
+                map.insert("acceptanceCriteria".into(), legacy);
+            }
+        }
+    }
+    let mut prepared = args.clone();
+    normalize(&mut prepared);
+    if let Some(peers) = prepared.get_mut("parallel").and_then(Value::as_array_mut) {
+        for peer in peers {
+            normalize(peer);
+        }
+    }
+    Some(prepared)
+}
+
 impl Core {
     pub(super) fn pm_tool_definitions(&self) -> Vec<(String, ToolDefinition)> {
-        let checks = json!({"type":"array","description":"Required. Supply exactly one of acceptanceCriteria or acceptance_criteria. Use agreed checks only. Paths are relative to the registered project root, without its alias. Examples: file:inventory.py exists; file:report.txt non-empty; file:result.json json-valid; file:result.json json-exact:{\"ok\":true}; file:report.csv csv-columns:[\"id\",\"name\"]; file_written:inventory.py; tests_passed:pytest -q; run_answered:non_empty. When the user requests tests, include tests_passed: followed by the actual requested command. Test checks require recorded execution evidence; an answer alone is not evidence. run_answered only checks for a non-empty answer and does not establish that work was completed. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One agreed deterministic check, up to 512 characters."}});
+        let checks = json!({"type":"array","description":"Required. Supply acceptanceCriteria. Use agreed checks only. Paths are relative to the registered project root, without its alias. Examples: file:inventory.py exists; file:report.txt non-empty; file:result.json json-valid; file:result.json json-exact:{\"ok\":true}; file:report.csv csv-columns:[\"id\",\"name\"]; file_written:inventory.py; tests_passed:pytest -q; run_answered:non_empty. When the user requests tests, include tests_passed: followed by the actual requested command. Test checks require recorded execution evidence; an answer alone is not evidence. run_answered only checks for a non-empty answer and does not establish that work was completed. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One agreed deterministic check, up to 512 characters."}});
         let tools = [
             (
                 HANDOFF,
@@ -502,7 +525,8 @@ impl Core {
                     constrained_sampling: None,
                     #[cfg(feature = "tui")]
                     render_shell: None,
-                    prepare_arguments: None,
+                    prepare_arguments: (name == HANDOFF)
+                        .then(|| Arc::new(prepare_dispatch_arguments) as _),
                     output_schema: None,
                     exposure: None,
                     namespace: None,
@@ -523,5 +547,46 @@ impl Core {
                 (name.to_owned(), definition)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod dispatch_argument_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_legacy_arguments_validate_and_duplicates_do_not() {
+        let schema = crate::personal_home::portfolio::plan::schema(
+            &json!({"type":"array", "items":{"type":"string"}}),
+        );
+        let mut raw = json!({"project":"demo", "objective":"fix", "deliverable":"code", "out_of_scope":[], "acceptance_criteria":["file:a exists"]});
+        let prepared = prepare_dispatch_arguments(&mut raw).unwrap();
+        assert!(!kiana_ai::utils::validation::check_json_schema(
+            &schema, &raw
+        ));
+        assert!(kiana_ai::utils::validation::check_json_schema(
+            &schema, &prepared
+        ));
+        raw["acceptanceCriteria"] = json!(["file:b exists"]);
+        let duplicate = prepare_dispatch_arguments(&mut raw).unwrap();
+        assert!(!kiana_ai::utils::validation::check_json_schema(
+            &schema, &duplicate
+        ));
+    }
+
+    #[test]
+    fn legacy_spelling_is_prepared_for_validation_including_peers() {
+        let mut original = json!({"acceptance_criteria":["file:a exists"], "parallel":[{"acceptance_criteria":["file:b exists"]}]});
+        let prepared = prepare_dispatch_arguments(&mut original).unwrap();
+        assert!(original.get("acceptance_criteria").is_some());
+        assert_eq!(prepared["acceptanceCriteria"], json!(["file:a exists"]));
+        assert_eq!(
+            prepared["parallel"][0]["acceptanceCriteria"],
+            json!(["file:b exists"])
+        );
+        assert!(prepared.get("acceptance_criteria").is_none());
+        let mut ambiguous = json!({"acceptanceCriteria":[], "acceptance_criteria":[]});
+        let prepared = prepare_dispatch_arguments(&mut ambiguous).unwrap();
+        assert!(prepared.get("acceptance_criteria").is_some());
     }
 }
