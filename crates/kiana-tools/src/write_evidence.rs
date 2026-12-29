@@ -9,7 +9,7 @@ pub struct WriteEvidence {
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub(crate) fn record(before_sha: Option<String>, after: &[u8]) {
