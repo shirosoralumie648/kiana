@@ -1289,8 +1289,9 @@ async fn configured_default_is_never_silently_replaced_when_catalog_missing() {
     assert!(warning.contains("这个型号没有按你选的强度发"), "{warning}");
 
     // 家族模板按同系列最新已知型号取：同系列两条中取新版本。
-    let older = builtin_chat("anthropic", "claude-opus-5-1");
     let newer = builtin_chat("anthropic", "claude-opus-5-6");
+    let mut older = newer.clone();
+    older.id = "claude-opus-5-1".to_owned();
     let candidates = [older, newer.clone()];
     let template = kiana_config::models::model_family::family_thinking_template(
         "anthropic",
