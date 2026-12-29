@@ -93,7 +93,7 @@ fn renders_system_message_text_the_same_way_the_model_receives_it() {
     let payload = export_payload();
     assert_eq!(
         payload, EXPECTED_PAYLOAD,
-        "payload must match TS byte for byte"
+        "payload must match the TS baseline with the migrated v4 header"
     );
 
     let value: serde_json::Value = serde_json::from_str(&payload).expect("payload json");

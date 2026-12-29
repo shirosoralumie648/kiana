@@ -975,6 +975,10 @@ mod real_os_signals {
 
     #[async_trait(?Send)]
     impl PrintSession for SignalSession {
+        fn messages(&self) -> Vec<kiana_agent_core::AgentMessage> {
+            Vec::new()
+        }
+
         fn agent_session(&self) -> AgentSession {
             unreachable!()
         }
