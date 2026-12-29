@@ -329,13 +329,10 @@ pub(super) fn prepare_startup_mode(
     if should_take_over_stdout {
         output_guard::take_over_stdout();
     }
-    kiana_config::logging::log(
-        kiana_config::logging::LogLevel::Info,
-        "kiana::app",
-        &format!(
-            "mode={} take_over_stdout={should_take_over_stdout}",
-            app_mode_label(app_mode)
-        ),
+    kiana_core::tracing::info!(
+        target: "kiana::app",
+        "mode={} take_over_stdout={should_take_over_stdout}",
+        app_mode_label(app_mode)
     );
 
     // 15. RPC 模式拒绝 `@file`。

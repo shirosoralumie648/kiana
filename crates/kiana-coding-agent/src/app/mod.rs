@@ -161,11 +161,7 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     }
     // 退出码是排障最常用的一条元数据。
     if !flags.ephemeral {
-        kiana_config::logging::log(
-            kiana_config::logging::LogLevel::Info,
-            "kiana::app",
-            &format!("exit code={code}"),
-        );
+        kiana_core::tracing::info!(target: "kiana::app", "exit code={code}");
     }
     code
 }

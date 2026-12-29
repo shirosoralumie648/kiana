@@ -38,15 +38,10 @@ pub(super) fn collect_startup_doctor_checks(agent_dir: String, session_cwd: Stri
         ));
         checks.extend(crate::doctor::collect_config_checks(agent));
         let summary = kiana_core::doctor::summarize(&checks);
-        kiana_config::logging::log(
-            kiana_config::logging::LogLevel::Info,
-            "kiana::doctor",
-            &format!(
-                "checks={} warnings={} failures={}",
-                checks.len(),
-                summary.warn,
-                summary.fail
-            ),
+        kiana_core::tracing::info!(
+            target: "kiana::doctor",
+            "checks={} warnings={} failures={}",
+            checks.len(), summary.warn, summary.fail
         );
     });
 }

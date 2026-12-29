@@ -221,10 +221,9 @@ impl MemoryToolExecute {
                     Some(PermissionCardChoice::AllowOnce) => SaveDecision::Approved,
                     Some(PermissionCardChoice::AllowAlways(kind)) => {
                         if kind != PermissionScopeKind::Session {
-                            kiana_config::logging::log(
-                                kiana_config::logging::LogLevel::Warn,
-                                "memory",
-                                &format!("Limited {kind:?} approval to session"),
+                            kiana_core::tracing::warn!(
+                                target: "memory",
+                                "Limited {kind:?} approval to session"
                             );
                         }
                         if let Some(gate) = self.memory.scope(scope)?.gate() {
