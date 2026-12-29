@@ -7,12 +7,19 @@ import re
 import sqlite3
 import unittest
 
+if __package__:
+    from .push_sqlite_test import ack_items
+else:
+    from push_sqlite_test import ack_items
+
 SOURCE = pathlib.Path(
     os.environ.get("KIANA_PUSH_SOURCE", pathlib.Path(__file__).parents[1] / "src/service/push.rs")
 ).read_text()
-DEVICE = pathlib.Path(
+DEVICE_PATH = pathlib.Path(
     os.environ.get("KIANA_PUSH_DEVICE_SOURCE", pathlib.Path(__file__).parents[1] / "src/service/push/device.rs")
-).read_text()
+)
+DEVICE = DEVICE_PATH.read_text()
+RETRY_MIGRATION = pathlib.Path(__file__).parents[1] / "migrations/0032_push_retry.sql"
 
 
 def sql(prefix):
@@ -73,6 +80,7 @@ class PauseAlerts(unittest.TestCase):
         CREATE TABLE notice_delivery(id TEXT PRIMARY KEY,state TEXT,last_result TEXT,updated_at INTEGER,lease_until INTEGER);
         CREATE TABLE notice_push_deferred(delivery_id TEXT,session_digest TEXT,trusted INTEGER,generation INTEGER,at_ms INTEGER,state TEXT DEFAULT 'pending',PRIMARY KEY(delivery_id,session_digest,trusted));
         """)
+        self.db.executescript(RETRY_MIGRATION.read_text())
 
     def test_only_paused_subscriptions_record_alerts(self):
         self.db.execute(sql("UPDATE pm_push SET paused_quota=1"), ("desk", 100, "user", 100))
@@ -148,8 +156,7 @@ class PauseAlerts(unittest.TestCase):
 
     def test_ack_is_atomic_pause_safe_and_preserves_new_generations(self):
         alert = re.search(r'"(UPDATE pm_push_device SET\s+notice_at=CASE WHEN.*?AND \?6>=0)"', DEVICE, re.S).group(1)
-        finish = re.search(r'let\s+sql\s*=\s*"(UPDATE TABLE_NAME SET.*?inflight_version=\?5 RETURNING session_digest)"', DEVICE, re.S).group(1)
-        finish = finish.replace("TABLE_NAME", "pm_push_device").replace("ALERTS", "(quota_pending=1 OR notice_at>?6)")
+        finish = ack_items("pm_push_device", DEVICE_PATH)
         body = json.dumps(
             {
                 "notice": True,
@@ -168,7 +175,7 @@ class PauseAlerts(unittest.TestCase):
         )
         args = ("c", "desk", "one", 200, "v", 1)
         self.db.execute(alert, args)
-        self.db.execute(finish, args)
+        self.db.execute(finish, (*args, "[]", 0, 1))
         self.assertEqual(
             self.db.execute(
                 "SELECT inflight_id,notice_at,quota_pending FROM pm_push_device WHERE session_digest='c'"
@@ -177,7 +184,7 @@ class PauseAlerts(unittest.TestCase):
         )
         self.db.execute("UPDATE pm_push_device SET pause_until=0 WHERE session_digest='c'")
         self.db.execute(alert, args)
-        self.db.execute(finish, args)
+        self.db.execute(finish, (*args, "[]", 0, 1))
         row = self.db.execute(
             "SELECT inflight_id,notice_at,quota_pending,paused_items,paused_pending,pause_retry_at,pause_legacy_summary,pause_due_retry_at,inflight_ready FROM pm_push_device WHERE session_digest='c'"
         ).fetchone()
@@ -189,7 +196,7 @@ class PauseAlerts(unittest.TestCase):
             self.db.execute("SELECT inflight_attempts FROM pm_push_device WHERE session_digest='c'").fetchone(), (0,)
         )
         self.db.execute(alert, args)
-        self.db.execute(finish, args)
+        self.db.execute(finish, (*args, "[]", 0, 1))
         self.assertEqual(
             self.db.execute(
                 "SELECT count(*) FROM json_each((SELECT paused_items FROM pm_push_device WHERE session_digest='c'))"
@@ -204,9 +211,7 @@ class PauseAlerts(unittest.TestCase):
         quota = re.search(
             r'"(UPDATE model_quota_push SET pending=0 WHERE session_digest=\?1 AND EXISTS.*?\?6>=0\))"', DEVICE, re.S
         ).group(1)
-        finish = re.search(r'let\s+sql\s*=\s*"(UPDATE TABLE_NAME SET.*?inflight_version=\?5 RETURNING session_digest)"', DEVICE, re.S).group(1)
-        check = "(EXISTS(SELECT 1 FROM model_quota_push q WHERE q.session_digest=pm_push.session_digest AND q.pending=1) OR EXISTS(SELECT 1 FROM notice_push_pending n WHERE n.session_digest=pm_push.session_digest AND n.at_ms>?6))"
-        finish = finish.replace("TABLE_NAME", "pm_push").replace("ALERTS", check)
+        finish = ack_items("pm_push", DEVICE_PATH)
         body = json.dumps(
             {
                 "notice": True,
@@ -228,7 +233,7 @@ class PauseAlerts(unittest.TestCase):
         args = ("a", "desk", "lease", 200, "v", 1)
         self.db.execute(delete, args)
         self.db.execute(quota, args)
-        self.db.execute(finish, args)
+        self.db.execute(finish, (*args, "[]", 0, 1))
         self.assertEqual(
             self.db.execute("SELECT at_ms FROM notice_push_pending WHERE session_digest='a'").fetchone(), (100,)
         )
@@ -249,7 +254,7 @@ class PauseAlerts(unittest.TestCase):
         new_args = ("a", "desk", "new", 200, "v", 1)
         self.db.execute(delete, new_args)
         self.db.execute(quota, new_args)
-        self.db.execute(finish, new_args)
+        self.db.execute(finish, (*new_args, "[]", 0, 1))
         self.assertIsNone(self.db.execute("SELECT at_ms FROM notice_push_pending WHERE session_digest='a'").fetchone())
         self.assertEqual(
             self.db.execute("SELECT pending FROM model_quota_push WHERE session_digest='a'").fetchone(), (0,)

@@ -7,6 +7,11 @@ import re
 import sqlite3
 import unittest
 
+if __package__:
+    from .push_sqlite_test import ack_items
+else:
+    from push_sqlite_test import ack_items
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MIGRATIONS = pathlib.Path(os.environ.get("KIANA_MIGRATIONS_DIR", ROOT / "migrations"))
 SOURCE = (ROOT / "src/service/push/device.rs").read_text()
@@ -168,11 +173,7 @@ class SummaryTest(unittest.TestCase):
         alert = string("UPDATE pm_push_device SET\n          notice_at=CASE WHEN", ACK)
         assoc = string("UPDATE notice_push_deferred SET state='acknowledged'", ACK).replace("{}", "pm_push_device", 1)
         finish = string("UPDATE notice_delivery SET state='sent'", ACK).replace("TABLE_FINISH", "pm_push_device")
-        final = (
-            string("UPDATE TABLE_NAME SET", ACK)
-            .replace("TABLE_NAME", "pm_push_device")
-            .replace("ALERTS", "(quota_pending=1 OR notice_at>?6)")
-        )
+        final = ack_items("pm_push_device")
 
         def ack(version):
             args = ("trusted", "desk", "claim", 200, version, 1)
@@ -180,7 +181,7 @@ class SummaryTest(unittest.TestCase):
                 self.db.execute(alert, args)
                 self.db.execute(assoc, args)
                 self.db.execute(finish, args)
-                return self.db.execute(final, args).fetchall()
+                return self.db.execute(final, (*args, "[]", 0, 1)).fetchall()
 
         self.assertEqual(ack("old-version"), [])
         self.assertEqual(

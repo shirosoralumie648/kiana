@@ -75,12 +75,17 @@ def paused_items(incoming, overflow):
     return bounded_items(fill(template, incoming=incoming), overflow, "paused_items", "paused_overflow")
 
 
-def ack_items(table):
-    template = sql_of(PUSH / "device.rs", "UPDATE TABLE_NAME SET\n      RETRY_MERGE")
-    candidates = sql_of(PUSH / "device.rs", "SELECT value,0 AS age,CAST(key")
-    legacy = sql_of(PUSH / "device.rs", "(?9=1 AND coalesce(json_extract(inflight_body,'$.overflow')")
-    fresh = fill(sql_of(PUSH / "device.rs", "(items<>'[]' OR item_overflow=1 OR event"),
-                 alerts="?6<0", legacy_overflow=legacy)
+def ack_items(table, device=PUSH / "device.rs"):
+    template = sql_of(device, "UPDATE TABLE_NAME SET\n      RETRY_MERGE")
+    candidates = sql_of(device, "SELECT value,0 AS age,CAST(key")
+    legacy = sql_of(device, "(?9=1 AND coalesce(json_extract(inflight_body,'$.overflow')")
+    alert_start = {
+        "pm_push": "(EXISTS(SELECT 1 FROM model_quota_push q WHERE q.session_digest=pm_push.session_digest",
+        "pm_push_device": "(quota_pending=1 OR coalesce(notice_at>",
+    }[table]
+    alerts = fill(sql_of(device, alert_start), floor="?6")
+    fresh = fill(sql_of(device, "(items<>'[]' OR item_overflow=1 OR event"),
+                 alerts=alerts, legacy_overflow=legacy)
     held = paused_items("coalesce(json_extract(inflight_body,'$.heldItems'),'[]')",
                         "max(paused_overflow,coalesce(json_extract(inflight_body,'$.heldOverflow'),0))")
     return (template.replace("TABLE_NAME", table).replace("FRESH", fresh).replace("HELD_MERGE", held)
