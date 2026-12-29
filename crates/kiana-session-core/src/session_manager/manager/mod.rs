@@ -12,6 +12,9 @@ use super::{SessionEntry, SessionHeader, SessionProjection, SessionTreeNode};
 use persistence::SessionFileIdentity;
 
 mod append;
+mod bound_follower;
+#[doc(hidden)]
+pub use bound_follower::{BoundTakeoverPlan, PreparedBoundTakeover};
 mod branch;
 mod construction;
 mod follower;
@@ -111,6 +114,8 @@ pub struct SessionManager {
     selected_digest: Option<[u8; 32]>,
     /// 只读跟随：不取 writer lease，不迁移或重写文件，写操作返回 [`super::SessionManagerError::ReadOnly`]。
     read_only: bool,
+    /// One-shot host intent, never persisted or copied to another manager.
+    startup_bound_takeover: bool,
     /// 只读打开时发现文件是旧版本，接手后需要备份并迁移重写。
     needs_migration: bool,
     /// 最近一次构建的会话投影；任何修改会话状态的操作都会清空它。
@@ -144,6 +149,7 @@ impl Clone for SessionManager {
             selected_snapshot: self.selected_snapshot.clone(),
             selected_digest: self.selected_digest,
             read_only: self.read_only,
+            startup_bound_takeover: false,
             needs_migration: self.needs_migration,
             projection_cache: Mutex::new(self.cached_projection()),
             active_branch_cache: Mutex::new(None),

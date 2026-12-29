@@ -36,6 +36,7 @@ mod agent_session_retry_events_extra;
 mod agent_session_runtime;
 mod agent_session_runtime_events;
 mod agent_session_stats;
+mod agent_session_takeover_model;
 mod agent_session_tool_orchestration;
 mod agent_session_tool_result_images;
 mod agent_session_tree_navigation;

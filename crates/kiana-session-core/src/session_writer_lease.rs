@@ -39,6 +39,7 @@ pub enum SessionWriterLeaseError {
     },
 }
 
+pub(crate) mod bound;
 mod owner;
 pub use owner::{
     DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, TakeoverRequest, is_busy_with_owner, read_owner,
@@ -135,7 +136,7 @@ impl SessionWriterLease {
         }
     }
 
-    /// 请求接手：写接手标记，轮询等旧持有者释放，超时返回 Busy。
+    /// 旧版租约接手：写接手标记并等旧持有者释放，不绑定模型或分支选择。
     ///
     /// 协调锁下原子判断 sidecar 锁是否空闲；不会覆盖已由另一个新写者取得的锁。
     pub fn try_acquire_takeover(
@@ -242,6 +243,27 @@ impl SessionWriterLease {
         &self.inner.lock_path
     }
 
+    /// Temporarily prevent any new shared handle from joining this lease.
+    pub(crate) fn isolate_if_unique(&self) -> Option<LeaseIsolation> {
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let weak = Arc::downgrade(&self.inner);
+        if Arc::strong_count(&self.inner) != 1
+            || !registry
+                .get(&self.inner.key)
+                .is_some_and(|entry| Weak::ptr_eq(entry, &weak))
+        {
+            return None;
+        }
+        registry.remove(&self.inner.key);
+        Some(LeaseIsolation {
+            key: self.inner.key.clone(),
+            inner: weak,
+            restore: true,
+        })
+    }
+
     /// 当前是否有另一个存活窗口请求接手本会话。
     pub fn takeover_requested(&self) -> bool {
         takeover_requested_path(&self.inner.key)
@@ -250,6 +272,33 @@ impl SessionWriterLease {
     /// 旧持有者降级完成后确认接手，清除请求标记。
     pub fn acknowledge_takeover(&self) {
         let _ = std::fs::remove_file(takeover_path_for(&self.inner.key));
+    }
+}
+
+/// Restores registry visibility on rejection or unwinding; commit before dropping the lease.
+pub(crate) struct LeaseIsolation {
+    key: PathBuf,
+    inner: Weak<LeaseInner>,
+    restore: bool,
+}
+
+impl LeaseIsolation {
+    pub(crate) fn commit(mut self) {
+        self.restore = false;
+    }
+}
+
+impl Drop for LeaseIsolation {
+    fn drop(&mut self) {
+        if !self.restore {
+            return;
+        }
+        let mut registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.inner.strong_count() != 0 {
+            registry.insert(self.key.clone(), self.inner.clone());
+        }
     }
 }
 
@@ -397,6 +446,25 @@ mod tests {
             }
             assert!(results.into_iter().all(|result| result.is_ok()));
         });
+    }
+
+    #[test]
+    fn isolation_refuses_shared_lease_and_restores_registry_on_rejection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let lease = SessionWriterLease::acquire(&path).unwrap();
+        let shared = lease.clone();
+        assert!(lease.isolate_if_unique().is_none());
+        drop(shared);
+        let isolation = lease.isolate_if_unique().expect("unique lease");
+        assert!(SessionWriterLease::acquire(&path).is_err());
+        drop(isolation);
+        let shared = SessionWriterLease::acquire(&path).expect("registry restored");
+        drop(shared);
+        let isolation = lease.isolate_if_unique().expect("unique again");
+        isolation.commit();
+        drop(lease);
+        assert!(SessionWriterLease::acquire_fresh_for_session(&path, None).is_ok());
     }
 
     #[test]

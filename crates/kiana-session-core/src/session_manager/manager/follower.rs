@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::session_writer_lease::SessionWriterLease;
+use crate::session_writer_lease::{SessionWriterLease, bound::BoundSelection};
 
 use super::super::migration::{migrate_stored_to_current_version, stored_session_version};
 use super::super::{CURRENT_SESSION_VERSION, SessionManagerError};
@@ -60,7 +60,7 @@ impl SessionManager {
         Ok(self.file_identity != before)
     }
 
-    /// 打开会话并立即接手写权：先写接手标记等旧写者释放，再取得 lease 打开。
+    /// 使用旧版租约协议打开并接手；此接口不绑定模型或分支选择。
     ///
     /// 旧版本文件在打开时会迁移重写，因此必须先拿到 lease 再打开，避免迁移撞上
     /// 旧写者；失败时原文件不变。
@@ -78,7 +78,7 @@ impl SessionManager {
         Ok(manager)
     }
 
-    /// 接手成为唯一写者：请求旧持有者降级，等它释放 lease 后切换为可写。
+    /// 使用旧版租约协议请求写权；此接口不绑定模型或分支选择。
     ///
     /// 先采纳磁盘上最新条目，再对只读期间发现的旧版本文件做备份与迁移重写。
     /// 失败时保持只读并释放刚取得的 lease。
@@ -100,10 +100,25 @@ impl SessionManager {
             timeout,
         )
         .map_err(lease_error_to_session_error)?;
+        self.finish_writer_upgrade(lease, None)
+    }
+
+    pub(super) fn finish_writer_upgrade(
+        &mut self,
+        lease: SessionWriterLease,
+        expected: Option<&BoundSelection>,
+    ) -> Result<(), SessionManagerError> {
         self.writer_lease = Some(lease);
         self.read_only = false;
         let result: Result<(), SessionManagerError> = self.with_refreshed_writer(|manager| {
             manager.verify_current_selection()?;
+            if expected.is_some_and(|selection| manager.bound_selection() != *selection) {
+                return Err(SessionManagerError::SessionFileConflict {
+                    path: manager.session_file.clone().unwrap_or_default(),
+                    reason: "bound selection changed after writer release; ownership is uncertain"
+                        .into(),
+                });
+            }
             let header_version = manager
                 .file_entries
                 .iter()

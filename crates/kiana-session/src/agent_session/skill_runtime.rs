@@ -8,6 +8,7 @@
 use super::*;
 
 mod fork;
+mod state;
 
 use std::path::Path;
 
@@ -94,7 +95,7 @@ pub(super) fn skill_agent_effort(skill: &str, raw: &str) -> Result<AgentEffort, 
 
 impl Core {
     /// 锁定技能运行时状态。
-    fn skill_state(&self) -> std::sync::MutexGuard<'_, SkillRuntimeState> {
+    pub(super) fn skill_state(&self) -> std::sync::MutexGuard<'_, SkillRuntimeState> {
         lock(&self.skill_state)
     }
 
@@ -109,6 +110,10 @@ impl Core {
     /// 把当前有效技能激活同步到会话：清理过期激活、应用/恢复 `model` 与 `effort`、
     /// 安装/卸载技能附带的 hooks。
     pub(super) fn sync_skill_runtime(&self) {
+        let _activity = self.follower_activity();
+        if !self.skill_sync_allowed() {
+            return;
+        }
         let now = now_utc();
         {
             let tool = lock(&self.skill_tool);
@@ -378,39 +383,6 @@ impl Core {
             {
                 self.emit_skill_runtime_error(&format!("恢复技能前的思考强度失败：{error}"));
             }
-        }
-    }
-
-    /// 会话结束时静默恢复覆盖状态（不写会话、不发事件）。
-    pub(super) fn reset_skill_runtime_state(&self) {
-        let state = {
-            let mut guard = self.skill_state();
-            std::mem::take(&mut guard.overrides)
-        };
-        if let Some(base) = state.base {
-            let current_model = self.current_model();
-            if let Some(model) = base.model
-                && !models_equal(current_model.as_ref(), Some(&model))
-            {
-                self.agent.set_model(model);
-                self.rebuild_builtin_tool_definitions();
-            }
-            if self.agent.thinking_level() != base.thinking_level {
-                self.agent.set_thinking_level(base.thinking_level);
-            }
-        }
-        let hooks_changed = {
-            let mut state = self.skill_state();
-            let changed = state
-                .hooks_fingerprint
-                .as_deref()
-                .is_some_and(|value| value != "[]");
-            state.hooks_fingerprint = None;
-            changed
-        };
-        if hooks_changed {
-            let runner = self.rebuild_hooks_from_settings();
-            *lock(&self.hook_runner) = runner;
         }
     }
 

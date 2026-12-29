@@ -164,7 +164,7 @@ impl Ui {
             if !args.is_empty() {
                 return Err("用法 /takeover".into());
             }
-            return self.takeover();
+            return self.takeover().await;
         }
         if name == "/side" {
             return self.side.command(rpc, args).await;

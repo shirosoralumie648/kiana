@@ -554,6 +554,8 @@ pub struct RuntimeHostOptions {
     pub cwd: Option<String>,
     pub session_manager: Option<SessionManager>,
     pub bootstrap_model: bool,
+    pub takeover_source: Option<(bool, bool)>,
+    pub load_skills: bool,
 }
 
 impl Default for RuntimeHostOptions {
@@ -563,6 +565,8 @@ impl Default for RuntimeHostOptions {
             cwd: None,
             session_manager: None,
             bootstrap_model: true,
+            takeover_source: None,
+            load_skills: false,
         }
     }
 }
@@ -637,6 +641,8 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
 
     let provider_factory = faux_provider_factory(&faux);
     let user_factory = options.extension_factory.clone();
+    let takeover_source = options.takeover_source;
+    let load_skills = options.load_skills;
     let factory_agent_dir = agent_dir.clone();
     let factory: CreateAgentSessionRuntimeFactory = Arc::new(move |input| {
         let provider_factory = Arc::clone(&provider_factory);
@@ -654,7 +660,7 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
                 agent_dir: Some(agent_dir),
                 resource_loader_options: Some(DefaultResourceLoaderOptions {
                     extension_factories: factories,
-                    no_skills: true,
+                    no_skills: !load_skills,
                     no_prompt_templates: true,
                     no_themes: true,
                     no_context_files: true,
@@ -664,26 +670,30 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
             })
             .await
             .map_err(|error| AgentSessionRuntimeError::Other(error.message))?;
-            let created =
-                create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-                    services: services.clone(),
-                    session_manager: input.session_manager,
-                    session_start_event: input.session_start_event,
-                    model: bootstrap_model.clone(),
-                    thinking_level: None,
-                    scoped_models: Vec::new(),
-                    tools: None,
-                    exclude_tools: None,
-                    no_tools: None,
-                    custom_tools: Vec::new(),
+            let session_options = CreateAgentSessionFromServicesOptions {
+                services: services.clone(),
+                session_manager: input.session_manager,
+                session_start_event: input.session_start_event,
+                model: bootstrap_model.clone(),
+                thinking_level: None,
+                scoped_models: Vec::new(),
+                tools: None,
+                exclude_tools: None,
+                no_tools: None,
+                custom_tools: Vec::new(),
 
-                    loop_guard: None,
-                    budget_config: None,
-                    budget_overrides: None,
-                    loop_guard_overrides: None,
-                })
-                .await
-                .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
+                loop_guard: None,
+                budget_config: None,
+                budget_overrides: None,
+                loop_guard_overrides: None,
+            };
+            let created = if let Some(source) = takeover_source {
+                kiana_session::agent_session_services::create_agent_session_from_services_with_startup_source(
+                    session_options, Default::default(), None, source,
+                ).await
+            } else {
+                create_agent_session_from_services(session_options).await
+            }.map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
             Ok(CreateAgentSessionRuntimeResult {
                 session: created.session,
                 extensions_result: created.extensions_result,

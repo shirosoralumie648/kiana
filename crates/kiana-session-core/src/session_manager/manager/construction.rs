@@ -82,6 +82,7 @@ impl SessionManager {
             selected_snapshot: None,
             selected_digest: None,
             read_only,
+            startup_bound_takeover: false,
             needs_migration: false,
             projection_cache: std::sync::Mutex::new(None),
             active_branch_cache: std::sync::Mutex::new(None),

@@ -129,7 +129,9 @@ pub use listing_info::{SessionInfo, SessionSelection};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use manager::{AppendTransactionMarker, LeafPointer};
 #[cfg(not(target_arch = "wasm32"))]
-pub use manager::{ReadonlySessionManager, SessionManager};
+pub use manager::{
+    BoundTakeoverPlan, PreparedBoundTakeover, ReadonlySessionManager, SessionManager,
+};
 pub use migration::migrate_session_entries;
 pub(crate) use projection::json_field_string;
 pub use projection::{

@@ -1504,6 +1504,12 @@ async fn follower_defers_external_entries_until_active_run_finishes() {
             .expect("operation started");
         let path = session.session_file().expect("active session persisted");
         session.downgrade_to_reader();
+        assert!(
+            !session.is_read_only(),
+            "active run must keep the writer lease"
+        );
+        // Simulate an external forced release to retain the refresh race coverage.
+        session.with_session_manager_mut(|manager| manager.release_writer_lease());
         let before = session.messages();
         let mut external = SessionManager::open(&path, None, None).expect("new writer");
         external
