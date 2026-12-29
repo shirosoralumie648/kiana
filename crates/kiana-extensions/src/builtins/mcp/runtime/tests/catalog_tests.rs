@@ -100,6 +100,61 @@ async fn assert_old_client_response_is_ignored(
     connection.set_current_client(Some(Arc::clone(client)));
 }
 
+async fn assert_prompt_refresh_order(
+    connection: &McpServerConnection,
+    client: &Arc<McpClient>,
+    server: &kiana_mcp::testing::InMemoryTransport,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    fail_new: bool,
+    delete_new: bool,
+    fail_old: bool,
+) {
+    let previous = connection.prompts();
+    let baseline = Arc::strong_count(client);
+    server
+        .send(json!({"jsonrpc":"2.0", "method":"notifications/prompts/list_changed"}))
+        .await
+        .unwrap();
+    let old = request(rx, "prompts/list").await;
+    wait_for(|| Arc::strong_count(client) > baseline).await;
+    server
+        .send(json!({"jsonrpc":"2.0", "method":"notifications/prompts/list_changed"}))
+        .await
+        .unwrap();
+    let new = request(rx, "prompts/list").await;
+    wait_for(|| Arc::strong_count(client) > baseline + 1).await;
+    let newest = if fail_new {
+        json!({"jsonrpc":"2.0", "id":new, "error":{"code":-32603,"message":"new failure"}})
+    } else if delete_new {
+        json!({"jsonrpc":"2.0", "id":new, "result":{"prompts":[]}})
+    } else {
+        json!({"jsonrpc":"2.0", "id":new, "result":{"prompts":[{"name":"review",
+            "arguments":[{"name":"revision", "required":true}]}]}})
+    };
+    server.send(newest).await.unwrap();
+    wait_for(|| Arc::strong_count(client) <= baseline + 1).await;
+    let stale = if fail_old {
+        json!({"jsonrpc":"2.0", "id":old, "error":{"code":-32603,"message":"old failure"}})
+    } else {
+        json!({"jsonrpc":"2.0", "id":old, "result":{"prompts":[{"name":"old"}]}})
+    };
+    server.send(stale).await.unwrap();
+    wait_for(|| Arc::strong_count(client) <= baseline).await;
+    if fail_new {
+        assert_eq!(connection.prompts(), previous);
+        assert!(connection.error().unwrap().contains("new failure"));
+    } else if delete_new {
+        assert!(connection.prompts().is_empty());
+    } else {
+        let prompts = connection.prompts();
+        assert_eq!(prompts[0].name, "review");
+        let arguments = prompts[0].arguments.as_deref().unwrap();
+        assert_eq!(arguments[0].name, "revision");
+        assert_eq!(arguments[0].required, Some(true));
+        assert!(connection.error().is_none());
+    }
+}
+
 async fn initial_catalog_race(prompts: bool, old_error: bool, newer_first: bool) {
     let pair = create_in_memory_transport_pair();
     let server = pair.server.clone();
@@ -235,6 +290,24 @@ async fn initial_catalog_race(prompts: bool, old_error: bool, newer_first: bool)
         old_error,
     )
     .await;
+    if prompts && newer_first {
+        assert_prompt_refresh_order(
+            &connection,
+            &client,
+            &server,
+            &mut rx,
+            old_error,
+            false,
+            false,
+        )
+        .await;
+        if !old_error {
+            assert_prompt_refresh_order(&connection, &client, &server, &mut rx, false, false, true)
+                .await;
+            assert_prompt_refresh_order(&connection, &client, &server, &mut rx, false, true, false)
+                .await;
+        }
+    }
     connection.close().await;
 }
 
