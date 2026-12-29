@@ -68,6 +68,11 @@ impl Ui {
             ProcessImageResult::Ok {
                 data, mime_type, ..
             } => {
+                if self.recovered_steer && !self.steer_budget_available(&self.images, data.len()) {
+                    return Err(
+                        "追加恢复空间已满，请先处理其他被拒绝的追加；当前草稿和图片已保留。".into(),
+                    );
+                }
                 self.images
                     .push(json!({"type":"image","mimeType":mime_type,"data":data}));
                 Ok(())

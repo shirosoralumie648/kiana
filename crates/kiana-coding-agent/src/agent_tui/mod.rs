@@ -79,7 +79,7 @@ use panels::Panel;
 use pointer::Target;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     time::{Duration, Instant},
 };
@@ -136,7 +136,10 @@ struct Ui {
     help: Option<crate::terminal_ui::help::Help>,
     fast: Option<local_actions::FastSelection>,
     events: Events,
-    steering: HashSet<String>,
+    steering: HashMap<String, turn::SteerDraft>,
+    rejected_steering: VecDeque<turn::SteerDraft>,
+    reclaim_paths: bool,
+    recovered_steer: bool,
     /// 本轮因用户直接拒绝（没写理由）而停下，等 `turn/completed` 时暂停队列并提示。
     stopped_by_reject: bool,
     feed: Feed,
@@ -245,7 +248,10 @@ impl Ui {
             help: None,
             fast: None,
             events,
-            steering: HashSet::new(),
+            steering: HashMap::new(),
+            rejected_steering: VecDeque::new(),
+            reclaim_paths: false,
+            recovered_steer: false,
             stopped_by_reject: false,
             history: feed.history(),
             context_percent: Default::default(),
