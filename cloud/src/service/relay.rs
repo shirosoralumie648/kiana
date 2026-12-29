@@ -479,7 +479,11 @@ impl Account {
         for ticket in desk.tickets.iter().filter(|t| {
             t.device.as_deref() == Some(device)
                 && t.expires_at > now()
-                && (t.state.active() || !t.pending_approvals.is_empty())
+                // A probe is an approval handshake, not a general task
+                // capability announcement.  Sending it for every active
+                // ticket races the executor's normal task stream (and older
+                // clients treat the auxiliary frame as task output).
+                && !t.pending_approvals.is_empty()
         }) {
             if peer.as_ref().is_some_and(|value| {
                 value
@@ -592,7 +596,7 @@ impl Account {
             && !peer.approval_probe_v2.iter().any(|known| known == task)
             && matches!(
                 approval_message.as_ref(),
-                Some(WorkMessage::TaskStatus { .. } | WorkMessage::ApprovalRequest(_))
+                Some(WorkMessage::ApprovalRequest(_))
             );
         if recipient == pm::PM
             && matches!(
