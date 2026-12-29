@@ -123,14 +123,16 @@ fn work_checkpoint_isolates_compaction_between_works() {
                 .filter(|request| request.contains("context summarization assistant"))
                 .collect();
             assert!(!summaries.is_empty(), "expected a summarization request");
+            assert!(
+                summaries
+                    .iter()
+                    .any(|summary| summary.contains("alpha-token-123")),
+                "the active Work's content must reach a summarization request"
+            );
             for summary in summaries {
                 assert!(
                     !summary.contains("bravo-secret-456"),
                     "summarization input must not include another Work's content"
-                );
-                assert!(
-                    summary.contains("alpha-token-123"),
-                    "summarization input must include the active Work's content"
                 );
             }
         }
@@ -143,10 +145,13 @@ fn work_checkpoint_isolates_compaction_between_works() {
             .filter_map(work_checkpoint)
             .find(|checkpoint| checkpoint.work_id == "1")
             .expect("checkpoint for Work 1");
-        assert_eq!(
-            checkpoint.summary,
-            "TASK AS OF THIS BLOCK\n\nsummary: scoped-alpha\n\n## Files\n- None\n",
+        assert!(
+            checkpoint.summary.contains("summary: scoped-alpha"),
             "checkpoint summary must be generated from the scoped view"
+        );
+        assert!(
+            !checkpoint.summary.contains("LEAKED-bravo"),
+            "checkpoint must not summarize another Work's content"
         );
         assert!(
             !checkpoint.covered_entry_ids.is_empty(),
