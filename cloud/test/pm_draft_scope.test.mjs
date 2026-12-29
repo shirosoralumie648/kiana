@@ -45,7 +45,8 @@ test('real page reload checks target, criteria, availability and uncertain submi
   const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
   const browser=await chromium.launch(process.env.KIANA_CHROME?{executablePath:process.env.KIANA_CHROME}:{});
   t.after(()=>browser.close());
-  const page=await browser.newPage();
+  const page=await browser.newPage({locale:'zh-CN'});
+  page.setDefaultTimeout(10000);
   let posted=[], offline=false, failPost=false;
   const snapshot=()=>({revision:1,conversation:[],tickets:[],preferences:{project:'gallery',model:null,autoRead:true},
     devices:devices.map(d=>({...d,online:offline&&d.id==='two'?false:d.online,ceiling:{...d.ceiling,capabilities:['filesystem'],allowWrite:false,allowNetwork:false}}))});
@@ -61,17 +62,23 @@ test('real page reload checks target, criteria, availability and uncertain submi
     const name=url.pathname==='/pm'?'pm.html':url.pathname.slice(1);
     if(!/^[a-z0-9.-]+$/u.test(name))return route.fulfill({status:404});
     try{
-      const path=name==='pm-kit.js'?'../../crates/kiana-server/src/daemon/desk/desk-kit.js':'../web/'+name;
+      const shared={'pm-kit.js':'desk-kit.js','desk.css':'desk.css'};
+      const path=shared[name]?'../../crates/kiana-server/src/daemon/desk/'+shared[name]:'../web/'+name;
       const body=readFileSync(new URL(path,import.meta.url));
       return route.fulfill({status:200,contentType:name.endsWith('.js')?'application/javascript':name.endsWith('.css')?'text/css':'text/html',body});
     }catch{return route.fulfill({status:404});}
   });
+  t.diagnostic('open page and set catalog scope');
+  const deskCss=page.waitForResponse(response=>new URL(response.url()).pathname==='/desk.css');
   await page.goto('http://localhost/pm');
+  assert.equal((await deskCss).status(),200);
   await page.locator('#composer textarea').fill('检查 README');
   await page.locator('#scope').click();
   await page.locator('#target').selectOption(JSON.stringify({project:'catalog',device:'two'}));
   await page.locator('#criteria').fill('file:proof.txt exists');
   await page.locator('#options button[value=ok]').click();
+  await page.waitForFunction(()=>document.querySelector('#scope').textContent.includes('catalog'));
+  t.diagnostic('reload and review restored scope');
   await page.reload();
   await page.locator('#pm-draft-review').waitFor({state:'visible'});
   await page.locator('#composer').evaluate(el=>el.requestSubmit());
@@ -80,9 +87,11 @@ test('real page reload checks target, criteria, availability and uncertain submi
   assert.equal(await page.locator('#target').inputValue(),JSON.stringify({project:'catalog',device:'two'}));
   assert.equal(await page.locator('#criteria').inputValue(),'file:proof.txt exists');
   await page.locator('#options button[value=ok]').click();
+  t.diagnostic('check offline target');
   offline=true;await page.reload();
   await page.locator('#scope').click();await page.locator('#options button[value=ok]').click();
   await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,0);
+  t.diagnostic('submit and simulate lost reply');
   offline=false;await page.reload();
   await page.locator('#scope').click();await page.locator('#options button[value=ok]').click();
   failPost=true;await page.locator('#send').click();
@@ -92,6 +101,7 @@ test('real page reload checks target, criteria, availability and uncertain submi
   await page.locator('#composer textarea').fill('改变正文');
   await page.locator('#scope').click();await page.locator('#target').selectOption(JSON.stringify({project:'gallery',device:'one'}));await page.locator('#options button[value=ok]').click();
   await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,1);
+  t.diagnostic('reload unconfirmed submission');
   await page.reload();await page.locator('#pm-draft-pending').waitFor({state:'visible'});
   await page.locator('#composer').evaluate(el=>el.requestSubmit());assert.equal(posted.length,1);
   await page.locator('#pm-draft-pending-continue').click();assert.equal(posted.length,1);
