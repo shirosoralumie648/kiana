@@ -33,6 +33,17 @@ struct SourceMessage {
     subject: Option<String>,
     snippet: Option<String>,
     sent_at: String,
+    #[serde(default)]
+    reply_kind: ReplyKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReplyKind {
+    Automatic,
+    Human,
+    #[default]
+    Unknown,
 }
 
 pub(super) struct ParsedMessage {
@@ -45,6 +56,7 @@ pub(super) struct ParsedMessage {
     pub(super) snippet: Option<String>,
     pub(super) sent_at: String,
     pub(super) sent_at_unix: i64,
+    pub(super) reply_kind: ReplyKind,
 }
 
 #[derive(Default)]
@@ -106,6 +118,7 @@ fn parse_message(msg: SourceMessage) -> Option<ParsedMessage> {
         snippet: msg.snippet.and_then(|s| sanitize(&s, 300)),
         sent_at: msg.sent_at.trim().to_owned(),
         sent_at_unix,
+        reply_kind: msg.reply_kind,
     })
 }
 
@@ -169,11 +182,63 @@ impl SourceView {
     }
 
     pub(super) fn matching_reply(&self, wait: &ReplyWait) -> Option<&ParsedMessage> {
+        let kind = if wait.mode == ReplyMode::Human {
+            Some(ReplyKind::Human)
+        } else {
+            None
+        };
+        let reply = self.matching_kind(wait, kind)?;
+        if wait.mode == ReplyMode::Human
+            && self.conflicting_human_id(wait, Some(&reply.id)).is_some()
+        {
+            return None;
+        }
+        Some(reply)
+    }
+
+    pub(super) fn conflicting_human_id(
+        &self,
+        wait: &ReplyWait,
+        id: Option<&str>,
+    ) -> Option<&ParsedMessage> {
+        let human = self.matching_kind_id(wait, Some(ReplyKind::Human), id)?;
+        let id = Some(human.id.as_str());
+        if self
+            .matching_kind_id(wait, Some(ReplyKind::Automatic), id)
+            .is_some()
+            || self
+                .matching_kind_id(wait, Some(ReplyKind::Unknown), id)
+                .is_some()
+        {
+            Some(human)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn matching_kind(
+        &self,
+        wait: &ReplyWait,
+        kind: Option<ReplyKind>,
+    ) -> Option<&ParsedMessage> {
+        self.matching_kind_id(wait, kind, None)
+    }
+
+    pub(super) fn matching_kind_id(
+        &self,
+        wait: &ReplyWait,
+        kind: Option<ReplyKind>,
+        id: Option<&str>,
+    ) -> Option<&ParsedMessage> {
         if !self.targets_wait(wait) {
             return None;
         }
         let mut best: Option<&ParsedMessage> = None;
         for msg in &self.messages {
+            if kind.is_some_and(|kind| msg.reply_kind != kind) || id.is_some_and(|id| msg.id != id)
+            {
+                continue;
+            }
             let account = msg.account.as_deref().unwrap_or(self.account.as_str());
             if !same_address(account, &wait.account) {
                 continue;

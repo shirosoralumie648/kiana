@@ -18,10 +18,19 @@ pub(super) fn ensure_no_pending(root: &Path, id: u32) -> Result<(), String> {
     }
 }
 
+pub(super) fn ensure_live(root: &Path, data: &Waits, id: u32) -> Result<(), String> {
+    if !data.waits.iter().any(|wait| wait.id == id) {
+        return Err(format!(
+            "未找到活动回信等待；归档记录可用 :work agenda wait history {id} 查看。"
+        ));
+    }
+    ensure_no_pending(root, id)
+}
+
 fn read_history(root: &Path, id: u32, profile: &str) -> Result<ReplyWait, String> {
     let bytes = private_bytes(&path(root, id), BYTES).map_err(|_| "无法读取这条归档记录。")?;
     let data: Waits = serde_json::from_slice(&bytes).map_err(|_| "归档记录损坏。")?;
-    if data.schema_version != 2
+    if !matches!(data.schema_version, 2 | 3 | 4)
         || data.profile != profile
         || data.waits.len() != 1
         || data.waits[0].id != id
@@ -63,7 +72,13 @@ pub(super) fn archive(root: &Path, id: u32) -> Result<String, String> {
         return Err("等待尚未结束，不能归档。".into());
     }
     let snapshot = Waits {
-        schema_version: 2,
+        schema_version: if !wait.goals.is_empty() {
+            4
+        } else if wait.mode == ReplyMode::Human {
+            3
+        } else {
+            2
+        },
         profile: data.profile.clone(),
         version: wait.revision,
         notify_inconclusive: false,
