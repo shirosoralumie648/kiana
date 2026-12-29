@@ -2,7 +2,7 @@
 // new prompt. No calendar text or private IDs go into the prompt field.
 'use strict';
 function renderAgenda(data, agenda, {body,node,button,input,field,save,status,close,draft,composing}) {
-  const {today,items,version} = agenda;
+  const {today,items,version,people=[],series=[]} = agenda;
   const change = edit => save('agenda',{action:'agenda',revision:data.revision,version,change:edit});
   const count = items.filter(row=>!row.done).length;
   const headline = node('div',undefined,'fact-title');
@@ -44,7 +44,8 @@ function renderAgenda(data, agenda, {body,node,button,input,field,save,status,cl
     event.preventDefault();
     const value = text.value.trim(), due = date.value || null;
     if (!value || new TextEncoder().encode(value).length>512) return status('事项限 1 至 512 字节的文字。',true);
-    if (items.some(row=>row.id!==itemID && !row.done && row.due===due && row.text===value)) {
+    const person = itemID ? (items.find(row=>row.id===itemID)?.person ?? null) : null;
+    if (items.some(row=>row.id!==itemID && !row.done && row.due===due && row.text===value && (row.person ?? null)===person)) {
       return status('相同日期已有这项待办。',true);
     }
     change({op:itemID ? 'change' : 'add',id:itemID,text:value,due});
@@ -63,7 +64,14 @@ function renderAgenda(data, agenda, {body,node,button,input,field,save,status,cl
     const entry = node('div',undefined,'topic agenda-item');
     const when = row.due === today ? '今天' : row.due ?? '日期未定';
     const state = row.done ? '已完成' : (row.due && row.due<today ? '已过期' : '待办');
-    entry.append(node('small',state+' · '+when),node('p',row.text));
+    const repeat = series.find(value=>value.id===row.id && value.active);
+    if (repeat) {
+      const seconds = Math.abs(repeat.offset), hours = String(Math.floor(seconds/3600)).padStart(2,'0'), minutes = String(Math.floor(seconds%3600/60)).padStart(2,'0');
+      entry.append(node('small', '重复待办 · 固定时区 '+(repeat.offset<0?'-':'+')+hours+':'+minutes+'；改期和撤销请用终端预览'));
+    }
+    const person = people.find(value=>value.id===row.person);
+    const label = person ? row.text+' · '+person.hint+' · '+person.name : row.text;
+    entry.append(node('small',state+' · '+when),node('p',label));
     const actions = node('div',undefined,'actions');
     function normal() {
       const toggle = button(row.done?'恢复待办':'标为完成',()=>change({op:row.done?'reopen':'done',id:row.id}));
