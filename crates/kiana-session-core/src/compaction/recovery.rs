@@ -411,7 +411,7 @@ fn render_files(
                 "File excerpt omitted due to recovery budget"
             };
             warnings.push(format!("{reason}: {}", snapshot.path.display()));
-            text.push_str("(no excerpt; read state can be restored if the file is unchanged)\n");
+            text.push_str("(excerpt unavailable or file changed; read the file again before relying on its contents)\n");
         }
         selected.push(RestoredFile {
             path: snapshot.path.clone(),

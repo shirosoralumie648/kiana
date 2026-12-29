@@ -782,16 +782,11 @@ impl Core {
             // 快照恢复可能要对大文件做流式指纹校验，放到 blocking 线程，避免阻塞会话。
             let read_state = Arc::clone(&self.read_state);
             let snapshots = read_snapshots.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for snapshot in &snapshots {
-                    let _ = read_state.restore_snapshot(snapshot);
-                }
-            })
-            .await;
-            // 恢复文件/技能/plan/增量作为 hidden context 注入下一次请求；不是 tool result。
+            let scoped = include_ids.is_some();
+            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped)).await.unwrap_or_default();
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
-                    files: read_snapshots.clone(),
+                    files: validated_snapshots,
                     skills: collect_called_skills(&recovery_entries, 20),
                     plan: recovery_plan,
                     deltas: collect_context_deltas(&recovery_entries),

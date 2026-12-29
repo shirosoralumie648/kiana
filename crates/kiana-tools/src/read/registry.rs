@@ -171,6 +171,25 @@ impl ReadStateRegistry {
         self.compaction_scope().restore_snapshot(snapshot)
     }
 
+    /// Restore validated snapshots, withholding excerpts whose Work ownership is unknown.
+    pub fn restore_snapshots(
+        &self,
+        mut snapshots: Vec<FileReadSnapshot>,
+        scoped: bool,
+    ) -> Vec<FileReadSnapshot> {
+        for snapshot in &mut snapshots {
+            let outcome = self.restore_snapshot(snapshot);
+            if scoped || outcome != RestoreOutcome::Restored {
+                snapshot.content_excerpt.clear();
+            }
+            if scoped {
+                // The write gate was restored above; Work cannot attribute these ranges.
+                snapshot.ranges.clear();
+            }
+        }
+        snapshots
+    }
+
     /// Remove all scopes, retaining the session identity for compaction restore.
     pub fn clear(&self) {
         self.lock().named.clear();
