@@ -149,6 +149,8 @@ flowchart TD
 
 ## 主对话与后台工作分开显示
 
+终端项目会话的 `/tasks` 显示当前选中且属于本会话的 Work 的 Fleet 助手状态，可用 `/tasks agent <助手标识>` 重新核对仍可见的助手；排队、暂停和等待确认分别标明。无 Work 归属的助手缺少分支来源，当前显示未知；观测不可用、切换会话或不能证明 Work 归属时也显示未知。此入口不涵盖工作台、其他会话或桌面列表。
+
 主对话能否继续聊，和下层是否还有助手在跑，是两件事。会话投影层的 `BackgroundProjection`（[类型](../../crates/kiana-session/src/projections/types/background.rs)、[构建](../../crates/kiana-session/src/projections/builders/background.rs)）分别记录两者：
 
 - `can_continue` 只由主对话当前轮是否结束决定；`main_turn_active` 与后台计数互不替代。
@@ -159,7 +161,7 @@ flowchart TD
 - `summary` 给出“可继续聊 · 2 个助手在跑 · 1 个等你确认”这样的文案。最后一个助手结束时只说明没有后台任务，不替代原有验收与交付结论。
 - `keep_in_list` 表示父会话是否应留在有活动的列表：主对话进行中、后台仍有运行或等待项、或状态未知时为真。
 
-当前 `fleet_api` 在变更后观测并缓存最后确认时间（[观测缓存](../../crates/kiana-server/src/daemon/ide/fleet_api/control.rs)），但 HTTP/WS 协议 schema 和终端/桌面列表尚未接入该投影，用户界面入口待后续接线。
+当前 `fleet_api` 在变更后观测并缓存最后确认时间（[观测缓存](../../crates/kiana-server/src/daemon/ide/fleet_api/control.rs)），但 HTTP/WS 协议 schema 和桌面列表尚未接入该投影；终端仅有上述当前 Work 的 `/tasks` 文本入口，跨会话列表和点击直达仍待接线。
 
 ## 从目标到可验收的交付
 
