@@ -99,6 +99,8 @@
 //! 先看 [`ContextHost`] 与 [`ExtensionContext`]（Rust 视图），再看 [`JsExtensionContext`] 的
 //! 原生方法与 `js/context.js` 的外观，最后看 `handle_context_call` 的分派与各 `spawn_*` 宿主任务。
 
+mod callback_commands;
+use callback_commands::process_callback_command;
 mod direct_tool;
 
 use std::path::{Path, PathBuf};
@@ -1037,6 +1039,15 @@ async fn run_callback_pump(
             let mut pending = lock(&pending_releases);
             std::mem::take(&mut *pending)
         };
+        // Every command already queued when a release overflowed must run before
+        // that release. Snapshot the queue length so a busy producer cannot delay
+        // releases indefinitely.
+        let queued = if pending.is_empty() { 0 } else { rx.len() };
+        for _ in 0..queued {
+            if let Ok(command) = rx.try_recv() {
+                process_callback_command(&apply, &release, command);
+            }
+        }
         for callback_id in pending {
             release.invoke(vec![HostValue::Number(callback_id as f64)]);
         }
@@ -1046,36 +1057,7 @@ async fn run_callback_pump(
             command = rx.recv() => command,
         };
         let Some(command) = command else { break };
-        match command {
-            CallbackCommand::Invoke {
-                callback_id,
-                args,
-                call_id,
-                ctx_handle,
-                record_error,
-                reply,
-            } => {
-                // 先登记等待者，再调用 JS：`applyCallback` 在回调同步抛出（或返回
-                // 已决 Promise）时会**同步**调用 `__kiana_ctx_callback_done`，之后
-                // 再登记就永远等不到结果。
-                if let Some(reply) = reply {
-                    lock(&CALLBACK_WAITERS).insert(call_id, reply);
-                }
-                let sent = apply.invoke(vec![
-                    HostValue::Number(callback_id as f64),
-                    HostValue::Json(args),
-                    HostValue::Number(call_id as f64),
-                    HostValue::Number(ctx_handle as f64),
-                    HostValue::Bool(record_error),
-                ]);
-                if !sent && let Some(reply) = lock(&CALLBACK_WAITERS).remove(&call_id) {
-                    let _ = reply.send(Err("extension runtime is shut down".to_owned()));
-                }
-            }
-            CallbackCommand::Release { callback_id } => {
-                release.invoke(vec![HostValue::Number(callback_id as f64)]);
-            }
-        }
+        process_callback_command(&apply, &release, command);
     }
 }
 
