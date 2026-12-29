@@ -299,7 +299,9 @@ fn cursor_cell(frame: &str) -> Option<(usize, usize)> {
 fn small_terminals_keep_the_banner_and_hit_targets_inside_the_card() {
     let cols = 100usize;
     for total_rows in [9usize, 10, 11, 12, 13, 14] {
-        let top = total_rows.saturating_sub(12);
+        let top = total_rows
+            .saturating_sub(12)
+            .max(total_rows.saturating_sub(8).min(2));
         let mut dialog = command_card("req-short", false);
         dialog.note_draft("正在写的草稿");
         let mut hits = Hits::new(cols.saturating_sub(1), total_rows);
@@ -317,28 +319,15 @@ fn small_terminals_keep_the_banner_and_hit_targets_inside_the_card() {
             "rows={total_rows} top={top} rows={rows:?}"
         );
         let text = rows.join("\n");
-        match top {
-            0 => {
-                assert!(
-                    !text.contains("有一条等你批准"),
-                    "rows={total_rows}: {rows:?}"
-                );
-                assert!(!text.contains("草稿："), "rows={total_rows}: {rows:?}");
-            }
-            1 => {
-                assert!(
-                    rows[0].contains("有一条等你批准"),
-                    "rows={total_rows}: {rows:?}"
-                );
-                assert!(!text.contains("草稿："), "rows={total_rows}: {rows:?}");
-            }
-            _ => {
-                assert!(rows[0].contains("草稿："), "rows={total_rows}: {rows:?}");
-                assert!(
-                    rows[1].contains("有一条等你批准"),
-                    "rows={total_rows}: {rows:?}"
-                );
-            }
+        assert!(
+            text.contains("有一条等你批准"),
+            "rows={total_rows}: {rows:?}"
+        );
+        if top >= 2 {
+            assert!(
+                rows[top - 2].contains("草稿："),
+                "rows={total_rows}: {rows:?}"
+            );
         }
         let option = rows
             .iter()
@@ -358,10 +347,57 @@ fn small_terminals_keep_the_banner_and_hit_targets_inside_the_card() {
 }
 
 #[test]
+fn narrow_and_too_short_terminals_explain_the_draft_without_exposing_actions() {
+    for (cols, total_rows) in [(24, 9), (25, 10), (24, 8)] {
+        let mut dialog = command_card("req-narrow", false);
+        dialog.note_draft("正在写的草稿");
+        let mut hits = Hits::new(cols - 1, total_rows);
+        let frame = dialog.render_into(Theme::Plain, cols, total_rows, 1, &mut hits, vec![]);
+        let rows = frame_rows(&frame, total_rows);
+        assert!(
+            rows.iter().any(|row| row.contains("Tab 切审批")),
+            "{cols}x{total_rows}: {rows:?}"
+        );
+        if total_rows == 8 {
+            assert!(!dialog.visible);
+            assert!(
+                dialog
+                    .key_at("y", total_rows, Instant::now() + Duration::from_secs(1))
+                    .is_none()
+            );
+            assert!(
+                dialog
+                    .key_at("\r", total_rows, Instant::now() + Duration::from_secs(1))
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn draft_banner_uses_the_selected_language_at_narrow_and_wide_sizes() {
+    for (locale, cols, rows, note, draft) in [
+        (Locale::Chinese, 24, 10, "Tab 切审批", "草稿："),
+        (Locale::English, 24, 10, "Tab: approval", "Draft:"),
+        (Locale::Chinese, 80, 24, "有一条等你批准", "草稿："),
+        (Locale::English, 80, 24, "Approval pending", "Draft:"),
+    ] {
+        let mut dialog = command_card("req-language", false);
+        dialog.locale = locale;
+        dialog.note_draft("hello");
+        let frame = dialog.render(Theme::Plain, cols, rows, 1);
+        assert!(frame.contains(note), "{cols}x{rows}: {frame:?}");
+        assert!(frame.contains(draft), "{cols}x{rows}: {frame:?}");
+    }
+}
+
+#[test]
 fn feedback_cursor_stays_on_the_composer_in_small_terminals() {
     let cols = 100usize;
     for total_rows in [9usize, 10, 11, 12, 13, 14] {
-        let top = total_rows.saturating_sub(12);
+        let top = total_rows
+            .saturating_sub(12)
+            .max(total_rows.saturating_sub(8).min(2));
         let mut dialog = command_card("req-feedback-short", false);
         dialog.note_draft("正在写的草稿");
         let mut hits = Hits::new(cols.saturating_sub(1), total_rows);

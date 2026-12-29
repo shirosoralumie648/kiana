@@ -425,6 +425,32 @@ fn long_change_keeps_one_removed_and_added_line_per_page_at_25_60_and_120_column
 }
 
 #[test]
+fn draft_banner_keeps_long_diff_scrollable_in_short_terminals() {
+    let old: String = (0..40).map(|i| format!("line-{i:02}-000000\n")).collect();
+    let new = old.to_uppercase();
+    let args = json!({"path":"long.txt", "edits":[{"oldText":old,"newText":new}]});
+    for (cols, rows) in [(25, 9), (80, 10), (80, 12), (80, 24)] {
+        let (_dir, mut dialog) = file_dialog(&[("long.txt", old.as_str())], "edit", args.clone());
+        dialog.note_draft("正在写的草稿");
+        let mut raw = dialog.render(Theme::Plain, cols, rows, 1);
+        assert!(strip_ansi(&raw).contains("Tab"), "{cols}x{rows}: {raw}");
+        assert!(dialog.page_height > 0, "{cols}x{rows}");
+        for _ in 0..200 {
+            if dialog.preview_full && dialog.scroll >= dialog.max_scroll {
+                break;
+            }
+            dialog.key("\x1b[6~", rows);
+            raw = dialog.render(Theme::Plain, cols, rows, 1);
+        }
+        assert!(
+            strip_ansi(&raw).contains("LINE-39-000000"),
+            "{cols}x{rows}: {raw}"
+        );
+        assert_frame_fits(&raw, rows, cols);
+    }
+}
+
+#[test]
 fn multi_block_preview_keeps_both_blocks_visible_at_25_60_and_120_columns() {
     let mut lines: Vec<String> = (0..40).map(|i| format!("line-{i:02}-000000\n")).collect();
     lines[1] = "old-first-0000\n".into();
