@@ -23,10 +23,9 @@ use tokio_util::sync::CancellationToken;
 use super::request::{reminder_message, stream_assistant_response};
 use super::run_control::RunControl;
 use super::{
-    AgentEventSink, AgentLoopError, LOOP_STOP_REASON, declare_tool_changes,
+    AgentEventSink, AgentLoopError, LOOP_STOP_REASON, RunInput, RunQueues, declare_tool_changes,
     emit_skipped_tool_result, execute_tool_calls, fail_tool_calls_from_truncated_message,
-    is_aborted, lock, model_level_to_ai, now_unix_ms, poll_steering, reasoning_or_off,
-    sync_assistant_message,
+    is_aborted, lock, model_level_to_ai, now_unix_ms, reasoning_or_off, sync_assistant_message,
 };
 use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction, usage_token_count};
 use crate::loop_guard::{LoopDetection, LoopGuardOutcome, tool_result_text};
@@ -42,6 +41,7 @@ pub(super) async fn run_loop(
     signal: Option<CancellationToken>,
     emit: AgentEventSink,
     stream_fn: StreamFn,
+    queues: RunQueues,
 ) -> Result<(), AgentLoopError> {
     let control = RunControl::new(
         config
@@ -57,6 +57,7 @@ pub(super) async fn run_loop(
         control,
         emit,
         stream_fn,
+        queues,
         last_turn: None,
         pending_messages: Vec::new(),
         edit_reminder: EditReminder::default(),
@@ -78,8 +79,9 @@ struct Run<'a> {
     control: RunControl,
     emit: AgentEventSink,
     stream_fn: StreamFn,
+    queues: RunQueues,
     last_turn: Option<AgentTurnContext>,
-    pending_messages: Vec<AgentMessage>,
+    pending_messages: Vec<RunInput>,
     edit_reminder: EditReminder,
     cross_parameter_failures: CrossParameterFailures,
     warned_unknown_cost: bool,
@@ -99,7 +101,7 @@ impl Run<'_> {
     }
 
     async fn turns(&mut self) -> Result<(), AgentLoopError> {
-        self.pending_messages = poll_steering(&self.config).await;
+        self.pending_messages = self.queues.poll_steering().await;
         loop {
             let NextTurn::Continue {
                 after_tools_or_steering,
@@ -112,10 +114,7 @@ impl Run<'_> {
                 continue;
             }
             // A queued follow-up satisfies an explicit continuation if both are present.
-            self.pending_messages = match &self.config.get_follow_up_messages {
-                Some(get_messages) => get_messages().await,
-                None => Vec::new(),
-            };
+            self.pending_messages = self.queues.poll_follow_up().await;
             if self.pending_messages.is_empty() && !explicit {
                 break;
             }
@@ -223,7 +222,7 @@ impl Run<'_> {
             return Ok(NextTurn::End);
         }
         if self.pending_messages.is_empty() {
-            self.pending_messages = poll_steering(&self.config).await;
+            self.pending_messages = self.queues.poll_steering().await;
         }
         Ok(NextTurn::Continue {
             after_tools_or_steering: more_tools || !self.pending_messages.is_empty(),
@@ -277,7 +276,12 @@ impl Run<'_> {
                 if let Some(context) = update.context {
                     self.context = context;
                 }
-                prepared_messages = update.messages.unwrap_or_default();
+                prepared_messages = update
+                    .messages
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(RunInput::from)
+                    .collect();
                 if let Some(model) = update.model {
                     self.set_model(model);
                 }
@@ -288,7 +292,7 @@ impl Run<'_> {
             // Steering that arrived during preparation goes after prepared messages. A previously
             // dequeued steering message keeps its place when the queue is in one-at-a-time mode.
             if self.pending_messages.is_empty() {
-                self.pending_messages = poll_steering(&self.config).await;
+                self.pending_messages = self.queues.poll_steering().await;
             }
             if is_aborted(&self.control.signal) {
                 return false;
@@ -303,13 +307,13 @@ impl Run<'_> {
         if prepared_messages
             .iter()
             .chain(&self.pending_messages)
-            .any(|message| message.role() == "user")
+            .any(|input| input.message.role() == "user")
         {
             self.cross_parameter_failures.reset();
         }
         prepared_messages.append(&mut self.pending_messages);
-        self.append_messages(declare_tool_changes(&self.context, &prepared_messages))
-            .await;
+        declare_tool_changes(&self.context, &mut prepared_messages);
+        self.append_messages(prepared_messages).await;
         if let Some(prepare) = &self.config.prepare_request
             && let Some(update) = prepare(
                 PrepareRequestContext {
@@ -334,7 +338,7 @@ impl Run<'_> {
         self.collect_reminders(reminders);
         // 提醒进入历史而不是只塞进这一次请求，后续请求在前一次后面纯追加。
         if !reminders.is_empty() {
-            self.append_messages(vec![reminder_message(std::mem::take(reminders))])
+            self.append_messages(vec![reminder_message(std::mem::take(reminders)).into()])
                 .await;
         }
         true
@@ -409,16 +413,9 @@ impl Run<'_> {
         self.append_messages(pending).await;
     }
 
-    async fn append_messages(&mut self, messages: Vec<AgentMessage>) {
-        for message in messages {
-            self.emit(AgentEvent::MessageStart {
-                message: message.clone(),
-            })
-            .await;
-            self.emit(AgentEvent::MessageEnd {
-                message: message.clone(),
-            })
-            .await;
+    async fn append_messages(&mut self, messages: Vec<RunInput>) {
+        for input in messages {
+            let message = input.deliver(&self.emit).await;
             self.context.messages.push(message.clone());
             self.new_messages.push(message);
         }
@@ -483,6 +480,7 @@ impl Run<'_> {
                     &self.context,
                     message,
                     &self.config,
+                    &self.queues,
                     self.control.signal.clone(),
                     &self.emit,
                 ))

@@ -46,6 +46,8 @@ use crate::types::{
 };
 
 mod argument_repair;
+mod input;
+pub(crate) use input::{GetRunInputs, RunInput, RunQueues};
 mod tool_scheduler;
 mod tool_scope;
 mod tool_suggestions;
@@ -451,11 +453,33 @@ pub fn agent_loop_continue(
 /// 新增消息，不包含原始 `context.messages`。
 pub async fn run_agent_loop(
     prompts: Vec<AgentMessage>,
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+    signal: Option<CancellationToken>,
+    stream_fn: Option<StreamFn>,
+) -> Result<Vec<AgentMessage>, AgentLoopError> {
+    let queues = RunQueues::from_config(&config);
+    run_agent_loop_with_queues(
+        prompts.into_iter().map(RunInput::from).collect(),
+        context,
+        config,
+        emit,
+        signal,
+        stream_fn,
+        queues,
+    )
+    .await
+}
+
+pub(crate) async fn run_agent_loop_with_queues(
+    mut prompts: Vec<RunInput>,
     mut context: AgentContext,
     config: AgentLoopConfig,
     emit: AgentEventSink,
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
+    queues: RunQueues,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
     // 新 prompt 开始独立的 run。续跑入口保留当前 guard 历史。
     if let Some(guard) = &config.loop_guard {
@@ -463,26 +487,27 @@ pub async fn run_agent_loop(
     }
     // 初始消息 = 调用方 prompts 加上必要的工具声明差量；它们既追加进上下文，也计入
     // 本次 run 的返回值。
-    let initial_messages = declare_tool_changes(&context, &prompts);
-    let mut new_messages: Vec<AgentMessage> = initial_messages.clone();
-    context.messages.extend(initial_messages.iter().cloned());
+    declare_tool_changes(&context, &mut prompts);
+    let mut new_messages = Vec::with_capacity(prompts.len());
 
     emit(AgentEvent::AgentStart).await;
     emit(AgentEvent::TurnStart).await;
-    // 初始消息不经过流式请求，直接成对发出 `message_start` / `message_end`。
-    for message in &initial_messages {
-        emit(AgentEvent::MessageStart {
-            message: message.clone(),
-        })
-        .await;
-        emit(AgentEvent::MessageEnd {
-            message: message.clone(),
-        })
-        .await;
+    for input in prompts {
+        new_messages.push(input.deliver(&emit).await);
     }
+    context.messages.extend(new_messages.iter().cloned());
 
     let stream_fn = resolve_stream_fn(stream_fn)?;
-    run_loop(context, &mut new_messages, config, signal, emit, stream_fn).await?;
+    run_loop(
+        context,
+        &mut new_messages,
+        config,
+        signal,
+        emit,
+        stream_fn,
+        queues,
+    )
+    .await?;
     Ok(new_messages)
 }
 
@@ -499,22 +524,33 @@ pub async fn run_agent_loop_continue(
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
+    let queues = RunQueues::from_config(&config);
+    run_agent_loop_continue_with_queues(context, config, emit, signal, stream_fn, queues).await
+}
+
+pub(crate) async fn run_agent_loop_continue_with_queues(
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+    signal: Option<CancellationToken>,
+    stream_fn: Option<StreamFn>,
+    queues: RunQueues,
+) -> Result<Vec<AgentMessage>, AgentLoopError> {
     validate_continue(&context)?;
-    let mut new_messages: Vec<AgentMessage> = Vec::new();
-    let mut current_context = context;
+    let mut new_messages = Vec::new();
 
     emit(AgentEvent::AgentStart).await;
     emit(AgentEvent::TurnStart).await;
 
     let stream_fn = resolve_stream_fn(stream_fn)?;
-    // `current_context` 之后不再使用：用 `mem::take` 把上下文按值移进 `run_loop`。
     run_loop(
-        std::mem::take(&mut current_context),
+        context,
         &mut new_messages,
         config,
         signal,
         emit,
         stream_fn,
+        queues,
     )
     .await?;
     Ok(new_messages)
@@ -589,16 +625,6 @@ fn sync_assistant_message(
     }
 }
 
-/// 轮询 steering 队列：钩子未配置时返回空列表（TS 的 `?? []`）。
-///
-/// 只负责取消息，不去重、不清空调用方持有的队列；投递与清空由 `run_loop` 完成。
-async fn poll_steering(config: &AgentLoopConfig) -> Vec<AgentMessage> {
-    match config.get_steering_messages.clone() {
-        Some(get_messages) => get_messages().await,
-        None => Vec::new(),
-    }
-}
-
 /// `config.reasoning ?? "off"`（`PrepareRequestContext.thinkingLevel`）。
 fn reasoning_or_off(config: &AgentLoopConfig) -> ModelThinkingLevel {
     config
@@ -658,35 +684,22 @@ fn ai_level_to_model(level: AiThinkingLevel) -> ModelThinkingLevel {
 /// 4. 没有 pending system 消息且差量为空 → 原样返回。
 /// 5. 否则新建一条空 system 消息承载差量，插到第一条非 system 消息之前（全是 system 时
 ///    追加到末尾）。
-///
-/// 返回值是新的 pending 消息列表；调用方负责把它逐条写进上下文与 `newMessages`。
-fn declare_tool_changes(
-    context: &AgentContext,
-    pending_messages: &[AgentMessage],
-) -> Vec<AgentMessage> {
-    // 与 TS 的 `findLast` 一致取最后一条：多个 pending system 消息时只有最后一条承载
-    // 本次差量，其余原样保留。
-    let system_index = (0..pending_messages.len())
-        .rev()
-        .find(|&index| pending_messages[index].role() == "system");
-    let no_changes = ToolStateChanges::default();
-    // 先把最后那条 system 消息复制成“无工具变更”的版本再参与回放：它自带的
-    // `toolsAdded`/`toolsRemoved` 表达的是本次意图，不属于已提交的 transcript。
-    let baseline: Vec<AgentMessage> = match system_index {
-        Some(index) => pending_messages
-            .iter()
-            .enumerate()
-            .map(|(current, item)| {
-                if current == index {
-                    with_tool_changes(&pending_messages[index], &no_changes)
-                } else {
-                    item.clone()
-                }
-            })
-            .collect(),
-        None => pending_messages.to_vec(),
-    };
-
+fn declare_tool_changes(context: &AgentContext, pending_messages: &mut Vec<RunInput>) {
+    // 仅最后一条 system 消息承载本次差量；先把它复制成无工具变更的版本再参与回放。
+    let system_index = pending_messages
+        .iter()
+        .rposition(|input| input.message.role() == "system");
+    let baseline: Vec<AgentMessage> = pending_messages
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            if Some(index) == system_index {
+                with_tool_changes(&input.message, &ToolStateChanges::default())
+            } else {
+                input.message.clone()
+            }
+        })
+        .collect();
     let transcript_messages = collect_transcript_messages(&context.messages, &baseline);
     // 回放 `context.messages` 与 baseline 里的 system 消息得到的工具集。
     let previous = get_current_tools(&transcript_messages);
@@ -700,27 +713,14 @@ fn declare_tool_changes(
     let unchanged = changes.tools_added.is_empty() && changes.tools_removed.is_empty();
 
     if let Some(index) = system_index {
-        // 调用方消息本来就没有声明任何工具变更、差量也为空时，内容原样返回（键序与额外
-        // 字段都不动）；否则把差量写回这条消息。
-        if unchanged && pending_declares_no_tool_changes(&pending_messages[index]) {
-            return pending_messages.to_vec();
+        let message = &mut pending_messages[index].message;
+        if !unchanged || !pending_declares_no_tool_changes(message) {
+            *message = with_tool_changes(message, &changes);
         }
-        return baseline
-            .into_iter()
-            .enumerate()
-            .map(|(current, item)| {
-                if current == index {
-                    with_tool_changes(&pending_messages[index], &changes)
-                } else {
-                    item
-                }
-            })
-            .collect();
+        return;
     }
-
-    // 没有 pending system 消息且差量为空：不需要声明，原样返回（不插入空 system 消息）。
     if unchanged {
-        return pending_messages.to_vec();
+        return;
     }
 
     // 有新工具需要声明：新建一条空 system 消息承载差量。
@@ -735,15 +735,7 @@ fn declare_tool_changes(
         })),
         &changes,
     );
-    let insert_index = pending_messages
-        .iter()
-        .position(|message| message.role() != "system")
-        .unwrap_or(pending_messages.len());
-    let mut declared = Vec::with_capacity(pending_messages.len() + 1);
-    declared.extend_from_slice(&pending_messages[..insert_index]);
-    declared.push(update);
-    declared.extend_from_slice(&pending_messages[insert_index..]);
-    declared
+    pending_messages.insert(0, update.into());
 }
 
 /// TS `!pending.toolsAdded?.length && !pending.toolsRemoved?.length`。
@@ -906,7 +898,7 @@ struct ExecutedToolCallBatch {
     /// 本批有结果要求本轮停下（用户无理由拒绝）；与 `terminate` 的 AND 语义分开。
     stop_turn: bool,
     /// Steering received between execution groups.
-    steering_messages: Vec<AgentMessage>,
+    steering_messages: Vec<RunInput>,
     /// First result synthesized because of steering.
     skipped_by_steering_from: Option<usize>,
 }

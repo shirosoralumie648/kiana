@@ -131,18 +131,24 @@ use kiana_ai::utils::transcript::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_loop::{AgentEventSink, AgentLoopError, run_agent_loop, run_agent_loop_continue};
+use crate::agent_loop::{
+    AgentEventSink, AgentLoopError, GetRunInputs, RunInput, RunQueues,
+    run_agent_loop_continue_with_queues, run_agent_loop_with_queues,
+};
 use crate::stream_fn::{DefaultStreamFnError, require_default_stream_fn};
 use crate::types::{
     AfterToolCallFn, AgentContext, AgentEvent, AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage,
     AgentState, AgentTool, BeforeToolCallFn, BoxFuture, DEFAULT_MAX_TOOL_CONCURRENCY, FinishTurnFn,
-    GetApiKeyFn, GetMessagesFn, JsonValue, PrepareNextTurnContext, PrepareNextTurnFn,
-    PrepareRequestFn, StreamFn, StreamFnGuard, ThinkingLevel, ToolExecutionMode,
-    TransformContextFn,
+    GetApiKeyFn, JsonValue, PrepareNextTurnContext, PrepareNextTurnFn, PrepareRequestFn, StreamFn,
+    StreamFnGuard, ThinkingLevel, ToolExecutionMode, TransformContextFn,
 };
 
 pub mod custom_projection;
+mod pending_queue;
 mod run;
+
+use pending_queue::PendingMessageQueue;
+pub use pending_queue::{PendingMessageId, PendingMessageKind};
 
 // TS: `export type { QueueMode } from "./types.ts";`
 pub use crate::types::QueueMode;
@@ -549,94 +555,6 @@ pub enum AgentError {
     Loop(#[from] AgentLoopError),
 }
 
-// ---------------------------------------------------------------------------
-// PendingMessageQueue
-// ---------------------------------------------------------------------------
-
-/// Identifies a pending message independently of its contents or position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PendingMessageId(u64);
-
-impl PendingMessageId {
-    pub fn next() -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
-    }
-}
-
-/// Determines when a pending message is delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingMessageKind {
-    Steering,
-    FollowUp,
-}
-
-#[derive(Debug, Clone)]
-struct PendingMessage {
-    id: Option<PendingMessageId>,
-    message: AgentMessage,
-}
-
-/// `PendingMessageQueue`：steering / follow-up 队列。
-///
-/// 先进先出，不做去重或合并。`mode` 只在 `peek` / `drain` 时生效：`"all"` 一次取走全部，
-/// `"one-at-a-time"` 只取队首一条并把其余留在队列里；修改 mode 会立刻改变之后每次
-/// `drain` 的批量大小（已入队的消息不受影响）。
-#[derive(Debug, Clone)]
-struct PendingMessageQueue {
-    messages: Vec<PendingMessage>,
-    mode: QueueMode,
-}
-
-impl PendingMessageQueue {
-    fn new(mode: QueueMode) -> Self {
-        Self {
-            messages: Vec::new(),
-            mode,
-        }
-    }
-
-    fn enqueue(&mut self, message: AgentMessage, id: Option<PendingMessageId>) {
-        self.messages.push(PendingMessage { id, message });
-    }
-
-    fn has_items(&self) -> bool {
-        !self.messages.is_empty()
-    }
-
-    fn batch_len(&self) -> usize {
-        match self.mode {
-            QueueMode::All => self.messages.len(),
-            QueueMode::OneAtATime => self.messages.len().min(1),
-        }
-    }
-
-    fn peek(&self) -> Vec<AgentMessage> {
-        self.messages[..self.batch_len()]
-            .iter()
-            .map(|entry| entry.message.clone())
-            .collect()
-    }
-
-    fn drain(&mut self) -> Vec<AgentMessage> {
-        self.messages
-            .drain(..self.batch_len())
-            .map(|entry| entry.message)
-            .collect()
-    }
-
-    fn clear(&mut self) {
-        self.messages.clear();
-    }
-
-    fn tracked<T>(&self, project: &impl Fn(PendingMessageId, &AgentMessage) -> T) -> Vec<T> {
-        self.messages
-            .iter()
-            .filter_map(|entry| entry.id.map(|id| project(id, &entry.message)))
-            .collect()
-    }
-}
-
 /// Pending inputs are chosen only after the executor claims the run slot.
 enum PromptMessages {
     Fixed(Vec<AgentMessage>),
@@ -644,9 +562,9 @@ enum PromptMessages {
 }
 
 impl PromptMessages {
-    fn take(self, skip_initial_steering: &AtomicBool) -> Option<Vec<AgentMessage>> {
+    fn take(self, skip_initial_steering: &AtomicBool) -> Option<Vec<RunInput>> {
         match self {
-            Self::Fixed(messages) => Some(messages),
+            Self::Fixed(messages) => Some(messages.into_iter().map(RunInput::from).collect()),
             Self::Pending(inner) => {
                 let mut steering = lock(&inner.steering_queue);
                 if steering.has_items() {
@@ -1256,12 +1174,12 @@ impl Agent {
 
     /// `steer(message)`：在当前 assistant turn 结束后注入。
     pub fn steer(&self, message: AgentMessage) {
-        lock(&self.inner.steering_queue).enqueue(message, None);
+        lock(&self.inner.steering_queue).enqueue(message.into(), None);
     }
 
     /// Queues a message for after the active run would otherwise stop.
     pub fn follow_up(&self, message: AgentMessage) {
-        lock(&self.inner.follow_up_queue).enqueue(message, None);
+        lock(&self.inner.follow_up_queue).enqueue(message.into(), None);
     }
 
     fn pending_queue(&self, kind: PendingMessageKind) -> &Mutex<PendingMessageQueue> {
@@ -1277,8 +1195,23 @@ impl Agent {
         kind: PendingMessageKind,
         message: AgentMessage,
     ) -> PendingMessageId {
+        self.enqueue_tracked_input(kind, message.into())
+    }
+
+    /// Queues an editable message and invokes the callback once when the run
+    /// appends it to the transcript. The flag reports whether it was edited.
+    pub fn enqueue_tracked_message_with_delivery(
+        &self,
+        kind: PendingMessageKind,
+        message: AgentMessage,
+        on_delivery: impl FnOnce(&AgentMessage, bool) + Send + Sync + 'static,
+    ) -> PendingMessageId {
+        self.enqueue_tracked_input(kind, RunInput::with_delivery(message, on_delivery))
+    }
+
+    fn enqueue_tracked_input(&self, kind: PendingMessageKind, input: RunInput) -> PendingMessageId {
         let id = PendingMessageId::next();
-        lock(self.pending_queue(kind)).enqueue(message, Some(id));
+        lock(self.pending_queue(kind)).enqueue(input, Some(id));
         id
     }
 
@@ -1316,7 +1249,8 @@ impl Agent {
         let Some(entry) = queue.messages.iter_mut().find(|entry| entry.id == Some(id)) else {
             return false;
         };
-        edit(&mut entry.message);
+        edit(&mut entry.input.message);
+        entry.input.edited = true;
         true
     }
 
@@ -1589,7 +1523,8 @@ impl Agent {
     ) -> BoxFuture<'static, Result<(), AgentError>> {
         let context = self.create_context_snapshot();
         let skip_initial_steering = Arc::new(AtomicBool::new(false));
-        let config = self.create_loop_config(Arc::clone(&skip_initial_steering));
+        let config = self.create_loop_config();
+        let queues = self.create_run_queues(Arc::clone(&skip_initial_steering));
         let stream_function = self.stream_function();
         let error_slot: Arc<Mutex<Option<AgentError>>> = Arc::new(Mutex::new(None));
         let sink = self.event_sink(error_slot.clone());
@@ -1599,13 +1534,14 @@ impl Agent {
                     // The last queued input was removed before the executor could drain it.
                     return Ok(());
                 };
-                let outcome = run_agent_loop(
+                let outcome = run_agent_loop_with_queues(
                     messages,
                     context,
                     config,
                     sink,
                     Some(signal),
                     Some(stream_function),
+                    queues,
                 )
                 .await
                 .map(|_| ())
@@ -1619,18 +1555,20 @@ impl Agent {
     /// `runContinuation()`。
     fn run_continuation(&self) -> BoxFuture<'static, Result<(), AgentError>> {
         let context = self.create_context_snapshot();
-        let config = self.create_loop_config(Arc::new(AtomicBool::new(false)));
+        let config = self.create_loop_config();
+        let queues = self.create_run_queues(Arc::new(AtomicBool::new(false)));
         let stream_function = self.stream_function();
         let error_slot: Arc<Mutex<Option<AgentError>>> = Arc::new(Mutex::new(None));
         let sink = self.event_sink(error_slot.clone());
         let executor: RunExecutor = Box::new(move |signal| {
             Box::pin(async move {
-                let outcome = run_agent_loop_continue(
+                let outcome = run_agent_loop_continue_with_queues(
                     context,
                     config,
                     sink,
                     Some(signal),
                     Some(stream_function),
+                    queues,
                 )
                 .await
                 .map(|_| ())
@@ -1693,19 +1631,42 @@ impl Agent {
         })
     }
 
+    fn create_run_queues(&self, skip: Arc<AtomicBool>) -> RunQueues {
+        // `getSteeringMessages`：首个轮询在 `skipInitialSteeringPoll` 时返回空。
+        let steering_inner = Arc::clone(&self.inner);
+        let get_steering_messages: GetRunInputs = Arc::new(move || {
+            let inner = Arc::clone(&steering_inner);
+            let skip = Arc::clone(&skip);
+            Box::pin(async move {
+                if skip.swap(false, Ordering::SeqCst) {
+                    return Vec::new();
+                }
+                lock(&inner.steering_queue).drain()
+            })
+        });
+        let follow_up_inner = Arc::clone(&self.inner);
+        let get_follow_up_messages: GetRunInputs = Arc::new(move || {
+            let inner = Arc::clone(&follow_up_inner);
+            Box::pin(async move { lock(&inner.follow_up_queue).drain() })
+        });
+
+        RunQueues {
+            steering: Some(get_steering_messages),
+            follow_up: Some(get_follow_up_messages),
+        }
+    }
+
     /// `createLoopConfig(options)`：逐字段转发到 [`AgentLoopConfig`]。
     ///
     /// 在 run 启动时调用一次：配置与模型在这里被快照，因此 run 中的 `set_*` 不影响本轮
-    /// （`prepareNextTurn*` 的实现另行重读配置）。`getSteeringMessages` /
-    /// `getFollowUpMessages` 闭包持有 `AgentInner`，每次被循环调用时都读取**当前**队列，
-    /// 所以 run 中 `steer` / `follow_up` 入队的消息仍会被后续轮次取到。
-    fn create_loop_config(&self, skip: Arc<AtomicBool>) -> AgentLoopConfig {
+    /// （`prepareNextTurn*` 的实现另行重读配置）。
+    fn create_loop_config(&self) -> AgentLoopConfig {
         let config = lock(&self.inner.config).clone();
         let state = lock(&self.inner.state);
         let reasoning = to_ai_thinking_level(state.thinking_level);
         let model = state.model.clone().unwrap_or_else(default_model);
         drop(state);
-        // 队列与 prepareNextTurn 闭包在被调用时才取锁。
+        // prepareNextTurn 闭包在被调用时才取锁。
         // 流选项的 base 承载身份、会话、传输、重试上限与 provider 回调。
         let mut options = SimpleStreamOptions {
             reasoning,
@@ -1723,24 +1684,6 @@ impl Agent {
             on_provider_stream_event: config.on_provider_stream_event.clone(),
             ..Default::default()
         };
-
-        // `getSteeringMessages`：首个轮询在 `skipInitialSteeringPoll` 时返回空。
-        let steering_inner = Arc::clone(&self.inner);
-        let get_steering_messages: GetMessagesFn = Arc::new(move || {
-            let inner = Arc::clone(&steering_inner);
-            let skip = Arc::clone(&skip);
-            Box::pin(async move {
-                if skip.swap(false, Ordering::SeqCst) {
-                    return Vec::new();
-                }
-                lock(&inner.steering_queue).drain()
-            })
-        });
-        let follow_up_inner = Arc::clone(&self.inner);
-        let get_follow_up_messages: GetMessagesFn = Arc::new(move || {
-            let inner = Arc::clone(&follow_up_inner);
-            Box::pin(async move { lock(&inner.follow_up_queue).drain() })
-        });
 
         // `prepareNextTurn`：是否提供闭包在 config 创建时决定（TS 的三元条件），但闭包内部
         // **每次调用**都重新读取 `this.prepareNextTurnWithContext` / `this.prepareNextTurn`
@@ -1786,8 +1729,8 @@ impl Agent {
             finish_turn: config.finish_turn,
             prepare_request: config.prepare_request,
             prepare_next_turn,
-            get_steering_messages: Some(get_steering_messages),
-            get_follow_up_messages: Some(get_follow_up_messages),
+            get_steering_messages: None,
+            get_follow_up_messages: None,
             tool_execution: Some(config.tool_execution),
             max_tool_concurrency: config.max_tool_concurrency,
             post_edit_reminder_threshold: config.post_edit_reminder_threshold,
@@ -2239,14 +2182,14 @@ impl WeakAgent {
     /// 见 [`Agent::steer`]。
     pub fn steer(&self, message: AgentMessage) {
         if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.steering_queue).enqueue(message, None);
+            lock(&inner.steering_queue).enqueue(message.into(), None);
         }
     }
 
     /// 见 [`Agent::follow_up`]。
     pub fn follow_up(&self, message: AgentMessage) {
         if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.follow_up_queue).enqueue(message, None);
+            lock(&inner.follow_up_queue).enqueue(message.into(), None);
         }
     }
 

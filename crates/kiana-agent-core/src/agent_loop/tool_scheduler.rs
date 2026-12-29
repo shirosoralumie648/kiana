@@ -15,11 +15,11 @@ use super::argument_repair::{RepairedToolCall, repair_tool_call};
 use super::{
     AgentContext, AgentEvent, AgentEventSink, AgentLoopConfig, AgentTool, AssistantMessage,
     CancellationToken, ExecutedToolCallBatch, FinalizedToolCallOutcome, PrepaidToolUsage,
-    PreparedToolCall, ToolCallHooks, ToolExecutionScope, append_note_to_result, arguments_to_json,
-    create_error_tool_result, create_tool_result_message, emit_skipped_tool_result,
-    emit_tool_execution_end, emit_tool_execution_update, emit_tool_result_message,
-    execute_prepared_tool_call, finalize_executed_tool_call, is_aborted, lock, poll_steering,
-    prepare_tool_call, tool_call_at, tool_call_content_indices,
+    PreparedToolCall, RunQueues, ToolCallHooks, ToolExecutionScope, append_note_to_result,
+    arguments_to_json, create_error_tool_result, create_tool_result_message,
+    emit_skipped_tool_result, emit_tool_execution_end, emit_tool_execution_update,
+    emit_tool_result_message, execute_prepared_tool_call, finalize_executed_tool_call, is_aborted,
+    lock, prepare_tool_call, tool_call_at, tool_call_content_indices,
 };
 use crate::types::{ConcurrencySafety, JsonValue, ToolExecutionMode};
 
@@ -30,6 +30,7 @@ pub(super) async fn execute_tool_calls(
     context: &AgentContext,
     assistant: &mut AssistantMessage,
     config: &AgentLoopConfig,
+    queues: &RunQueues,
     signal: Option<CancellationToken>,
     emit: &AgentEventSink,
 ) -> ExecutedToolCallBatch {
@@ -44,7 +45,7 @@ pub(super) async fn execute_tool_calls(
         tool_context: Arc::new(context.clone()),
         service_limits: Mutex::new(HashMap::new()),
     };
-    scheduler.run(assistant, config).await
+    scheduler.run(assistant, queues).await
 }
 
 struct ToolScheduler<'a> {
@@ -63,7 +64,7 @@ impl ToolScheduler<'_> {
     async fn run(
         &self,
         assistant: &mut AssistantMessage,
-        config: &AgentLoopConfig,
+        queues: &RunQueues,
     ) -> ExecutedToolCallBatch {
         let indices = tool_call_content_indices(assistant);
         let mut batch = ExecutedToolCallBatch {
@@ -81,7 +82,7 @@ impl ToolScheduler<'_> {
         while deferred.is_some() || next < indices.len() {
             if !batch.messages.is_empty() && !is_aborted(&self.signal) {
                 batch.steering_messages =
-                    wait_or_cancel(poll_steering(config), self.signal.as_ref())
+                    wait_or_cancel(queues.poll_steering(), self.signal.as_ref())
                         .await
                         .unwrap_or_default();
             }
