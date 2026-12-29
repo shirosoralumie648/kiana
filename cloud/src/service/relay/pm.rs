@@ -638,10 +638,15 @@ impl Account {
         if let Some(operation) = planned_operation {
             let _ = self.plan_finish(&operation).await;
         }
-        if desk.tickets.iter().any(|t| t.state.active()) {
+        if desk
+            .tickets
+            .iter()
+            .any(|t| t.state.active() || !t.approval_receipts.is_empty())
+        {
             self.schedule().await?;
         }
-        for job in out {
+        for mut job in out {
+            self.upgrade_approval(&desk, &mut job)?;
             if let Err(err) = self.send_job(&job).await {
                 match &job.frame {
                     Frame::TaskDispatch(t) => {
@@ -661,6 +666,51 @@ impl Account {
             }
         }
         json(self.snapshot_with_planner(&desk, &devices).await)
+    }
+
+    fn upgrade_approval(&self, desk: &Desk, job: &mut Outbound) -> Api<()> {
+        let Frame::StreamChunk {
+            task_id, content, ..
+        } = &job.frame
+        else {
+            return Ok(());
+        };
+        let Ok(WorkMessage::ApprovalDecision {
+            request_id,
+            decision,
+            reason,
+        }) = WorkMessage::parse(content)
+        else {
+            return Ok(());
+        };
+        let Some(peer) = self.socket(&job.device).ok().and_then(|ws| identity(&ws)) else {
+            return Ok(());
+        };
+        if !peer.approval_v2.iter().any(|task| task == task_id) {
+            return Ok(());
+        }
+        let pending = desk
+            .ticket(task_id)
+            .and_then(|ticket| {
+                ticket
+                    .pending_approvals
+                    .iter()
+                    .find(|p| p.request_id == request_id && p.decision == decision)
+            })
+            .ok_or(INVALID)?;
+        let Some(instance_id) = pending.instance_id.clone() else {
+            return Ok(());
+        };
+        job.frame = WorkMessage::ApprovalDecisionV2 {
+            request_id,
+            instance_id,
+            decision_id: pending.decision_id.clone(),
+            decision,
+            reason,
+        }
+        .frame(task_id)
+        .map_err(|_| INVALID)?;
+        Ok(())
     }
 
     async fn send_job(&self, job: &Outbound) -> Api<()> {
@@ -713,7 +763,17 @@ impl Account {
                 .get::<Route>(&format!("route/{}", digest(id)))
                 .await?
                 .ok_or(EXPIRED)?;
-            if route.finished
+            let late_control = if let Frame::StreamChunk { content, .. } = &job.frame {
+                matches!(
+                    WorkMessage::parse(content),
+                    Ok(WorkMessage::ApprovalCapabilityProbeV2 {}
+                        | WorkMessage::ApprovalReceiptAckV2 { .. })
+                )
+            } else {
+                false
+            };
+            if (route.finished && !late_control)
+                || route.expires <= now()
                 || route.from != PM
                 || route.destination(PM, &job.frame) != Some(job.device.as_str())
             {
@@ -746,6 +806,31 @@ impl Account {
         let desk = core::receive(self, device, frame, at)
             .await
             .map_err(fault)?;
+        if let Frame::StreamChunk {
+            task_id, content, ..
+        } = frame
+            && let Ok(WorkMessage::ApprovalResultV2 {
+                request_id,
+                decision_id,
+                outcome,
+            }) = WorkMessage::parse(content)
+            && desk.ticket(task_id).is_some_and(|ticket| {
+                ticket.expires_at > now()
+                    && ticket.knows_approval_receipt(&request_id, &decision_id, outcome)
+            })
+        {
+            let ack = WorkMessage::ApprovalReceiptAckV2 {
+                request_id,
+                decision_id,
+            }
+            .frame(task_id)
+            .map_err(|_| INVALID)?;
+            self.send_job(&Outbound {
+                device: device.to_owned(),
+                frame: ack,
+            })
+            .await?;
+        }
         if let Some((task_id, request_id, tool)) = closed
             && desk.ticket(&task_id).is_some_and(|ticket| {
                 ticket
@@ -778,6 +863,9 @@ impl Account {
         for job in out {
             let _ = self.send_job(&job).await;
         }
-        Ok(desk.tickets.iter().any(|t| t.state.active()))
+        Ok(desk
+            .tickets
+            .iter()
+            .any(|t| t.state.active() || !t.approval_receipts.is_empty()))
     }
 }

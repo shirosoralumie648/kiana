@@ -30,7 +30,7 @@ type Reply = oneshot::Sender<bool>;
 #[derive(Clone)]
 pub(super) struct Gateway {
     cards: Arc<std::sync::Mutex<Vec<WorkApproval>>>,
-    queue: mpsc::Sender<(ApprovalDecide, Reply)>,
+    queue: mpsc::Sender<(ApprovalDecide, Option<WorkApproval>, Reply)>,
 }
 
 impl Gateway {
@@ -69,11 +69,11 @@ impl Gateway {
                 Ok(bytes) => bytes,
                 Err(reply) => return *reply,
             };
-        let Some((id, decision)) = parse_decision(&bytes) else {
+        let Some((id, decision, card)) = parse_decision(&bytes) else {
             return text_response(StatusCode::BAD_REQUEST, "invalid decision");
         };
         let (reply, done) = oneshot::channel();
-        if self.queue.try_send((decision, reply)).is_err() {
+        if self.queue.try_send((decision, card, reply)).is_err() {
             return text_response(StatusCode::SERVICE_UNAVAILABLE, "busy");
         }
         tokio::select! {
@@ -87,16 +87,27 @@ impl Gateway {
     }
 }
 
-fn parse_decision(bytes: &[u8]) -> Option<(String, ApprovalDecide)> {
+fn parse_decision(bytes: &[u8]) -> Option<(String, ApprovalDecide, Option<WorkApproval>)> {
     if bytes.len() > 4096 {
         return None;
     }
-    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    let card = value
+        .as_object_mut()?
+        .remove("displayed_card")
+        .map(serde_json::from_value)
+        .transpose()
+        .ok()?;
     if value["schema_version"] != SCHEMA_VERSION {
         return None;
     }
     let request: RpcRequest = serde_json::from_value(value).ok()?;
-    if request.method != "approval.decide" || request.v != TRANSPORT_VERSION {
+    if !matches!(
+        request.method.as_str(),
+        "approval.decide" | "approval.decide.bound"
+    ) || (card.is_some() && request.method != "approval.decide.bound")
+        || request.v != TRANSPORT_VERSION
+    {
         return None;
     }
     let decision: ApprovalDecide = serde_json::from_value(Value::Object(request.params)).ok()?;
@@ -115,7 +126,7 @@ fn parse_decision(bytes: &[u8]) -> Option<(String, ApprovalDecide)> {
     {
         return None;
     }
-    Some((request.id, decision))
+    Some((request.id, decision, card))
 }
 
 fn ticket_scope(card: &WorkApproval) -> GrantPreview {
@@ -208,6 +219,7 @@ impl Channel {
         };
         Some(WorkApproval {
             request_id: record.approval_id.clone(),
+            instance_id: Some(session.approval_instance_id(view)?),
             ticket_id: ticket_id.to_owned(),
             project,
             work_id: record.work_id,
@@ -248,7 +260,13 @@ impl Owner {
                 && run == &card.run_id
                 && self
                     .session
-                    .approve_ticket_call(&card.request_id, &card.ticket_id, source)
+                    .decide_work_bound(
+                        &view,
+                        card.instance_id.as_deref().unwrap_or_default(),
+                        ApprovalDecisionKind::Approved,
+                        &format!("ticket:{}:{source}", card.ticket_id),
+                        None,
+                    )
                     .await
                     .is_ok()
             {
@@ -277,30 +295,45 @@ impl Owner {
         *crate::lock_unpoisoned(&self.gateway.cards) = cards;
     }
 
-    async fn decide(&mut self, request: ApprovalDecide) -> bool {
+    async fn decide(&mut self, request: ApprovalDecide, displayed: Option<WorkApproval>) -> bool {
         let id = &request.approval_id;
-        let Some(card) = self
+        let Some(view) = self
             .session
             .pending_approvals(false)
             .await
             .into_iter()
             .find(|view| &view.record.approval_id == id)
-            .and_then(|view| self.owner.card(&self.session, &view))
         else {
             return false;
         };
+        let Some(card) = self.owner.card(&self.session, &view) else {
+            return false;
+        };
+        // Legacy clients cannot establish which card was displayed; fail closed.
+        if displayed.as_ref() != Some(&card) {
+            return false;
+        }
         let Some(decision) = choice(&card, &request) else {
             return false;
         };
-        let result = match decision {
-            WorkDecision::Once => self.session.approve_work(id).await,
-            WorkDecision::Ticket => {
-                self.session
-                    .approve_ticket_call(id, &card.ticket_id, id)
-                    .await
-            }
-            WorkDecision::Deny => self.session.deny_work(id, request.reason).await,
+        let (kind, actor) = match decision {
+            WorkDecision::Once => (ApprovalDecisionKind::Approved, "user".to_string()),
+            WorkDecision::Ticket => (
+                ApprovalDecisionKind::Approved,
+                format!("ticket:{}:{id}", card.ticket_id),
+            ),
+            WorkDecision::Deny => (ApprovalDecisionKind::Denied, "user".to_string()),
         };
+        let result = self
+            .session
+            .decide_work_bound(
+                &view,
+                card.instance_id.as_deref().unwrap_or_default(),
+                kind,
+                &actor,
+                request.reason,
+            )
+            .await;
         let Some(applied) = result.ok().and_then(|view| view.decision) else {
             return false;
         };
@@ -321,7 +354,7 @@ impl Owner {
 
     async fn drive(
         mut self,
-        mut queue: mpsc::Receiver<(ApprovalDecide, Reply)>,
+        mut queue: mpsc::Receiver<(ApprovalDecide, Option<WorkApproval>, Reply)>,
         changed: Arc<Notify>,
         stop: CancellationToken,
     ) {
@@ -331,9 +364,9 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
-                Some((decision, reply)) = queue.recv() => {
+                Some((decision, card, reply)) = queue.recv() => {
                     if !reply.is_closed() {
-                        let applied = self.decide(decision).await;
+                        let applied = self.decide(decision, card).await;
                         self.refresh().await;
                         let _ = reply.send(applied);
                     }
@@ -445,6 +478,46 @@ async fn bind_channel(
 #[cfg(test)]
 mod reason_tests {
     use super::*;
+
+    #[test]
+    fn bound_method_carries_the_displayed_card_and_legacy_cannot_smuggle_one() {
+        let card = WorkApproval {
+            request_id: "request".into(),
+            instance_id: Some("instance".into()),
+            ticket_id: "ticket".into(),
+            project: "project".into(),
+            work_id: 1,
+            run_id: "run".into(),
+            tool: "read".into(),
+            summary: "A".into(),
+            reason: "review".into(),
+            expires_at: now_ms() + 60_000,
+            allow_once: true,
+            allow_ticket: false,
+        };
+        let params = ApprovalDecide {
+            approval_id: "request".into(),
+            decision_seq: 0,
+            decision: ApprovalDecision::AllowOnce,
+            scope: None,
+            reason: None,
+            idempotency_key: None,
+        };
+        let mut request = json!({"v":TRANSPORT_VERSION,"schema_version":SCHEMA_VERSION,
+            "method":"approval.decide.bound","id":"request","params":params,"displayed_card":card});
+        let bytes = kiana_json::stringify_native(&request).into_bytes();
+        let (_, _, received) = parse_decision(&bytes).unwrap();
+        assert_eq!(received.as_ref(), Some(&card));
+        request["method"] = json!("approval.decide");
+        assert!(parse_decision(kiana_json::stringify_native(&request).as_bytes()).is_none());
+        request.as_object_mut().unwrap().remove("displayed_card");
+        assert!(
+            parse_decision(kiana_json::stringify_native(&request).as_bytes())
+                .unwrap()
+                .2
+                .is_none()
+        );
+    }
 
     #[test]
     fn device_parser_and_relay_validator_accept_the_same_reason() {

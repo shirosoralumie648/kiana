@@ -79,6 +79,9 @@ struct Identity {
     expires: u64,
     #[serde(default)]
     last_seen_at: u64,
+    /// Task capabilities belong to this socket, never to a later connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approval_v2: Vec<String>,
 }
 
 #[durable_object]
@@ -215,6 +218,7 @@ impl Account {
         let desk = self.state.id().to_string();
         let mut batch = Vec::new();
         for table in [
+            "pm_console_snapshots_v3",
             "pm_console_snapshots_v2",
             "pm_console_snapshots",
             "pm_console_messages",
@@ -357,6 +361,7 @@ impl Account {
                         device,
                         expires,
                         last_seen_at: now(),
+                        approval_v2: Vec::new(),
                     },
                 )
                 .await
@@ -408,6 +413,7 @@ impl Account {
         )?;
         self.schedule().await?;
         self.flush_pending_cancels(Some(id), true).await?;
+        self.probe_approvals(id, &pair.server).await;
         self.changed();
         super::ops::relay_connected();
         Ok(Response::from_websocket(pair.client)?)
@@ -456,6 +462,39 @@ impl Account {
             );
         }
         Ok(())
+    }
+
+    async fn probe_approvals(&self, device: &str, socket: &WebSocket) {
+        let _guard = self.pm_lock.lock().await;
+        let desk = match self.read_pm_snapshot().await {
+            Ok(desk) => desk,
+            Err(_) => {
+                worker::console_warn!("approval capability probe: account state unavailable");
+                return;
+            }
+        };
+        for ticket in desk.tickets.iter().filter(|t| {
+            t.device.as_deref() == Some(device)
+                && t.expires_at > now()
+                && (t.state.active() || !t.pending_approvals.is_empty())
+        }) {
+            let key = format!("route/{}", digest(&ticket.task_id));
+            let route = self.state.storage().get::<Route>(&key).await;
+            let Ok(Some(route)) = route else {
+                continue;
+            };
+            if route.from != pm::PM || route.to != device || !route.work || route.expires <= now() {
+                continue;
+            }
+            match (WorkMessage::ApprovalCapabilityProbeV2 {}).frame(&ticket.task_id) {
+                Ok(frame) => {
+                    if send(socket, &frame).is_err() {
+                        worker::console_warn!("approval capability probe: send failed");
+                    }
+                }
+                Err(_) => worker::console_warn!("approval capability probe: invalid frame"),
+            }
+        }
     }
 
     async fn revoked(&self, id: &str) -> worker::Result<bool> {
@@ -509,17 +548,56 @@ impl Account {
             .destination(id, &frame)
             .ok_or(Fault(409, "invalid_direction"))?;
         let terminal = matches!(frame, Frame::TaskResult { .. });
-        if route.finished {
-            if terminal && route.work {
-                return Self::ack(ws, task);
-            }
-            return Err(EXPIRED);
+        if route.finished && terminal && route.work {
+            return Self::ack(ws, task);
         }
         if route.expires <= now() {
             return Err(EXPIRED);
         }
+        let approval_message = if let Frame::StreamChunk { content, .. } = &frame {
+            WorkMessage::parse(content).ok()
+        } else {
+            None
+        };
+        let late_control = recipient == pm::PM
+            && route.work
+            && matches!(
+                approval_message.as_ref(),
+                Some(WorkMessage::ApprovalResultV2 { .. } | WorkMessage::ApprovalCapabilityV2 {})
+            );
+        if route.finished && !late_control {
+            return Err(EXPIRED);
+        }
+        if recipient == pm::PM
+            && matches!(
+                approval_message.as_ref(),
+                Some(WorkMessage::ApprovalCapabilityV2 {})
+            )
+        {
+            if !peer.approval_v2.iter().any(|known| known == task) {
+                if peer.approval_v2.len() >= 64 {
+                    peer.approval_v2.remove(0);
+                }
+                peer.approval_v2.push(task.to_owned());
+                ws.serialize_attachment(&peer)?;
+            }
+            return Ok(());
+        }
         if recipient == pm::PM {
             self.pm_reply(id, &frame).await?;
+            if !route.finished
+                && matches!(
+                    approval_message.as_ref(),
+                    Some(WorkMessage::TaskStatus { .. } | WorkMessage::ApprovalRequest(_))
+                )
+            {
+                let probe = WorkMessage::ApprovalCapabilityProbeV2 {}
+                    .frame(task)
+                    .map_err(|_| INVALID)?;
+                if send(ws, &probe).is_err() {
+                    worker::console_warn!("approval capability probe: send failed");
+                }
+            }
         } else {
             let target = self.socket(recipient)?;
             send(&target, &frame)?;

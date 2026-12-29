@@ -97,8 +97,12 @@ function approvalQueue(view) {
 }
 function approvalState(card, view, now = Date.now()) {
   if (!card) return 'gone';
-  const found = (view?.tickets || []).some(task => (task.approvals || []).some(item => item.requestId === card.requestId));
-  if (!found) return 'gone';
+  const owner = (view?.tickets || []).find(task => (task.approvals || []).some(item =>
+    item.requestId === card.requestId && item.ticketId === card.ticketId && item.runId === card.runId &&
+    item.instanceId && item.instanceId === card.instanceId));
+  if (!owner) return 'gone';
+  if ((owner.pendingApprovals || []).some(item => item.requestId === card.requestId)
+      || (owner.uncertainApprovals || []).includes(card.requestId)) return 'pending';
   return Number(card.expiresAt) <= now ? 'expired' : 'active';
 }
 function activeApproval(view, now = Date.now()) {
@@ -127,7 +131,7 @@ function reasonOk(text) {
   return true;
 }
 function decideAction(task, card, decision, reason) {
-  const action = {type: 'decide', taskId: task.taskId, requestId: card.requestId, decision, confirmed: true};
+  const action = {type: 'decide', taskId: task.taskId, requestId: card.requestId, instanceId: card.instanceId, decision, confirmed: true};
   if (decision === 'deny') action.reason = String(reason ?? '');
   return action;
 }
@@ -279,7 +283,7 @@ function startApprovalTicker() {
 }
 
 const live = t => ['queued','running'].includes(t.state);
-const waiting = t => !!t.attention || t.approvals.length > 0;
+const waiting = t => !!t.attention || t.approvals.length > 0 || (t.pendingApprovals || []).length > 0 || (t.uncertainApprovals || []).length > 0;
 const rights = t => t.network ? pmText("写入、执行和联网","Writes, commands and network") :
   ({read:pmText("只读","Read-only"),write:pmText("写入","Write"),execute:pmText("写入和执行","Write and run commands")})[t.access];
 const attention = {
@@ -522,8 +526,12 @@ function ticket(task,opened) {
   const item=node('details'), summary=node('summary'), top=node('div',undefined,'item-head');
   item.dataset.task=task.taskId;
   item.open=opened;
+  const availableCount=task.approvals.filter(card=>approvalState(card,view)==='active').length;
+  const pendingCount=new Set([...(task.pendingApprovals||[]).map(p=>p.requestId),...(task.uncertainApprovals||[])]).size;
+  const label=availableCount?pmText("待审批","Waiting for approval"):
+    pendingCount?pmText("审批状态未知","Approval status unknown"):states[task.state];
   top.append(node('span',task.project||pmText("待选项目","Select a project"),'alias'),node('span',
-    task.approvals.length?pmText("待审批","Waiting for approval"):states[task.state], 'state '+(task.approvals.length?'queued':task.state)));
+    label, 'state '+(availableCount||pendingCount?'queued':task.state)));
   const time=new Date(task.updatedAt).toLocaleString(document.documentElement.lang,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
   summary.append(top,node('p',task.objective,'objective'),node('span',time+' · '+rights(task),'stamp'));
   const detail=node('div',undefined,'detail');
@@ -562,7 +570,9 @@ function ticket(task,opened) {
       {type:'choose',taskId:task.taskId,device:option.device,project:option.project,confirmed:true},
       pmText("派工","Dispatch"),[fact(title),...contract({...task,...option})]),true));
   }
-  if(task.approvals.length)detail.append(fact(pmText(task.approvals.length+" 项待审批，见上方。",task.approvals.length+" approval(s) waiting above.")));
+  if(pendingCount)detail.append(fact(pmText(pendingCount+" 项审批状态未知，请在执行设备核对。",pendingCount+" approval(s) unknown; check the executor.")));
+  if(task.approvals.some(card=>!card.instanceId))detail.append(fact(pmText("执行设备尚未提供审批身份，请在执行设备处理。","The executor has not provided an approval identity. Handle it on the executor.")));
+  if(availableCount)detail.append(fact(pmText(availableCount+" 项待审批，见上方。",availableCount+" approval(s) waiting above.")));
   detail.append(...contract(task).slice(1));
   if(task.state==='cancelled'){
     const late=task.lateResult;

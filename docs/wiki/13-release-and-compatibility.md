@@ -79,6 +79,10 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 Rust 源码中直接构造 `kiana_ai::types::Usage` 或 `SessionStatsTokens` 完整结构体的调用方需补 `cache_read_evidence: None` 或使用默认字段展开；新字段为可选，缺省代表历史未知。旧 JSON 可由新版读取，新字段在缺省时不写出；旧版读取新证据的保留能力取决于客户端，不应交替写入。会话 v3 升级 v4 前备份原件。协议流中的用量仍由 SDK 以通用 JSON 承载；独立 headless 结果差分不提供证据。
 
+## 账号审批回执兼容（在做 #784）
+
+账号审批决定增加 `instanceId`，旧客户端不传时会被拒绝，请升级客户端或在执行设备处理。Rust 调用方构造 `Action::Decide` 时须提供所见实例；终端命令从状态输出复制审批实例。账号快照升级至 v3，旧程序不能读取或写回 v3；升级前备份并停止旧版本写入，回退需恢复升级前备份。设备未协商新回执协议、回执丢失或请求已过期时保留未知，不能把发送成功当成应用成功。
+
 ## 版本一致性
 
 以根 `Cargo.toml` 的 `workspace.package.version` 为程序版本。`release.py bump` 同步工作区、独立 IDE、IDE 内置扩展与原生桥、VS Code 扩展、Python 和 TypeScript SDK 的版本，并更新相应锁文件。`cloud/Cargo.lock` 中使用的 Kiana 库版本一起更新，Cloud Worker 自身使用独立的包版本。包版本和协议协商版本分别演进。

@@ -59,6 +59,62 @@ impl Core {
         })
     }
 
+    pub(super) fn prepare_approval_decision(
+        &self,
+        approval_id: &str,
+        requested: ApprovalDecisionKind,
+        decided_by: &str,
+        reason: Option<String>,
+        expected: Option<(&crate::approval_broker::ApprovalView, &str)>,
+    ) -> Result<
+        (
+            crate::approval_broker::ApprovalView,
+            ApprovalDecisionKind,
+            u64,
+        ),
+        AgentSessionError,
+    > {
+        use kiana_session_core::session_manager::SessionManager;
+        if self.with_session(SessionManager::is_read_only) {
+            return Err(AgentSessionError::other(
+                "会话正在另一个窗口使用，当前窗口为只读，不能审批。请先接手这个会话。",
+            ));
+        }
+        let now = crate::approval_broker::now_ms();
+        let branch = self.branch();
+        let Some(view) = crate::approval_broker::fold_approvals(&branch, now)
+            .into_iter()
+            .find(|view| view.record.approval_id == approval_id)
+        else {
+            return Err(AgentSessionError::other(format!(
+                "unknown approval {approval_id}"
+            )));
+        };
+        if expected.is_some_and(|(expected, _)| expected != &view || !view.status.is_pending()) {
+            return Err(AgentSessionError::other("approval changed"));
+        }
+        let existing = view.decision.as_ref();
+        let decision = existing.map(|record| record.decision).unwrap_or_else(|| {
+            if now >= view.record.expires_at_ms {
+                ApprovalDecisionKind::Expired
+            } else {
+                requested
+            }
+        });
+        if existing.is_none() {
+            self.record_approval_decision(
+                approval_id,
+                decision,
+                decided_by,
+                now,
+                reason.clone(),
+                Some(&view),
+                expected.map(|(_, id)| id),
+            )?;
+        }
+        Ok((view, decision, now))
+    }
+
     // Record the audit decision before transitioning the Work. A retry can apply
     // that same decision if the ledger was temporarily unavailable.
     pub(super) fn record_approval_decision(
@@ -68,6 +124,8 @@ impl Core {
         decided_by: &str,
         now: u64,
         reason: Option<String>,
+        expected: Option<&crate::approval_broker::ApprovalView>,
+        instance_id: Option<&str>,
     ) -> Result<(), AgentSessionError> {
         if decision == ApprovalDecisionKind::ApprovedAlways
             && !self
@@ -85,6 +143,31 @@ impl Core {
         };
         let data = decision_data(&decision_record);
         self.with_session_mut(|manager| {
+            if let Some(expected) = expected {
+                let branch = manager.get_branch(None);
+                // Duplicate IDs are ambiguous even when folding retains the first request.
+                if branch
+                    .iter()
+                    .filter_map(crate::approval_broker::parse_request)
+                    .filter(|record| record.approval_id == approval_id)
+                    .count()
+                    != 1
+                {
+                    return Err(AgentSessionError::other("ambiguous approval id"));
+                }
+                let current = fold_approvals(&branch, now_ms())
+                    .into_iter()
+                    .find(|view| view.record.approval_id == approval_id);
+                if instance_id.is_some_and(|id| {
+                    crate::approval_broker::approval_instance_id(&branch, expected).as_deref()
+                        != Some(id)
+                }) {
+                    return Err(AgentSessionError::other("approval instance changed"));
+                }
+                if current.as_ref() != Some(expected) || !expected.status.is_pending() {
+                    return Err(AgentSessionError::other("approval changed"));
+                }
+            }
             manager
                 .append_custom_entry(APPROVAL_DECISION_CUSTOM_TYPE, Some(data))
                 .map(|_| ())

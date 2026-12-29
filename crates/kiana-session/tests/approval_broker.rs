@@ -540,3 +540,135 @@ async fn denied_work_approval_is_remembered_across_work_runs_and_tools() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn bound_approval_rejects_replaced_id_and_racing_decisions() {
+    use kiana_session::approval_broker::{
+        APPROVAL_REQUEST_CUSTOM_TYPE, ApprovalDecisionKind, request_data,
+    };
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let now = kiana_session::approval_broker::now_ms();
+        let record = ApprovalRecord {
+            approval_id: "bound-1".into(),
+            work_uid: None,
+            work_id: 1,
+            run_id: "run".into(),
+            tool_call_id: "call".into(),
+            tool: "read".into(),
+            prompt: "read A".into(),
+            reason: "review".into(),
+            args_digest: "digest".into(),
+            resource_scope: json!({}),
+            policy_version: 1,
+            profile_hash: None,
+            permission_mode: "workspace".into(),
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+        };
+        harness.append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&record)));
+        let old = harness.session.pending_approvals(false).await.remove(0);
+        let old_id = harness.session.approval_instance_id(&old).unwrap();
+        assert_eq!(harness.session.approval_instance_id(&old).as_deref(), Some(old_id.as_str()));
+        let entries = harness.session.session_manager().get_branch(None);
+        assert_eq!(kiana_session::approval_broker::approval_instance_id(&entries, &old).as_deref(), Some(old_id.as_str()));
+        let mut hidden_change = old.clone();
+        hidden_change.record.args_digest = "different-hidden-arguments".into();
+        assert_ne!(kiana_session::approval_broker::approval_instance_id(&entries, &hidden_change).as_deref(), Some(old_id.as_str()));
+        let mut replacement = record.clone();
+        replacement.prompt = "read B".into();
+        harness.append_custom_entry(
+            APPROVAL_REQUEST_CUSTOM_TYPE,
+            Some(request_data(&replacement)),
+        );
+        assert!(
+            harness
+                .session
+                .decide_work_bound(&old, &old_id, ApprovalDecisionKind::Approved, "user", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            harness
+                .session
+                .pending_approvals(false)
+                .await
+                .iter()
+                .any(|v| v.record.approval_id == record.approval_id)
+        );
+
+        let mut second = record;
+        second.approval_id = "bound-2".into();
+        harness.append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&second)));
+        harness.append_custom_entry("kiana.approval.instance.v1", Some(json!({"approvalId":second.approval_id,"nonce":uuid::Uuid::new_v4().to_string()})));
+        let view = harness
+            .session
+            .pending_approvals(false)
+            .await
+            .into_iter()
+            .find(|v| v.record.approval_id == second.approval_id)
+            .unwrap();
+        let instance = harness.session.approval_instance_id(&view).unwrap();
+        let (a, b) = tokio::join!(
+            harness.session.decide_work_bound(
+                &view,
+                &instance,
+                ApprovalDecisionKind::Denied,
+                "user",
+                Some("no".into())
+            ),
+            harness
+                .session
+                .decide_work_bound(&view, &instance, ApprovalDecisionKind::Approved, "user", None),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(
+            harness
+                .session
+                .decide_work_bound(&view, &instance, ApprovalDecisionKind::Approved, "user", None)
+                .await
+                .is_err()
+        );
+        for reverse in [false, true] {
+            let mut cross = second.clone();
+            cross.approval_id = format!("cross-{reverse}");
+            harness.append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&cross)));
+            harness.append_custom_entry("kiana.approval.instance.v1", Some(json!({"approvalId":cross.approval_id,"nonce":uuid::Uuid::new_v4().to_string()})));
+            let current = harness
+                .session
+                .pending_approvals(false)
+                .await
+                .into_iter()
+                .find(|v| v.record.approval_id == cross.approval_id)
+                .unwrap();
+            let current_id = harness.session.approval_instance_id(&current).unwrap();
+            let bound = harness.session.decide_work_bound(
+                &current,
+                &current_id,
+                ApprovalDecisionKind::Denied,
+                "user",
+                Some("no".into()),
+            );
+            let legacy = harness.session.approve_work(&cross.approval_id);
+            let (bound_result, legacy_result) = if reverse {
+                let (legacy_result, bound_result) = tokio::join!(legacy, bound);
+                (bound_result, legacy_result)
+            } else {
+                tokio::join!(bound, legacy)
+            };
+            if bound_result.is_ok() {
+                assert!(
+                    legacy_result.is_err()
+                        || legacy_result.unwrap().decision.unwrap().decision
+                            == ApprovalDecisionKind::Denied
+                );
+            } else {
+                assert_eq!(
+                    legacy_result.unwrap().decision.unwrap().decision,
+                    ApprovalDecisionKind::Approved
+                );
+            }
+        }
+    })
+    .await;
+}

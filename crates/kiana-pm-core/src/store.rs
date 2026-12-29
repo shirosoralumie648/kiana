@@ -38,7 +38,12 @@ impl Desk {
                 .tickets
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| !t.state.active())
+                .filter(|(_, t)| {
+                    !t.state.active()
+                        && t.pending_approvals.is_empty()
+                        && t.uncertain_approvals.is_empty()
+                        && t.approval_receipts.is_empty()
+                })
                 .min_by_key(|(_, t)| t.updated_at)
                 .filter(|_| self.tickets.iter().filter(|t| !t.state.active()).count() > 1)
                 .map(|(i, _)| i)

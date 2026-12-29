@@ -6,7 +6,10 @@ use hyper_util::rt::TokioIo;
 use kiana_session::personal_home::portfolio::approvals::ApprovalEndpoint;
 use tokio::net::TcpStream;
 
-async fn request(endpoint: &ApprovalEndpoint, decision: Option<ApprovalDecide>) -> Option<Value> {
+async fn request(
+    endpoint: &ApprovalEndpoint,
+    decision: Option<(ApprovalDecide, WorkApproval)>,
+) -> Option<Value> {
     let addr = SocketAddr::from(([127, 0, 0, 1], endpoint.port));
     let stream = TcpStream::connect(addr).await.ok()?;
     let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -16,12 +19,12 @@ async fn request(endpoint: &ApprovalEndpoint, decision: Option<ApprovalDecide>) 
         let _ = conn.await;
     });
     let (method, path, bytes) = match decision {
-        Some(params) => (
+        Some((params, card)) => (
             Method::POST,
             "/rpc",
             kiana_json::stringify_native(&json!({
-                "v":TRANSPORT_VERSION,"schema_version":SCHEMA_VERSION,"method":"approval.decide",
-                "id":params.approval_id,"params":params,
+                "v":TRANSPORT_VERSION,"schema_version":SCHEMA_VERSION,"method":"approval.decide.bound",
+                "id":params.approval_id,"params":params,"displayed_card":card,
             }))
             .into_bytes(),
         ),
@@ -127,10 +130,21 @@ pub async fn decide(
     {
         return Err("请填写拒绝说明，限 512 字节，请勿填写密钥或控制字符。".into());
     }
-    let response = tokio::time::timeout(Duration::from_secs(3), request(endpoint, Some(params)))
-        .await
-        .map_err(|_| UNAVAILABLE)?
-        .ok_or(STALE)?;
+    let envelope = json!({
+        "v": TRANSPORT_VERSION, "schema_version": SCHEMA_VERSION,
+        "method": "approval.decide.bound", "id": params.approval_id,
+        "params": params, "displayed_card": card,
+    });
+    if kiana_json::stringify_native(&envelope).len() > 4096 {
+        return Err("审批内容过长，无法通过本机审批服务提交，请回到项目中处理。".into());
+    }
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        request(endpoint, Some((params, card.clone()))),
+    )
+    .await
+    .map_err(|_| UNAVAILABLE)?
+    .ok_or(STALE)?;
     if response["id"] != card.request_id || response["result"]["decision_seq"] != 1 {
         return Err(STALE.into());
     }

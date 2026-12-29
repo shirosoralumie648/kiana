@@ -155,6 +155,9 @@ pub fn valid_deny_reason(reason: &str) -> bool {
 pub struct WorkApproval {
     /// 这条审批请求的 ID，审批决定必须回显它。
     pub request_id: String,
+    /// Opaque identity of the approval instance; absent on legacy devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     /// 所属工单的 ID。
     pub ticket_id: String,
     /// 所属项目标识。
@@ -203,6 +206,18 @@ pub struct WorkResult {
     pub receipt: Option<Value>,
 }
 
+/// Outcome of a decision observed by the executor. Unknown is never proof of application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkApprovalOutcome {
+    /// The local endpoint confirmed the decision.
+    Applied,
+    /// The executor can prove the request was not pending before attempting it.
+    NotPending,
+    /// The endpoint may have applied the decision but its response was lost.
+    Unknown,
+}
+
 /// Structured stream messages, carried by the existing StreamChunk frame.
 /// Unknown content is never interpreted as an approval or acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +248,40 @@ pub enum WorkMessage {
         /// 可选的理由；没有时省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Probe support only after the account service has upgraded.
+    ApprovalCapabilityProbeV2 {},
+    /// Device supports decision identities and durable receipts for this connection.
+    ApprovalCapabilityV2 {},
+    /// A decision with an account-generated stable identity.
+    ApprovalDecisionV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Identity of the exact approval instance shown to the user.
+        instance_id: String,
+        /// Stable identity for this decision attempt.
+        decision_id: String,
+        /// Requested decision.
+        decision: WorkDecision,
+        /// Original user reason, never included in the receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Durable executor outcome for the identified decision.
+    ApprovalResultV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Decision identity.
+        decision_id: String,
+        /// Actual observed outcome.
+        outcome: WorkApprovalOutcome,
+    },
+    /// Account has durably recorded this receipt.
+    ApprovalReceiptAckV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Decision identity.
+        decision_id: String,
     },
     /// Close sibling cards after either the project or the PM decides.
     ApprovalClosed {
@@ -284,6 +333,7 @@ mod tests {
     fn approval_round_trip_keeps_task_and_request_identity() {
         let message = WorkMessage::ApprovalRequest(WorkApproval {
             request_id: "req".into(),
+            instance_id: None,
             ticket_id: "ticket".into(),
             project: "docs".into(),
             work_id: 2,
@@ -315,6 +365,23 @@ mod tests {
         let mut unsafe_number = body;
         unsafe_number["expiresAt"] = json!(1_u64 << 55);
         assert!(WorkMessage::parse(&kiana_json::js_object::stringify(&unsafe_number)).is_err());
+    }
+
+    #[test]
+    fn approval_receipt_v2_round_trips_without_a_reason() {
+        let message = WorkMessage::ApprovalResultV2 {
+            request_id: "request".into(),
+            decision_id: "decision".into(),
+            outcome: WorkApprovalOutcome::Unknown,
+        };
+        let MeshWireFrame::StreamChunk { content, .. } = message.frame("task").unwrap() else {
+            panic!("stream");
+        };
+        assert_eq!(WorkMessage::parse(&content).unwrap(), message);
+        let value = kiana_json::parse(&content).unwrap();
+        assert_eq!(value["outcome"], "unknown");
+        assert!(value.get("reason").is_none());
+        assert!(WorkMessage::parse(&content.replace("unknown", "maybe")).is_err());
     }
 
     #[test]
