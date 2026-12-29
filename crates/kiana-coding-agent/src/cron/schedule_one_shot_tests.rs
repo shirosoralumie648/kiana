@@ -8,7 +8,7 @@ fn timestamps_validate_fractional_seconds_in_both_input_shapes() {
         "2026-11-07T09:30:00.123+08:00",
         "2026-11-07 09:30",
         "2024-02-29T23:59:59-23:59",
-        "2026-11-07T09:30:00+24:00",
+        "2026-11-07T09:30:00+23:59",
     ];
     for timestamp in accepted {
         let text = CompiledSchedule::from_spec(&ScheduleSpec::Text(timestamp.to_string()), "UTC")
@@ -31,6 +31,8 @@ fn timestamps_validate_fractional_seconds_in_both_input_shapes() {
     );
 
     for timestamp in [
+        "2026-11-07T09:30:00+24:00",
+        "2026-11-07T09:30:00-24:00",
         "2026-11-07T09:30:00.garbageZ",
         "2026-11-07T09:30:00.Z",
         "2026-11-07T09:30.5Z",

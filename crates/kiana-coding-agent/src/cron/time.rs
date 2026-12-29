@@ -426,18 +426,10 @@ mod tests {
             -19_800
         );
         assert_eq!(FixedOffset::parse("+0800").expect("offset").minutes(), 480);
-        assert_eq!(
-            FixedOffset::parse("+24:00")
-                .expect("upper offset")
-                .minutes(),
-            1_440
-        );
-        assert_eq!(
-            FixedOffset::parse("-24:00")
-                .expect("lower offset")
-                .minutes(),
-            -1_440
-        );
+        assert_eq!(FixedOffset::parse("+24:00"), None);
+        assert_eq!(FixedOffset::parse("-24:00"), None);
+        assert_eq!(FixedOffset::from_minutes(1_440).unwrap().minutes(), 1_440);
+        assert_eq!(FixedOffset::from_minutes(-1_440).unwrap().minutes(), -1_440);
         assert!(FixedOffset::parse("Asia/Shanghai").is_none());
         assert!(FixedOffset::parse("+25:00").is_none());
     }

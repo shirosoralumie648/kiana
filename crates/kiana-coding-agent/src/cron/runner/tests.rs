@@ -345,7 +345,7 @@ async fn stderr_size_never_changes_protocol_or_wake_payload() {
         17,
     );
     assert!(output.text_truncated);
-    assert_eq!(output.text, "12345678901234\n[script output truncated]");
+    assert_eq!(output.text, "12345678901234\n\n[script output truncated]");
 }
 
 #[tokio::test]
