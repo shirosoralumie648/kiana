@@ -1,6 +1,6 @@
 //! Authentication-related CLI switches.
 
-use super::{Args, InputFormat, Mode, option_value, push_error};
+use super::{Args, CliConfigInput, InputFormat, Mode, option_value, push_error};
 
 pub(super) fn parse_api_key_flag(args: &[String], index: &mut usize, result: &mut Args) -> bool {
     let arg = &args[*index];
