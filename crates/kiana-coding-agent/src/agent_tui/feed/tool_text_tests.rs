@@ -423,3 +423,17 @@ fn keyboard_focus_skips_the_turn_summary() {
     feed.move_focus(true);
     assert_eq!(feed.focus, Some(1));
 }
+
+#[test]
+fn denial_compact_view_keeps_raw_output_for_expansion() {
+    let mut feed = Feed::default();
+    feed.user("测试".into());
+    let item = json!({"id":98,"type":"commandExecution","status":"declined","command":"rm --help",
+        "aggregatedOutput":"model-only instruction", "displaySummary":"已拒绝，本轮停在第 1 步。"});
+    tool_event(&mut feed, &item, 0, 1);
+    let compact = view(&mut feed);
+    assert!(compact.contains("已拒绝，本轮停在第 1 步"), "{compact}");
+    assert!(!compact.contains("model-only instruction"), "{compact}");
+    feed.expanded = true;
+    assert!(view(&mut feed).contains("model-only instruction"));
+}

@@ -161,6 +161,14 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             .expect("hard-stop assistant response");
         assert_eq!(assistant.stop_reason, kiana_ai::types::StopReason::Error);
         assert_eq!(assistant.raw_stop_reason.as_deref(), Some("loopDetected"));
+        let diagnostic = assistant
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|item| item.kind == "kiana_loop_stop")
+            .expect("loop stop diagnostic");
+        assert_eq!(diagnostic.details.as_ref().unwrap()["count"], 6);
         let stop_message = assistant
             .error_message
             .as_deref()

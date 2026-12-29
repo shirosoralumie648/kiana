@@ -6,6 +6,7 @@ pub(crate) mod desk;
 mod groups;
 mod hooks;
 mod labels;
+mod loop_display;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
 mod compaction;
@@ -188,7 +189,14 @@ impl Feed {
                         feed.rows.push(Entry::Message(String::new(), body))
                     }
                     if value["stopReason"] == "error" {
-                        feed.provider_failure(&value["errorMessage"]);
+                        if value["rawStopReason"] == "loopDetected" {
+                            feed.loop_failure(
+                                &crate::terminal_ui::events::loop_stop_summary(&value),
+                                text(&value["errorMessage"]),
+                            );
+                        } else {
+                            feed.provider_failure(&value["errorMessage"]);
+                        }
                     }
                     for call in value["content"]
                         .as_array()
@@ -515,6 +523,11 @@ impl Feed {
                 self.end_thinking();
                 self.groups.current = None;
                 match text(&params["turn"]["status"]) {
+                    "failed" if params["turn"]["error"]["kianaLoopStop"].is_string() => self
+                        .loop_failure(
+                            text(&params["turn"]["error"]["message"]),
+                            text(&params["turn"]["error"]["kianaLoopStop"]),
+                        ),
                     "failed" => self.provider_failure(&params["turn"]["error"]["message"]),
                     "interrupted" => self.note(false, "本轮已停止"),
                     _ => {}

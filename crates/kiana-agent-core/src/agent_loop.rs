@@ -8,6 +8,9 @@
 //! 前后两组。结束事件随执行完成而发，历史结果始终按模型的调用顺序排列。
 //! 嵌套调用通过 [`run_tool_call`] 复用同一条工具处理路径。
 
+mod display_projection;
+use display_projection::{apply_user_denial, emit_skipped_tool_result_with_details};
+
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1428,7 +1431,7 @@ async fn prepare_tool_call(
                 Some(_) => (true, "Tool execution was blocked".to_string()),
                 None => (false, reason),
             };
-            let mut result = Box::new(create_error_tool_result(reason));
+            let mut result = Box::new(apply_user_denial(reason));
             if before_result.terminate == Some(true) {
                 result.terminate = Some(true);
             }
@@ -1893,27 +1896,7 @@ async fn emit_skipped_tool_result(
     emit_execution_events: bool,
     emit: &AgentEventSink,
 ) -> ToolResultMessage {
-    if emit_execution_events {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: arguments_to_json(&tool_call.arguments),
-        })
-        .await;
-    }
-    let finalized = FinalizedToolCallOutcome {
-        tool_call,
-        result: create_error_tool_result(error),
-        is_error: true,
-        duration_ms: None,
-        stop_turn: false,
-    };
-    if emit_execution_events {
-        emit_tool_execution_end(&finalized, emit).await;
-    }
-    let result = create_tool_result_message(&finalized);
-    emit_tool_result_message(&result, emit).await;
-    result
+    emit_skipped_tool_result_with_details(tool_call, error, emit_execution_events, emit, None).await
 }
 
 /// 是否已取消：`None` 视为未取消；`Some` 时读取共享令牌（可能被其它任务取消）。
