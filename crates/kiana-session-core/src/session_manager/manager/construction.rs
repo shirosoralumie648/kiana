@@ -6,7 +6,9 @@ use std::path::Path;
 use crate::session_writer_lease::SessionWriterLease;
 use indexmap::IndexMap;
 
-use super::super::discovery::{read_session_header, resolve_session_dir, session_cwd_matches};
+use super::super::discovery::{
+    find_most_recent_session, read_session_header, resolve_session_dir, session_cwd_matches,
+};
 use super::super::js::now_iso_string;
 use super::super::jsonl::load_stored_entries_from_file;
 use super::super::listing::sort_session_selections;
