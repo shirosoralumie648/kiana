@@ -40,6 +40,6 @@ pub(super) fn valid<'a>(
             valid_offer(&old.id)
                 && ids.insert(old.id.as_str())
                 && validate_brief(&old.objective, &old.acceptance_criteria).is_ok()
-                && old.receipt.valid(old.acceptance_criteria.len())
+                && old.receipt.valid(old.acceptance_criteria.len(), version)
         })
 }

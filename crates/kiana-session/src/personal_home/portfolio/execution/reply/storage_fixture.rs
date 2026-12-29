@@ -100,14 +100,14 @@ async fn real_work_reply_survives_reopen_and_rejects_wrong_receipt() {
         let store = session.durable_work_store().unwrap();
         store.begin_run(WorkRecord::new(request.clone(), session.session_id(), None, None, 1)).await.unwrap();
         let raw = format!("固定合成答复：尚未决定。\nopinion-report: [{{\"id\":\"{opinion_id}\",\"decision\":\"pending\"}}]");
-        let result = WorkResult { protocol: request.protocol, work_id: request.work_id,
+        let result = WorkResult { protocol: request.protocol, execution: None, work_id: request.work_id,
             run_id: Some(request.run_id.clone()), terminal: WorkTerminal::Success { output: Some(serde_json::json!(raw)) },
             usage: WorkUsage::default(), acceptance: None, evidence: vec![], receipt_scopes: vec![],
             session_file: None, isolation: None, review_gate: None, started_at_ms: 1, finished_at_ms: 2 };
         store.finish(&session.session_id(), &result).await.unwrap();
         let work = session.work_engine().status(header.work_id).await.unwrap();
         assert_eq!(work.state, WorkLifecycle::Submitted);
-        let summary = receipt(&session, &work, &claimed);
+        let summary = receipt(&session, &work, &claimed, None);
         record(&base, &claimed, State::NeedsReview, Some(summary)).unwrap();
         save(&session, &claimed, &work, &raw);
         drop(store);

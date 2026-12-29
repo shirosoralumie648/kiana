@@ -2942,7 +2942,7 @@ fn work_d1_e2e_verifiable_workspace(workspace: &Workspace) {
 #[test]
 fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
     use kiana_session::agent_definition::builtin_agent_definitions;
-    use kiana_session::subagent::work::{RunId, WorkEvidence, WorkUsage, build_work_request};
+    use kiana_session::subagent::work::{RunId, WorkEvidence, build_work_request};
     use kiana_session::subagent::work_store::{WorkFinish, WorkRecord};
     use kiana_session::subagent::{
         SubagentRuntimeOptions, WorkId, WorkOptions, WorkResult, WorkStore, WorkTerminal,
@@ -3054,35 +3054,23 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     ..Default::default()
                 },
             );
-            let mut result = WorkResult {
-                protocol: request.protocol,
-                work_id: request.work_id,
-                run_id: Some(request.run_id.clone()),
-                terminal: WorkTerminal::Success { output: None },
-                usage: WorkUsage::default(),
-                acceptance: None,
-                evidence: vec![WorkEvidence {
-                    seq: 1,
-                    tool: "read".into(),
-                    tool_call_id: Some(format!("verify-read-{id}")),
-                    args_sha256: args_sha256.clone(),
-                    output_sha256: output_sha256.clone(),
-                    arguments: Some(arguments.clone()),
-                    output,
-                    args_artifact: None,
-                    output_artifact: None,
-                    status: "succeeded".into(),
-                    failure_stage: None,
-                    host_builtin: Some(true),
-                    signed_receipt: None,
-                }],
-                receipt_scopes: Vec::new(),
-                session_file: None,
-                isolation: None,
-                review_gate: None,
-                started_at_ms: 1,
-                finished_at_ms: 2,
-            };
+            let mut result = WorkResult::failure(&request, "verification fixture", 1, 2);
+            result.terminal = WorkTerminal::Success { output: None };
+            result.evidence.push(WorkEvidence {
+                seq: 1,
+                tool: "read".into(),
+                tool_call_id: Some(format!("verify-read-{id}")),
+                args_sha256: args_sha256.clone(),
+                output_sha256: output_sha256.clone(),
+                arguments: Some(arguments.clone()),
+                output,
+                args_artifact: None,
+                output_artifact: None,
+                status: "succeeded".into(),
+                failure_stage: None,
+                host_builtin: Some(true),
+                signed_receipt: None,
+            });
             store
                 .begin(WorkRecord::new(
                     request.clone(),

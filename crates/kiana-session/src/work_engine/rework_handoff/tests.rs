@@ -71,6 +71,7 @@ fn populate(
     run.state = WorkState::Terminal {
         result: Box::new(WorkResult {
             protocol: 1,
+            execution: None,
             work_id: run.work_id,
             run_id: Some(run.run_id.clone()),
             terminal: WorkTerminal::Success { output: None },

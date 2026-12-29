@@ -13,6 +13,82 @@ fn fallback_receipt() -> Receipt {
 }
 
 #[test]
+fn recording_execution_evidence_upgrades_portfolio_without_inventing_history() {
+    use crate::subagent::{ExternalModelFailureKind, WorkExecutionEvidence};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    enqueue(
+        root,
+        "photos",
+        "Run checks",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    let old = fallback_receipt();
+    update(root, |state| {
+        state.version = 10;
+        state.tickets[0].receipt = Some(old.clone());
+        Ok(())
+    })
+    .unwrap();
+    let before = projection::snapshot(root).unwrap();
+    assert_eq!(before.version, 10);
+    assert!(
+        !before.tickets[0]
+            .receipt
+            .as_ref()
+            .unwrap()
+            .has_execution_evidence()
+    );
+
+    let mut current = old.clone();
+    current.run_id = Some(new_run_id().0);
+    current.lifecycle = "submitted".into();
+    current.progress = Some(
+        serde_json::from_value(serde_json::json!({
+            "revision": 3,
+            "escalated": false,
+            "workerStatus": "failed",
+            "toolCalls": 0,
+            "execution": {"status": "model_failure", "kind": "network", "noActions": true}
+        }))
+        .unwrap(),
+    );
+    assert!(!current.valid(1, 10));
+    assert!(current.valid(1, EXECUTION_EVIDENCE_VERSION));
+    let mut conflicting = current.clone();
+    conflicting.evidence = 1;
+    assert!(!conflicting.valid(1, EXECUTION_EVIDENCE_VERSION));
+
+    update(root, |state| {
+        state.tickets[0].archive_receipt(Some(&current));
+        state.tickets[0].receipt = Some(current.clone());
+        Ok(())
+    })
+    .unwrap();
+    let after = projection::snapshot(root).unwrap();
+    assert_eq!(after.version, EXECUTION_EVIDENCE_VERSION);
+    let row = &after.tickets[0];
+    assert_eq!(row.receipt_history[0].receipt, old);
+    assert_eq!(
+        row.receipt
+            .as_ref()
+            .unwrap()
+            .progress
+            .as_ref()
+            .unwrap()
+            .execution,
+        Some(WorkExecutionEvidence::ModelFailure {
+            kind: ExternalModelFailureKind::Network,
+            no_actions: true,
+        })
+    );
+}
+
+#[test]
 fn claim_clears_the_receipt_left_by_a_follow_up_fallback() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

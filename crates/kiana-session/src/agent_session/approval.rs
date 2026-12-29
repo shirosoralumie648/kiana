@@ -424,6 +424,7 @@ impl Core {
             );
             let result = crate::subagent::WorkResult {
                 protocol: crate::subagent::WORK_PROTOCOL_VERSION,
+                execution: None,
                 work_id: crate::subagent::WorkId(view.record.work_id),
                 run_id: Some(crate::subagent::RunId::new(view.record.run_id.clone())),
                 terminal: crate::subagent::WorkTerminal::Failed {

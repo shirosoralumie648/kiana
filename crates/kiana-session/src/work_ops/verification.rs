@@ -613,6 +613,7 @@ mod tests {
             );
             let outcome = SubagentRunOutcome {
                 terminal,
+                execution: None,
                 messages: Vec::new(),
                 usage: Default::default(),
                 receipts: Vec::new(),

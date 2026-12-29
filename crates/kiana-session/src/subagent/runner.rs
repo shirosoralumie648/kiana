@@ -69,11 +69,12 @@ pub struct SubagentRunOptions {
     pub session_id: Option<String>,
 }
 
-/// 一次子代理运行的结果。
 #[derive(Debug, Clone)]
 pub struct SubagentRunOutcome {
-    /// 终态（completed / failed / cancelled / timed_out）。
+    /// Actual runner terminal before Work acceptance policy.
     pub terminal: SubagentTerminalState,
+    /// Structured facts observed by the host runner.
+    pub execution: Option<super::work::WorkExecutionEvidence>,
     /// 运行结束时的完整 transcript（含初始消息）。
     pub messages: Vec<AgentMessage>,
     /// 累计 usage。
@@ -424,8 +425,7 @@ pub async fn run_subagent(
     let terminal = runtime
         .terminal()
         .unwrap_or_else(|| SubagentTerminalState::failed("subagent finished without a terminal"));
-    // 被 abort 掉的在途工具调用不会留下 `ToolCallFinished`；按终态补一条凭证，
-    // 否则 Work 证据会丢掉一个可能已经产生副作用的调用。
+    // Finalize in-flight calls whose side effects may already have occurred.
     let pending_status = match terminal.terminal {
         SubagentTerminal::Cancelled => ReceiptStatus::Cancelled,
         SubagentTerminal::TimedOut | SubagentTerminal::PollingTimedOut => ReceiptStatus::TimedOut,
@@ -433,8 +433,7 @@ pub async fn run_subagent(
     };
     let receipts = runtime.finalize_pending_receipts(pending_status);
     let usage = runtime.usage_snapshot();
-    // 验收必须在隔离工作区仍存在时完成：`file:` 类 criterion 直接读子代理的工作目录，
-    // 而最后一个 Arc 释放时 `Drop` 会清理“没有改动”的工作区。
+    // Finish file checks before dropping the isolated workspace.
     let answer_value = output
         .clone()
         .or_else(|| terminal.result.clone().map(JsonValue::String));
@@ -450,6 +449,7 @@ pub async fn run_subagent(
     let receipt_scopes = runtime.work_receipt_scopes();
     Ok(SubagentRunOutcome {
         terminal,
+        execution: None,
         messages,
         usage,
         receipts,

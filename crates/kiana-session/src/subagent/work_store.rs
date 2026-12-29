@@ -1,16 +1,12 @@
 //! Work 账本：Work 生命周期的权威记录与 durable 实现。
 //!
-//! Phase 0 的 [`super::work::WorkStore`] 只在终态归档结果；崩溃后无法区分“从未开始”
-//! 和“运行中丢失”。本模块把记录提前到运行前写入（`running`），终态用一次 CAS 写入
-//! （`terminal`），从而让重启后的 sweep 能识别并落定遗留 Work。
+//! 执行前先写 running，结束时通过 CAS 写 terminal。重启扫描据此识别并处理遗留 Run。
 //!
 //! 存储形态与 `background::durable` 一致：每个父会话一个 durable 文档
 //! `kiana.work_records`，由 `Session`/`Tx` 提供原子读改写；`nextWorkId` 也放在同一
 //! 文档里用事务分配，避免跨进程从 1 开始重复。这里不实现队列或第二套调度器：
 //! 记录只有 `running` / `terminal` 两态，执行仍由 `AgentSession` 在 LocalSet 上驱动。
 //!
-//! 记录保留稳定的任务身份、执行次数与时间戳字段。
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -32,8 +28,13 @@ use crate::subagent::work::{
 };
 use crate::subagent::work_graph::{WorkGraph, WorkGraphSet};
 
-/// Work 记录 schema 版本。
-pub const WORK_RECORD_VERSION: u32 = 1;
+mod execution;
+use execution::validate_record_execution;
+/// Current Work Run record schema.
+pub const WORK_RECORD_VERSION: u32 = 2;
+pub(crate) const LEGACY_WORK_RECORD_VERSION: u32 = 1;
+pub(crate) const SUPPORTED_WORK_RECORD_VERSIONS: std::ops::RangeInclusive<u32> =
+    LEGACY_WORK_RECORD_VERSION..=WORK_RECORD_VERSION;
 
 static WORK_DOC: LazyLock<DocToken> = LazyLock::new(|| {
     define_doc(
@@ -64,10 +65,7 @@ fn records_of_ledger(value: &JsonObject) -> Result<&Map<String, JsonValue>, Work
         .ok_or_else(|| WorkStoreError::new("work ledger is missing the `records` object"))
 }
 
-/// 账本中现有记录的最大 `WorkId`（空账本为 0）。
-///
-/// 记录 key 只应是我们写出的十进制 workId；其它形态说明账本被外部改写，无法
-/// 安全判断“下一个未使用的 id”，按损坏账本 fail closed。
+/// 最大 WorkId（空账本为 0）。遇到非法 key 时拒绝发号，避免复用 id。
 fn max_record_work_id(records: &Map<String, JsonValue>) -> Result<i64, BoxError> {
     let mut max = 0i64;
     for key in records.keys() {
@@ -503,6 +501,9 @@ fn finish_record(
     if result.session_file.is_none() {
         result.session_file = run.session_file().map(str::to_owned);
     }
+    if result.execution.is_some() {
+        run.version = WORK_RECORD_VERSION;
+    }
     run.state = WorkState::Terminal {
         result: Box::new(result),
         terminal_seq: run.terminal_seq().saturating_add(1),
@@ -598,19 +599,17 @@ fn release_resume_in_works(
     Ok(true)
 }
 
-/// 把 durable 文档里的 `workId` / `resumedFrom` 还原成数字。
-///
-/// durable JSONL 与 JS `JSON.stringify` 一样按 `f64` 写数字，> 2^53 的 `WorkId`
-/// 会丢精度。编码时账本正文里的这些身份字段写成十进制字符串（记录 key 本来就是
-/// 字符串），解码时再还原；模型输出等任意 JSON 里的同名键不受影响。
+/// 将账本身份字段的十进制字符串还原为整数，以保留超过 JS 安全整数范围的 WorkId。
 fn decode_record(value: &JsonValue) -> Result<WorkRecord, serde_json::Error> {
     let mut value = value.clone();
     numeric_work_ids(&mut value)?;
     rewrite_ledger_numbers(&mut value, &LedgerNumbers::ParseUnsafe)?;
     serde_json::from_value(value)
+        .and_then(|record| validate_record_execution(&record).map(|()| record))
 }
 
 fn encode_record(record: &WorkRecord) -> Result<JsonValue, BoxError> {
+    validate_record_execution(record)?;
     let mut value =
         serde_json::to_value(record).map_err(|error| -> BoxError { Box::new(error) })?;
     // `serde_json` 把 `inf`/`NaN` 写成 `null`；这样的记录无法再解码（`cost: f64`
@@ -641,9 +640,7 @@ fn encode_record(record: &WorkRecord) -> Result<JsonValue, BoxError> {
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 enum LedgerNumbers {
-    /// 序列化：超限的 u64 改成字符串。
     StringifyUnsafe,
-    /// 反序列化：把这些字符串还原成数字（未超限的记录本来就是数字）。
     ParseUnsafe,
 }
 
@@ -920,7 +917,7 @@ impl WorkRecord {
         now_ms: u64,
     ) -> Self {
         Self {
-            version: WORK_RECORD_VERSION,
+            version: LEGACY_WORK_RECORD_VERSION,
             protocol: request.protocol,
             work_id: request.work_id,
             run_id: request.run_id.clone(),
