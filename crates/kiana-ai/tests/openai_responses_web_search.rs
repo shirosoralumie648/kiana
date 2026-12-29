@@ -5,12 +5,14 @@ use crate::mock_http;
 
 use std::sync::Arc;
 
-use kiana_ai::api::openai_responses::{OpenAIResponsesOptions, stream_simple};
+use kiana_ai::api::openai_responses::{
+    OpenAIResponsesOptions, stream_simple, stream_simple_with_web_search_replay,
+};
 use kiana_ai::api::openai_responses_shared::process_responses_stream;
 use kiana_ai::event_stream::AssistantMessageEventStream;
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, CitationKind, Context, Model, SimpleStreamOptions,
-    StopReason, StreamOptions, Tool,
+    AssistantContentBlock, AssistantMessage, CitationKind, Context, Message, Model,
+    SimpleStreamOptions, StopReason, StreamOptions, Tool, WebSearchReplay,
 };
 use serde_json::{Value, json};
 
@@ -65,8 +67,17 @@ async fn capture_payload(
 
 fn server_web_search_tool(payload: &Value) -> Option<Value> {
     payload["tools"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            payload["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "additional_tools")
+                .flat_map(|item| item["tools"].as_array().into_iter().flatten()),
+        )
         .find(|tool| tool["type"] == "web_search")
         .cloned()
 }
@@ -91,15 +102,168 @@ async fn stream_simple_forwards_web_search_opt_in() {
         .expect("stream result");
     assert_eq!(output.stop_reason, StopReason::Stop);
     let payload = mock.last_body();
+    assert!(payload.get("tools").is_none());
     assert_eq!(
         server_web_search_tool(&payload),
         Some(json!({ "type": "web_search" }))
     );
 }
 
+async fn changes_request(
+    model: &Model,
+    context: &kiana_ai::types::TranscriptContext,
+    replay: Option<WebSearchReplay>,
+    enabled: bool,
+) -> (AssistantMessage, mock_http::MockHttp) {
+    let mock = mock_http::MockHttp::single(completed_sse());
+    let options = SimpleStreamOptions {
+        base: StreamOptions {
+            api_key: Some("sk-test-key".into()),
+            fetch: Some(Arc::new(mock.clone())),
+            extra: extra_with(json!({"webSearch": enabled})),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stream = if let Some(replay) = replay {
+        stream_simple_with_web_search_replay(model, context, options, replay)
+    } else {
+        stream_simple(model, context, options)
+    };
+    let output = stream.unwrap().result().await.unwrap();
+    (output, mock)
+}
+
+#[tokio::test]
+async fn changes_search_replays_the_first_declaration_and_rejects_revocation() {
+    let model = mock_http::catalog_model("openai", "gpt-5.4");
+    let first = mock_http::text_context("hi");
+    let replay = WebSearchReplay::new(&model, &first).unwrap();
+    let (answer, first_mock) = changes_request(&model, &first, Some(replay.clone()), true).await;
+    assert_eq!(answer.stop_reason, StopReason::Stop);
+    let first_payload = first_mock.last_body();
+    let mut second = first.clone();
+    second.0.messages.push(Message::Assistant(answer));
+    second.0.messages.push(mock_http::user("continue"));
+    let (answer, second_mock) = changes_request(&model, &second, Some(replay.clone()), true).await;
+    assert_eq!(answer.stop_reason, StopReason::Stop);
+    let second_payload = second_mock.last_body();
+    let before = first_payload["input"].as_array().unwrap();
+    let after = second_payload["input"].as_array().unwrap();
+    assert!(after.starts_with(before));
+    assert_eq!(
+        after
+            .iter()
+            .filter(|item| item["type"] == "additional_tools"
+                && item["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["type"] == "web_search"))
+            .count(),
+        1
+    );
+    assert!(second_payload.get("tools").is_none());
+
+    let mut edited = second.clone();
+    *edited.0.messages.last_mut().unwrap() = mock_http::user("rewritten");
+    let (changed, changed_mock) =
+        changes_request(&model, &edited, Some(replay.clone()), true).await;
+    assert_eq!(changed.stop_reason, StopReason::Error);
+    assert!(changed.error_message.unwrap().contains("does not match"));
+    assert_eq!(changed_mock.request_count(), 0);
+    let (revoked, revoked_mock) = changes_request(&model, &second, Some(replay), false).await;
+    assert_eq!(revoked.stop_reason, StopReason::Error);
+    assert!(revoked.error_message.unwrap().contains("Cannot revoke"));
+    assert_eq!(revoked_mock.request_count(), 0);
+    let (missing, missing_mock) = changes_request(&model, &second, None, true).await;
+    assert_eq!(missing.stop_reason, StopReason::Error);
+    assert!(missing.error_message.unwrap().contains("Cannot determine"));
+    assert_eq!(missing_mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn changes_search_rejects_changed_first_request_history() {
+    let model = mock_http::catalog_model("openai", "gpt-5.4");
+    let first = mock_http::text_context("hi");
+    let replay = WebSearchReplay::new(&model, &first).unwrap();
+    let changed = mock_http::text_context("changed");
+    let (output, _) = changes_request(&model, &changed, Some(replay), true).await;
+    assert_eq!(output.stop_reason, StopReason::Error);
+    assert!(output.error_message.unwrap().contains("does not match"));
+}
+
+#[tokio::test]
+async fn changes_search_rejects_a_changed_tool_encoding() {
+    let model = mock_http::catalog_model("openai", "gpt-5.4");
+    let first = mock_http::text_context("hi");
+    let replay = WebSearchReplay::new(&model, &first).unwrap();
+    let mut changed_model = model.clone();
+    changed_model.compat = Some(json!({"supportsAdditionalTools": false}));
+    let (output, mock) = changes_request(&changed_model, &first, Some(replay), true).await;
+    assert_eq!(output.stop_reason, StopReason::Error);
+    assert!(output.error_message.unwrap().contains("tool encoding"));
+    assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn changes_search_rejects_a_later_local_search_declaration() {
+    let model = mock_http::catalog_model("openai", "gpt-5.4");
+    let first = mock_http::text_context("hi");
+    let replay = WebSearchReplay::new(&model, &first).unwrap();
+    let (answer, _) = changes_request(&model, &first, Some(replay.clone()), true).await;
+    let mut second = first.clone();
+    second.0.messages.push(Message::Assistant(answer));
+    second
+        .0
+        .messages
+        .push(Message::System(kiana_ai::types::SystemMessage {
+            role: Default::default(),
+            content: kiana_ai::types::SystemContent::Text(String::new()),
+            sections: None,
+            tools_added: Some(vec![local_web_search_tool()]),
+            tools_removed: None,
+            timestamp: 0,
+        }));
+    second.0.messages.push(mock_http::user("continue"));
+    let (output, mock) = changes_request(&model, &second, Some(replay), true).await;
+    assert_eq!(output.stop_reason, StopReason::Error);
+    assert!(output.error_message.unwrap().contains("local web search"));
+    assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn changes_search_keeps_local_search_priority_on_the_first_request() {
+    let model = mock_http::catalog_model("openai", "gpt-5.4");
+    let context = mock_http::context_with(&Context {
+        messages: vec![mock_http::user("hi")],
+        tools: Some(vec![local_web_search_tool()]),
+        ..Context::default()
+    });
+    let (output, mock) = changes_request(&model, &context, None, true).await;
+    assert_eq!(output.stop_reason, StopReason::Stop);
+    let payload = mock.last_body();
+    assert_eq!(server_web_search_tool(&payload), None);
+    assert!(payload["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "additional_tools"
+            && item["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "web_search")
+    }));
+}
+
 #[tokio::test]
 async fn omits_server_web_search_tool_without_opt_in_or_with_local_search() {
-    let model = mock_http::catalog_model("openai", "gpt-5.4");
+    let model = mock_http::catalog_model("openai", "gpt-4.1");
+    assert_ne!(
+        model
+            .compat
+            .as_ref()
+            .and_then(|c| c.get("supportsAdditionalTools")),
+        Some(&json!(true))
+    );
     let context = mock_http::text_context("hi");
 
     let payload = capture_payload(&model, &context, json!({})).await;
@@ -122,6 +286,30 @@ async fn omits_server_web_search_tool_without_opt_in_or_with_local_search() {
     });
     let payload = capture_payload(&model, &with_local, json!({ "webSearch": true })).await;
     assert_eq!(server_web_search_tool(&payload), None);
+    let tools = payload["tools"].as_array().expect("local tool is declared");
+    assert!(tools.iter().any(|tool| tool["name"] == "web_search"));
+}
+
+#[tokio::test]
+async fn top_level_tools_mode_exposes_opted_in_server_search() {
+    let model = mock_http::catalog_model("openai", "gpt-4.1");
+    assert_ne!(
+        model
+            .compat
+            .as_ref()
+            .and_then(|c| c.get("supportsAdditionalTools")),
+        Some(&json!(true))
+    );
+    let payload = capture_payload(
+        &model,
+        &mock_http::text_context("hi"),
+        json!({ "webSearch": true }),
+    )
+    .await;
+    assert_eq!(
+        server_web_search_tool(&payload),
+        Some(json!({ "type": "web_search" }))
+    );
 }
 
 fn annotation(url: &str, title: &str) -> Value {

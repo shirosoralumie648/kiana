@@ -110,6 +110,10 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 - 对受支持 provider 的账号目录发现，以及单独刷新的签名公共模型资料。
 - 用户凭据、进程内临时凭据和可选 OAuth 流程。
 
+OpenAI Responses 的 Changes 模式在显式 `webSearch=true` 时，将服务端搜索作为 `additional_tools` 放在输入开头，顶层不附加工具。没有快照的首请求只适合单次调用；多轮低层调用方须在首请求之前创建 `WebSearchReplay` 并在每次请求带回，包括撤销时。适配器核对此前请求的消息前缀；缺少事实的已有助手历史、撤销或中途加入本地搜索时返回错误，避免改写历史或同时开放两种搜索。这个运行时快照由调用方持有，不会自动写入会话，跨重启恢复、会话权限和搜索费用仍未完成（#276）。
+
+需要多轮回放的 Rust 调用方使用新增的 `stream_simple_with_web_search_replay` 入口；原有 `StreamOptions` 和 `stream_simple` 签名不变。这个运行时快照不改变会话文件或三个进程 SDK 的协议。
+
 `kiana-ai` 的 Anthropic Messages 与 OpenAI Responses 适配器在 `StreamOptions.extra` 的 `webSearch` 为 `true`、模型 provider 为官方 `anthropic` 或 `openai`、且上下文里没有本地 `web_search` 工具时，在请求工具列表末尾追加服务端搜索工具：Anthropic 为 `web_search_20250305`（`max_uses` 取 `webSearchMaxUses` 或默认 8），OpenAI Responses 为 `web_search`。会话在 `build_request_options` 中按 `web.search` 是否配置本地搜索引擎凭据决定是否注入 `webSearch` 和 `webSearchMaxUses`。响应里的 `server_tool_use`、`web_search_tool_result`、`web_search_call` 与引用注解保存为 `AssistantContentBlock` 的新变体，搜索次数记入 `Usage.web_search_requests`；历史回放把 Anthropic 的搜索块和 OpenAI 的搜索调用带回请求。Claude 返回 `pause_turn` 时适配器自动把本轮已产生的助手内容追加到请求上下文继续请求，最多 8 次，遇到本地工具调用则先以 `StopReason::ToolUse` 返回，跨轮累加 usage。费用计算仍只按 token 计，不含搜索次数费用。
 
 Provider 注册和模型配置合成由 `ModelRuntime` 管理。显式允许联网的 `refresh` 会在校验凭据后查询账号目录。原生终端和 CLI 在解析首选模型前调用 `discover_configured_models`，同步查询只读快照。账号列表取代渠道的参考名单。已知模型缺少的字段可用签名资料和内置资料补全，用户可额外定义私有模型或覆盖指定字段。详见[账号目录与模型详情](user/models-and-providers.md#账号目录与模型详情)。

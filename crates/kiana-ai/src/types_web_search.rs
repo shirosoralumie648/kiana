@@ -5,8 +5,9 @@
 //! 模型自带搜索在会话与事件流中的形状；旧会话只有文本/思考/工具调用块，照常解码。
 
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
-use crate::types::{JsonObject, JsonValue};
+use crate::types::{JsonObject, JsonValue, Message, Model, TranscriptContext};
 
 /// `ServerToolUse`：provider 服务端执行的工具调用（Anthropic `server_tool_use`）。
 ///
@@ -131,4 +132,38 @@ pub enum CitationKind {
     /// Anthropic 联网搜索的 `web_search_result_location`。
     #[serde(rename = "web_search_result_location")]
     WebSearchResultLocation,
+}
+
+/// Trusted caller's snapshot of the first request that declared OpenAI web search.
+/// Create it before the first request and pass the same value on every request,
+/// including a request that revokes search. It keeps the latest transcript prefix
+/// in memory and is not persisted across restarts. Without it, an explicit first
+/// request can use search only as a one-shot operation.
+#[derive(Clone, Debug)]
+pub struct WebSearchReplay {
+    pub(crate) model_id: String,
+    pub(crate) provider: String,
+    pub(crate) api: String,
+    pub(crate) messages: Arc<Mutex<Vec<Message>>>,
+}
+
+impl WebSearchReplay {
+    /// Capture this before the first request. Existing assistant history cannot
+    /// establish when a server tool was made available.
+    pub fn new(model: &Model, context: &TranscriptContext) -> Option<Self> {
+        if context
+            .0
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Assistant(_)))
+        {
+            return None;
+        }
+        Some(Self {
+            model_id: model.id.clone(),
+            provider: model.provider.clone(),
+            api: model.api.clone(),
+            messages: Arc::new(Mutex::new(context.0.messages.clone())),
+        })
+    }
 }
