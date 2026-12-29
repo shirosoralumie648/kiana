@@ -49,15 +49,13 @@ pub(super) fn classify(
         retain_in: HashMap::new(),
     };
     let (present, missing) = classify_changed(git, workdir, ledger, &changed, &mut plan, report)?;
-    pair_unledgered_renames(
-        git, commit, workdir, &snapshot, &present, &missing, &mut plan,
-    );
+    block_unproven_move_halves(&snapshot, &present, &missing, &mut plan, report);
     for relative in &present {
         if !plan.expected_disk_sha.contains_key(relative) {
             let reason = if ignored.contains(relative) {
                 "被 Git 忽略，没有快照"
             } else {
-                "没有写入记录或改名后又被修改，保留现状"
+                "没有写入记录，来源未确认，保留现状"
             };
             skip(report, relative, "no_ledger", reason);
         }
@@ -68,7 +66,7 @@ pub(super) fn classify(
                 report,
                 relative,
                 "no_ledger",
-                "改名的一端已被修改或未找到，两端都保持不动",
+                "没有删除记录，来源未确认，保持不动",
             );
         }
     }
@@ -85,6 +83,42 @@ pub(super) fn classify(
 }
 
 type Unledgered = (Vec<String>, Vec<String>);
+
+// With incomplete records an eligible create or deletion may be one half of an
+// unrecorded move. Without a trusted link, preserve every possible opposite half.
+fn block_unproven_move_halves(
+    snapshot: &BTreeMap<String, String>,
+    present: &[String],
+    missing: &[String],
+    plan: &mut RestorePlan,
+    report: &mut RestoreReport,
+) {
+    plan.to_restore.retain(|path| {
+        let recorded_creation = !snapshot.contains_key(path)
+            && plan
+                .expected_disk_sha
+                .get(path)
+                .is_some_and(Option::is_some);
+        let recorded_deletion = snapshot.contains_key(path)
+            && plan
+                .expected_disk_sha
+                .get(path)
+                .is_some_and(Option::is_none);
+        if (recorded_creation && !missing.is_empty()) || (recorded_deletion && !present.is_empty())
+        {
+            plan.expected_disk_sha.remove(path);
+            skip(
+                report,
+                path,
+                "no_ledger",
+                "可能与未记录的路径有关，保留现状",
+            );
+            false
+        } else {
+            true
+        }
+    });
+}
 
 fn classify_changed(
     _git: &GitRunner<'_>,
@@ -160,55 +194,6 @@ fn classify_changed(
         }
     }
     Ok((present, missing))
-}
-
-/// Fallback for incomplete ledger records: an unledgered new file whose bytes equal
-/// a snapshot file missing from disk is the other half of a rename. Pair both ends
-/// together so restore handles them as one move.
-fn pair_unledgered_renames(
-    git: &GitRunner<'_>,
-    commit: &str,
-    workdir: &Path,
-    snapshot: &BTreeMap<String, String>,
-    present: &[String],
-    missing: &[String],
-    plan: &mut RestorePlan,
-) {
-    let mut missing_blobs = Vec::new();
-    for source in missing {
-        if !snapshot.contains_key(source) {
-            continue;
-        }
-        let spec = format!("{commit}:{source}");
-        if let Ok(blob) = git.run(&["cat-file", "blob", &spec]) {
-            missing_blobs.push((source.clone(), sha256_hex(&blob.stdout)));
-        }
-    }
-    let dest_shas: Vec<(String, String)> = present
-        .iter()
-        .filter_map(|dest| {
-            fs::read(workdir.join(dest))
-                .ok()
-                .map(|bytes| (dest.clone(), sha256_hex(&bytes)))
-        })
-        .collect();
-    for (source, blob_sha) in &missing_blobs {
-        // Only a path that did not exist in the snapshot can be the new name of an
-        // unledgered rename. A snapshot file that now happens to hold the same bytes
-        // was edited, not created by the move.
-        let candidate = dest_shas.iter().find(|(dest, sha)| {
-            sha == blob_sha
-                && !snapshot.contains_key(dest)
-                && !plan.expected_disk_sha.contains_key(dest)
-        });
-        if let Some((dest, disk_sha)) = candidate {
-            plan.expected_disk_sha.insert(source.clone(), None);
-            plan.expected_disk_sha
-                .insert(dest.clone(), Some(disk_sha.clone()));
-            plan.to_restore.push(source.clone());
-            plan.to_restore.push(dest.clone());
-        }
-    }
 }
 
 fn report_unsnapshot_ledger(

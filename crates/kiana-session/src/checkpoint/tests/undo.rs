@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use crate::checkpoint::undo::apply_restore_undo_report_with_sync;
 use crate::checkpoint::{
-    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, TakeOutcome,
-    apply_restore_undo,
+    AgentWriteLedger, CheckpointError, CheckpointManager, CheckpointOptions, CheckpointOutcome,
+    TakeOutcome, apply_restore_undo,
 };
 use crate::provenance::FileChangeKind;
 
@@ -69,7 +69,11 @@ fn fixture(mode: u8) -> Fixture {
 
 impl Fixture {
     fn snapshot(&self) -> String {
-        match self.manager.take(&self.workdir, "test", true).unwrap() {
+        match self
+            .manager
+            .take(&self.workdir.canonicalize().unwrap(), "test", true)
+            .unwrap()
+        {
             TakeOutcome::Created(m) | TakeOutcome::Unchanged(m) => m.commit,
             TakeOutcome::Skipped(s) => panic!("skipped: {s:?}"),
         }
@@ -102,6 +106,22 @@ impl Fixture {
     fn ledger(&self) -> AgentWriteLedger {
         self.manager.ledger(&self.workdir).unwrap()
     }
+}
+
+#[test]
+fn public_checkpoint_can_be_previewed_using_original_path() {
+    let fx = fixture(1);
+    let before = fx.tree();
+    let commit = match fx.manager.ensure_checkpoint(&fx.workdir, "test").unwrap() {
+        CheckpointOutcome::Created(meta) | CheckpointOutcome::Unchanged(meta) => meta.commit,
+        outcome => panic!("unexpected checkpoint outcome: {outcome:?}"),
+    };
+    let preview = fx
+        .manager
+        .preview_restore(&fx.workdir, &commit, &fx.ledger())
+        .unwrap();
+    assert!(preview.affected_files.is_empty());
+    assert_eq!(fx.tree(), before);
 }
 
 fn observe(ledger: &mut AgentWriteLedger, items: &[(FileChangeKind, &str, Option<&str>)]) {
@@ -183,20 +203,31 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                         }
                     }
                 }
+                let changed_tree = sub.tree();
                 let report = sub
                     .manager
                     .restore(&sub.workdir, Some(&base_commit), &ledger)
                     .unwrap();
                 let case = format!("apply={apply} record={record} mode={mode}");
-                if apply == 3 && !record {
-                    // 没有记录就分不清是谁删的：不擅自放回去，但要说出文件名。
+                if !record {
+                    // 没有记录时不能凭相同内容认定是谁改名或删除。
                     let skipped: Vec<_> = report
                         .skipped_details
                         .iter()
                         .map(|d| d.path.as_str())
                         .collect();
-                    assert_eq!(skipped, ["check.py"], "{case}");
-                    assert!(!sub.workdir.join("check.py").exists(), "{case}");
+                    let expected = match apply {
+                        0 | 1 => vec!["check.py", "renamed.py"],
+                        2 => vec!["lib/src/a.py", "lib/src/b.py", "src/a.py", "src/b.py"],
+                        _ => vec!["check.py"],
+                    };
+                    assert_eq!(skipped, expected, "{case}");
+                    assert!(
+                        report.skipped_details.iter().all(|d| !d.reason.is_empty()),
+                        "{case}"
+                    );
+                    assert!(report.restored.is_empty(), "{case}");
+                    assert_eq!(sub.tree(), changed_tree, "{case}");
                     continue;
                 }
                 assert!(
@@ -207,6 +238,109 @@ fn issue_472_table_restores_identical_files_across_git_modes_and_ledger_levels()
                 assert_eq!(sub.tree(), base_tree, "{case}");
             }
         }
+    }
+}
+
+#[test]
+fn preview_preserves_unrecorded_renames_and_keeps_recorded_changes() {
+    for scenario in 0..4 {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join("draft.txt"), "same\n").unwrap();
+        if scenario == 2 {
+            fs::write(fx.workdir.join("draft2.txt"), "same\n").unwrap();
+        }
+        let commit = match fx.manager.ensure_checkpoint(&fx.workdir, "test").unwrap() {
+            CheckpointOutcome::Created(meta) | CheckpointOutcome::Unchanged(meta) => meta.commit,
+            outcome => panic!("unexpected checkpoint outcome: {outcome:?}"),
+        };
+        fs::write(fx.workdir.join("check.py"), "agent change\n").unwrap();
+        fs::rename(fx.workdir.join("draft.txt"), fx.workdir.join("notes.txt")).unwrap();
+        if scenario == 2 {
+            fs::rename(fx.workdir.join("draft2.txt"), fx.workdir.join("notes2.txt")).unwrap();
+        }
+        let mut ledger = fx.ledger();
+        observe(&mut ledger, &[(FileChangeKind::Modify, "check.py", None)]);
+        if scenario == 0 {
+            let sha = sha_of(&fx.workdir.join("notes.txt"));
+            observe(
+                &mut ledger,
+                &[
+                    (FileChangeKind::Delete, "draft.txt", Some(&sha)),
+                    (FileChangeKind::Create, "notes.txt", None),
+                ],
+            );
+        }
+        if scenario == 3 {
+            fs::write(fx.workdir.join("notes.txt"), "user edit\n").unwrap();
+        }
+        let before = fx.tree();
+        let preview = fx
+            .manager
+            .preview_restore(&fx.workdir, &commit, &ledger)
+            .unwrap();
+        assert!(
+            preview.affected_files.contains(&"check.py".to_string()),
+            "scenario={scenario}"
+        );
+        for path in ["draft.txt", "notes.txt"] {
+            if scenario == 0 {
+                assert!(
+                    preview.affected_files.contains(&path.to_string()),
+                    "scenario={scenario} path={path}"
+                );
+            } else {
+                assert!(
+                    !preview.affected_files.contains(&path.to_string()),
+                    "scenario={scenario} path={path}"
+                );
+                assert!(
+                    preview.skipped_no_ledger.contains(&path.to_string()),
+                    "scenario={scenario} path={path}"
+                );
+            }
+        }
+        if scenario == 2 {
+            for path in ["draft2.txt", "notes2.txt"] {
+                assert!(preview.skipped_no_ledger.contains(&path.to_string()));
+                assert!(!preview.affected_files.contains(&path.to_string()));
+            }
+        }
+        assert_eq!(fx.tree(), before, "scenario={scenario}");
+    }
+}
+
+#[test]
+fn incomplete_move_record_keeps_both_ends_on_restore() {
+    for recorded_source in [false, true] {
+        let fx = fixture(1);
+        fs::write(fx.workdir.join("draft.txt"), "draft\n").unwrap();
+        let commit = fx.snapshot();
+        fs::rename(fx.workdir.join("draft.txt"), fx.workdir.join("notes.txt")).unwrap();
+        let mut ledger = fx.ledger();
+        if recorded_source {
+            observe(&mut ledger, &[(FileChangeKind::Delete, "draft.txt", None)]);
+        } else {
+            observe(&mut ledger, &[(FileChangeKind::Create, "notes.txt", None)]);
+        }
+        let before = fx.tree();
+        let preview = fx
+            .manager
+            .preview_restore(&fx.workdir, &commit, &ledger)
+            .unwrap();
+        assert!(
+            preview.affected_files.is_empty(),
+            "recorded_source={recorded_source}"
+        );
+        let report = fx
+            .manager
+            .restore(&fx.workdir, Some(&commit), &ledger)
+            .unwrap();
+        assert!(
+            report.restored.is_empty(),
+            "recorded_source={recorded_source}"
+        );
+        assert!(report.into_undo_files().is_empty());
+        assert_eq!(fx.tree(), before, "recorded_source={recorded_source}");
     }
 }
 
@@ -242,12 +376,19 @@ fn untracked_rename_and_edited_rename_keep_user_content_with_reasons() {
             .manager
             .restore(&fx.workdir, Some(&commit), &ledger)
             .unwrap();
-        assert!(
-            report.skipped_details.is_empty(),
-            "{:?}",
-            report.skipped_details
-        );
-        assert_eq!(fx.tree(), before);
+        if record {
+            assert!(
+                report.skipped_details.is_empty(),
+                "{:?}",
+                report.skipped_details
+            );
+            assert_eq!(fx.tree(), before);
+        } else {
+            assert!(report.restored.is_empty());
+            assert_eq!(report.skipped_no_ledger, ["notes2.txt", "untracked.txt"]);
+            assert!(fx.workdir.join("notes2.txt").exists());
+            assert!(!fx.workdir.join("untracked.txt").exists());
+        }
     }
 
     // Rename followed by user edit on destination: neither end moves, reason shown.
@@ -286,7 +427,7 @@ fn untracked_rename_and_edited_rename_keep_user_content_with_reasons() {
             report
                 .skipped_details
                 .iter()
-                .any(|d| d.path == "check.py" && d.reason.contains("两端"))
+                .any(|d| d.path == "check.py" && !d.reason.is_empty())
         );
     }
 }
@@ -388,7 +529,7 @@ fn unledgered_rename_does_not_pair_edited_snapshot_file() {
         report
             .skipped_details
             .iter()
-            .any(|d| d.path == "check.py" && d.reason.contains("两端"))
+            .any(|d| d.path == "check.py" && d.reason.contains("来源未确认"))
     );
     assert!(
         report
