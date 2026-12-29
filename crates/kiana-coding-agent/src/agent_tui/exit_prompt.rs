@@ -126,7 +126,7 @@ impl Ui {
         Ok(())
     }
 
-    async fn exit_prompt_choose(&mut self, rpc: &mut Rpc, choice: usize) -> Result<(), String> {
+    async fn exit_prompt_choose(&mut self, _rpc: &mut Rpc, choice: usize) -> Result<(), String> {
         match choice {
             0 => self.continue_in_background()?,
             1 => self.stop_and_quit().await,

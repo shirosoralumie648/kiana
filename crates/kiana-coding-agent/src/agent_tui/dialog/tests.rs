@@ -1,5 +1,11 @@
 use super::*;
 
+impl Dialog {
+    fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
+        self.key_at(key, rows, Instant::now())
+    }
+}
+
 fn open(event: Value) -> (Events, Dialog) {
     let mut client = Events::default();
     client.set_cwd("/project");

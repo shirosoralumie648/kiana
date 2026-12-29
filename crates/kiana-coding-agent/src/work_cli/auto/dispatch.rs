@@ -45,7 +45,14 @@ pub(super) async fn run(
         }
         if let Some(index) = next_ready(state, &views) {
             take(
-                options, profile, &exe, root, boundary, state_dir, state, index, output,
+                options,
+                profile,
+                &exe,
+                (root, boundary),
+                state_dir,
+                state,
+                index,
+                output,
             )
             .await?;
             continue;
@@ -302,13 +309,13 @@ async fn take(
     options: &args::Options,
     profile: &profile::Profile,
     exe: &Path,
-    root: &Path,
-    boundary: &permissions::Boundary,
+    scope: (&Path, &permissions::Boundary),
     state_dir: &Path,
     state: &mut state::AutoState,
     index: usize,
     output: &Output,
 ) -> Result<(), String> {
+    let (root, boundary) = scope;
     let id = state.tickets[index].id.clone();
     kiana_session::personal_home::portfolio::apply_boundary(root, &id, &boundary.text)?;
     state.tickets[index].attempts += 1;
