@@ -1,4 +1,8 @@
 use std::borrow::Cow;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use super::{MemoryService, WriteSource};
 use crate::config::MemoryScope;
@@ -6,6 +10,20 @@ use crate::error::MemoryResult;
 use crate::index::IndexEntry;
 use crate::prompt::protect_memory_delimiters;
 use crate::store::{StoreSnapshot, WriteBatch, WriteReport};
+
+impl MemoryService {
+    pub(super) fn snapshot_with_deadlines(
+        &self,
+        now: u64,
+    ) -> MemoryResult<(MemorySnapshot, Vec<u64>)> {
+        self.ensure_enabled()?;
+        let (snapshot, summary, deadlines) = self.store.load_prompt_snapshot(now)?;
+        Ok((
+            MemorySnapshot::from_store(snapshot, summary, now),
+            deadlines,
+        ))
+    }
+}
 
 /// load-time system prompt 快照。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,13 +98,25 @@ pub struct SnapshotChange {
 pub struct MemorySession {
     service: MemoryService,
     snapshot: MemorySnapshot,
+    deadlines: Vec<u64>,
+    observed_time: Arc<AtomicU64>,
 }
 
 impl MemorySession {
     /// 加载快照。
     pub fn load(service: MemoryService) -> MemoryResult<Self> {
-        let snapshot = service.snapshot()?;
-        Ok(Self { service, snapshot })
+        Self::load_at(service, super::now_millis())
+    }
+
+    /// Load a frozen view at the supplied Unix time in milliseconds.
+    pub fn load_at(service: MemoryService, now_ms: u64) -> MemoryResult<Self> {
+        let (snapshot, deadlines) = service.snapshot_with_deadlines(now_ms)?;
+        Ok(Self {
+            service,
+            snapshot,
+            deadlines,
+            observed_time: Arc::new(AtomicU64::new(now_ms)),
+        })
     }
 
     /// 当前快照。
@@ -102,7 +132,18 @@ impl MemorySession {
     /// Recheck the frozen view for deletions, suspensions and corrections.
     /// New topics still enter this view only on an explicit refresh.
     pub fn visible_prompt_index(&self) -> MemoryResult<Option<String>> {
-        self.service.store().visible_index(&self.snapshot)
+        self.visible_prompt_index_at(super::now_millis())
+    }
+
+    /// Recheck the frozen view at the supplied Unix time in milliseconds.
+    pub fn visible_prompt_index_at(&self, now_ms: u64) -> MemoryResult<Option<String>> {
+        let observed = self
+            .observed_time
+            .fetch_max(now_ms, Ordering::Relaxed)
+            .max(now_ms);
+        self.service
+            .store()
+            .visible_index(&self.snapshot, &self.deadlines, observed)
     }
 
     /// 服务引用（只读）。
@@ -118,12 +159,18 @@ impl MemorySession {
     /// 压缩后重新加载快照；这是 mid-session 写入生效的唯一时机。
     pub fn after_compaction(&mut self) -> MemoryResult<SnapshotChange> {
         let previous_revision = self.snapshot.revision;
-        let snapshot = self.service.snapshot()?;
+        let now = super::now_millis();
+        let observed = self
+            .observed_time
+            .fetch_max(now, Ordering::Relaxed)
+            .max(now);
+        let (snapshot, deadlines) = self.service.snapshot_with_deadlines(observed)?;
         let changed = snapshot.revision != previous_revision
             || snapshot.index != self.snapshot.index
             || snapshot.summary != self.snapshot.summary;
         let new_revision = snapshot.revision;
         self.snapshot = snapshot;
+        self.deadlines = deadlines;
         Ok(SnapshotChange {
             previous_revision,
             new_revision,
