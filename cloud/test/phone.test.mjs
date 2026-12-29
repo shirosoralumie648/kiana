@@ -65,7 +65,9 @@ test('phone pair is one-time, relays opaque encrypted frames, and revokes', { ti
   const stranger = await browser(302, '/phone');
   const device = await enroll(owner.cookie, 'phone-desktop');
 
-  assert.equal((await send('/api/phone/send', { data: {} })).status, 401);
+  // Origin validation runs before session lookup for browser writes.
+  assert.equal((await send('/api/phone/send', { data: {} })).status, 403);
+  assert.equal((await send('/api/phone/send', { headers: { origin }, data: {} })).status, 401);
 
   const desktopPub = pub();
   const start = await send('/api/phone/pair/start', {
@@ -80,7 +82,7 @@ test('phone pair is one-time, relays opaque encrypted frames, and revokes', { ti
   assert.ok(pairing.expires_at <= Date.now() + 121_000, 'pairing ttl is capped at two minutes');
 
   assert.equal(
-    (await send('/api/phone/pair/claim', { data: { token: pairing.token, phone_pub_b64: pub() } })).status,
+    (await send('/api/phone/pair/claim', { headers: { origin }, data: { token: pairing.token, phone_pub_b64: pub() } })).status,
     401,
   );
   const stolen = await send('/api/phone/pair/claim', {
@@ -352,23 +354,32 @@ test('phone pairing rejects other accounts, cross-origin sockets and non-atomic 
   const relayUrl = base + '/api/phone/relay/' + pairing.pair_id;
   const watchUrl = base + '/api/phone/watch/' + pairing.pair_id;
 
+  // A different account has its own Durable Object: the pair looks absent.
   assert.equal(
     (await send('/api/phone/send', {
       cookie: stranger.cookie,
       data: { pair_id: pairing.pair_id, client_id: 'x1', seq: 1, kind: 'send', envelope: envelope(1) },
     })).status,
-    403,
+    404,
   );
   assert.equal(
     (await send('/api/phone/pair/revoke', { cookie: stranger.cookie, data: { pair_id: pairing.pair_id } })).status,
-    403,
+    204,
   );
   assert.equal(
     (await send('/api/phone/pair/revoke', { token: strangerDevice.token, data: { pair_id: pairing.pair_id } })).status,
-    403,
+    204,
   );
-  assert.equal(await rejected(watchUrl, { cookie: stranger.cookie, origin }), 403);
-  assert.equal(await rejected(relayUrl, { authorization: 'Bearer ' + strangerDevice.token }), 403);
+  assert.equal(await rejected(watchUrl, { cookie: stranger.cookie, origin }), 404);
+  assert.equal(await rejected(relayUrl, { authorization: 'Bearer ' + strangerDevice.token }), 404);
+  // Neither idempotent revoke can affect the owner's pair.
+  assert.equal(
+    (await send('/api/phone/send', {
+      cookie: owner.cookie,
+      data: { pair_id: pairing.pair_id, client_id: 'owner-1', seq: 1, kind: 'send', envelope: envelope(1) },
+    })).status,
+    200,
+  );
 
   assert.equal(
     (await send('/api/phone/pair/start', {
