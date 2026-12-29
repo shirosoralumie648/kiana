@@ -92,9 +92,11 @@ use crate::models::{ProviderStreams, calculate_cost, clamp_thinking_level};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, CacheRetention, DoneReason,
     Model, ModelInputModality, ModelThinkingLevel, ProviderResponse, SimpleStreamOptions,
-    StopReason, StreamOptions, TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool,
-    ToolCall, TranscriptContext, Usage, UsageCost, UserContent, UserContentBlock,
+    StopReason, StreamOptions, ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool, ToolCall,
+    TranscriptContext, Usage, UsageCost, UserContent, UserContentBlock,
 };
+mod stream_text;
+
 use crate::utils::error_body::ProviderErrorValue;
 use crate::utils::hash::short_hash;
 use crate::utils::headers::headers_to_record;
@@ -2332,7 +2334,7 @@ struct CompletionsStreamState<'a> {
     output: &'a mut AssistantMessage,
     stream: &'a AssistantMessageEventStream,
     grammar: &'a IndexMap<String, String>,
-    text_block: Option<usize>,
+    text_block: Option<(usize, bool)>,
     thinking_block: Option<usize>,
     by_index: HashMap<i64, usize>,
     by_id: HashMap<String, usize>,
@@ -2347,23 +2349,6 @@ impl<'a> CompletionsStreamState<'a> {
 
     fn partial(&self) -> Box<AssistantMessage> {
         Box::new(self.output.clone())
-    }
-
-    /// 首次出现正文增量时创建唯一的 text 块并推 `text_start`；之后一律复用该下标。
-    fn ensure_text_block(&mut self) -> usize {
-        if let Some(index) = self.text_block {
-            return index;
-        }
-        self.output
-            .content
-            .push(AssistantContentBlock::Text(TextContent::default()));
-        let index = self.output.content.len() - 1;
-        self.text_block = Some(index);
-        self.push(AssistantMessageEvent::TextStart {
-            content_index: index,
-            partial: self.partial(),
-        });
-        index
     }
 
     /// 首次出现推理增量时创建唯一的 thinking 块并推 `thinking_start`。
@@ -2974,22 +2959,7 @@ async fn run_completions_inner(
             }
         }
 
-        // 正文增量：首个非空 content 创建 text 块，之后追加到同一块。
-        if let Some(content) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|content| !content.is_empty())
-        {
-            let index = state.ensure_text_block();
-            if let Some(AssistantContentBlock::Text(block)) = state.output.content.get_mut(index) {
-                block.text.push_str(content);
-            }
-            state.push(AssistantMessageEvent::TextDelta {
-                content_index: index,
-                delta: content.to_string(),
-                partial: state.partial(),
-            });
-        }
+        state.append_text_deltas(delta);
 
         // 工具调用分片：ensure 负责归并/新建块，apply 负责解析参数；即使解析出的 delta
         // 为空串也照常推 `toolcall_delta`（TS 行为，客户端可能依赖事件计数）。
@@ -3049,6 +3019,10 @@ async fn run_completions_inner(
         || state.output.stop_reason == StopReason::Pending
     {
         return Err(AiError::new(AiErrorKind::Other, "Stream ended without finish_reason").into());
+    }
+
+    if state.output.is_model_refusal() && state.output.stop_reason != StopReason::Length {
+        return Err(AiError::new(AiErrorKind::Other, "模型明确拒答").into());
     }
 
     // 成功路径：先推 done（携带最终消息），再 end 关闭事件流；两者都用克隆，

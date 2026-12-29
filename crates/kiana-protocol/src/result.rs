@@ -302,6 +302,25 @@ impl ResultBudget {
     }
 }
 
+/// A visible text block in a response that contains an explicit model refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResultContentBlock {
+    /// Channel of this text: `text` or `refusal`.
+    pub kind: ResultContentKind,
+    /// Display text as emitted by the assistant, including any display prefix.
+    pub text: String,
+}
+
+/// Text channel in a terminal response containing a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultContentKind {
+    /// Ordinary assistant text.
+    Text,
+    /// Explicit provider refusal.
+    Refusal,
+}
+
 /// Terminal headless result with status, usage, output, and structured diagnostics.
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "ResultObjectSchema")]
@@ -310,6 +329,8 @@ pub struct ResultObject {
     pub subtype: ResultSubtype,
     /// 最终回答文本。
     pub result: String,
+    /// Ordered visible text blocks, present when the response contains a refusal.
+    pub content_blocks: Option<Vec<ResultContentBlock>>,
     /// 这次调用所属的会话 ID。
     pub session_id: String,
     /// 本次调用用掉的回合数。
@@ -395,6 +416,12 @@ impl ResultObject {
             && let Some(budget) = &self.budget
         {
             object.insert("budget".into(), budget.to_json_value());
+        }
+        if let Some(blocks) = &self.content_blocks {
+            object.insert(
+                "content_blocks".into(),
+                serde_json::to_value(blocks).expect("content blocks serialize"),
+            );
         }
         if let Some(code) = self.error_code {
             object.insert(
@@ -523,6 +550,7 @@ impl ResultObject {
         Ok(Self {
             subtype,
             result: required_string(object, "result")?.into(),
+            content_blocks: optional_field(object, "content_blocks", "content blocks")?,
             session_id: required_string(object, "session_id")?.into(),
             num_turns: required_count(object, "num_turns")?,
             total_cost_usd: required_number(object, "total_cost_usd")?,

@@ -104,6 +104,15 @@ class KianaPythonSdkTests(unittest.TestCase):
             with self.assertRaisesRegex(KianaProtocolError, "Failed to process inbound frame"):
                 KianaClient.connect(options)
 
+    def test_result_preserves_refusal_content_blocks(self) -> None:
+        result = ResultObject.from_dict({"content_blocks": [
+            {"kind": "text", "text": "before"},
+            {"kind": "refusal", "text": "模型拒答：no"},
+        ]})
+        self.assertEqual([(block.kind, block.text) for block in result.content_blocks or []],
+                         [("text", "before"), ("refusal", "模型拒答：no")])
+        self.assertIsNone(ResultObject.from_dict({}).content_blocks)
+
     def test_boolean_exit_codes_are_not_integers(self) -> None:
         for value in (True, False):
             with self.subTest(value=value):

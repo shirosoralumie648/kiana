@@ -156,6 +156,7 @@ pub mod index;
 /// `legacy-api-aliases.ts`：16 个 `@deprecated` 的旧全局流函数别名（实现由 compat-entrypoints 单元负责）。
 pub mod legacy_api_aliases;
 pub mod model_catalog;
+pub mod model_refusal;
 pub mod models;
 pub mod provider_failure;
 pub mod providers;

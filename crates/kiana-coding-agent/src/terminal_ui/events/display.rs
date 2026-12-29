@@ -63,6 +63,10 @@ impl Events {
                 .unwrap_or_default()
                 .to_owned()
         });
+        if message["stopReason"] == "length" {
+            self.failure = super::assistant_failure(message);
+            return;
+        }
         self.failure = (message["stopReason"] == "error").then(|| {
             if message["rawStopReason"] == "loopDetected" {
                 loop_stop_summary(message)

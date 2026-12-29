@@ -1,8 +1,9 @@
 use kiana_json::js_parse::parse;
 use kiana_protocol::ProtocolErrorCode;
 use kiana_protocol::result::{
-    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget,
-    ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage, normalize_terminal_subtype,
+    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget, ResultContentBlock,
+    ResultContentKind, ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage,
+    normalize_terminal_subtype,
 };
 use serde_json::{Value, json};
 
@@ -32,6 +33,7 @@ fn keys(value: &Value) -> Vec<&str> {
 fn success() -> ResultObject {
     ResultObject {
         subtype: ResultSubtype::Success,
+        content_blocks: None,
         result: "done".into(),
         session_id: "019...".into(),
         num_turns: 2,
@@ -438,4 +440,28 @@ fn result_diagnostics_report_nested_paths_and_expected_types() {
         );
         *value.pointer_mut(path).unwrap() = previous;
     }
+}
+
+#[test]
+fn refusal_content_blocks_round_trip_without_affecting_legacy_results() {
+    let mut result = success();
+    assert!(result.to_json_value().get("content_blocks").is_none());
+    result.subtype = ResultSubtype::ErrorDuringExecution;
+    result.content_blocks = Some(vec![
+        ResultContentBlock {
+            kind: ResultContentKind::Text,
+            text: "before".into(),
+        },
+        ResultContentBlock {
+            kind: ResultContentKind::Refusal,
+            text: "拒答".into(),
+        },
+    ]);
+    let value = result.to_json_value();
+    assert_eq!(value["content_blocks"][0]["kind"], "text");
+    assert_eq!(value["content_blocks"][1]["kind"], "refusal");
+    assert_eq!(ResultObject::from_json_value(&value).unwrap(), result);
+    let mut invalid = value;
+    invalid["content_blocks"][1]["kind"] = "unknown".into();
+    assert!(ResultObject::from_json_value(&invalid).is_err());
 }

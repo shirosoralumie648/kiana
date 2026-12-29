@@ -1092,3 +1092,16 @@ fn loop_stop_uses_structured_count() {
         json!({"diagnostics":[{"type":"kiana_loop_stop","details":{"count":6,"tool":"bash"}}]});
     assert!(loop_stop_summary(&message).contains("bash 的重复调用达到 6 次"));
 }
+
+#[test]
+fn length_refusal_remains_a_failure_after_loop_display_merge() {
+    let mut events = running();
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"模型拒答：无法回答"}],"stopReason":"length","diagnostics":[{"type":"model_refusal","details":{"contentIndex":0}}]}}));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(settled[0]["method"], "error");
+    assert_eq!(
+        settled[0]["params"]["error"]["message"],
+        "模型拒答，输出达到长度上限"
+    );
+    assert_eq!(settled[1]["params"]["turn"]["status"], "failed");
+}

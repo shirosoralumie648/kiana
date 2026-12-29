@@ -759,7 +759,7 @@ impl Core {
                     break;
                 }
                 // 监听器记录的持久化失败：TS 里监听器抛错会立刻中断 agent.prompt。
-                if lock(&self.persistence_error).is_some() {
+                if self.should_stop_post_run() {
                     break;
                 }
                 if self.handle_post_agent_run().await? {

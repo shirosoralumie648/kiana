@@ -11,6 +11,7 @@
 
 mod cross_parameter;
 mod loop_display;
+mod terminal;
 use loop_display::record_loop_diagnostic;
 mod edit_reminder;
 use edit_reminder::EditReminder;
@@ -155,14 +156,7 @@ impl Run<'_> {
         self.new_messages
             .push(AgentMessage::Standard(Message::Assistant(message.clone())));
 
-        let calls = message
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                AssistantContentBlock::ToolCall(call) => Some(call.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let calls = terminal::tool_calls(&message);
         let (tool_results, terminal, more_tools) = if message.stop_reason == StopReason::TimeCapped
         {
             self.mark_time_capped();
@@ -175,7 +169,9 @@ impl Run<'_> {
                 true,
                 false,
             )
-        } else if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+        } else if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+            || message.is_model_refusal()
+        {
             (
                 self.skip_calls(
                     &calls,

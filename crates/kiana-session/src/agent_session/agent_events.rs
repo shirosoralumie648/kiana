@@ -558,7 +558,11 @@ impl Core {
     /// 记录 assistant 终态，并在重试成功后结束自动重试计数。
     fn record_assistant_end(&self, final_message: &AgentMessage) {
         if let Some(assistant) = as_assistant(final_message) {
-            lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+            {
+                let mut invocation = lock(&self.invocation);
+                invocation.last_stop_reason = Some(assistant.stop_reason);
+                invocation.last_assistant = Some(assistant.clone());
+            }
             *lock(&self.last_assistant_message) = Some(assistant.clone());
             if assistant.stop_reason != StopReason::Error
                 && assistant.stop_reason != StopReason::Length
@@ -571,7 +575,9 @@ impl Core {
             // 空回答/纯思考/文字工具调用的 Stop 不是重试成功：不能把计数归零，
             // 否则第二次内容重试会被当成第一次（#415）。
             let empty_reply = kiana_core::content_retry::classify_empty_reply(assistant);
-            let succeeded = assistant.stop_reason != StopReason::Error && empty_reply.is_none();
+            let succeeded = assistant.stop_reason != StopReason::Error
+                && !assistant.is_model_refusal()
+                && empty_reply.is_none();
             let error_retry_succeeded = succeeded && retry_attempt > 0;
             let content_retry_succeeded = succeeded
                 && assistant.stop_reason != StopReason::Aborted
@@ -619,7 +625,11 @@ impl Core {
             });
             lock(&self.entry_ids_by_message).insert(message_key(message), entry_id);
         }
-        lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
+        {
+            let mut invocation = lock(&self.invocation);
+            invocation.last_stop_reason = Some(assistant.stop_reason);
+            invocation.last_assistant = Some(assistant.clone());
+        }
         *lock(&self.last_assistant_message) = Some(assistant.clone());
     }
 
@@ -833,29 +843,6 @@ impl Core {
                 None
             }
         }
-    }
-
-    fn will_retry_after_agent_end(&self, messages: &[AgentMessage]) -> bool {
-        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
-            return false;
-        }
-        let settings = self.settings_manager.get_retry_settings();
-        if !settings.enabled {
-            return false;
-        }
-        let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
-        let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
-        for message in messages.iter().rev() {
-            if let Some(assistant) = as_assistant(message) {
-                if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
-                    return content_retry_attempt
-                        < kiana_core::content_retry::MAX_CONTENT_RETRY_ATTEMPTS;
-                }
-                return (retry_attempt as f64) < settings.max_retries
-                    && self.can_retry_in_session(assistant);
-            }
-        }
-        false
     }
 
     // -- 消息身份 -----------------------------------------------------------

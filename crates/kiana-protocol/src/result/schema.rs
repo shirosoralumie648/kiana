@@ -6,8 +6,8 @@ use serde_json::Value;
 use crate::ProtocolErrorCode;
 
 use super::{
-    CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget, ResultErrorCategory,
-    ResultSubtype, ResultUsage,
+    CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget, ResultContentBlock,
+    ResultErrorCategory, ResultSubtype, ResultUsage,
 };
 
 // The existing codec validates the discriminator and computed error flag, and
@@ -81,6 +81,9 @@ pub(super) struct ResultObjectSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("maximum" = u64::MAX))]
     duration_ms: Option<u64>,
+    /// Ordered visible text blocks when the response contains a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_blocks: Option<Vec<ResultContentBlock>>,
     /// Correlates the result with the user request that started this invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     query_id: Option<String>,
