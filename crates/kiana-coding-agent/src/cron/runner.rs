@@ -320,7 +320,7 @@ impl SessionJobDispatcher {
             extra_env,
         )
         .await?;
-        log_script_output_limits(path, &output);
+        log_script_output_limits(&path, &output);
         if output.status_success {
             let protocol = output.protocol();
             Ok(Some(ScriptRun {
