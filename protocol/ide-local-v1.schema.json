@@ -2760,7 +2760,7 @@
     },
     "ActiveModelRequest": {
       "type": "object",
-      "description": "Request body for PUT /api/v1/models/active. Persists the default chat model and applies it to active daemon sessions. Accepts provider or provider_id, and model_id or model.",
+      "description": "Request body for PUT /api/v1/models/active. Persists the default chat model and applies it to eligible active daemon sessions. Accepts provider or provider_id, and model_id or model.",
       "properties": {
         "provider": {
           "type": "string",
@@ -2781,6 +2781,12 @@
           "type": "string",
           "description": "Alias for model_id.",
           "minLength": 1
+        },
+        "apply_to": {
+          "type": "string",
+          "enum": ["all", "unconfigured"],
+          "default": "all",
+          "description": "Live sessions to update. Select unconfigured to initialize sessions that have no actual model and preserve existing selections."
         },
         "thinking_level": {
           "description": "Optional requested thinking level. Omitted or null keeps the persisted default.",

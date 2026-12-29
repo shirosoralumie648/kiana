@@ -132,6 +132,10 @@ AgentSession
 
 `kiana-ai` 的流式 setup 错误通常作为终态错误事件进入流，而不是在同步创建流时返回。排障时需要区分 provider 配置/认证、网络传输、流解析、Agent 预算和会话处理阶段。
 
+### IDE Host 保存默认模型
+
+IDE 设置保存默认模型时，Host 让仍无实际模型的已打开会话立即使用新默认值。已有实际模型的会话保留原模型。会话查询把初始化占位返回为空，会话模型切换仍按当前对话单独执行。现有客户端的默认保存请求继续支持切换全部在线会话。
+
 ### 签名公共模型目录
 
 [公共目录客户端](../../crates/kiana-config/src/models/public_catalog/mod.rs)随 `ModelRuntime` 装配，使用配置的账号服务源和编译时的 `KIANA_CATALOG_PUBLIC_KEY`。联网刷新单独请求 `/api/models/catalog/manifest.json` 及清单指定的数据对象，无需登录。程序校验签名、数据版本和内容。刷新失败时继续使用可用的已验证缓存或内置快照。正常检查会复用四小时内的结果，`/model refresh` 可主动重查。`/model info` 可查看字段来源和已知时间。

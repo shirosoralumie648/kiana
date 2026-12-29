@@ -49,6 +49,23 @@ impl AgentSession {
             .await
     }
 
+    /// The session model, excluding the sentinel for an unconfigured session.
+    pub fn selected_model(&self) -> Option<Model> {
+        self.core.selected_model()
+    }
+
+    /// Apply a default to a session that still has no configured model.
+    /// Returns false if the session acquired a model before this update could apply.
+    pub async fn initialize_model(
+        &self,
+        model: Model,
+        thinking: Option<ModelThinkingLevel>,
+    ) -> Result<bool, AgentSessionError> {
+        self.core
+            .update_model(model, thinking, ModelMutationOptions::default(), true)
+            .await
+    }
+
     /// `cycleModel(direction?, options?)`：在 scoped 模型（`--models`，需过滤出当前可用
     /// 的）或全部可用模型中循环切换。切换动作与 `set_model_impl` 一致（写 `model_change`
     /// 条目、可选持久化默认值、按目标模型解析 thinking level、发 `model_select` 事件）；
