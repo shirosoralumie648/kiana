@@ -20,7 +20,7 @@ pub use host::{
     AgentInvocation, AgentRecovery, CommandInvocation, CommandOutput, CommandStep, FleetReview,
     FleetStep, WorkflowHost, current_workflow_operation_id,
 };
-pub(crate) use host::{CommandProof, with_cancel};
+pub(crate) use host::{CommandProof, check_schema, mark_workflow_may_write, with_cancel};
 pub use patch::{GraphEdit, NodePatch};
 pub(crate) use run::WeakWorkflowRun;
 pub use run::{

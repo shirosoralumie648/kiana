@@ -24,7 +24,7 @@ pub(crate) async fn execute_with_cancel(
     };
     let result = match command {
         "" | "list" => list(&engine),
-        "preview" => preview(&engine, rest),
+        "preview" => preview(session, &engine, rest),
         "run" => run(session, &engine, rest, cancel).await,
         "status" => status(&engine, rest),
         "resume" => resume(session, &engine, rest, cancel).await,
@@ -134,13 +134,29 @@ fn list(engine: &WorkEngine) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn preview(engine: &WorkEngine, rest: &str) -> Result<String, String> {
+fn preview(
+    session: &crate::AgentSession,
+    engine: &WorkEngine,
+    rest: &str,
+) -> Result<String, String> {
     let name = first_word(rest);
     if name.is_empty() {
         return Err(format!("/flow preview 需要一个流程名\n{USAGE}"));
     }
     let definition = lookup_definition(engine, name)?;
-    Ok(preview_text(&definition))
+    Ok(preview_for_session(session, engine, &definition))
+}
+
+fn preview_for_session(
+    session: &crate::AgentSession,
+    engine: &WorkEngine,
+    definition: &WorkflowDefinition,
+) -> String {
+    // An unattached Fleet avoids opening the durable Fleet or acquiring its lease.
+    // This is an estimate; actual admission can differ and must recheck authority.
+    let fleet = session.work_fleet(engine.authority());
+    let host = engine.workflow_host(&fleet).ok();
+    preview_text_with_host(definition, host.as_ref())
 }
 
 async fn run(
@@ -174,11 +190,11 @@ async fn run(
         return Err(format!(
             "缺少必填输入：{}\n{}\n{USAGE}\n例如：/flow run --yes {name} {example}",
             missing.join("、"),
-            preview_text(&definition)
+            preview_for_session(session, engine, &definition)
         ));
     }
     check_input_types(&definition, &inputs)?;
-    let preview = preview_text(&definition);
+    let preview = preview_for_session(session, engine, &definition);
     if !confirmed {
         return Ok(format!(
             "{preview}\n\n还没开始。确认后运行：/flow run --yes {name}{}",

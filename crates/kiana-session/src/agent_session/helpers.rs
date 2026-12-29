@@ -8,6 +8,8 @@ use kiana_ai::types::CacheRetention;
 use kiana_ai::utils::provider_env::get_provider_env_value;
 use kiana_config::settings::CacheRetentionMode;
 
+mod ui_language;
+
 #[path = "attached_reads.rs"]
 mod attached_reads;
 

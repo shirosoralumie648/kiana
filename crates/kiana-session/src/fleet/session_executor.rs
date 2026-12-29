@@ -3,7 +3,7 @@
 mod output;
 mod tools;
 
-use output::read_outcome;
+use output::{initial_prompt, read_outcome, retry_prompt};
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -46,6 +46,19 @@ pub struct SessionFleetExecutor {
     host_stream: bool,
 }
 
+// The native pool constructs its own built-in wrappers and rejects extensions,
+// custom tools, and any other tool name. Lock qualifying requests to its read
+// branch even if a live Fleet patch changes their configuration.
+pub(super) fn workflow_read_only(configuration: &AgentConfiguration) -> bool {
+    configuration.harness == RoleHarness::Kiana
+        && (configuration.permission_mode == kiana_policy::PermissionMode::ReadOnly
+            || configuration.write_scope.is_empty()
+            || configuration
+                .tools
+                .iter()
+                .all(|name| tools::is_read_tool(name)))
+}
+
 #[derive(Default)]
 struct History {
     messages: Vec<AgentMessage>,
@@ -70,7 +83,7 @@ impl AgentSession {
         let settings = self.settings_manager();
         let registry = RoleRegistry::for_workspace(&cwd, true).with_session_trust(settings);
         let executor = std::rc::Rc::new(SessionFleetExecutor::new(self.clone()));
-        Fleet::new(registry, cwd, authority, executor)
+        Fleet::native(registry, cwd, authority, executor, self.clone())
     }
 }
 
@@ -197,6 +210,16 @@ impl SessionFleetExecutor {
             }
             let read = read_outcome(&outcome, latest.latest_exec, &context).await;
             let terminal = outcome.terminal;
+            if terminal.terminal == SubagentTerminal::Completed
+                && configuration
+                    .max_turns
+                    .is_none_or(|limit| history.turns < limit)
+                && context.retry_workflow_output(read.output.as_ref())
+            {
+                history.messages.clear();
+                prompt = retry_prompt(&context)?;
+                continue;
+            }
             context.note_stop(terminal.stop_reason);
             if terminal.terminal == SubagentTerminal::Completed || cancel.is_cancelled() {
                 return Ok(read);
@@ -241,6 +264,11 @@ impl SessionFleetExecutor {
         parent.cwd = std::fs::canonicalize(context.cwd())?;
         let root = context.worktree().unwrap_or_else(|| source_root.clone());
         let root = std::fs::canonicalize(root)?;
+        if context.workflow_read_only() {
+            // Admission observed an empty hook registry. Keep its hook-free
+            // boundary even if settings are reloaded during this execution.
+            parent.run_hook = None;
+        }
         parent.thinking_level = Some(requested);
         if let Some(policy) = &mut parent.permission_policy {
             crate::subagent::runtime::bind_permission_root(policy, &source_root, &root);
@@ -252,6 +280,7 @@ impl SessionFleetExecutor {
             &self.session.execution_policy(),
             configuration,
             context.batch_read_evidence()?,
+            context.workflow_read_only(),
         )
         .await;
         // Fleet tools already carry a narrower execution boundary and write scope.
@@ -377,24 +406,6 @@ fn definition(
         source: AgentDefinitionSource::Flag,
         file_path: None,
     })
-}
-
-fn initial_prompt(context: &FleetContext, resuming: bool) -> Result<String, FleetError> {
-    let mut task = context.task();
-    let incoming_localization = context
-        .handoff()
-        .is_some_and(|handoff| !handoff.context.localization.is_empty());
-    if super::localization::enabled(&task) || incoming_localization {
-        task.push_str(super::localization::GUIDANCE);
-    }
-    if resuming {
-        task.push_str("\n\nResume from the existing transcript and confirm the current state of interrupted work.");
-    } else if let Some(handoff) = context.handoff() {
-        let handoff = serde_json::to_value(handoff).map_err(executor_error)?;
-        task.push_str("\n\nHandoff evidence from the preceding agent:\n");
-        task.push_str(&kiana_json::stringify_native(&handoff));
-    }
-    Ok(task)
 }
 
 fn budgeted_stream(

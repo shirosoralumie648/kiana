@@ -17,7 +17,7 @@ use super::{
     graph,
     host::{
         AgentInvocation, CANCELLED_MESSAGE, CommandInvocation, WorkflowHost, check_schema,
-        invoke_agent_with_cancel, run_with_timeout_and_cancel,
+        invoke_agent_with_cancel, mark_workflow_may_write, run_with_timeout_and_cancel,
     },
 };
 
@@ -132,6 +132,7 @@ impl Executor<'_> {
                         };
                         let seq = self.command_seq.get() + 1;
                         (self.begin_dispatch)()?;
+                        mark_workflow_may_write();
                         let step = run_with_timeout_and_cancel(
                             spec.timeout_ms,
                             self.cancel,
@@ -299,12 +300,15 @@ impl Executor<'_> {
         }
         let count = invocations.len();
         let first_pass = spec.aggregate == Aggregate::FirstPass;
-        if first_pass {
+        if first_pass && !node.output_schema.is_null() {
             for invocation in &mut invocations {
                 invocation.output_schema.clone_from(&node.output_schema);
             }
         }
         (self.begin_dispatch)()?;
+        if !self.host.tracks_agent_effects() {
+            mark_workflow_may_write();
+        }
         let step = self
             .host
             .fleet_step(&node.id, invocations, first_pass, self.cancel)
@@ -326,7 +330,9 @@ impl Executor<'_> {
             let mut context = context.clone();
             context.insert("incoming".to_owned(), outputs.clone());
             let mut invocation = self.member(synthesizer, &outputs, &context)?;
-            invocation.output_schema.clone_from(&node.output_schema);
+            if !node.output_schema.is_null() {
+                invocation.output_schema.clone_from(&node.output_schema);
+            }
             return invoke_agent_with_cancel(self.host, invocation, self.cancel)
                 .await
                 .map_err(|error| failure(node, error));
@@ -346,7 +352,12 @@ impl Executor<'_> {
             .map(|value| resolve(value, context))
             .transpose()?
             .unwrap_or_else(|| fallback_inputs.clone());
-        self.invocation(&member.agent, inputs, Value::Null, context)
+        self.invocation(
+            &member.agent,
+            inputs,
+            member.output_schema.clone().unwrap_or(Value::Null),
+            context,
+        )
     }
 
     async fn repeat(

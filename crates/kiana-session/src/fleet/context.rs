@@ -85,6 +85,45 @@ impl FleetContext {
         self.entry.state.borrow().prepared.config.clone()
     }
 
+    pub(super) fn workflow_read_only(&self) -> bool {
+        self.entry.state.borrow().request.workflow_output.is_some()
+    }
+
+    pub(super) fn retry_workflow_output(&self, output: Option<&serde_json::Value>) -> bool {
+        let mut state = self.entry.state.borrow_mut();
+        if self.cancel.is_cancelled()
+            || state.generation != self.generation
+            || state.stop.is_some()
+            || state
+                .prepared
+                .config
+                .max_tokens
+                .is_some_and(|limit| state.tokens >= limit)
+            || state
+                .prepared
+                .config
+                .max_budget_usd
+                .is_some_and(|limit| state.cost >= limit)
+            || (state.request.work_uid.is_some()
+                && output.is_some_and(|value| value.get("change_request").is_some()))
+        {
+            return false;
+        }
+        let Some(retry) = state.request.workflow_output.as_mut() else {
+            return false;
+        };
+        let valid = retry.schema.is_null()
+            || kiana_ai::utils::validation::check_json_schema(
+                &retry.schema,
+                output.unwrap_or(&serde_json::Value::Null),
+            );
+        if valid || retry.remaining == 0 {
+            return false;
+        }
+        retry.remaining -= 1;
+        true
+    }
+
     /// Returns the current configuration revision for this agent.
     pub fn revision(&self) -> u64 {
         self.entry.state.borrow().revision

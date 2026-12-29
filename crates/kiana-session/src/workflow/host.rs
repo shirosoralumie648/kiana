@@ -13,6 +13,8 @@ use crate::subagent::IsolationMode;
 
 tokio::task_local! {
     static OPERATION_ID: String;
+    static OPERATION_MAY_WRITE: std::cell::Cell<bool>;
+    static WORKFLOW_ENGLISH: bool;
 }
 
 /// Identifies the top-level workflow attempt during a host callback. A host
@@ -23,6 +25,26 @@ pub fn current_workflow_operation_id() -> Option<String> {
 
 pub(super) async fn with_operation_id<T>(id: &str, execute: impl Future<Output = T>) -> T {
     OPERATION_ID.scope(id.to_owned(), execute).await
+}
+
+pub(crate) fn mark_workflow_may_write() {
+    let _ = OPERATION_MAY_WRITE.try_with(|effects| effects.set(true));
+}
+
+pub(super) async fn capture_effects<T>(
+    english: bool,
+    execute: impl Future<Output = T>,
+) -> (T, bool) {
+    let effects = std::cell::Cell::new(false);
+    WORKFLOW_ENGLISH
+        .scope(
+            english,
+            OPERATION_MAY_WRITE.scope(effects, async {
+                let result = execute.await;
+                (result, OPERATION_MAY_WRITE.with(std::cell::Cell::get))
+            }),
+        )
+        .await
 }
 
 pub(super) const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -170,6 +192,19 @@ pub trait WorkflowHost {
         Ok(AgentRecovery::Unknown)
     }
 
+    /// Native adapters can record exact admitted effects for the live node.
+    /// Uninstrumented hosts remain conservatively effectful.
+    #[doc(hidden)]
+    fn tracks_agent_effects(&self) -> bool {
+        false
+    }
+
+    /// Language of workflow diagnostics. Generic and older hosts default to English.
+    #[doc(hidden)]
+    fn workflow_uses_english(&self) -> bool {
+        true
+    }
+
     /// Enables configured retries only for verified repeat-safe invocations.
     fn can_retry_agent(&self, _invocation: &AgentInvocation) -> bool {
         false
@@ -276,6 +311,9 @@ pub(super) async fn invoke_agent_with_cancel<H: WorkflowHost + ?Sized>(
     agent: AgentInvocation,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    if !host.tracks_agent_effects() {
+        mark_workflow_may_write();
+    }
     let retries = if host.can_retry_agent(&agent) {
         agent.retries
     } else {
@@ -384,10 +422,15 @@ where
     }
 }
 
-pub(super) fn check_schema(schema: &Value, value: Value) -> Result<Value, String> {
+pub(crate) fn check_schema(schema: &Value, value: Value) -> Result<Value, String> {
     if schema.is_null() || kiana_ai::utils::validation::check_json_schema(schema, &value) {
         Ok(value)
     } else {
-        Err("output does not match the declared schema".into())
+        let message = if WORKFLOW_ENGLISH.try_with(|en| *en).unwrap_or(true) {
+            "output does not match the declared schema"
+        } else {
+            "输出不符合声明的格式"
+        };
+        Err(message.into())
     }
 }

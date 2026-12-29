@@ -1,9 +1,11 @@
 //! `/flow` 的文本渲染与输入解析（纯函数，不读写 WorkEngine 状态）。
 
 use super::*;
+mod retry_preview;
 mod snapshot;
 use crate::panel_commands::sanitize_status_text;
 use crate::workflow::{Outcome, WorkflowSnapshot};
+use retry_preview::retry_details;
 pub(super) use snapshot::snapshot_text;
 
 /// 逐行清洗来自仓库文本的自由文本：保留换行和行首缩进，去掉控制序列。
@@ -364,7 +366,10 @@ fn run_id_at(name: &str, millis: i64) -> String {
     format!("{prefix}{suffix}")
 }
 
-pub(super) fn preview_text(definition: &WorkflowDefinition) -> String {
+pub(super) fn preview_text_with_host(
+    definition: &WorkflowDefinition,
+    host: Option<&FleetWorkflowHost>,
+) -> String {
     let nodes = definition_nodes(definition);
     let dependencies = node_dependencies(definition);
     let required = required_inputs(definition);
@@ -395,10 +400,11 @@ pub(super) fn preview_text(definition: &WorkflowDefinition) -> String {
             node_type(node),
             node_detail(node)
         ));
+        retry_details(node, &format!("  {id}"), &mut lines, host);
     }
     let (models, commands) = cost_estimate(definition);
     lines.push(format!(
-        "约 {models} 次模型调用、{commands} 条命令；花费取决于模型和上下文"
+        "约 {models} 次模型调用、{commands} 条命令（不含重试）；花费取决于模型和上下文"
     ));
     lines.join("\n")
 }
@@ -537,6 +543,49 @@ fn fleet_member_count(node: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_preview_names_each_member_and_keeps_unverified_authority_conditional() {
+        let node = serde_json::json!({
+            "id": "gather", "type": "fleet",
+            "fan_out": [
+                {"role": "scout", "retries": 2},
+                {"role": "builder", "retries": 1},
+                {"role": "reviewer"}
+            ],
+            "synthesizer_agent": {"role": "scout", "retries": 3}
+        });
+        let mut lines = Vec::new();
+        retry_details(&node, "gather", &mut lines, None);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("成员 1") && lines[0].contains("重试 2 次"));
+        assert!(lines[1].contains("成员 2") && lines[1].contains("重试 1 次"));
+        assert!(lines[2].contains("汇总助手") && lines[2].contains("重试 3 次"));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("无法确认时不会自动重试"))
+        );
+
+        let loop_node = serde_json::json!({"type": "loop", "body": [
+            {"id": "nested", "type": "agent", "role": "scout", "retries": 4}
+        ]});
+        let mut nested = Vec::new();
+        retry_details(&loop_node, "outer", &mut nested, None);
+        assert_eq!(nested.len(), 1);
+        assert!(nested[0].contains("outer/nested") && nested[0].contains("重试 4 次"));
+    }
+
+    #[test]
+    fn workflow_preview_exposes_configured_retry_limit() {
+        let definition = WorkflowDefinition::from_yaml(
+            "schema_version: 1\nid: retry\nentry: first\nnodes:\n  - {id: first, type: agent, role: scout, retries: 2, end: passed}\n",
+        )
+        .unwrap();
+        let preview = preview_text_with_host(&definition, None);
+        assert!(preview.contains("first：最多自动重试 2 次"), "{preview}");
+        assert!(preview.contains("无法确认时不会自动重试"), "{preview}");
+    }
 
     fn definition() -> WorkflowDefinition {
         WorkflowDefinition::from_value(serde_json::json!({
