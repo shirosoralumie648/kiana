@@ -44,8 +44,12 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   },{endpoint:server.endpoint,publicKey:server.publicKey});
   const p=await phone.newPage(),d=await browser.newPage({viewport:{width:1220,height:795},locale:'zh-CN'});
   const errors=[],signals=[];
+  let desktopRefreshes=0;
   for(const page of [p,d])page.on('websocket',ws=>{
-    if(ws.url().endsWith('/api/pm/watch'))ws.on('framereceived',frame=>signals.push(frame.payload));
+    if(ws.url().endsWith('/api/pm/watch'))ws.on('framereceived',frame=>{
+      if(page===d&&frame.payload==='refresh')desktopRefreshes++;
+      signals.push(frame.payload);
+    });
   });
   for(const page of [p,d]){
     page.setDefaultTimeout(10000);
@@ -103,8 +107,32 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   assert.equal(card.tickets[0].taskId,sent.tickets[0].taskId);
   await shot(p,'confirm');
   await p.locator('#review-body').evaluate(el=>el.scrollTop=el.scrollHeight);
+  const beforeRefreshes=desktopRefreshes;
+  let decisionPost='not-started';
+  const desktopReads=[];
+  const pmUrl=server.origin+'/api/pm';
+  const isDecisionPost=request=>request.url()===pmUrl&&request.method()==='POST';
+  p.on('request',request=>{if(isDecisionPost(request))decisionPost='pending';});
+  p.on('requestfailed',request=>{if(isDecisionPost(request))decisionPost='network-error';});
+  p.on('response',response=>{if(isDecisionPost(response.request()))decisionPost=response.status();});
+  d.on('response',response=>{
+    if(response.url()===pmUrl&&response.request().method()==='GET')desktopReads.push(response.status());
+  });
   await p.getByRole('button',{name:'确认允许一次'}).tap();
-  await d.locator('#decision').waitFor({state:'hidden',timeout:2000});
+  try{
+    await d.locator('#decision').waitFor({state:'hidden',timeout:2000});
+  }catch(error){
+    const stages={decisionPost,desktopRefreshes:desktopRefreshes-beforeRefreshes,desktopReads:[...desktopReads]};
+    const phoneState=await p.evaluate(()=>({
+      focused:document.hasFocus(),
+      dialogOpen:document.querySelector('#decision')?.open,
+      confirmDisabled:document.querySelector('#confirm')?.disabled,
+      verificationCancelled:document.querySelector('#verify-status')?.hidden===false,
+      verificationUnavailable:document.querySelector('#passkey-fallback')?.hidden===false,
+    })).catch(()=>null);
+    t.diagnostic('PM approval sync: '+JSON.stringify({...stages,phoneState}));
+    throw error;
+  }
   await waitFor(async()=> (await api('status')).tickets[0].state==='accepted',30000);
   assert.ok(signals.length>0);
   assert.deepEqual([...new Set(signals)],['refresh']);

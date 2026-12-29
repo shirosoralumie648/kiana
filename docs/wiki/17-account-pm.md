@@ -72,4 +72,4 @@ flowchart TD
 - [双机同组测试](../../cloud/test/pm_cli.test.mjs)分别连接 Durable Object 与文件存储，验证对话、设备选择、派工、确认、重复决定、模型约束和自托管重启。
 - [双项目规划测试](../../cloud/test/pm_planner.test.mjs)用两个实际执行者核对自然语言拆单、沙箱执行、设备错配、确认前不派发与手机端设置。
 - [协议测试](../../cloud/test/pm_wire.test.mjs)覆盖账号隔离、跨站请求、单次授权与只读连接。
-- [浏览器测试](../../cloud/test/pm_web.test.mjs)启动实际执行设备、桌面和手机视口，验证两秒同步、审批继续、超时清屏和窄屏布局。[推送测试](../../cloud/test/push.test.mjs)核验本地 VAPID 请求；[设备推送测试](../../cloud/test/push_devices.test.mjs)覆盖常用设备、登录过期后读取、撤销、过滤与免打扰；[Service Worker 测试](../../cloud/test/push_sw.test.mjs)和[推送存储测试](../../cloud/test/push_sqlite_test.py)覆盖通知收起、落地页与迁移约束。外部 OAuth、模型和推送网关由测试服务代替。
+- [浏览器测试](../../cloud/test/pm_web.test.mjs)启动实际执行设备、桌面和手机视口，验证两秒同步、审批继续、超时清屏和窄屏布局。桌面对话框未在两秒内关闭时，测试记录手机验证界面状态、决定提交阶段、桌面收到的刷新信号数和 HTTP 响应码。[推送测试](../../cloud/test/push.test.mjs)核验本地 VAPID 请求；[设备推送测试](../../cloud/test/push_devices.test.mjs)覆盖常用设备、登录过期后读取、撤销、过滤与免打扰；[Service Worker 测试](../../cloud/test/push_sw.test.mjs)和[推送存储测试](../../cloud/test/push_sqlite_test.py)覆盖通知收起、落地页与迁移约束。外部 OAuth、模型和推送网关由测试服务代替。
