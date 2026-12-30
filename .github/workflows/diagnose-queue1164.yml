@@ -1,0 +1,897 @@
+name: Temporary offline Work queue and missing receipt checks
+on:
+  push:
+    branches: [diag/queue1164-r3-62dee5f1-fe1717073bc93ae6]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  isolated:
+    if: >-
+      github.repository == 'shirosoralumie648/kiana' &&
+      github.event_name == 'push' && github.event.created == true &&
+      github.event.deleted == false && github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/diag/queue1164-r3-62dee5f1-fe1717073bc93ae6'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Require one diagnostic addition on the approved source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/diag/queue1164-r3-62dee5f1-fe1717073bc93ae6
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test "$(git rev-parse HEAD^:)" = a5fea307641a3800dd354514b0e2df6d83d34009
+          test "$(git diff --no-renames --name-only HEAD^ HEAD)" = .github/workflows/diagnose-queue1164.yml
+          test "$(git diff --no-renames --diff-filter=A --name-only HEAD^ HEAD)" = .github/workflows/diagnose-queue1164.yml
+          test "$(git ls-tree HEAD .github/workflows/diagnose-queue1164.yml | cut -d' ' -f1)" = 100644
+          git switch -q --detach 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test "$(git rev-parse HEAD)" = 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test -z "$(git status --porcelain)"
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/queue1164"
+          echo SOURCE_OK
+      - name: Authenticate the exact successful build and verify the archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/queue1164"
+          /usr/bin/python3 -IB - 2>/dev/null <<'PY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+
+          def require(value):
+              if not value:
+                  raise SystemExit(1)
+
+
+          repo = "shirosoralumie648/kiana"
+          source = "62dee5f192eaba5a6c32bd8194bfe56438742264"
+          short = "62dee5f1"
+          branch = "diag/cli-next-62dee5f1-ebe88f420e6b7bec"
+          head = "3cfb73d23b603dab88b2602281708be0abc2bee5"
+          run_id = int("52802692241")
+          artifact_id = int("18263926850")
+          size = int("90114109")
+          zip_sha = "977f52dedd8fdc6f2da71ea8b8841379e592550e7d17c34f98b89a297e6fedc5"
+          elf_sha = "bb1389402cf2c5a66d1185716708a5a9aa39bb25f8751c239c1de5df6a10281c"
+          workflow = ".github/workflows/diagnose-cli-build.yml"
+          require(source[:8] == short and head != source)
+          require(0 < size <= 512 * 1024 * 1024)
+          token = os.environ.pop("GH_TOKEN")
+
+
+          def request(endpoint, output=subprocess.PIPE):
+              return subprocess.run(
+                  ["gh", "api", "--hostname", "github.com", f"repos/{repo}/{endpoint}"],
+                  env={"GH_TOKEN": token, "PATH": os.environ["PATH"], "HOME": os.getcwd()},
+                  stdout=output,
+                  stderr=subprocess.DEVNULL,
+                  check=True,
+                  timeout=180,
+              ).stdout
+
+
+          def get(endpoint):
+              return json.loads(request(endpoint))
+
+
+          run_path = f"actions/runs/{run_id}"
+          run = get(run_path)
+          require(run["id"] == run_id and run["run_attempt"] == 1)
+          require(run["repository"]["full_name"] == repo == run["head_repository"]["full_name"])
+          require(run["path"] == workflow and run["event"] == "push")
+          require(run["head_sha"] == head and run["head_branch"] == branch)
+          require(run["status"] == "completed" and run["conclusion"] == "success")
+          commit = get(f"commits/{head}")
+          require(commit["sha"] == head and [p["sha"] for p in commit["parents"]] == [source])
+          require(
+              [(f["filename"], f["status"]) for f in commit["files"]] == [(workflow, "added")]
+          )
+          require(commit["files"][0]["sha"] == "2e12b997e647a561e2305d0cbc34d087fc77cc57")
+          jobs = get(run_path + "/attempts/1/jobs")
+          require(jobs["total_count"] == len(jobs["jobs"]) == 1)
+          job = jobs["jobs"][0]
+          require(job["id"] == 163443994454 and job["run_attempt"] == 1)
+          require(job["name"] == "build" and job["head_sha"] == head and job["run_id"] == run_id)
+          require(job["status"] == "completed" and job["conclusion"] == "success")
+          require(all(s["conclusion"] == "success" for s in job["steps"]))
+          for label in (
+              "Check exact source and build CLI",
+              "Stage only executable and provenance",
+          ):
+              require(sum(s["name"] == label for s in job["steps"]) == 1)
+          print("BUILD_OK", flush=True)
+          listing = get(run_path + "/artifacts")
+          require(listing["total_count"] == len(listing["artifacts"]) == 1)
+          art = listing["artifacts"][0]
+          require(art["id"] == artifact_id and art["expired"] is False)
+          require(art["name"] == f"kiana-cli-{short}-linux-x86_64")
+          require(art["size_in_bytes"] == size and art["digest"] == f"sha256:{zip_sha}")
+          owner = art["workflow_run"]
+          require(
+              owner["id"] == run_id
+              and owner["head_sha"] == head
+              and owner["head_branch"] == branch
+          )
+          require(
+              owner["repository_id"] == owner["head_repository_id"] == run["repository"]["id"]
+          )
+          archive = Path("archive.zip")
+          with archive.open("xb") as out:
+              request(f"actions/artifacts/{artifact_id}/zip", out)
+          require(archive.stat().st_size == size)
+          with archive.open("rb") as inp:
+              digest = hashlib.sha256()
+              for part in iter(lambda: inp.read(1048576), b""):
+                  digest.update(part)
+          require(digest.hexdigest() == zip_sha)
+          print("ARCHIVE_OK", flush=True)
+          source_bytes = (source + "\n").encode()
+          manifest = f"{elf_sha}  kiana\n{hashlib.sha256(source_bytes).hexdigest()}  SOURCE_COMMIT\n".encode()
+          caps = {
+              "SOURCE_COMMIT": len(source_bytes),
+              "SHA256SUMS": len(manifest),
+              "kiana": 512 * 1024 * 1024,
+          }
+          with zipfile.ZipFile(archive) as z:
+              require(sorted(z.namelist()) == sorted(caps))
+              for item in z.infolist():
+                  require(item.orig_filename == item.filename and not item.is_dir())
+                  require(stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG))
+                  require(not item.flag_bits & 1 and 0 < item.file_size <= caps[item.filename])
+              require(
+                  z.read("SOURCE_COMMIT") == source_bytes and z.read("SHA256SUMS") == manifest
+              )
+              with z.open("kiana") as inp, Path("kiana").open("xb") as out:
+                  length = 0
+                  for part in iter(lambda: inp.read(1048576), b""):
+                      length += len(part)
+                      require(length <= caps["kiana"])
+                      out.write(part)
+                  require(length == z.getinfo("kiana").file_size)
+          exe = Path("kiana")
+          require(exe.is_file() and not exe.is_symlink() and exe.stat().st_nlink == 1)
+          payload = exe.read_bytes()
+          require(hashlib.sha256(payload).hexdigest() == elf_sha)
+          require(len(payload) == 223369872)
+          require(payload.startswith(b"\x7fELF\x02\x01\x01") and payload[18:20] == b"\x3e\x00")
+          require((source + "-linux-x86_64").encode() in payload)
+          print("ELF_OK", flush=True)
+          PY
+      - name: Check Linux dependencies and prepare bubblewrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/queue1164"
+          test "$(uname -m)" = x86_64
+          export LC_ALL=C
+          needed="$(readelf -d kiana | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort)"
+          test "$needed" = "$(printf '%s\n' ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 libm.so.6)"
+          readelf -l kiana | grep -F 'Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]' >/dev/null
+          test -e /usr/lib64/ld-linux-x86-64.so.2
+          for lib in $needed; do test -e "/usr/lib/x86_64-linux-gnu/$lib"; done
+          rm -- kiana
+          if ! test -x /usr/bin/bwrap; then
+            sudo apt-get -o Acquire::Retries=2 update >/dev/null 2>&1
+            sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends bubblewrap >/dev/null 2>&1
+          fi
+          for tool in bwrap timeout prlimit python3; do test -x "/usr/bin/$tool"; done
+          echo DEPENDENCIES_OK
+      - name: Verify the distribution root then stage its private read-only copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/queue1164"
+          # The hosted Ubuntu image ships this public root with mode 0777.
+          # Never mount that source. Only verified bytes go to a new read-only file.
+          ca=/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt
+          package="$(dpkg-query -S "$ca" 2>/dev/null)" || { echo ROOT_PACKAGE_QUERY_FAILED; exit 1; }
+          test "$package" = "ca-certificates: $ca" || { echo ROOT_PACKAGE_MISMATCH; exit 1; }
+          env -i /usr/bin/python3 -ISB - "$ca" <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import stat
+          import sys
+
+          def require(ok, reason):
+              if not ok:
+                  print(reason, flush=True)
+                  raise SystemExit(1)
+
+          source = Path(sys.argv[1])
+          target = Path("verified-root.crt")
+          wanted = "22b557a27055b33606b6559f37703928d3e4ad79f110b407d04986e1843543d1"
+          uid, gid = os.getuid(), os.getgid()
+          readonly = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+          def checked(path, original):
+              with os.fdopen(os.open(path, readonly), "rb") as stream:
+                  meta = os.fstat(stream.fileno())
+                  require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, "ROOT_TYPE_OR_LINKS")
+                  require((meta.st_uid, meta.st_gid) == ((0, 0) if original else (uid, gid)), "ROOT_OWNER")
+                  if not original:
+                      require(stat.S_IMODE(meta.st_mode) == 0o400, "ROOT_COPY_MODE")
+                  require(meta.st_size == 1939, "ROOT_LENGTH")
+                  payload = stream.read(1940)
+                  require(len(payload) == 1939 and hashlib.sha256(payload).hexdigest() == wanted, "ROOT_DIGEST")
+                  require(os.path.samestat(meta, path.lstat()), "ROOT_CHANGED")
+                  return payload
+
+          try:
+              folder = Path.cwd().stat()
+              require(uid != 0 and uid == os.geteuid() == folder.st_uid and gid == os.getegid()
+                      and stat.S_IMODE(folder.st_mode) == 0o700, "ROOT_PRIVATE_FOLDER")
+              require(source.resolve(strict=True) == source and stat.S_ISREG(source.lstat().st_mode),
+                      "ROOT_SOURCE_PATH")
+              data = checked(source, True)
+              flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+              with os.fdopen(os.open(target, flags, 0o400), "wb") as out:
+                  require(out.write(data) == len(data), "ROOT_COPY_WRITE")
+                  out.flush()
+                  os.fsync(out.fileno())
+              require(checked(target, False) == data, "ROOT_COPY_MISMATCH")
+          except (OSError, RuntimeError):
+              require(False, "ROOT_IO_ERROR")
+          print("PRIVATE_ROOT_OK", flush=True)
+          PY
+      - name: Stage the reviewed queue probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/queue1164"
+          cat > queue.py <<'QUEUE'
+          """Reviewed offline test template. No product executable is accepted directly."""
+          import errno
+          import hashlib
+          import io
+          import json
+          import os
+          import pathlib
+          import pty
+          import re
+          import select
+          import stat
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import termios
+          import time
+          import uuid
+          import zipfile
+
+          # Independent release reviewer fills these pins in a separately reviewed copy.
+          RUN = "52802692241"
+          ARTIFACT = "18263926850"
+          SOURCE = "62dee5f192eaba5a6c32bd8194bfe56438742264"
+          ZIP_HASH = "977f52dedd8fdc6f2da71ea8b8841379e592550e7d17c34f98b89a297e6fedc5"
+          BINARY_HASH = "bb1389402cf2c5a66d1185716708a5a9aa39bb25f8751c239c1de5df6a10281c"
+          OLD_SOURCE = "8de3d2b4a9ed51e41f20e6ab0e5bbfb79ab4173e"
+          OLD_BINARY = "dc0c8c3f9da6cf025aa2e413ef462fdb397c0e0fd3297be86c1d8c267be78adc"
+          LIMIT = 512 * 1024 * 1024
+          ALIAS = "queueproof"
+          TASK = "核对排队文本"
+          CHECK = "file:note.txt exists"
+          CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+          OSC = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          class Blocked(Exception):
+              pass
+
+
+          def require(ok, reason):
+              if not ok:
+                  raise Blocked(reason)
+
+
+          def unpack(archive, target):
+              for pin, pattern in ((RUN, r"[1-9][0-9]*"), (ARTIFACT, r"[1-9][0-9]*"),
+                                   (SOURCE, r"[0-9a-f]{40}"), (ZIP_HASH, r"[0-9a-f]{64}"),
+                                   (BINARY_HASH, r"[0-9a-f]{64}")):
+                  require(re.fullmatch(pattern, pin) and len(set(pin)) > 1, "pins_missing")
+              require(SOURCE != OLD_SOURCE and BINARY_HASH != OLD_BINARY, "old_artifact")
+              require(archive.is_absolute() and archive.resolve(strict=True) == archive, "archive_path")
+              fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb") as stream:
+                  meta = os.fstat(fd)
+                  require(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= LIMIT, "archive_size")
+                  data = stream.read(LIMIT + 1)
+              require(len(data) == meta.st_size and digest(data) == ZIP_HASH, "archive_digest")
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  sizes = {"SOURCE_COMMIT": 41, "SHA256SUMS": 256, "kiana": LIMIT}
+                  require(sorted(z.namelist()) == sorted(sizes), "archive_members")
+                  for member in z.infolist():
+                      kind = stat.S_IFMT(member.external_attr >> 16)
+                      require(kind in (0, stat.S_IFREG) and member.orig_filename == member.filename
+                              and 0 < member.file_size <= sizes[member.filename], "archive_member")
+                  source = z.read("SOURCE_COMMIT")
+                  require(source == (SOURCE + "\n").encode(), "source_mismatch")
+                  sums = [BINARY_HASH + "  kiana", digest(source) + "  SOURCE_COMMIT"]
+                  require(sorted(z.read("SHA256SUMS").decode("ascii").splitlines()) == sorted(sums),
+                          "manifest_mismatch")
+                  exe = z.read("kiana")
+                  require(exe.startswith(b"\x7fELF\x02\x01") and exe[18:20] == b"\x3e\x00"
+                          and digest(exe) == BINARY_HASH, "binary_mismatch")
+              with target.open("xb") as out:
+                  out.write(exe)
+              target.chmod(0o500)
+              print("matched_pins", RUN, ARTIFACT, SOURCE, ZIP_HASH, BINARY_HASH, flush=True)
+
+
+          def isolated(binary, state, cwd, *args):
+              require(cwd in ("project", "first", "second"), "cwd")
+              ca = pathlib.Path("/public.crt")
+              meta = ca.lstat()
+              require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                      and stat.S_IMODE(meta.st_mode) == 0o400 and meta.st_uid == os.getuid()
+                      and meta.st_gid == os.getgid() and meta.st_size == 1939, "public_ca_metadata")
+              require(digest(ca.read_bytes()) ==
+                      "22b557a27055b33606b6559f37703928d3e4ad79f110b407d04986e1843543d1", "public_ca")
+              child = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                       "--cap-drop", "ALL", "--clearenv", "--proc", "/proc", "--dev", "/dev",
+                       "--tmpfs", "/tmp", "--bind", str(state), "/probe",
+                       "--ro-bind", str(ca), "/etc/ssl/certs/ca-certificates.crt"]
+              for path in ("/usr/lib/x86_64-linux-gnu", "/usr/lib64"):
+                  child += ["--ro-bind", path, path]
+              child += ["--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                        "--ro-bind", str(binary), "/usr/bin/kiana", "--remount-ro", "/"]
+              env = {"HOME": "/probe/home", "PATH": "/usr/bin", "TERM": "xterm-256color",
+                     "LANG": "C.UTF-8", "KIANA_CODING_AGENT_DIR": "/probe/home/agent",
+                     "KIANA_CONTINUITY_DIR": "/probe/home/state", "KIANA_KEEP_ALIVE": "0",
+                     "KIANA_OFFLINE": "1", "KIANA_TELEMETRY": "0", "OTEL_SDK_DISABLED": "true"}
+              for key, value in env.items():
+                  child.extend(["--setenv", key, value])
+              return child + ["--chdir", "/probe/" + cwd, "--", "/usr/bin/kiana", "--offline", "work", *args]
+
+
+          START = b"\x1b[?2026h\x1b[?25l\x1b[H"
+          END = b"\x1b[?2026l"
+          ROW = re.compile(rb"\x1b\[([1-9][0-9]*);1H\x1b\[2K")
+          SGR = re.compile(rb"\x1b\[[0-9;:]*m")
+          CURSOR = re.compile(rb"\x1b\[[0-9]+;[0-9]+H\x1b\[\?25h$")
+          ROWS, COLS = 55, 160
+          FORBIDDEN = ("没有留下可保存的答复", "允许这一次", "本次派工都允许",
+                       "开始派工", "项目审批", "拒绝并说明", "允许本次派工")
+
+
+          def visible(frame):
+              # terminal_ui/style.rs repaints every row. Accept only this complete protocol.
+              body = SGR.sub(b"", CURSOR.sub(b"", frame))
+              parts = ROW.split(body)
+              require(not parts[0] and len(parts) == 1 + 2 * ROWS, "unknown_frame")
+              lines = []
+              for i in range(ROWS):
+                  require(parts[2*i+1] == str(i+1).encode(), "frame_order")
+                  line = parts[2*i+2].decode("utf-8")
+                  require(all(c.isprintable() or c == "\ufe0f" for c in line), "frame_control")
+                  lines.append(line)
+              view = "\n".join(lines)
+              require(not any(label in view for label in FORBIDDEN), "unexpected_desk_state")
+              return view
+
+
+          def matches(view, stage):
+              if stage == "home":
+                  return "私人管家" in view and "尚未选择模型" in view
+              if stage == "empty":
+                  return "暂无进行中的工作" in view and ALIAS not in view
+              # The exact selection marker and its right-hand preview must coexist in one frame.
+              selected = "› " + ALIAS + " · " + TASK
+              return (view.count(selected) == 1 and any(
+                  selected in line and "~ 卡住或排队" in line for line in view.splitlines()
+              ) and all(token in view for token in (
+                  "待接单", "工单详情", "还没开始", "还没有开始验证", "助手说", "尚未开始执行"
+              )))
+
+
+          def safe_outside(data, first, closing):
+              # No raw diagnostics in reports. Reject out-of-frame printable text after startup.
+              stripped = CSI.sub(b"", OSC.sub(b"", data))
+              plain = stripped.decode("utf-8")
+              require(not any(label in plain for label in FORBIDDEN), "unexpected_pty_message")
+              if not first:
+                  require(not plain.strip(), "outside_frame")
+                  require(not re.search(rb"\x1b\[[0-9;?]*[HJKABCDf]|\x1b\[\?2026[hl]", data),
+                          "display_changed")
+                  if not closing:
+                      require(b"\x1b[?1049l" not in data, "early_close")
+
+
+          def early_close(data):
+              # Diagnostics only. Every case remains an incomplete check.
+              text = CSI.sub(b"", OSC.sub(b"", data)).decode("utf-8", "replace").lower()
+              if next((line for line in text.splitlines() if line.strip()), "") == "error: builder error":
+                  return "builder_error"
+              for category, labels in (
+                  ("desk_isolation_failed", ("bwrap:",)),
+                  ("desk_loader_failed", ("loading shared libraries", "glibc_", "dynamic linker")),
+                  ("desk_model_missing", ("no models available", "no model selected", "没有可用模型")),
+                  ("desk_profile_permissions", ("private ownership", "private permissions")),
+                  ("desk_permission_denied", ("permission denied", "operation not permitted", "权限不够")),
+                  ("desk_read_only", ("read-only file system", "只读文件系统")),
+                  ("desk_missing_path", ("no such file or directory", "没有那个文件或目录")),
+                  ("desk_device_missing", ("no such device", "no such device or address")),
+                  ("desk_terminal_failed", ("not a tty", "interactive terminal", "ioctl", "termios")),
+                  ("desk_policy_denied", ("blocked by policy", "policy denied", "管理员策略")),
+                  ("desk_argument_error", ("unknown option", "unexpected argument", "usage:")),
+                  ("desk_extension_failed", ("cannot initialize extension runtime",)),
+                  ("desk_thread_failed", ("failed to spawn thread", "resource temporarily unavailable")),
+                  ("desk_panic", ("panicked at", "stack overflow", "fatal runtime error")),
+              ):
+                  if any(token in text for token in labels):
+                      return category
+              return "desk_closed_early" if text.strip() else "desk_closed_silent"
+
+
+          def monitor(master, stage, budget, closing=False):
+              deadline = time.monotonic() + (10 if closing else 20)
+              last_byte = time.monotonic()
+              pending = bytearray()
+              latest = None
+              while time.monotonic() < deadline:
+                  if not select.select([master], [], [], 0.20)[0]:
+                      if (not closing and latest is not None and not pending
+                              and time.monotonic() - last_byte >= 0.60 and matches(latest, stage)):
+                          return
+                      continue
+                  try:
+                      raw = os.read(master, 65536)
+                  except OSError as exc:
+                      if exc.errno != errno.EIO:
+                          raise
+                      raw = b""
+                  if not raw:
+                      if not closing:
+                          raise Blocked(early_close(bytes(pending)))
+                      require(START not in pending and END not in pending, "incomplete_final_frame")
+                      safe_outside(bytes(pending), False, True)
+                      return
+                  last_byte = time.monotonic()
+                  budget.take(len(raw))
+                  pending.extend(raw)
+                  while END in pending:
+                      before, _, rest = pending.partition(END)
+                      require(before.count(START) == 1, "broken_frame")
+                      prefix, _, frame = before.partition(START)
+                      safe_outside(bytes(prefix), stage == "home" and not closing and latest is None, closing)
+                      latest = visible(bytes(frame))
+                      if closing:
+                          require(matches(latest, stage), "late_frame_change")
+                      pending = bytearray(rest)
+              raise Blocked("desk_exit_timeout" if closing else stage + "_unconfirmed")
+
+
+          class Budget:
+              def __init__(self, total, limit):
+                  self.total = total
+                  self.left = limit
+
+              def take(self, size):
+                  self.left -= size
+                  self.total[0] -= size
+                  require(min(self.left, self.total[0]) >= 0, "output_limit")
+
+
+          def reap(proc):
+              if proc is not None and proc.poll() is None:
+                  proc.kill()
+                  proc.wait(timeout=3)
+
+
+          def desk(command, queued, total):
+              master, slave = pty.openpty()
+              proc = None
+              budget = Budget(total, 4 * 1024 * 1024)
+              try:
+                  termios.tcsetwinsize(slave, (ROWS, COLS))
+                  proc = subprocess.Popen(command, cwd="/", env={}, stdin=slave, stdout=slave, stderr=slave)
+                  os.close(slave)
+                  slave = None
+                  monitor(master, "home", budget)
+                  require(os.write(master, b"\x1bOQ") == 3, "key_incomplete")
+                  stage = "queued_preview" if queued else "empty"
+                  monitor(master, stage, budget)
+                  require(os.write(master, b"\x04") == 1, "key_incomplete")
+                  monitor(master, stage, budget, closing=True)
+                  require(proc.wait(timeout=2) == 0, "desk_exit")
+              finally:
+                  if slave is not None:
+                      os.close(slave)
+                  os.close(master)
+                  reap(proc)
+
+
+          def bounded(command, total):
+              budget = Budget(total, 1024 * 1024)
+              limit = time.monotonic() + 25
+              proc = subprocess.Popen(command, env={}, cwd="/", stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              out, err = bytearray(), bytearray()
+              pipes = {proc.stdout: out, proc.stderr: err}
+              try:
+                  while pipes:
+                      require(time.monotonic() < limit, "command_timeout")
+                      for pipe in select.select(list(pipes), [], [], 0.20)[0]:
+                          data = os.read(pipe.fileno(), 65536)
+                          if data:
+                              budget.take(len(data))
+                              pipes[pipe].extend(data)
+                          else:
+                              del pipes[pipe]
+                  return subprocess.CompletedProcess(command, proc.wait(timeout=2), bytes(out), bytes(err))
+              finally:
+                  proc.stdout.close()
+                  proc.stderr.close()
+                  reap(proc)
+
+
+          def check_project(state, original):
+              fd = os.open(state / "project", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+              try:
+                  require(os.path.samestat(original, os.fstat(fd)), "project_replaced")
+                  require(not os.listdir(fd), "project_not_empty")
+              finally:
+                  os.close(fd)
+
+
+          def observe(binary, state):
+              total = [12 * 1024 * 1024]
+              project = (state / "project").lstat()
+              require(stat.S_ISDIR(project.st_mode), "project_not_directory")
+
+              def command(cwd, *args):
+                  return isolated(binary, state, cwd, *args)
+
+              def request(*args):
+                  return bounded(command("project", *args), total)
+
+              def ok(*args):
+                  result = request(*args)
+                  if b"bwrap:" in result.stderr and result.returncode:
+                      raise Blocked("isolation_or_runtime_unavailable")
+                  require(result.returncode == 0, "local_" + args[0] + "_blocked")
+                  return result.stdout.decode("utf-8")
+
+              def snapshot(*selector):
+                  return json.loads(ok("portfolio", *selector, "--json"))
+
+              def event(name):
+                  print(name, flush=True)
+
+              # projection::snapshot requires a profile initialized by the real desk.
+              desk(command("first"), False, total)
+              require(snapshot() == {"projects": [], "tickets": [], "charters": {}}, "not_empty")
+              event("empty_desk_observed")
+              ok("link", ALIAS)
+              sent = ok("dispatch", ALIAS, TASK, "--accept", CHECK)
+              rows = snapshot()
+              require(rows["projects"] == [ALIAS] and len(rows["tickets"]) == 1, "queue_count")
+              original = rows["tickets"][0]
+              tid = original["id"]
+              require(str(uuid.UUID(tid)) == tid and sent.strip().endswith(tid), "dispatch_identity")
+              require(original["project"] == ALIAS and original["objective"] == TASK
+                      and original["acceptanceCriteria"] == [CHECK] and original["state"] == "queued"
+                      and original["receipt"] is None and original["receiptHistory"] == []
+                      and original["outdated"] is False, "queue_evidence")
+              event("queued_without_receipt")
+              for where in ("first", "second"):
+                  desk(command(where), True, total)
+                  require(snapshot(tid)["tickets"] == [original], "reopen_changed_ticket")
+                  event("queued_preview_" + where)
+              check_project(state, project)
+              result = request("result", tid)
+              require(result.returncode == 1 and result.stdout == b"", "result_not_empty_or_wrong_exit")
+              error = CSI.sub(b"", result.stderr).decode("utf-8", "replace").splitlines()
+              require(snapshot(tid)["tickets"] == [original], "result_changed_ticket")
+              check_project(state, project)
+              if any("已验收委托的原始答复" in line for line in error):
+                  raise Blocked("legacy_result")
+              if "No models available." in error:
+                  raise Blocked("result_startup_no_model")
+              if any("bwrap:" in line for line in error):
+                  raise Blocked("isolation_or_runtime_unavailable")
+              if result.stderr == "无法确认这份工单的原始答复，请核对项目和执行记录。\n".encode("utf-8"):
+                  event("result_rejected_no_answer")
+                  return
+              raise Blocked("result_other_error")
+
+
+          def on_timeout(_number, _frame):
+              raise Blocked("global_timeout")
+
+
+          def main():
+              signal.signal(signal.SIGALRM, on_timeout)
+              signal.setitimer(signal.ITIMER_REAL, 150)
+              require(sys.flags.isolated and sys.dont_write_bytecode, "launch_flags")
+              require(len(sys.argv) == 3 and sys.argv[1] == "--approved-offline-queue",
+                      "explicit_invocation_required")
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory(prefix="queue-cli-", dir="/tmp") as base:
+                  binary = pathlib.Path(base) / "kiana"
+                  unpack(pathlib.Path(sys.argv[2]), binary)
+                  with tempfile.TemporaryDirectory(prefix="queue-state-", dir="/dev/shm") as area:
+                      state = pathlib.Path(area)
+                      for name in ("home", "home/agent", "home/state", "project", "first", "second"):
+                          (state / name).mkdir(mode=0o700)
+                      observe(binary, state)
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Blocked as exc:
+                  print("incomplete", str(exc))
+                  sys.exit(2)
+              except Exception as exc:
+                  print("incomplete", type(exc).__name__)
+                  sys.exit(3)
+              signal.setitimer(signal.ITIMER_REAL, 0)
+              print("queue_only_complete")
+          QUEUE
+          test "$(sha256sum queue.py | cut -d' ' -f1)" = edc7e220f6f82550cf6324544d057dbb8611a4bc037e6f589fe08536c6fd7b3c
+      - name: Stage the independent missing receipt probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/queue1164"
+          cat > export-body <<'BODY'
+          def observe(binary, state):
+              total = [12 * 1024 * 1024]
+              project = (state / "project").lstat()
+              require(stat.S_ISDIR(project.st_mode), "project_not_directory")
+
+              def request(*args):
+                  return bounded(isolated(binary, state, "project", *args), total)
+
+              def unique(pairs):
+                  require(len(dict(pairs)) == len(pairs), "portfolio_duplicate_key")
+                  return dict(pairs)
+
+              def snapshot():
+                  response = request("portfolio", "--json")
+                  require(response.returncode == 0, "portfolio_exit")
+                  require(response.stderr == b"", "portfolio_stderr")
+                  parsed = json.loads(response.stdout.decode("utf-8"), object_pairs_hook=unique)
+                  require(parsed == {"projects": [], "tickets": [], "charters": {}}, "portfolio_not_empty")
+                  check_project(state, project)
+                  return parsed
+
+              desk(isolated(binary, state, "first"), False, total)
+              before = snapshot()
+              print("empty_export_profile", flush=True)
+              result = request("export", str(uuid.uuid4()))
+              require(snapshot() == before, "export_changed_public_view")
+              require(result.returncode == 2, "export_wrong_exit")
+              require(result.stdout == b"", "export_unexpected_stdout")
+              expected = "Error: 无法读取回执：No such file or directory (os error 2)\n".encode("utf-8")
+              require(result.stderr == expected, "export_unexpected_stderr")
+              print("missing_export_rejected", flush=True)
+
+
+          BODY
+          env -i /usr/bin/python3 -ISB - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          shared = Path("queue.py").read_text(encoding="utf-8")
+          begin = shared.index("def observe(")
+          end = shared.index("def on_timeout(")
+          body = Path("export-body").read_text(encoding="utf-8")
+          final = shared[end:].replace('print("queue_only_complete")', 'print("export_only_complete")')
+          export = (shared[:begin] + body + final).encode("utf-8")
+          if hashlib.sha256(export).hexdigest() != "a032b367e82c04f9fa8773377897b5d87c5407510132d86887f423822303abee":
+              raise SystemExit(1)
+          with Path("export.py").open("xb") as out:
+              out.write(export)
+          PY
+          echo PROBES_OK
+      - name: Check isolation then exercise both cases with fresh profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/queue1164"
+          env -i /usr/bin/python3 -ISB - "$RUNNER_TOOL_CACHE" 2>/dev/null <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import subprocess
+          import sys
+
+          # Only this parent sees the runner tool cache. No checkout or runner home enters either sandbox.
+          root = Path.cwd()
+          cache = Path(sys.argv[1])
+          if cache != Path("/opt/hostedtoolcache") or cache.resolve(strict=True) != cache:
+              raise SystemExit("unknown_runner_cache")
+          candidates = []
+          for entry in (cache / "Python").iterdir():
+              if re.fullmatch(r"3\.(11|12|13)\.[0-9]+", entry.name) and (entry / "x64.complete").is_file():
+                  candidates.append(entry / "x64")
+          if not candidates:
+              raise SystemExit("runner_python_unavailable")
+          prefix = max(candidates, key=lambda p: (p.parent.name.startswith("3.12."), tuple(map(int, p.parent.name.split(".")))))
+          version = prefix.parent.name.rsplit(".", 1)[0]
+          py = prefix / "bin" / ("python" + version)
+          stdlib = prefix / "lib" / ("python" + version)
+          library = prefix / "lib" / ("libpython" + version + ".so.1.0")
+          for path in (prefix, stdlib, py, library):
+              if path.resolve(strict=True) != path or path.stat().st_uid not in (0, os.getuid()):
+                  raise SystemExit("runner_python_layout")
+          if not (py.is_file() and library.is_file() and stdlib.is_dir() and os.access(py, os.X_OK)):
+              raise SystemExit("runner_python_layout")
+
+          def verify(name, expected):
+              path = root / name
+              info = path.lstat()
+              if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.resolve(strict=True) != path:
+                  raise ValueError
+              if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                  raise ValueError
+              return str(path)
+
+          # The parent runs outside both network namespaces. The outer sandbox has only the
+          # pinned zip, public root, case file, Python and bwrap. Only the inner sandbox sees Kiana.
+          shared = [
+              "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+              "--clearenv", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+              "--ro-bind", "/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
+              "--ro-bind", "/usr/lib64", "/usr/lib64",
+              "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+              "--ro-bind", "/usr/bin/bwrap", "/usr/bin/bwrap",
+              "--ro-bind", str(py), str(py), "--ro-bind", str(library), str(library),
+              "--ro-bind", str(stdlib), str(stdlib), "--tmpfs", str(stdlib / "site-packages"),
+              "--remount-ro", str(stdlib / "site-packages"),
+              "--setenv", "LANG", "C.UTF-8", "--setenv", "LD_LIBRARY_PATH", str(library.parent),
+          ]
+          def sandbox(args=()):
+              return ["/usr/bin/bwrap", *shared, *args, "--remount-ro", "/", "--chdir", "/",
+                      "--", str(py), "-ISB"]
+
+          def invoke(args):
+              return subprocess.run(
+                  ["/usr/bin/timeout", "-k", "5", "170",
+                   "/usr/bin/prlimit", "--core=0:0", "--cpu=155:160",
+                   "--as=3221225472:3221225472", "--fsize=402653184:402653184",
+                   "--nproc=384:384", "--nofile=512:512", "--", *args],
+                  env={}, cwd="/", close_fds=True, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=185,
+              )
+
+          test = """
+          import os, sys, termios, zipfile, hashlib, pty, tempfile, zlib
+          if sys.version_info < (3, 11) or not sys.flags.isolated or not sys.flags.no_site:
+              raise SystemExit(1)
+          if os.readlink('/proc/self/ns/net') == sys.argv[1]:
+              raise SystemExit(1)
+          if set(os.environ) - {'LANG', 'LD_LIBRARY_PATH', 'PWD', 'LC_CTYPE'}:
+              raise SystemExit(1)
+          master, slave = pty.openpty()
+          termios.tcsetwinsize(slave, (55, 160))
+          if termios.tcgetwinsize(slave) != (55, 160):
+              raise SystemExit(1)
+          os.close(slave)
+          os.close(master)
+          """
+          # Prove namespace separation and PTY support independently of the product.
+          check = """
+          import os, subprocess, sys
+          for path in ('/tmp', '/dev/shm'):
+              info = os.statvfs(path)
+              if not 0 < info.f_blocks * info.f_frsize <= 16 * 1024**3:
+                  raise SystemExit(1)
+          subprocess.run(sys.argv[2:] + [os.readlink('/proc/self/ns/net')], check=True, env={})
+          """
+          inner = sandbox() + ["-c", test]
+          outer = sandbox(["--tmpfs", "/dev/shm"]) + ["-c", test + check, os.readlink("/proc/self/ns/net"), *inner]
+          result = invoke(outer)
+          if result.returncode or result.stdout or result.stderr:
+              raise SystemExit("nested_preflight_failed")
+          print("ISOLATION_READY", version, flush=True)
+
+          pins = (
+              "matched_pins 52802692241 18263926850 62dee5f192eaba5a6c32bd8194bfe56438742264 "
+              "977f52dedd8fdc6f2da71ea8b8841379e592550e7d17c34f98b89a297e6fedc5 "
+              "bb1389402cf2c5a66d1185716708a5a9aa39bb25f8751c239c1de5df6a10281c"
+          )
+          cases = {
+              "queue": ("edc7e220f6f82550cf6324544d057dbb8611a4bc037e6f589fe08536c6fd7b3c",
+                        [pins, "empty_desk_observed", "queued_without_receipt",
+                         "queued_preview_first", "queued_preview_second",
+                         "result_rejected_no_answer", "queue_only_complete"]),
+              "export": ("a032b367e82c04f9fa8773377897b5d87c5407510132d86887f423822303abee",
+                         [pins, "empty_export_profile", "missing_export_rejected", "export_only_complete"]),
+          }
+          reasons = {
+              "public_ca", "public_ca_metadata", "builder_error",
+              "desk_isolation_failed", "desk_loader_failed", "desk_model_missing", "desk_profile_permissions",
+              "desk_permission_denied", "desk_read_only", "desk_missing_path", "desk_device_missing",
+              "desk_terminal_failed", "desk_policy_denied", "desk_argument_error", "desk_extension_failed",
+              "desk_thread_failed", "desk_panic", "desk_closed_silent",
+              "result_startup_no_model", "result_not_empty_or_wrong_exit", "legacy_result",
+              "result_other_error", "result_changed_ticket", "portfolio_exit", "portfolio_stderr",
+              "portfolio_not_empty", "export_wrong_exit", "export_unexpected_stdout",
+              "export_unexpected_stderr", "export_changed_public_view", "isolation_or_runtime_unavailable",
+              "desk_closed_early", "desk_exit", "incomplete_final_frame", "late_frame_change",
+              "home_unconfirmed", "empty_unconfirmed", "queued_preview_unconfirmed", "outside_frame",
+              "unknown_frame", "frame_control", "unexpected_desk_state", "unexpected_pty_message",
+              "broken_frame", "display_changed", "command_timeout", "global_timeout", "output_limit",
+              "local_portfolio_blocked", "local_link_blocked", "local_dispatch_blocked", "queue_evidence",
+              "dispatch_identity", "queue_count", "not_empty", "reopen_changed_ticket", "project_not_empty",
+              "OSError", "PermissionError", "FileNotFoundError", "JSONDecodeError", "TimeoutExpired",
+          }
+
+          def run_case(name, digest, steps):
+              archive = verify("archive.zip", "977f52dedd8fdc6f2da71ea8b8841379e592550e7d17c34f98b89a297e6fedc5")
+              probe = verify(name + ".py", digest)
+              try:
+                  ca = verify("verified-root.crt",
+                              "22b557a27055b33606b6559f37703928d3e4ad79f110b407d04986e1843543d1")
+                  meta = Path(ca).lstat()
+                  if (meta.st_uid != os.getuid() or meta.st_gid != os.getgid()
+                          or stat.S_IMODE(meta.st_mode) != 0o400 or meta.st_size != 1939):
+                      raise ValueError
+              except (ValueError, OSError):
+                  print(name, "private_root_invalid", flush=True)
+                  return False
+              cmd = sandbox(["--tmpfs", "/dev/shm", "--ro-bind", archive, "/artifact.zip",
+                             "--ro-bind", ca, "/public.crt",
+                             "--ro-bind", probe, "/case.py"])
+              proc = invoke(cmd + ["/case.py", "--approved-offline-queue", "/artifact.zip"])
+              if proc.stderr or len(proc.stdout) > 4096 or not proc.stdout.endswith(b"\n"):
+                  return False
+              lines = proc.stdout[:-1].decode("ascii").split("\n")
+              for index, line in enumerate(lines):
+                  if index < len(steps) and line == steps[index]:
+                      print(name, line, flush=True)
+                  else:
+                      if index == len(lines)-1 and proc.returncode in (2, 3):
+                          for reason in reasons:
+                              if line == "incomplete " + reason:
+                                  print(name, "incomplete", reason, flush=True)
+                      return False
+              return proc.returncode == 0 and lines == steps
+
+          passed = 0
+          for name, (digest, steps) in cases.items():
+              try:
+                  ok = run_case(name, digest, steps)
+              except Exception:
+                  ok = False
+              print(name, "PASS" if ok else "INCOMPLETE", flush=True)
+              passed += int(ok)
+          print("passed", passed, "total", len(cases), flush=True)
+          if passed != 2:
+              raise SystemExit(1)
+          PY
