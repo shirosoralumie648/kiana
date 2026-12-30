@@ -295,6 +295,7 @@ impl Ui {
             self.primary_shortcuts(mouse_enabled)
                 .unwrap_or_else(|| Shortcut::from_row(keys))
         };
+        self.add_scrollback_hint(&mut hints);
         if let Some(i) = hints.iter().position(Shortcut::is_escape) {
             let escape = hints.remove(i);
             hints.insert(0, escape);
