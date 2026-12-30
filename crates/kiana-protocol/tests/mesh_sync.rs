@@ -24,12 +24,19 @@ const ENVELOPE: &str = concat!(
 );
 
 fn from_json<T: DeserializeOwned>(wire: &str) -> T {
-    serde_json::from_value(kiana_json::parse(wire).unwrap()).unwrap()
+    serde_json::from_value(
+        kiana_json::parse(wire).unwrap_or_else(|_| panic!("mesh fixture must be valid JSON")),
+    )
+    .unwrap_or_else(|_| panic!("mesh fixture must decode to the expected wire type"))
 }
 
 fn check_contract<T: DeserializeOwned + Serialize>(fixture: Value) {
     let decoded: T = from_json(&stringify(&fixture));
-    assert_eq!(serde_json::to_value(decoded).unwrap(), fixture);
+    assert_eq!(
+        serde_json::to_value(decoded)
+            .unwrap_or_else(|_| panic!("decoded mesh value must serialize to JSON")),
+        fixture
+    );
 }
 
 #[test]
@@ -59,18 +66,35 @@ fn worker_relay_frames_preserve_wire_names_and_round_trip() {
         r#"{"type":"control_error","code":"closed","message":"fixture"}"#,
     ];
     for fixture in frames {
-        let frame = decode_mesh_frame(fixture).unwrap();
-        assert_eq!(encode_mesh_frame(&frame).unwrap(), fixture);
+        let frame =
+            decode_mesh_frame(fixture).expect("worker relay fixture must decode as a wire frame");
+        assert_eq!(
+            encode_mesh_frame(&frame).expect("decoded relay frame must encode for wire comparison"),
+            fixture
+        );
     }
     let fixture = format!(r#"{{"type":"encrypted_payload","taskId":"t","envelope":{ENVELOPE}}}"#);
-    let frame = decode_mesh_frame(&fixture).unwrap();
-    assert_eq!(encode_mesh_frame(&frame).unwrap(), fixture);
+    let frame =
+        decode_mesh_frame(&fixture).expect("relay must decode a task with an encrypted payload");
+    assert_eq!(
+        encode_mesh_frame(&frame).expect("encrypted relay frame must re-encode"),
+        fixture
+    );
 
     let MeshWireFrame::E2eeCiphertext { envelope, .. } = frame else {
         panic!("expected an encrypted payload");
     };
-    assert_eq!(envelope, E2eeEnvelope::from_json(ENVELOPE).unwrap());
-    assert_eq!(envelope.to_json().unwrap(), ENVELOPE);
+    assert_eq!(
+        envelope,
+        E2eeEnvelope::from_json(ENVELOPE)
+            .expect("the standalone encrypted envelope fixture must decode")
+    );
+    assert_eq!(
+        envelope
+            .to_json()
+            .expect("the encrypted envelope must serialize independently"),
+        ENVELOPE
+    );
 }
 
 #[test]
@@ -114,19 +138,37 @@ fn sdk_peer_frames_keep_the_peer_contract() {
         r#"{"type":"task-terminal","task_id":"t","status":"denied","message":"fixture"}"#,
     ];
     for fixture in frames {
-        let frame = MeshFrame::from_json(fixture).unwrap();
-        assert_eq!(frame.to_json().unwrap(), fixture);
+        let frame =
+            MeshFrame::from_json(fixture).expect("peer fixture must decode as a mesh frame");
+        assert_eq!(
+            frame
+                .to_json()
+                .expect("decoded peer frame must serialize for wire comparison"),
+            fixture
+        );
     }
     let fixture = format!(r#"{{"type":"encrypted-payload","envelope":{ENVELOPE}}}"#);
-    let frame = MeshFrame::from_json(&fixture).unwrap();
-    assert_eq!(frame.to_json().unwrap(), fixture);
+    let frame =
+        MeshFrame::from_json(&fixture).expect("peer must accept an encrypted payload frame");
+    assert_eq!(
+        frame
+            .to_json()
+            .expect("encrypted peer frame must serialize with its envelope"),
+        fixture
+    );
 }
 
 #[test]
 fn cloud_policy_and_cli_summary_round_trip() {
     let fixture = r#"{"telemetryPrivacyTier":"diagnostics","sharingScope":"account_sync"}"#;
-    let policy = DeviceSyncConfig::from_json(fixture).unwrap();
-    assert_eq!(policy.to_json().unwrap(), fixture);
+    let policy = DeviceSyncConfig::from_json(fixture)
+        .expect("device sync settings must accept account sharing");
+    assert_eq!(
+        policy
+            .to_json()
+            .expect("device sync policy must serialize to its wire format"),
+        fixture
+    );
     assert!(policy.can_sync_setting_key("theme"));
     assert!(!policy.can_sync_setting_key("trust.json"));
 
@@ -183,7 +225,12 @@ fn desktop_status_preserves_casing_uuid_and_exact_revisions() {
     });
     let snapshot: MeshStatusSnapshot = from_json(&stringify(&fixture));
     assert_eq!(
-        kiana_json::parse(&snapshot.to_json().unwrap()).unwrap(),
+        kiana_json::parse(
+            &snapshot
+                .to_json()
+                .expect("mesh status snapshot must serialize")
+        )
+        .expect("serialized mesh status must parse for comparison"),
         fixture
     );
     let session = TemporarySession {

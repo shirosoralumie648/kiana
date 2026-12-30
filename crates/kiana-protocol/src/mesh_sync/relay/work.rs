@@ -345,21 +345,28 @@ mod tests {
             allow_once: true,
             allow_ticket: false,
         });
-        let frame = message.frame("task").unwrap();
-        let raw = super::super::encode_mesh_frame(&frame).unwrap();
-        let MeshWireFrame::StreamChunk { task_id, content } =
-            super::super::decode_mesh_frame(&raw).unwrap()
+        let frame = message
+            .frame("task")
+            .expect("approval request must fit in a task frame");
+        let raw =
+            super::super::encode_mesh_frame(&frame).expect("approval frame must encode for relay");
+        let MeshWireFrame::StreamChunk { task_id, content } = super::super::decode_mesh_frame(&raw)
+            .expect("relay must decode the encoded approval frame")
         else {
             panic!("expected stream chunk");
         };
         assert_eq!(task_id, "task");
-        let body = kiana_json::parse(&content).unwrap();
+        let body = kiana_json::parse(&content).expect("approval chunk must contain JSON");
         assert_eq!(body["type"], "approval_request");
         assert_eq!(body["requestId"], "req");
         assert_eq!(body["ticketId"], "ticket");
-        assert_eq!(WorkMessage::parse(&content).unwrap(), message);
         assert_eq!(
-            WorkMessage::parse(r#"{"type":"task_ack"}"#).unwrap(),
+            WorkMessage::parse(&content).expect("approval chunk must decode as a work message"),
+            message
+        );
+        assert_eq!(
+            WorkMessage::parse(r#"{"type":"task_ack"}"#)
+                .expect("task_ack must decode without extra fields"),
             WorkMessage::TaskAck {}
         );
         let mut unsafe_number = body;
@@ -374,11 +381,19 @@ mod tests {
             decision_id: "decision".into(),
             outcome: WorkApprovalOutcome::Unknown,
         };
-        let MeshWireFrame::StreamChunk { content, .. } = message.frame("task").unwrap() else {
+        let MeshWireFrame::StreamChunk { content, .. } = message
+            .frame("task")
+            .expect("a v2 receipt needs no reason to form a task frame")
+        else {
             panic!("stream");
         };
-        assert_eq!(WorkMessage::parse(&content).unwrap(), message);
-        let value = kiana_json::parse(&content).unwrap();
+        assert_eq!(
+            WorkMessage::parse(&content)
+                .expect("a v2 receipt with unknown outcome must round-trip"),
+            message
+        );
+        let value =
+            kiana_json::parse(&content).expect("receipt content must be JSON for field checks");
         assert_eq!(value["outcome"], "unknown");
         assert!(value.get("reason").is_none());
         assert!(WorkMessage::parse(&content.replace("unknown", "maybe")).is_err());
@@ -407,7 +422,7 @@ mod tests {
         let mut payload = json!({"project":"docs","objective":"fix","acceptanceCriteria":["test"]});
         assert!(
             !serde_json::from_value::<WorkDispatch>(payload.clone())
-                .unwrap()
+                .expect("dispatch may omit the network flag")
                 .network
         );
         payload["path"] = json!("/outside");

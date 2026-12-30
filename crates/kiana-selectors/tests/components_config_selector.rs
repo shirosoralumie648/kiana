@@ -815,7 +815,8 @@ fn toggles_global_package_resources_in_place() {
 
     list.handle_input(" ");
     assert_eq!(
-        serde_json::to_value(settings_manager.get_global_settings().packages).unwrap(),
+        serde_json::to_value(settings_manager.get_global_settings().packages)
+            .expect("serialize global packages after disabling the extension"),
         serde_json::json!([{
             "source": "npm:kiana-tools",
             "themes": ["-a.json"],
@@ -824,7 +825,8 @@ fn toggles_global_package_resources_in_place() {
     );
     list.handle_input(" ");
     assert_eq!(
-        serde_json::to_value(settings_manager.get_global_settings().packages).unwrap(),
+        serde_json::to_value(settings_manager.get_global_settings().packages)
+            .expect("serialize global packages after re-enabling the extension"),
         serde_json::json!([{
             "source": "npm:kiana-tools",
             "themes": ["-a.json"],

@@ -80,7 +80,12 @@ mod tests {
             ("/v1/messages?beta=true", MESSAGES),
             ("/v1/responses", RESPONSES),
         ] {
-            assert_eq!(route(target).unwrap().api, api);
+            assert_eq!(
+                route(target)
+                    .expect("hosted chat, messages and responses endpoints must resolve")
+                    .api,
+                api
+            );
         }
         assert_eq!(
             route("/v1beta/models/g-1.0_test:streamGenerateContent?alt=sse"),
@@ -91,7 +96,9 @@ mod tests {
             })
         );
         assert_eq!(
-            route("/v1beta/models/g:generateContent").unwrap().stream,
+            route("/v1beta/models/g:generateContent")
+                .expect("Gemini generateContent must have a route")
+                .stream,
             Some(false)
         );
         for target in [
