@@ -1,0 +1,62 @@
+name: IDE Linux Node for 845 R5 bf9a40390
+
+on:
+  push:
+    branches: [diag/d30-ider5-bf9a40390]
+
+permissions:
+  contents: read
+
+jobs:
+  ide-node:
+    if: >-
+      github.repository == 'shirosoralumie648/kiana' &&
+      github.ref == 'refs/heads/diag/d30-ider5-bf9a40390' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha &&
+      github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      KIANA_IDE_TARGET: linux-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: bf9a403903c610d18fde1a69b20b46a77a614659
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ide/package-lock.json
+      - name: Install Linux runtime and test libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dpkg-dev xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 libxkbcommon0 libx11-xcb1 fonts-noto-cjk
+      - name: Check all IDE Node tests including headless Chrome
+        working-directory: ide
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 'bf9a403903c610d18fde1a69b20b46a77a614659'
+          npm ci --ignore-scripts --no-fund --no-audit
+          KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_CHROME
+          test -x "$KIANA_CHROME"
+          suites=(tests/*.test.mjs)
+          test "${#suites[@]}" -eq 23
+          NO_COLOR=1 npm test 2>&1 | tee "$RUNNER_TEMP/ide-node.log"
+          python3 - "$RUNNER_TEMP/ide-node.log" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          output = Path(sys.argv[1]).read_text()
+          for field, expected in [('tests', 244), ('pass', 244), ('fail', 0), ('cancelled', 0), ('skipped', 0), ('todo', 0)]:
+              values = re.findall(rf'^(?:ℹ|#) {field} (\d+)$', output, re.MULTILINE)
+              if values != [str(expected)]:
+                  sys.exit(f'{field} expected {expected}, observed {values}')
+          PY
