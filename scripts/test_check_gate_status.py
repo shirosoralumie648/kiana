@@ -122,6 +122,188 @@ class BatchStatus(unittest.TestCase):
             self.assertEqual((root / "a").read_text(), "dirty")
 
 
+class BatchPlan(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q", "--template=")
+        self.base = self.commit("base")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@localhost", *args],
+            cwd=self.root,
+            env=self.env,
+            text=True,
+        ).strip()
+
+    def commit(self, text):
+        (self.root / "file").write_text(text)
+        self.git("add", "file")
+        self.git("commit", "-qm", text)
+        return self.git("rev-parse", "HEAD")
+
+    def plan(self, tip, batches=(), base=None):
+        replies = {"git/ref/heads/dev": base or self.base, "git/ref/heads/next": tip}
+
+        def api(path, **kwargs):
+            if path.startswith("pulls?state=open&base=dev&"):
+                return list(batches)
+            return {"object": {"sha": replies[path]}}
+
+        with mock.patch.object(gate_status, "api", side_effect=api):
+            return gate_status.batch_plan(self.root)
+
+    def test_cut_by_landing_order_not_number_or_number_of_side_commits(self):
+        self.git("checkout", "-qb", "task")
+        self.commit("part 1")
+        self.commit("part 2")
+        self.git("checkout", "-q", "--detach", self.base)
+        self.git("merge", "--no-ff", "-qm", "Merge pull request #21 from topic", "task")
+        for number in range(20, 12, -1):
+            tip = self.commit(f"Merge pull request #{number} from topic")
+        self.assertEqual(self.plan(tip)[0], 0)
+        cutoff = self.commit("direct change")
+        self.assertEqual(self.plan(cutoff)[0], 1)
+        head = self.commit("Merge pull request #12 from topic")
+        (self.root / "file").write_text("local change")
+        code, line = self.plan(head)
+        self.assertEqual(code, 1)
+        self.assertIn("11 条", line)
+        self.assertIn("#21 #20", line)
+        self.assertIn(cutoff, line)
+        self.assertNotIn("#12", line)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual((self.root / "file").read_text(), "local change")
+
+    def test_open_batch_freezes_dispatch_and_excludes_its_history(self):
+        batch = self.commit("Merge pull request #21 from first")
+        pr = dict(number=88, head=dict(ref="batch/example", sha=batch))
+        head = self.commit("Merge pull request #22 from second")
+        code, line = self.plan(head, [pr])
+        self.assertEqual(code, 1)
+        for part in ("#88", "暂停普通派工", "只预览", "#22"):
+            self.assertIn(part, line)
+        self.assertNotIn("#21", line)
+        self.assertEqual(self.plan(batch, [pr])[0], 1)
+        self.assertEqual(self.plan(head, [pr, pr])[0], 2)
+
+    def test_missing_history_is_not_an_empty_queue(self):
+        self.assertEqual(self.plan(self.base)[0], 0)
+        self.assertEqual(self.plan("a" * 40)[0], 2)
+        self.assertEqual(self.plan("--all")[0], 2)
+        self.assertEqual(self.plan(self.base, base=self.commit("ahead"))[0], 1)
+        self.assertEqual(self.plan(self.base, [BatchStatus.PR] * 100)[0], 2)
+        self.assertEqual(self.plan(self.base, [dict(head=dict(ref=None))])[0], 2)
+        with mock.patch.object(gate_status, "api", return_value=None):
+            self.assertEqual(gate_status.batch_plan(self.root)[0], 2)
+
+    def test_bad_pr_metadata_never_allows_dispatch(self):
+        valid = dict(head=dict(ref="batch/example", sha=self.base))
+        for pr in [
+            dict(head=dict(ref="")),
+            valid | dict(number=None),
+            valid | dict(number=True),
+            valid | dict(number=0),
+        ]:
+            with self.subTest(pr=pr):
+                self.assertEqual(self.plan(self.base, [pr])[0], 2)
+
+    def test_skip_empty_ten_and_count_the_remainder(self):
+        for _ in range(5):
+            self.commit("temporary change")
+            empty = self.commit("base")
+        first = self.commit("feature 1")
+        code, line = self.plan(first)
+        self.assertEqual(code, 0)
+        self.assertIn("待核对 1 条", line)
+        self.assertIn(first, line)
+        self.assertNotIn(empty, line)
+        for n in range(2, 11):
+            tenth = self.commit(f"feature {n}")
+        code, line = self.plan(tenth)
+        self.assertEqual(code, 1)
+        self.assertIn("待核对 10 条", line)
+        self.assertIn(tenth, line)
+
+    def test_skip_backports_only_if_the_trial_merge_matches_dev(self):
+        self.git("checkout", "-qb", "dev")
+        self.commit("repair 10")
+        (self.root / "only-dev").write_text("preserve this")
+        self.git("add", "only-dev")
+        self.git("commit", "-qm", "dev only")
+        dev = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-qb", "next", self.base)
+        for n in range(1, 11):
+            cutoff = self.commit(f"repair {n}")
+        self.commit("feature")
+        self.git("merge", "--no-ff", "-qm", "sync dev", "dev", "-Xours")
+        tip = self.git("rev-parse", "HEAD")
+        code, line = self.plan(tip, base=dev)
+        self.assertEqual(code, 0)
+        self.assertIn("待核对 2 条", line)
+        self.assertIn(tip, line)
+        self.assertNotIn(cutoff, line)
+
+    def test_conflicting_cutoff_keeps_its_place(self):
+        self.git("checkout", "-qb", "dev")
+        dev = self.commit("dev fix")
+        self.git("checkout", "-qb", "next", self.base)
+        for n in range(10):
+            cutoff = self.commit(f"next {n}")
+        self.git("merge", "--no-ff", "-qm", "sync dev", "dev", "-Xours")
+        code, line = self.plan(self.git("rev-parse", "HEAD"), base=dev)
+        self.assertEqual(code, 1)
+        self.assertIn("冲突 1 个文件", line)
+        self.assertIn(cutoff, line)
+
+    def test_missing_promised_object_is_not_fetched(self):
+        with tempfile.TemporaryDirectory() as remote:
+            self.git("clone", "-q", "--no-local", ".", remote)
+            self.git("-C", remote, "commit", "--allow-empty", "-qm", "new")
+            tip = self.git("-C", remote, "rev-parse", "HEAD")
+            self.git("-C", remote, "config", "uploadpack.allowFilter", "true")
+            self.git("remote", "add", "origin", Path(remote).resolve().as_uri())
+            self.git("config", "remote.origin.promisor", "true")
+            packs = self.root / ".git" / "objects" / "pack"
+            before = set(packs.iterdir())
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                code, _ = self.plan(tip)
+            self.assertEqual(set(packs.iterdir()), before)
+            self.assertEqual(code, 2)
+
+    def test_already_delivered_history_and_empty_sync_are_not_a_new_batch(self):
+        self.git("checkout", "-qb", "next")
+        self.commit("Merge pull request #9 from topic")
+        self.git("checkout", "-qb", "dev", self.base)
+        self.git("merge", "--no-ff", "-qm", "Merge batch", "next")
+        dev = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "next")
+        self.git("merge", "--no-ff", "-qm", "Merge dev", "dev")
+        code, line = self.plan(self.git("rev-parse", "HEAD"), base=dev)
+        self.assertEqual(code, 0)
+        self.assertNotIn("截止", line)
+        later = self.commit("Merge pull request #10 from later")
+        code, line = self.plan(later, base=dev)
+        self.assertEqual(code, 0)
+        self.assertNotIn("#9", line)
+        self.assertIn("#10", line)
+
+    def test_preview_never_claims_or_reports(self):
+        with mock.patch.object(gate_status, "api") as api, mock.patch("sys.stderr"):
+            for extra in (["--claim", "writer"], ["--report"], ["--json"], ["--branch", "master"]):
+                with (
+                    mock.patch("sys.argv", ["gate_status.py", "--batch-plan", *extra]),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    gate_status.main()
+                self.assertEqual(result.exception.code, 2)
+            api.assert_not_called()
+
+
 class RetryJobs(unittest.TestCase):
     """绿色任务里重试才过的测试，只有跑 nextest 带重试的任务才去读日志。"""
 

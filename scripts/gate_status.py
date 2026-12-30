@@ -3,6 +3,7 @@
 
 用法：
   python3 scripts/gate_status.py                看状态；退出码 0 绿、1 红、2 未知
+  python3 scripts/gate_status.py --batch-plan   只读预览；退出码 0 未满、1 暂停、2 未知
   python3 scripts/gate_status.py --claim 名字   在记录里写上谁在修，避免几个人同时修
   python3 scripts/gate_status.py --report       只给 CI 用：红了开一条 issue，绿了关掉
 
@@ -10,6 +11,7 @@
 """
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
@@ -30,6 +32,7 @@ WORKFLOW_NAME = "gate-check"
 OTHERS = ("cloud.yml", "ide.yml")  # They also run on every push to the shared branch.
 LABEL = "gate-red"
 REPORT_JOB = "gate-red"
+BATCH_SIZE = 10
 # 跑 nextest 并带重试（--profile ci，retries = 2）的任务；desktop 是 --retries 0，不算。
 # 绿色 run 也会读这几个任务的日志来收集重试才过的测试，每个 run 最多 4 次 logs 请求。
 RETRY_JOBS = ("verify", "check-windows", "verify-seatbelt-macos", "sdk-real-binary")
@@ -89,49 +92,169 @@ def api(path, method="GET", data=None, raw=False, *, timeout=None):
         return None
 
 
+@contextmanager
+def isolated_git(root, deadline):
+    """Read existing objects without touching the source index or fetching promised objects."""
+    with tempfile.TemporaryDirectory() as temp:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args, cwd=temp, check=True):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=remaining, check=check)
+
+        if git("rev-parse", "--is-shallow-repository", cwd=root).stdout.strip() != b"false":
+            raise ValueError("incomplete history")
+        objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=root)
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.stdout.strip())
+        git("init", "--template=", "-q")
+        yield git
+
+
+def trial_merge(left, right, root, deadline):
+    """Return the number of conflicting files and, on success, the merged tree."""
+    with isolated_git(root, deadline) as git:
+        # Git 2.34 lacks merge-tree --write-tree. Populate only the index, not a full checkout.
+        git("update-ref", "HEAD", left)
+        git("read-tree", "HEAD")
+        result = git(
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@localhost",
+            "merge",
+            "--no-commit",
+            "--no-ff",
+            right,
+            check=False,
+        )
+        if result.returncode == 0:
+            return 0, git("write-tree").stdout.strip()
+        if result.returncode == 1:
+            names = git("diff", "--cached", "--name-only", "--diff-filter=U", "-z").stdout
+            if names:
+                return names.count(b"\0"), None
+        raise ValueError("trial merge failed")
+
+
 def conflict_count(next_sha, head_sha, root=devloop.ROOT, *, deadline=None):
-    """Use a throwaway object store. Never fetch missing objects or touch the shared index."""
     if not all(re.fullmatch("[0-9a-f]{40}", sha or "") for sha in (next_sha, head_sha)):
         return None
     if deadline is None:
         deadline = monotonic() + 5
     try:
-        with tempfile.TemporaryDirectory() as temp:
-            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-
-            def git(*args, cwd=temp, check=True):
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
-                return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=remaining, check=check)
-
-            if git("rev-parse", "--is-shallow-repository", cwd=root).stdout.strip() != b"false":
-                return None
-            objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=root)
-            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.stdout.strip())
-            # Git 2.34 lacks merge-tree --write-tree. Populate only the index, not a full checkout.
-            git("init", "--template=", "-q")
-            git("update-ref", "HEAD", next_sha)
-            git("read-tree", "HEAD")
-            result = git("-c", "user.name=gate", "-c", "user.email=gate@localhost",
-                         "merge", "--no-commit", "--no-ff", head_sha, check=False)
-            if result.returncode == 0:
-                return 0
-            if result.returncode == 1:
-                names = git("diff", "--cached", "--name-only", "--diff-filter=U", "-z").stdout
-                return names.count(b"\0") or None
-    except (OSError, subprocess.SubprocessError):
+        return trial_merge(next_sha, head_sha, root, deadline)[0]
+    except (ValueError, OSError, subprocess.SubprocessError):
         return None
-    return None
+
+
+def open_batches():
+    pulls = api(f"pulls?state=open&base={devloop.DEV}&sort=created&direction=asc&per_page=100", timeout=4)
+    if not isinstance(pulls, list) or len(pulls) >= 100:
+        return None
+    batches = []
+    for pr in pulls:
+        if not isinstance(pr, dict) or not isinstance(pr.get("head"), dict):
+            return None
+        ref = pr["head"].get("ref")
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        if ref.startswith("batch/"):
+            if type(pr.get("number")) is not int or pr["number"] <= 0:
+                return None
+            batches.append(pr)
+    return batches
+
+
+def pending_landings(git, base, tip):
+    """Follow the first parent of next, excluding the entire history already in the baseline."""
+    log = git(
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--no-show-signature",
+        "--no-notes",
+        "-z",
+        "--format=%H %s",
+        f"{base}..{tip}",
+        "--",
+    ).stdout.decode("utf-8", errors="replace")
+    rows = []
+    for row in log.split("\0"):
+        if row:
+            sha, _, subject = row.partition(" ")
+            if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise ValueError
+            pr = re.match(r"Merge pull request (#[0-9]+)\b", subject)
+            rows.append((sha, pr[1] if pr else sha[:9]))
+    return rows
+
+
+def batch_window(base, tip, active, root):
+    deadline = monotonic() + 5
+    with isolated_git(root, deadline) as git:
+        common = git("merge-base", base, tip).stdout.strip().decode()
+        if not active and common != base:
+            return None
+        previous, latest = git("rev-parse", f"{base}^{{tree}}", f"{tip}^{{tree}}").stdout.splitlines()
+        if previous == latest:
+            return [], 0, 0
+        rows = pending_landings(git, base, tip)
+
+    # A prefix may contain only reversions or equivalent backports. Compare after
+    # merging the baseline so its extra fixes cannot make an empty batch look new.
+    for start in range(0, len(rows), BATCH_SIZE):
+        cutoff = rows[min(start + BATCH_SIZE, len(rows)) - 1][0]
+        conflicts, tree = trial_merge(cutoff, base, root, deadline)
+        if conflicts or tree != previous:
+            return rows[start:], conflicts, start
+    return [], 0, len(rows)
+
+
+def batch_plan(root=devloop.ROOT):
+    """A dispatch hint only. The regular CI gate still has to pass before merging."""
+    try:
+        batches = open_batches()
+        if batches is None or len(batches) > 1:
+            return 2, "批次范围未知。请核对目标为 dev 的批次 PR，暂停普通派工。"
+        active = batches[0] if batches else None
+        base = active["head"]["sha"] if active else api(f"git/ref/heads/{devloop.DEV}", timeout=4)["object"]["sha"]
+        tip = api(f"git/ref/heads/{devloop.NEXT}", timeout=4)["object"]["sha"]
+        if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, tip)):
+            raise ValueError
+        window = batch_window(base, tip, active, root)
+        if window is None:
+            return 1, "暂停普通派工。请先将 dev 合回 next，再重新核对范围。"
+        rows, conflicts, skipped = window
+        hold = bool(active) or bool(conflicts) or len(rows) >= BATCH_SIZE
+        action = "暂停普通派工" if hold else "未满一批"
+        if active:
+            action += f"，先验收 #{active['number']}，以下只预览，合入后重算"
+        elif conflicts:
+            action += "，请核对截止提交与基线的冲突"
+        elif hold:
+            action += "，先切批验收"
+        summary = f"{action}。基线 {base}，next {tip}。待核对 {len(rows)} 条。"
+        if skipped:
+            summary += f" 已跳过与基线合并后无差异的 {skipped} 条。"
+        if conflicts:
+            summary += f" 截止提交试合冲突 {conflicts} 个文件。"
+        selected = rows[:BATCH_SIZE]
+        if selected:
+            summary += f"\n按合入顺序取前 {len(selected)} 条，截止 {selected[-1][0]}。\n"
+            summary += " ".join(label for _, label in selected)
+        return int(hold), summary
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        return 2, "批次范围未知。暂停普通派工，请核对 GitHub 连接和完整本地历史后重试。"
 
 
 def batch_status(now=None):
     """Advisory only. Use GitHub SHAs so concurrent fetches cannot mix local branch tips."""
-    pulls = api(f"pulls?state=open&base={devloop.DEV}&sort=created&direction=asc&per_page=100", timeout=4)
-    if not isinstance(pulls, list) or len(pulls) >= 100:
+    batches = open_batches()
+    if batches is None:
         return "批次：未知（无法确认完整的 PR 列表）。"
-    batches = [pr for pr in pulls if pr["head"]["ref"].startswith("batch/")]
     if not batches:
         return "批次：暂无。"
     tip = api(f"git/ref/heads/{devloop.NEXT}", timeout=4) or {}
@@ -151,7 +274,8 @@ def batch_status(now=None):
         files = f"{count} 个文件" if count is not None else "未知"
         details.append(f"#{pr['number']} 冲突 {files}")
     duration = f"{age.days} 天 {age.seconds // 3600} 小时" if age >= timedelta() else "未知"
-    return f"批次{'（黄灯）' if yellow else ''}：最早已开 {duration}，与 {devloop.NEXT} " + "，".join(details) + "。"
+    return (f"批次{'（黄灯）' if yellow else ''}：最早已开 {duration}，与 {devloop.NEXT} "
+            + "，".join(details) + "。暂停普通派工，只修本批阻塞项。")
 
 
 def failed_tests(log):
@@ -462,10 +586,17 @@ def report(run_id, run_number, sha, results):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--branch", default=devloop.SHARED_BRANCHES[0])
+    parser.add_argument("--batch-plan", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--claim", metavar="名字")
     parser.add_argument("--report", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.batch_plan:
+        if args.claim is not None or args.report or args.json or args.branch != devloop.DEV:
+            parser.error("--batch-plan 仅用于查看进入 dev 的批次，请单独运行")
+        code, line = batch_plan()
+        print(line)
+        return code
     if args.report:
         try:
             report(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_NUMBER"]),
