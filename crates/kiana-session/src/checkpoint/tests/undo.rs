@@ -852,23 +852,21 @@ fn apply_restore_undo_refuses_symlink_parent_when_recreating_file() {
     assert_eq!(undo_files.len(), 1);
 }
 
-fn temp_files_in(dir: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        for entry in fs::read_dir(&current).unwrap().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if name != ".git" {
-                    pending.push(path);
-                }
-            } else if name.starts_with(".tmp.") {
-                found.push(name);
-            }
+fn assert_no_restore_temps(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.starts_with(".tmp.")
+                && !name.starts_with(crate::checkpoint::guarded::STAGE_PREFIX),
+            "leftover restore temporary path: {:?}",
+            entry.path()
+        );
+        if entry.file_type().unwrap().is_dir() && name != ".git" {
+            assert_no_restore_temps(&entry.path());
         }
     }
-    found
 }
 
 #[test]
@@ -900,7 +898,7 @@ fn restore_one_keeps_original_file_when_fsync_fails() {
         fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
         "agent edit\n"
     );
-    assert!(temp_files_in(&fx.workdir).is_empty());
+    assert_no_restore_temps(&fx.workdir);
 }
 
 #[test]
@@ -926,7 +924,7 @@ fn rollback_keeps_restored_file_when_fsync_fails() {
         fs::read_to_string(fx.workdir.join("src/a.py")).unwrap(),
         "a=1\n"
     );
-    assert!(temp_files_in(&fx.workdir).is_empty());
+    assert_no_restore_temps(&fx.workdir);
 }
 
 #[test]
@@ -955,7 +953,7 @@ fn undo_keeps_restored_file_when_fsync_fails() {
     );
     assert_eq!(undo_files.len(), 1);
     assert_eq!(undo_files[0].path, "src/a.py");
-    assert!(temp_files_in(&fx.workdir).is_empty());
+    assert_no_restore_temps(&fx.workdir);
 }
 
 #[cfg(unix)]
@@ -1047,8 +1045,7 @@ fn restore_keeps_existing_restrictive_mode_and_undo_accepts_it() {
     assert_eq!(mode, 0o700, "undo must keep the previous target mode");
 }
 
-#[test]
-fn restore_1000_files_reports_atomic_and_baseline_timing() {
+fn time_bulk_restore(sync_targets: bool) -> std::time::Duration {
     let fx = fixture(0);
     let bulk = fx.workdir.join("bulk");
     fs::create_dir_all(&bulk).unwrap();
@@ -1073,12 +1070,23 @@ fn restore_1000_files_reports_atomic_and_baseline_timing() {
         .collect();
     observe(&mut ledger, &observed_refs);
 
+    let calls = std::cell::Cell::new(0);
     let started = Instant::now();
-    let report = fx
-        .manager
-        .restore(&fx.workdir, Some(&commit), &ledger)
-        .unwrap();
-    let atomic_elapsed = started.elapsed();
+    let report = if sync_targets {
+        fx.manager.restore(&fx.workdir, Some(&commit), &ledger)
+    } else {
+        // Test-only control. Snapshot, guarded publication and directory sync stay enabled.
+        fx.manager
+            .restore_inner_with_sync(&fx.workdir, Some(&commit), &ledger, false, |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+    }
+    .unwrap();
+    let elapsed = started.elapsed();
+    if !sync_targets {
+        assert_eq!(calls.get(), 1000);
+    }
     assert_eq!(report.restored.len(), 1000);
     for index in 0..1000 {
         assert_eq!(
@@ -1086,6 +1094,15 @@ fn restore_1000_files_reports_atomic_and_baseline_timing() {
             format!("old {index}\n")
         );
     }
+
+    assert_no_restore_temps(&fx.workdir);
+    elapsed
+}
+
+#[test]
+fn restore_1000_files_reports_atomic_and_baseline_timing() {
+    let atomic_elapsed = time_bulk_restore(true);
+    let control_elapsed = time_bulk_restore(false);
 
     let baseline = tempfile::tempdir().unwrap();
     let baseline_started = Instant::now();
@@ -1097,7 +1114,9 @@ fn restore_1000_files_reports_atomic_and_baseline_timing() {
     }
     let baseline_elapsed = baseline_started.elapsed();
     eprintln!(
-        "restore 1000 files: atomic={atomic_elapsed:?}, old_write_rename={baseline_elapsed:?}"
+        "restore 1000 files: atomic={atomic_elapsed:?}, \
+         restore_without_target_sync_not_durable={control_elapsed:?}, \
+         raw_write_rename_into_empty_dir={baseline_elapsed:?}"
     );
 }
 
