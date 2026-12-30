@@ -30,7 +30,14 @@ def files_in(root):
 
 def unmatched(patterns, names):
     """Patterns that no longer point at any file."""
-    return [p for p in patterns if not p.startswith("!") and not any(devloop.glob_regex(p).fullmatch(n) for n in names)]
+    def exists(pattern):
+        # glob_regex escapes every literal. Only stars introduce wildcards.
+        if "*" not in pattern:
+            return pattern in names
+        matches = devloop.glob_regex(pattern).fullmatch
+        return any(map(matches, names))
+
+    return [p for p in patterns if not p.startswith("!") and not exists(p)]
 
 
 def duplicates(items):

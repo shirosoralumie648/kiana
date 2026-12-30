@@ -5,6 +5,9 @@ import fnmatch
 import json
 from pathlib import Path
 import unittest
+from unittest import mock
+
+import precheck
 
 ROOT = Path(__file__).resolve().parent.parent
 SUITE = "test_lane_compile.py"
@@ -32,3 +35,32 @@ class FastLaneWiring(unittest.TestCase):
         tree = ast.parse((ROOT / "scripts" / SUITE).read_text(encoding="utf-8"))
         lane = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Lane")
         self.assertEqual(lane.decorator_list, [])
+
+    def test_priority_only_changes_submission_order(self):
+        checks = json.loads((ROOT / "scripts/precheck.json").read_text(encoding="utf-8"))["checks"]
+        env = next(item for item in checks if "scripts/check_settings_lists.py" in item["run"])
+        suite = next(item for item in checks if "test_check_*.py" in item["run"])
+        other = dict(name="其他", tier=precheck.FAST, run=["unused"])
+        compile_item = dict(name="编译", tier=precheck.COMPILE, run=["unused"])
+        picked = [(other, ["a"]), (env, ["b"]), (other, ["c"]), (suite, ["d"]), (compile_item, ["e"])]
+        started, lines = [], []
+
+        def run(item, files, root):
+            started.extend(files)
+            status = {"c": precheck.SKIPPED, "d": precheck.FAIL}.get(files[0], precheck.PASS)
+            return dict(status=status, output="diagnostic", seconds=0)
+
+        blobs = {path: path.upper() for path in "abcde"}
+        with mock.patch.object(precheck.os, "cpu_count", return_value=1), \
+                mock.patch.object(precheck, "checked_tree", return_value="tree"), \
+                mock.patch.object(precheck, "worktree_blobs", return_value=blobs), \
+                mock.patch.object(precheck, "run_one", side_effect=run), \
+                mock.patch.object(precheck, "save_receipt") as save:
+            results = precheck.execute(picked, ROOT, say=lines.append)
+        self.assertEqual(started, list("bdac"))
+        self.assertEqual([r["name"] for r in results], [item["name"] for item, _ in picked[:-1]])
+        self.assertEqual([r["blobs"] for r in results], [{p: blobs[p]} for p in "abcd"])
+        self.assertEqual([r["status"] for r in results], [precheck.PASS, precheck.PASS, precheck.SKIPPED, precheck.FAIL])
+        self.assertTrue(all(r["tree"] == "tree" for r in results))
+        self.assertEqual([line.strip()[0] for line in lines[:4]], ["✓", "✓", "–", "✗"])
+        save.assert_called_once_with(results, ROOT)
