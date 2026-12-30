@@ -1,6 +1,8 @@
 //! Personal PM desk → registered project → worker → persisted receipt.
 #[path = "portfolio/dispatch_contract.rs"]
 mod dispatch_contract;
+#[path = "portfolio/guide.rs"]
+mod guide;
 use super::*;
 use common::{Harness, HarnessOptions, create_harness, faux_text_response};
 use kiana_session::personal_home::{self, portfolio};
@@ -71,6 +73,7 @@ async fn desk_delegates_only_to_linked_projects_and_observes_the_real_work_recei
         let remote = open(&base, state.path(), tempfile::tempdir().unwrap()).await;
         assert_eq!(desk.session.work_pm_label(), "Personal PM");
         assert_eq!(remote.session.work_pm_label(), "Project PM");
+        assert!(remote.session.get_tool_definition("desk_guide").is_none());
         assert_eq!(
             execute_work(&desk.session, "home").await.unwrap(),
             "Personal PM · Home"
