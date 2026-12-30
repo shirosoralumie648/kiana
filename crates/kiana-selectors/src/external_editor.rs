@@ -285,6 +285,8 @@ pub(crate) async fn spawn_editor(command: &str, file_path: &Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
 
     #[test]
     fn complete_result_carries_the_edited_content() {
@@ -353,7 +355,12 @@ mod tests {
         #[cfg(unix)]
         let command = {
             let script = dir.path().join("test editor.sh");
-            std::fs::write(&script, "printf edited > \"$1\"\n").unwrap();
+            write_atomic(
+                &script,
+                b"printf edited > \"$1\"\n",
+                AtomicWriteMode::Private,
+            )
+            .unwrap();
             format!("sh \"{}\"", script.display())
         };
         #[cfg(windows)]
@@ -374,7 +381,7 @@ mod tests {
     async fn reports_editor_exit_and_launch_failures() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("editor.sh");
-        std::fs::write(&script, "exit 23\n").unwrap();
+        write_atomic(&script, b"exit 23\n", AtomicWriteMode::Private).unwrap();
         let result = edit_in_external_editor_with_reason(ExternalEditorOptions {
             command: format!("sh {}", script.display()),
             content: String::new(),

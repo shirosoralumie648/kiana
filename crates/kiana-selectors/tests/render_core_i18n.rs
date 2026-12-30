@@ -3,6 +3,7 @@
 
 use std::fs;
 
+use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_selectors::render_core::i18n::{
     LanguageSettings, LocaleLoader, LocalePack, LocaleSource, MUST_TRANSLATE_KEYS,
     TranslationValue, Translator, builtin_pack, check_parity, locale_ci, parse_locale_json,
@@ -101,14 +102,18 @@ fn user_locale_overrides_builtin_and_broken_user_file_is_skipped() {
     let user_dir = root.path().join("user");
     fs::create_dir_all(&builtin_dir).unwrap();
     fs::create_dir_all(&user_dir).unwrap();
-    fs::write(
-        builtin_dir.join("zh.json"),
-        r#"{"locale":"zh","strings":{"approval.title":"内置标题","custom.builtin":"内置值"}}"#,
+    write_atomic(
+        &builtin_dir.join("zh.json"),
+        r#"{"locale":"zh","strings":{"approval.title":"内置标题","custom.builtin":"内置值"}}"#
+            .as_bytes(),
+        AtomicWriteMode::Private,
     )
     .unwrap();
-    fs::write(
-        user_dir.join("zh.json"),
-        r#"{"locale":"zh","strings":{"approval.title":"用户标题","custom.user":"用户值"}}"#,
+    write_atomic(
+        &user_dir.join("zh.json"),
+        r#"{"locale":"zh","strings":{"approval.title":"用户标题","custom.user":"用户值"}}"#
+            .as_bytes(),
+        AtomicWriteMode::Private,
     )
     .unwrap();
     let loader = LocaleLoader::new(&user_dir, &builtin_dir);
@@ -128,7 +133,12 @@ fn user_locale_overrides_builtin_and_broken_user_file_is_skipped() {
         Some(&TranslationValue::Text("重试".to_string()))
     );
 
-    fs::write(user_dir.join("zh.json"), "{not json").unwrap();
+    write_atomic(
+        &user_dir.join("zh.json"),
+        b"{not json",
+        AtomicWriteMode::Private,
+    )
+    .unwrap();
     let loaded = loader.load("zh");
     assert_eq!(loaded.source, LocaleSource::Builtin);
     assert!(!loaded.diagnostics.is_empty());
@@ -177,9 +187,10 @@ fn loader_prefers_toml_when_json_is_absent() {
     let builtin_dir = root.path().join("builtin");
     fs::create_dir_all(&user_dir).unwrap();
     fs::create_dir_all(&builtin_dir).unwrap();
-    fs::write(
-        user_dir.join("ja.toml"),
-        "locale = \"ja\"\n[strings]\napproval.title = \"許可\"\n",
+    write_atomic(
+        &user_dir.join("ja.toml"),
+        "locale = \"ja\"\n[strings]\napproval.title = \"許可\"\n".as_bytes(),
+        AtomicWriteMode::Private,
     )
     .unwrap();
     let loader = LocaleLoader::new(&user_dir, &builtin_dir);

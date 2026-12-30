@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiana_config::keybindings::KeybindingsManager;
+use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_selectors::components::session_selector::{
     SessionSelectorComponent, SessionSelectorOptions, SessionsLoader,
 };
@@ -50,9 +51,10 @@ async fn expect(selector: &mut SessionSelectorComponent, text: &str) -> String {
 async fn session_browser_preserves_search_scope_path_sort_and_custom_preview() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("second.jsonl");
-    std::fs::write(
+    write_atomic(
         &path,
-        r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"中文预览内容"}]}}"#,
+        r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"中文预览内容"}]}}"#.as_bytes(),
+        AtomicWriteMode::Private,
     )
     .unwrap();
     let path = path.to_string_lossy().into_owned();
@@ -129,8 +131,8 @@ async fn session_browser_renames_and_guards_delete_confirmation() {
     let directory = tempfile::tempdir().unwrap();
     let active = directory.path().join("active.jsonl");
     let candidate = directory.path().join("candidate.jsonl");
-    std::fs::write(&active, "").unwrap();
-    std::fs::write(&candidate, "").unwrap();
+    write_atomic(&active, b"", AtomicWriteMode::Private).unwrap();
+    write_atomic(&candidate, b"", AtomicWriteMode::Private).unwrap();
     let active_path = active.to_string_lossy().into_owned();
     let candidate_path = candidate.to_string_lossy().into_owned();
     let sessions = loader(vec![
