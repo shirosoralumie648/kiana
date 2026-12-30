@@ -6,6 +6,7 @@ use kiana_ai::providers::faux::{
 };
 use kiana_ai::types::{AssistantContentBlock, Message, StopReason, UserContent};
 use kiana_ai::utils::{text::get_system_message_text, transcript::get_current_system_message};
+use kiana_config::settings::PlanMode;
 use kiana_session::agent_session::PromptOptions;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +26,16 @@ async fn unattended_plan_requests_do_not_ask_or_assume_approval() {
             let host = runtime_host(RuntimeHostOptions { cwd: Some(dir.path().to_string_lossy().into_owned()), ..Default::default() }).await;
             host.bind_extensions().await;
             let session = host.runtime.session();
+            // The runtime starts untrusted, so the temporary project's advisory
+            // setting would otherwise be ignored in favor of default approval.
+            let settings = session.settings_manager();
+            settings.set_project_trusted(true);
+            let expected = match mode {
+                "approval" => PlanMode::Approval,
+                "advisory" => PlanMode::Advisory,
+                _ => unreachable!(),
+            };
+            assert_eq!(settings.get_planning_settings().plan_mode, expected);
             if exclude_ask {
                 let names = session.get_active_tool_names().into_iter().filter(|name| name != "AskUserQuestion").collect();
                 session.set_active_tools_by_name(names);
@@ -68,6 +79,7 @@ async fn unattended_plan_requests_do_not_ask_or_assume_approval() {
             if enter {
                 assert!(session.messages().iter().any(|message| matches!(message, AgentMessage::Standard(Message::ToolResult(result)) if result.tool_name == "EnterPlanMode" && !result.is_error)));
                 assert!(session.plan_state().plan_mode);
+                assert!(!session.plan_state().approved);
             }
             let requests = captured.lock().unwrap().clone();
             let first_system = get_current_system_message(&requests[0]).unwrap();
@@ -118,6 +130,10 @@ async fn unattended_plan_requests_do_not_ask_or_assume_approval() {
             );
             if unattended {
                 assert!(!reminder.contains("ask all questions"));
+                assert!(!reminder.contains("Wait for approval before implementing"));
+                if enter && mode == "approval" {
+                    assert!(reminder.contains("Do not wait for a chat reply or implement without approval."));
+                }
             }
             host.dispose().await;
         }
