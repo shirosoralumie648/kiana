@@ -1,10 +1,49 @@
 //! Build the command and session pickers, then re-check the chosen item on submit.
 use super::*;
+use crate::terminal_ui::shell::commands::AGENT_SUBCOMMANDS;
 use commands::ACTIONS;
 
 pub(super) const SHOW_ALL: &str = "@show-all-models";
 
 impl Ui {
+    fn agent_subcommands(&self, items: &mut Vec<Choice>) {
+        let settings = self.session.settings_manager();
+        let trusted_project = self.local_project && settings.is_project_trusted();
+        let policy = settings.load_policy();
+        let local_settings = !policy.read_only && !policy.skip_user_project_local;
+        for &(id, required) in AGENT_SUBCOMMANDS {
+            let (root, _) = id.split_once(' ').expect("subcommand");
+            let Some(action) = routes::Action::parse(&format!("/{root}")) else {
+                continue;
+            };
+            if action.needs_project() && !self.local_project
+                || (root == "skills" || matches!(id, "context check" | "context history"))
+                    && !trusted_project
+                || root == "theme" && !local_settings
+                || id == "model add"
+                    && (!local_settings
+                        || self.session.model_runtime().models_json_path().is_none())
+                || id == "ide connect" && self.session.ide_runtime().is_none()
+                || root == "tasks"
+                    && (self.session.background_task_manager().is_none()
+                        || self.session.is_read_only() && id != "tasks closeout")
+            {
+                continue;
+            }
+            let key = format!("native.command.{}", id.replace(' ', "."));
+            let mut hint = format!("{}  ·  /{id}", self.locale.text(&key));
+            if required > 0 || id == "tasks closeout finish" {
+                hint.push(' ');
+                hint.push_str(&self.locale.text(&format!("{key}.args")));
+            }
+            let mut choice = Choice::new(id, &format!("/{id}"), &hint);
+            if id == "model add" {
+                choice = choice.with_search(&self.locale.text("native.command.model.add.search"));
+            }
+            items.push(choice);
+        }
+    }
+
     fn command_rows(&self) -> Vec<Choice> {
         let mut items = Vec::new();
         if self.work {
@@ -37,8 +76,8 @@ impl Ui {
             items.push(Choice::new(*id, &format!("/{id}"), hint))
         }
         if !self.work {
+            self.agent_subcommands(&mut items);
             for (name, hint) in [
-                ("permissions report", "查看权限和沙箱报告"),
                 ("resume", "切换本项目会话  ·  Ctrl+G"),
                 ("new", "新建会话  ·  Ctrl+N"),
                 ("fork", "从之前的问题创建分支"),
@@ -137,7 +176,16 @@ impl Ui {
         {
             std::borrow::Cow::Borrowed(&self.picker_rows)
         } else {
-            std::borrow::Cow::Owned(menu::filter(self.picker_rows.clone(), &self.query.text))
+            let mut rows = menu::filter(self.picker_rows.clone(), &self.query.text);
+            // An argument is not a search across unrelated commands' descriptions.
+            if self.picker == Some(Picker::Actions)
+                && !self.work
+                && self.query.text.contains(char::is_whitespace)
+            {
+                let typed = self.query.text.trim();
+                rows.retain(|row| row.id.starts_with(typed) && is_subcommand(&row.id));
+            }
+            std::borrow::Cow::Owned(rows)
         }
     }
 
@@ -201,6 +249,19 @@ impl Ui {
 
     fn back_to_parent(&self, key: &str) -> bool {
         matches_key(key, "backspace") && self.query.text.is_empty() && !self.files.dir.is_empty()
+    }
+
+    fn selected_action(&self, typed: &str, choice: Option<&Choice>) -> ActionEnter {
+        if !self.work
+            && let Some(query) = subcommand_completion(&self.query.text, choice, &self.picker_rows)
+        {
+            return ActionEnter::Wait(query);
+        }
+        if typed.contains(char::is_whitespace) || choice.is_none() || matches!(typed, "exit" | "q")
+        {
+            return ActionEnter::Run(format!("/{typed}"));
+        }
+        action_enter(&self.query.text, typed, choice, &self.resources)
     }
 
     pub(super) async fn picker_key(&mut self, rpc: &mut Rpc, key: &str) -> Result<(), String> {
@@ -276,23 +337,14 @@ impl Ui {
                 return Ok(());
             }
             let command = match kind {
-                Picker::Actions
-                    if typed.contains(char::is_whitespace)
-                        || choice.is_none()
-                        || matches!(typed.as_str(), "exit" | "q") =>
-                {
-                    format!("/{typed}")
-                }
-                Picker::Actions => {
-                    match action_enter(&self.query.text, &typed, choice, &self.resources) {
-                        ActionEnter::Wait(query) => {
-                            self.query = Editor::new(query);
-                            self.selected = 0;
-                            return Ok(());
-                        }
-                        ActionEnter::Run(command) => command,
+                Picker::Actions => match self.selected_action(&typed, choice) {
+                    ActionEnter::Wait(query) => {
+                        self.query = Editor::new(query);
+                        self.selected = 0;
+                        return Ok(());
                     }
-                }
+                    ActionEnter::Run(command) => command,
+                },
                 Picker::Skills
                 | Picker::Resources
                 | Picker::History
@@ -327,6 +379,57 @@ impl Ui {
 pub(super) enum ActionEnter {
     Run(String),
     Wait(String),
+}
+
+fn is_subcommand(id: &str) -> bool {
+    id.contains(' ')
+        && (ACTIONS.iter().any(|&(name, _)| name == id)
+            || AGENT_SUBCOMMANDS.iter().any(|&(name, _)| name == id))
+}
+
+// Complete the selected spelling first. Never run a destructive action from
+// search terms, or replace free-form arguments with an unrelated match.
+fn subcommand_completion(query: &str, choice: Option<&Choice>, rows: &[Choice]) -> Option<String> {
+    let typed = query.trim();
+    if matches!(typed, "q" | "exit") || query.contains('\n') {
+        return None;
+    }
+    if let Some(item) = choice
+        && is_subcommand(&item.id)
+        && item.id != typed
+        && (!typed.contains(char::is_whitespace) || item.id.starts_with(typed))
+    {
+        return Some(item.id.clone());
+    }
+    pending_arguments(typed, rows).map(|_| format!("{typed} "))
+}
+
+pub(super) fn pending_arguments(typed: &str, rows: &[Choice]) -> Option<&'static str> {
+    for &(id, required) in AGENT_SUBCOMMANDS {
+        if required == 0 {
+            continue;
+        }
+        if let Some(args) = typed.strip_prefix(id)
+            && (args.is_empty() || args.starts_with(' '))
+            && missing_arguments(id, args, required)
+            && rows.iter().any(|row| row.id == id)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn missing_arguments(id: &str, args: &str, required: usize) -> bool {
+    // Project file history accepts a quoted path followed by a literal.
+    if id == "context history"
+        && let Some(path) = args.trim_start().strip_prefix('"')
+    {
+        return path
+            .split_once('"')
+            .is_none_or(|(_, term)| term.trim().is_empty());
+    }
+    args.split_whitespace().count() < required
 }
 
 /// 输入已经是完整 id 且选中项匹配时一次回车直接执行；需要参数的命令仍先补参数。
@@ -366,6 +469,47 @@ mod tests {
 
     fn action(id: &str) -> Choice {
         Choice::new(id, &format!("/{id}"), "")
+    }
+
+    #[test]
+    fn subcommand_completion_preserves_arguments_and_requires_confirmation() {
+        let history = [action("context history")];
+        let file = r#"context history "my docs/file.md""#;
+        assert_eq!(
+            subcommand_completion(file, None, &history),
+            Some(format!("{file} "))
+        );
+        assert_eq!(
+            subcommand_completion(&format!("{file} word"), None, &history),
+            None
+        );
+        let rows = [
+            action("model add"),
+            action("tasks closeout cancel"),
+            action("context undo"),
+        ];
+        for text in [
+            "model add",
+            "model provider/example",
+            "tasks closeout cancel t1",
+            "tasks closeout continue 5 t2",
+            "skill:check example",
+            "q",
+        ] {
+            assert_eq!(subcommand_completion(text, Some(&rows[0]), &rows), None);
+        }
+        assert_eq!(
+            subcommand_completion("tasks closeout cancel", Some(&rows[1]), &rows).as_deref(),
+            Some("tasks closeout cancel ")
+        );
+        assert_eq!(
+            subcommand_completion("undo", Some(&rows[2]), &rows).as_deref(),
+            Some("context undo")
+        );
+        assert_eq!(
+            subcommand_completion("context u", Some(&rows[2]), &rows).as_deref(),
+            Some("context undo")
+        );
     }
 
     #[test]

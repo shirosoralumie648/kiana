@@ -89,6 +89,24 @@ impl Ui {
             .collect()
     }
 
+    fn action_hint(&self, kind: Picker, items: &[Choice]) -> Option<String> {
+        let query = &self.query.text;
+        if kind != Picker::Actions || !query.contains(char::is_whitespace) {
+            return None;
+        }
+        if !self.work
+            && !query.contains('\n')
+            && let Some(id) = selection::pending_arguments(query.trim(), &self.picker_rows)
+        {
+            let key = format!("native.command.{}.args", id.replace(' ', "."));
+            let args = self.locale.text(&key);
+            let prompt = self.locale.text("native.command.missing_args");
+            return Some(format!("  {prompt}  /{id} {args}"));
+        }
+        (self.work || items.is_empty() || query.contains('\n'))
+            .then(|| command_hint(query).to_owned())
+    }
+
     pub(super) fn picker_lines(
         &mut self,
         kind: Picker,
@@ -150,7 +168,7 @@ impl Ui {
         let name = match kind {
             Picker::Panel(super::Panel::Settings) => "native.agent.settings",
             Picker::Panel(panel) => panel.title(),
-            Picker::Actions => "命令",
+            Picker::Actions => "native.key.commands",
             Picker::Models => "native.agent.model_title",
             Picker::Permissions => "权限",
             Picker::Effort => "推理强度",
@@ -181,9 +199,9 @@ impl Ui {
             }
             lines.push(t.ink(Hint, &title))
         }
-        if kind == Picker::Actions && self.query.text.contains(char::is_whitespace) {
+        if let Some(hint) = self.action_hint(kind, &items) {
             hits.row(2, y + lines.len(), 14, Target::Key("\r"));
-            lines.push(t.ink(Mint, command_hint(&self.query.text)));
+            lines.push(t.ink(Mint, &clip(&hint, w)));
         } else if kind == Picker::Sessions
             && w >= 64
             && cap.saturating_sub(lines.len()) >= 4

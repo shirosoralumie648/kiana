@@ -414,3 +414,145 @@ async fn busy_double_ctrl_c_keeps_its_force_quit_behavior() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn slash_picker_reaches_provider_setup_and_task_receipts_without_a_model() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for locale in [Locale::Chinese, Locale::English] {
+                let root = tempfile::tempdir().unwrap();
+                let mut ui = open_ui(root.path()).await;
+                let (mut rpc, _reader) = in_process_rpc(&ui, root.path());
+                ui.session.settings_manager().set_project_trusted(true);
+                ui.locale = locale;
+                ui.key(&mut rpc, "/", 24).await.unwrap();
+                let expected = [
+                    "model add",
+                    "model all",
+                    "model info",
+                    "model refresh",
+                    "plan status",
+                    "permissions report",
+                    "theme light",
+                    "diff staged",
+                    "skills check",
+                    "skills compare",
+                    "skills copies",
+                    "context check",
+                    "context history",
+                    "context peek",
+                    "context undo",
+                    "memory list",
+                    "memory show",
+                    "tasks closeout",
+                    "tasks closeout finish",
+                    "tasks closeout continue",
+                    "tasks closeout stop",
+                    "tasks closeout cancel",
+                ];
+                for id in expected {
+                    assert_eq!(
+                        ui.choices().iter().filter(|row| row.id == id).count(),
+                        1,
+                        "{id}"
+                    );
+                }
+                for id in ["memory edit", "mcp login", "sandbox status"] {
+                    assert!(!ui.choices().iter().any(|row| row.id == id));
+                }
+                ui.query = Editor::new("tasks closeout st");
+                ui.key(&mut rpc, "\r", 24).await.unwrap();
+                assert_eq!(ui.query.text, "tasks closeout stop");
+                assert!(ui.picker == Some(Picker::Actions));
+                ui.query = Editor::new("tasks closeout");
+                ui.key(&mut rpc, "\r", 24).await.unwrap();
+                assert!(ui.picker.is_none());
+                ui.key(&mut rpc, "/", 24).await.unwrap();
+                let prompt = if locale == Locale::Chinese {
+                    "请补齐参数"
+                } else {
+                    "Complete the arguments"
+                };
+                for text in [
+                    "skills compare first",
+                    r#"context history "my docs/file.md""#,
+                    "skills check",
+                    "memory show",
+                    "tasks closeout continue",
+                    "tasks closeout cancel",
+                ] {
+                    ui.query = Editor::new(text);
+                    let lines = ui.picker_lines(Picker::Actions, 80, 9, &mut Hits::new(80, 24), 0);
+                    assert!(
+                        lines
+                            .iter()
+                            .any(|line| line.contains(prompt) && line.contains('<')),
+                        "{text}"
+                    );
+                    assert!(
+                        lines
+                            .iter()
+                            .all(|line| !line.contains("Enter") && visible_width(line) <= 80)
+                    );
+                    ui.key(&mut rpc, "\r", 24).await.unwrap();
+                    assert_eq!(ui.query.text, format!("{text} "));
+                    assert!(ui.picker == Some(Picker::Actions));
+                }
+                ui.query = Editor::new("skills compare first second");
+                assert!(
+                    ui.picker_lines(Picker::Actions, 80, 9, &mut Hits::new(80, 24), 0)
+                        .iter()
+                        .all(|line| !line.contains(prompt))
+                );
+                let searches = if locale == Locale::Chinese {
+                    ["添加", "密钥", "中转", "key", "api"]
+                } else {
+                    ["add", "provider", "proxy", "key", "api"]
+                };
+                for text in searches {
+                    ui.query = Editor::new(text);
+                    assert!(
+                        ui.choices()
+                            .iter()
+                            .take(3)
+                            .any(|item| item.id == "model add"),
+                        "{text}"
+                    );
+                }
+                ui.query = Editor::new("model ");
+                let lines = ui.picker_lines(Picker::Actions, 80, 9, &mut Hits::new(80, 24), 0);
+                let hint = if locale == Locale::Chinese {
+                    "添加模型渠道"
+                } else {
+                    "Add a model provider"
+                };
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("/model add") && line.contains(hint))
+                );
+                assert!(lines.iter().all(|line| visible_width(line) <= 80));
+                ui.key(&mut rpc, "a", 24).await.unwrap();
+                ui.key(&mut rpc, "d", 24).await.unwrap();
+                ui.key(&mut rpc, "\r", 24).await.unwrap();
+                assert_eq!(ui.query.text, "model add");
+                assert!(ui.upstream.is_none());
+                ui.key(&mut rpc, "\r", 24).await.unwrap();
+                assert!(ui.upstream.is_some());
+                ui.local_project = false;
+                ui.pick(Picker::Actions);
+                assert!(ui.choices().iter().all(|row| !matches!(
+                    row.id.as_str(),
+                    "diff staged" | "ide connect" | "context history" | "skills check"
+                )));
+                ui.work = true;
+                ui.pick(Picker::Actions);
+                assert!(ui.choices().iter().all(|row| !matches!(
+                    row.id.as_str(),
+                    "model add" | "model all" | "tasks closeout"
+                )));
+                ui.session.dispose();
+            }
+        })
+        .await;
+}
