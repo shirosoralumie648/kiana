@@ -152,9 +152,83 @@ pub(crate) fn acknowledge(root: &Path, id: &str, status: &str) -> Result<()> {
 }
 
 impl Ticket {
+    // A description of this Run only. It never grants acceptance or releases
+    // dependencies. Require an unambiguous worker report and host findings.
+    pub(super) fn manual_review(&self, state: &Portfolio) -> Option<&'static str> {
+        use crate::acceptance::AcceptanceStatus;
+        use crate::subagent::WorkExecutionEvidence;
+        use crate::work_d0::control::protection::Outcome;
+        let r = self.receipt.as_ref()?;
+        let p = r.progress.as_ref()?;
+        if self.state != State::NeedsReview
+            || self.outdated
+            || self.site_check.is_some()
+            || !dependencies::waiting_for(state, self).is_empty()
+            || r.lifecycle != "submitted"
+            || r.run_id.as_deref().is_none_or(str::is_empty)
+            || dependencies::exact_revision(self).is_none()
+            || r.evidence == 0
+            || p.tool_calls.unwrap_or_default() == 0
+            || p.execution != Some(WorkExecutionEvidence::Completed)
+            || p.worker_status.as_deref() != Some("success")
+            || p.escalated
+            || p.stop_reason.is_some()
+            || p.reason_code.is_some()
+            || p.checks != Some(AcceptanceStatus::Passed)
+            || !checks::consistent(&p.check_results, self.acceptance_criteria.len(), p.checks)
+            || p.check_results
+                .iter()
+                .zip(&self.acceptance_criteria)
+                .any(|(row, criterion)| {
+                    crate::acceptance::criterion_target(criterion)
+                        .is_none_or(|(family, _, _)| family != row.family)
+                })
+        {
+            return None;
+        }
+        let policy = state.charters.get(&self.project);
+        if policy.map(|c| &c.stamp) != self.charter.as_ref() {
+            return None;
+        }
+        let (constraints, rules) = execution::ticket_contract(self, policy);
+        let goal = crate::work_d0::intent::GoalContract::from_work_spec(
+            &self.objective,
+            &self.acceptance_criteria,
+            &constraints,
+            &rules,
+        )
+        .ok()?;
+        if goal.must_not().len() != p.prohibitions.len() {
+            return None;
+        }
+        // Both sides use the contract's lexical clause order, including IDs above nine.
+        let mut manual = 0;
+        for ((id, clause), finding) in goal.must_not().iter().zip(&p.prohibitions) {
+            if *id != finding.clause_id || finding.intent != goal.revision().0 {
+                return None;
+            }
+            let protected = clause.text().starts_with("protect-file:")
+                || clause.text() == crate::work_d0::control::protection::TEST_FILES;
+            match (protected, finding.outcome) {
+                (false, Outcome::Manual) => manual += 1,
+                (true, Outcome::Unchanged) => {}
+                _ => return None,
+            }
+        }
+        match manual {
+            0 => None,
+            1 => Some(
+                "做完了，执行记录里的自动检查都过了。还有一条禁止事项请你看一眼，项目尚未确认验收。",
+            ),
+            _ => Some(
+                "做完了，执行记录里的自动检查都过了。还有几条禁止事项请你看一眼，项目尚未确认验收。",
+            ),
+        }
+    }
+
     // Keep the ledger decision distinct from the worker's leaf checks.
     // Recompute from the ticket so a stale derived label is never persisted.
-    pub(super) fn delivery(&self) -> String {
+    pub(super) fn delivery(&self, state: &Portfolio) -> String {
         use crate::subagent::SubagentStopReason as Stop;
         if self.outdated {
             return "先前约定已失效，不能确认当前交付".into();
@@ -166,7 +240,7 @@ impl Ticket {
             State::NeedsReview if receipt.is_some_and(|r| r.lifecycle == "rejected") => {
                 "未通过验收，需核对"
             }
-            State::NeedsReview => "待核对，尚未确认验收",
+            State::NeedsReview => self.manual_review(state).unwrap_or("待核对，尚未确认验收"),
             State::Failed => "派工失败，未交付",
             State::Accepted => "该次版本已通过验收",
             State::AcceptedManual => "该次版本已人工验收通过",

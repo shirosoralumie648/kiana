@@ -69,6 +69,42 @@ pub(super) fn completed_pending(t: &Value, extra: Option<&Extra>) -> bool {
         && ticket_ready(t)
 }
 
+// This status only comes from the host's current, correlated receipt.
+fn manual_pending(t: &Value, extra: Option<&Extra>) -> bool {
+    let p = &t["receipt"]["progress"];
+    let checks = check_results(t);
+    state(t) == "needs_review"
+        && ticket_ready(t)
+        && !unavailable(t, extra)
+        && !rejected(t, extra)
+        && t["receipt"]["lifecycle"] == "submitted"
+        && t["receipt"]["runId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && t["receipt"]["evidence"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        && p["toolCalls"].as_u64().is_some_and(|count| count > 0)
+        && p["workspaceRevision"].is_string()
+        && p["execution"]["status"] == "completed"
+        && p["workerStatus"] == "success"
+        && p["checks"] == "passed"
+        && !checks.is_empty()
+        && checks.iter().all(|(_, status)| status == "passed")
+        && requirements(t).iter().any(|row| row.status == "manual")
+        && p["prohibitions"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row["outcome"] == "manual")
+                && rows
+                    .iter()
+                    .all(|row| matches!(row["outcome"].as_str(), Some("manual" | "unchanged")))
+        })
+        && stop_reason(t, extra).is_none()
+        && blocker(t).is_none()
+        && extra
+            .and_then(|e| e.terminal.as_ref())
+            .is_none_or(|terminal| terminal.status == "success")
+}
+
 pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
     if unavailable(t, extra) {
         let prior = match state(t) {
@@ -96,6 +132,10 @@ pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
         "queued" => format!("还没开始：{reason}。"),
         "running" => "还在做：助手正在执行，暂时没有最终结论。".into(),
         "cancelled" => "已取消：这件事没有交付。".into(),
+        "needs_review" if manual_pending(t, extra) => t["delivery"]
+            .as_str()
+            .unwrap_or("已执行完，禁止事项请你核对。")
+            .to_owned(),
         "needs_review" if completed_pending(t, extra) => {
             "助手已执行完，自动验收尚无法确认，需要你核对。".into()
         }
@@ -217,7 +257,7 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
     if files > 0 {
         let missing = uncovered(t);
         if !missing.is_empty() {
-            return format!("改了 {files} 个文件，还有 {} 项要求尚未确认", missing.len());
+            return format!("改了 {files} 个文件，还有要求尚未确认");
         }
         if state == "needs_review" {
             if checks_passed(t, extra) {
@@ -345,13 +385,21 @@ pub(super) fn verified_lines(t: &Value) -> Vec<String> {
             .join("、");
         lines.push(format!("自动检查：{list}。"));
     }
+    let manual = requirements
+        .iter()
+        .filter(|row| row.status == "manual")
+        .map(|row| row.requirement)
+        .collect::<Vec<_>>();
+    if !manual.is_empty() {
+        lines.push(format!("请你核对：{}。", manual.join("、")));
+    }
     let missing = requirements
         .iter()
         .filter(|row| matches!(row.status, "uncovered" | "unavailable" | "pending"))
         .map(|row| row.requirement.to_owned())
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        lines.push(format!("没有自动检查：{}。", missing.join("、")));
+        lines.push(format!("尚未确认的要求：{}。", missing.join("、")));
     }
     let failed = requirements
         .iter()
@@ -394,10 +442,7 @@ pub(super) fn risks(t: &Value, extra: Option<&Extra>) -> Vec<String> {
     }
     let missing = uncovered(t);
     if !missing.is_empty() {
-        risks.push(format!(
-            "有 {} 项要求没有自动检查，需要你确认。",
-            missing.len()
-        ));
+        risks.push("还有要求尚未确认，请对照任务书核对。".into());
     }
     let o = ops(t);
     if o.failed > 0 {
@@ -461,6 +506,8 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
                 "请检查项目登记和执行进程，再重新打开详情。".into()
             } else if assignment {
                 "这张工单由团队分工执行。按 R 回到原团队分工处理（会重新执行该步骤，不会只补没做的部分），按 S 也可回到原分工换人；按 L 看记录，按 D 标成完成。\n管家推荐：按 R 回到原分工处理。".into()
+            } else if manual_pending(t, extra) {
+                "按 L 查看执行记录，对照上面的禁止事项核对改动。".into()
             } else if completed_pending(t, extra) {
                 "按 L 核对答复、改动和检查结果，再判断是否需要补充验证。".into()
             } else if state == "failed"

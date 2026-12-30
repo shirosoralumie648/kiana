@@ -453,3 +453,45 @@ fn missing_tool_or_operation_counts_do_not_imply_no_work() {
         assert!(!next.contains("管家推荐：按 D 标成完成"));
     }
 }
+
+#[test]
+fn completed_checks_with_manual_exclusions_are_not_an_acceptance_verdict() {
+    let mut t = example();
+    t["receipt"]["evidence"] = json!(2);
+    let mut extra = files_extra();
+    t["delivery"] =
+        json!("做完了，执行记录里的自动检查都过了。还有一条禁止事项请你看一眼，项目尚未确认验收。");
+    t["coverage"] = json!([
+        {"status":"reported","requirement":"修完跑一遍 pytest","checkNumber":1},
+        {"status":"manual","requirement":"禁止事项 · 别加无关功能"},
+        {"status":"uncovered","requirement":"改对逻辑"}
+    ]);
+    let p = &mut t["receipt"]["progress"];
+    p["workerStatus"] = json!("success");
+    p["execution"] = json!({"status":"completed"});
+    p["prohibitions"] = json!([{"outcome":"unchanged"},{"outcome":"manual"}]);
+    p["toolCalls"] = json!(2);
+    p["checkResults"] = json!([{"family":"tests_passed","status":"passed"}]);
+    let screen = card(&t, Some(&extra), false);
+    assert!(screen.contains("做完了，执行记录里的自动检查都过了"));
+    assert!(screen.contains("项目尚未确认验收"));
+    assert!(screen.contains("请你核对：禁止事项 · 别加无关功能"));
+    assert!(screen.contains("尚未确认的要求：改对逻辑。"));
+    assert!(!screen.contains("没做成") && !screen.contains("自动验收通过"));
+    for outcome in [
+        "changed",
+        "created",
+        "deleted",
+        "stale",
+        "missing_baseline",
+        "unavailable",
+    ] {
+        t["receipt"]["progress"]["prohibitions"][0]["outcome"] = json!(outcome);
+        assert!(!text::conclusion(&t, Some(&extra)).contains("自动检查都过了"));
+    }
+    t["receipt"]["progress"]["prohibitions"][0]["outcome"] = json!("unchanged");
+    extra.terminal.as_mut().unwrap().status = "timed_out".into();
+    assert!(!text::conclusion(&t, Some(&extra)).contains("自动检查都过了"));
+    t["receipt"]["lifecycle"] = json!("rejected");
+    assert!(!text::conclusion(&t, None).contains("自动检查都过了"));
+}

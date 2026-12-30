@@ -266,7 +266,7 @@ fn receipt(
     }
 }
 
-fn ticket_contract(
+pub(super) fn ticket_contract(
     ticket: &Ticket,
     policy: Option<&charter::Charter>,
 ) -> (Vec<String>, Vec<String>) {
