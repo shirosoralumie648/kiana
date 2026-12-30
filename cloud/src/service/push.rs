@@ -9,6 +9,7 @@ mod filter;
 mod items;
 mod notify;
 mod route;
+mod transport;
 
 use deliver::Target;
 use device::Table;
@@ -430,7 +431,20 @@ pub(super) async fn notice_wake(
             Err(_) => return NoticeWake::Temporary,
             Ok(None) => {}
         }
+        let Some(token) = transport::acquire(&db, target).await.ok().flatten() else {
+            return NoticeWake::Temporary;
+        };
+        if !transport::allowed(&db, target).await.unwrap_or(false) {
+            let _ = transport::unlock(&db, target, &token).await;
+            return NoticeWake::NoTarget;
+        }
+        let Ok(attempts) = transport::claim(&db, target, now()).await else {
+            let _ = transport::unlock(&db, target, &token).await;
+            return NoticeWake::Temporary;
+        };
         let delivery = wake(&target.endpoint, &keys.secret, &keys.public, &keys.subject).await;
+        let _ = transport::finish(&db, attempts, &delivery, now()).await;
+        let _ = transport::unlock(&db, target, &token).await;
         let accepted = delivery
             .as_ref()
             .is_ok_and(|status| (200..300).contains(status));

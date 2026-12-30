@@ -30,7 +30,7 @@ test('VAPID wake is scoped, payload-free, deduplicated and removed on revocation
     data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
   const socket=await f.connect(device);
   const command=async id=>{
-    const res=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 核对 readme'}}});
+    const res=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}});
     assert.equal(res.status,200);return (await socket.read('task_dispatch')).taskId;
   };
   const id=await command('one');
@@ -152,7 +152,7 @@ test('closing quiet hours keeps the old batch while new work wakes once',
     data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
   const socket=await f.connect(device);
   const complete=async id=>{
-    const response=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 核对 README'}}});
+    const response=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}});
     assert.equal(response.status,200);
     const taskId=(await socket.read('task_dispatch')).taskId;
     socket.send({type:'task_terminal',taskId,status:'completed',output:{
@@ -244,6 +244,8 @@ test('push retry preserves approval instance through upgrade, concurrent ACK and
     const batch=await Promise.all([wake(browser),wake(browser)]);
     assert.equal(batch.filter(v=>v.wakeClaimed).length,1);
     const claim=batch.find(v=>v.wakeClaimed);
+    assert.equal(claim.trusted,undefined);
+    assert.equal(claim.digestBatchIds,undefined);
     assert.equal(claim.partialAck,true);
     assert.deepEqual(claim.items.map(item=>item.requestId),['ask-b','ask-a']);
     claims.push({partialClaim:claim.claimId,partialVersion:claim.claimVersion,
@@ -481,4 +483,140 @@ test('legacy worker receives approval then one combined multi-item and anonymous
   assert.equal(summary.deliveryCount,3);
   assert.deepEqual(summary.items,[]);
   assert.equal((await (await f.send(path+'?wake=1',computer)).json()).wakeClaimed,false);
+});
+
+test('digest transport retains a rejected batch and retries it once after 503', {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const owner=await f.browser(), other=await f.browser(), device=await f.enroll(owner.cookie,'Builder');
+  const path='/api/pm/push';
+  const send=async data=>{
+    const response=await f.send(path,{...owner,data});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  await send({endpoint:f.endpoint});
+  await send({preference:'digest'});
+  assert.equal((await f.send(path,{...other,data:{endpoint:f.endpoint+'-normal'}})).status,200);
+  assert.equal((await f.send(path,{...other,data:{preference:'digest'}})).status,200);
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const response=await f.send('/api/pm',{...owner,data:{id:'digest-503',action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}});
+  assert.equal(response.status,200);
+  const taskId=(await socket.read('task_dispatch')).taskId;
+  f.bridge.statusByPath={'/device-phone':503};
+  // The normal provider delivers the wake before returning its first 201.
+  // Browser confirmation must survive that late provider response.
+  let normalId;
+  const normalBatch=async()=> (await (await f.send(path,other)).json()).digestBatches[0];
+  f.bridge.deliver=async()=>{
+    const claim=await (await f.send(path+'?wake=2',other)).json();
+    assert.equal(claim.wakeClaimed,true);
+    assert.deepEqual(claim.items.map(item=>item.ticketId),[taskId]);
+    const data={ackClaim:claim.claimId,ackVersion:claim.claimVersion};
+    assert.equal((await f.send(path+'?ack=1',{...other,data})).status,200);
+    const before=await normalBatch();
+    assert.equal(before.state,'acknowledged');
+    assert.equal(before.providerResult,'unknown');
+    normalId=before.id;
+    f.bridge.deliver=undefined;
+  };
+  socket.send({type:'task_terminal',taskId,status:'completed',output:{
+    state:'accepted',ticketId:'digest-503-ticket',receipt:{workId:1,runId:'digest-503-run',checks:'passed',
+      checkResults:[{family:'file_exists',status:'passed'}]}}});
+  await expectWork(socket,taskId,{type:'task_ack'});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length===1 && f.messages.filter(x=>x==='/device-phone-normal').length===1,12000);
+  let status;
+  await waitFor(async()=>{
+    status=await send();
+    return status.digestBatches?.[0]?.state==='queued'&&status.digestBatches[0].attempt===1;
+  });
+  const original=status.digestBatches[0];
+  assert.deepEqual(Object.values(original.scope),[taskId]);
+  await waitFor(async()=>normalId&&(await normalBatch()).providerResult==='accepted');
+  const normal=await normalBatch();
+  assert.equal(normal.id,normalId);
+  assert.equal(normal.state,'acknowledged');
+  assert.equal(normal.attempt,1);
+  assert.deepEqual(normal.remaining,{});
+  f.bridge.statusByPath['/device-phone']=201;
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length===2,45000);
+  await waitFor(async()=>{
+    status=await send();
+    return status.digestBatches?.[0]?.state==='accepted';
+  });
+  assert.equal(status.digestBatches[0].id,original.id);
+  assert.equal(status.digestBatches[0].attempt,2);
+  assert.equal(status.digestBatches[0].providerResult,'accepted');
+  assert.deepEqual(status.digestBatches[0].remaining,original.scope);
+  await new Promise(resolve=>setTimeout(resolve,35000));
+  assert.equal(f.messages.filter(x=>x==='/device-phone').length,2);
+  assert.equal(f.messages.filter(x=>x==='/device-phone-normal').length,1);
+});
+
+test('digest timeout stays unknown and an old browser ACK cannot clear the next batch', {timeout:120000},async t=>{
+  const f=await pushFixture(t);
+  const owner=await f.browser(), device=await f.enroll(owner.cookie,'Builder');
+  const path='/api/pm/push';
+  const send=async data=>{
+    const response=await f.send(path,{...owner,data});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  await send({endpoint:f.endpoint});
+  await send({preference:'digest'});
+  await f.send('/api/devices/self/executor',{token:device.token,method:'PUT',
+    data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
+  const socket=await f.connect(device);
+  const complete=async id=>{
+    const response=await f.send('/api/pm',{...owner,data:{id,action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}});
+    assert.equal(response.status,200);
+    const taskId=(await socket.read('task_dispatch')).taskId;
+    socket.send({type:'task_terminal',taskId,status:'completed',output:{state:'accepted',ticketId:'work-'+id,
+      receipt:{workId:1,runId:'run-'+id,checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
+    await expectWork(socket,taskId,{type:'task_ack'});
+    return taskId;
+  };
+  f.bridge.delayByPath={'/device-phone':8000};
+  const first=await complete('unknown-first');
+  await waitFor(()=>f.messages.length===1);
+  let status;
+  await waitFor(async()=>{
+    status=await send();
+    return status.digestBatches?.[0]?.state==='unknown';
+  },12000);
+  const old=status.digestBatches[0];
+  assert.deepEqual(Object.values(old.scope),[first]);
+  assert.equal(old.attempt,1);
+  await new Promise(resolve=>setTimeout(resolve,35000));
+  assert.equal(f.messages.length,1);
+  status=await send();
+  assert.equal(status.digestBatches.find(batch=>batch.id===old.id).state,'unknown');
+  const claim=await (await f.send(path+'?wake=2',owner)).json();
+  assert.equal(claim.wakeClaimed,true);
+  assert.ok(claim.items.some(item=>item.ticketId===first));
+  f.bridge.delayByPath['/device-phone']=0;
+  const second=await complete('unknown-second');
+  await waitFor(async()=>{
+    status=await send();
+    return status.digestBatches?.some(batch=>batch.id!==old.id);
+  },12000);
+  const newer=status.digestBatches.find(batch=>batch.id!==old.id);
+  assert.deepEqual(Object.values(newer.scope),[second]);
+  const ack={...owner,data:{ackClaim:claim.claimId,ackVersion:claim.claimVersion}};
+  assert.equal((await f.send(path+'?ack=1',ack)).status,200);
+  assert.equal((await f.send(path+'?ack=1',ack)).status,409);
+  status=await send();
+  assert.equal(status.digestBatches.find(batch=>batch.id===old.id).state,'acknowledged');
+  assert.notEqual(status.digestBatches.find(batch=>batch.id===newer.id).state,'acknowledged');
+  assert.ok(status.items.some(item=>item.ticketId===second));
+  assert.equal(status.digestBatches.find(batch=>batch.id===old.id).attempt,1);
+  assert.equal(status.digestBatches.find(batch=>batch.id===old.id).providerResult,'unknown');
+  assert.deepEqual(status.digestBatches.find(batch=>batch.id===old.id).remaining,{});
+  const next=await (await f.send(path+'?wake=2',owner)).json();
+  assert.equal(next.wakeClaimed,true);
+  assert.deepEqual(next.items.map(item=>item.ticketId),[second]);
+  assert.equal((await f.send(path+'?ack=1',{...owner,data:{ackClaim:next.claimId,ackVersion:next.claimVersion}})).status,200);
+  status=await send();
+  assert.equal(status.digestBatches.find(batch=>batch.id===newer.id).state,'acknowledged');
 });
