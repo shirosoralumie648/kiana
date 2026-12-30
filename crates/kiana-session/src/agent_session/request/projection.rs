@@ -20,7 +20,11 @@ impl Core {
         if self.is_pm() {
             // 管家可能修改旧工具结果；预算处理后必须从新历史重建。
             drop((projection, scoped));
+            #[cfg(test)]
+            tests::record_budget_boundary(tests::BudgetBoundary::Start);
             self.enforce_aggregate_tool_result_budget().await;
+            #[cfg(test)]
+            tests::record_budget_boundary(tests::BudgetBoundary::End);
             return Some(self.scoped_request_projection());
         }
         self.select_desk_history(&projection, &mut scoped);
