@@ -64,7 +64,10 @@ fn attachment_notice(missing: &[String], skipped: &[String]) -> Option<String> {
 impl Ui {
     pub(super) fn steer_budget_available(&self, images: &[Value], extra: usize) -> bool {
         let (saved_count, saved_bytes) = self.sessions.steer_usage();
+        let (held_count, held_bytes) = self.originals.recall.steer_usage();
+        let saved_bytes = saved_bytes.saturating_add(held_bytes);
         let count = saved_count
+            .saturating_add(held_count)
             .saturating_add(self.steering.len())
             .saturating_add(self.rejected_steering.len());
         let bytes = self
@@ -189,6 +192,24 @@ impl Ui {
         }
     }
 
+    fn prompt_images(&self, extension: bool, paths: &[Value]) -> Result<Vec<Value>, String> {
+        files::check_images(
+            extension,
+            self.images.len(),
+            paths.len(),
+            files::accepts_images(&self.session),
+        )?;
+        Ok(if extension {
+            Vec::new()
+        } else {
+            self.images
+                .iter()
+                .cloned()
+                .chain(paths.iter().cloned())
+                .collect()
+        })
+    }
+
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
         self.send_prompt(rpc, text, false).await
     }
@@ -245,9 +266,7 @@ impl Ui {
         if self.approval.is_some() {
             return Err("请先完成计划确认。".into());
         }
-        if self.reclaim_paths && (files::has_inline_mention(text) || self.images.is_empty()) {
-            return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
-        }
+        self.check_reclaimed_images(text)?;
         Ok(Some(extension))
     }
 
@@ -274,21 +293,7 @@ impl Ui {
         } else {
             self.expand_references(text).await?
         };
-        files::check_images(
-            extension,
-            self.images.len(),
-            attached.images.len(),
-            files::accepts_images(&self.session),
-        )?;
-        let images: Vec<Value> = if extension {
-            Vec::new()
-        } else {
-            self.images
-                .iter()
-                .cloned()
-                .chain(attached.images.iter().cloned())
-                .collect()
-        };
+        let images = self.prompt_images(extension, &attached.images)?;
         let message = attached.text;
         let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
@@ -296,7 +301,9 @@ impl Ui {
         } else if from_composer && images.is_empty() && !text.trim_start().starts_with('/') {
             self.allow_text_continuation(&id, &message);
         }
-        rpc.send(&request).await.map_err(|e| e.to_string())?;
+        let original =
+            (!busy && !extension).then_some((text, message.as_str(), attached.images.as_slice()));
+        self.send_recorded(rpc, &request, original).await?;
         self.idle.touch(Instant::now());
         self.after_abort = None;
         if busy {
@@ -464,7 +471,8 @@ impl Ui {
         Ok(())
     }
 
-    fn finish_turn(&mut self, turn: &Value) {
+    pub(super) fn finish_turn(&mut self, turn: &Value) {
+        self.bind_original();
         let request_failed = self
             .retry
             .settle(turn, self.after_abort == Some(AfterAbort::Retry));

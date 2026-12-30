@@ -89,6 +89,32 @@ pub(in crate::agent_tui) fn has_inline_mention(text: &str) -> bool {
     !mentions(text).is_empty()
 }
 
+impl Ui {
+    pub(in crate::agent_tui) fn check_reclaimed_images(&self, text: &str) -> Result<(), String> {
+        if !self.reclaim_paths {
+            return Ok(());
+        }
+        if self.recovered_steer {
+            if self.images.is_empty() || has_inline_mention(text) {
+                return Err(self.locale.text("native.rewind.steer_paths"));
+            }
+            return Ok(());
+        }
+        // Only selections that will be revalidated by expand_references
+        // can stay. Other paths could attach another copy of the image.
+        let refs: Vec<_> = self
+            .references
+            .iter()
+            .filter(|r| r.included(text))
+            .cloned()
+            .collect();
+        if self.images.is_empty() || !mention_paths(text, &refs).is_empty() {
+            return Err(self.locale.text("native.rewind.paths"));
+        }
+        Ok(())
+    }
+}
+
 fn mention_paths(text: &str, refs: &[Reference]) -> Vec<String> {
     let mut excluded = HashSet::new();
     for reference in refs {

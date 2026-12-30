@@ -132,7 +132,16 @@ impl Ui {
         Ok(())
     }
 
-    fn move_or_recall(&mut self, up: bool) -> Result<(), String> {
+    pub(super) fn move_or_recall(&mut self, up: bool) -> Result<(), String> {
+        if self.originals.recall.has_data()
+            && self.recalled.is_none()
+            && self.draft.move_row(up, self.wrap)
+        {
+            return Ok(());
+        }
+        if self.recall_rewound(up) {
+            return Ok(());
+        }
         if up && !self.rejected_steering.is_empty() {
             if !self.draft.text.is_empty() || !self.images.is_empty() || self.draft.rejected {
                 return Err("已有草稿，请先发送、暂存或清空，再按 ↑ 取回被拒绝的追加。".into());
