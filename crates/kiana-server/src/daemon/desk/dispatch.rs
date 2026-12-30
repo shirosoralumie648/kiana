@@ -148,6 +148,13 @@ impl DispatchReview {
         }
     }
 
+    /// Only the local terminal offers a comparison in place of dispatch.
+    pub fn terminal_view(&self) -> Value {
+        let mut view = self.view();
+        view["comparisonAllowed"] = Value::Bool(self.card.allows_comparison());
+        view
+    }
+
     pub fn view(&self) -> Value {
         let warning = match self.policy.as_ref().map(|p| p.mode.as_str()) {
             Some("bypass") => Some("跳过权限检查，工具调用将直接放行。显式拒绝与沙箱限制仍生效。"),
