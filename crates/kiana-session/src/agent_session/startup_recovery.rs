@@ -1,6 +1,8 @@
 //! 在启动时回收子代理工作区、恢复 Work 并对账后台 Work。
 //! 会话启动流程和后台任务取消入口使用这里的恢复逻辑。
 
+mod cancelled;
+
 use super::*;
 use work_lifecycle::record_keeps_resume_anchor;
 
@@ -216,13 +218,14 @@ impl AgentSession {
         cancel: &CancellationToken,
     ) -> Result<(), super::recovery_protocol::RecoveryError> {
         use super::recovery_protocol::RecoveryError;
-        use crate::subagent::work::{SystemWorkClock, WorkClock, WorkResult, WorkStore as _};
+        use crate::subagent::work::{SystemWorkClock, WorkClock, WorkStore as _};
         use crate::subagent::work_store::WorkLifecycle;
 
         let Some(store) = self.durable_work_store() else {
             return Ok(());
         };
         let parent_session_id = self.session_id();
+        let cancellations = cancelled::collect(self, &parent_session_id, headers, cancel).await?;
         let now = SystemWorkClock.now_ms();
         for header in headers {
             if cancel.is_cancelled() {
@@ -247,20 +250,10 @@ impl AgentSession {
             if protected.contains(&record.work_id) {
                 continue;
             }
-            if record.request.recovery == crate::subagent::WorkRecovery::Resume
-                && record.request.resumable
-                && record.session_file().is_some()
-            {
+            let Some(result) = cancelled::recovered_result(record, &cancellations, now) else {
                 report.resumable.push(record.work_id);
                 continue;
-            }
-            let result = WorkResult::interrupted(
-                &record.request,
-                "work interrupted: process lost",
-                record.session_file().map(str::to_owned),
-                record.created_at_ms,
-                now,
-            );
+            };
             if Self::terminalize_recovered_work(&store, &parent_session_id, record, result)
                 .await
                 .map_err(|error| RecoveryError::Storage(error.to_string()))?

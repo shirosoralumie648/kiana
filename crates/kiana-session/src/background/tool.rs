@@ -220,6 +220,10 @@ impl AgentToolExecute for BashBackgroundExecute {
             let worker = super::worker::WorkerTools::current();
             let handle = manager
                 .start(spec, move |context| async move {
+                    // 尚未启动的命令没有进程要清理。不能因协作收尾而启动外部命令。
+                    if context.is_cancelled() {
+                        return super::TaskOutcome::cancelled();
+                    }
                     let work =
                         run_background_bash(executor, call_id, params, context, initial_update);
                     match cwd_override {

@@ -252,29 +252,29 @@ impl AgentSession {
         record.recovery_binding = Some(self.work_resume_binding(launch.definition()));
         let resumed_from = record.resumed_from;
         let worker_session_ids = launch.reserve_worker_sessions(&mut record);
+        let background = record.background_task_id.is_some();
         begin_work(&work_options, record).await?;
-
-        emit_work_event(
-            &work_options.event_sink,
-            &clock,
-            &request,
-            &mut seq,
+        for event in [
             WorkEventKind::Created,
-        );
-        emit_work_event(
-            &work_options.event_sink,
-            &clock,
-            &request,
-            &mut seq,
             WorkEventKind::Started {
                 profile: request.profile.clone(),
             },
-        );
+        ] {
+            emit_work_event(&work_options.event_sink, &clock, &request, &mut seq, event);
+        }
 
         let work_uid = match &work_options.store {
             Some(store) => match store.work_uid(&parent_session_id, request.work_id).await {
-                Ok(uid) => uid,
-                Err(error) => {
+                Ok(uid) if !background || !child_cancel.is_cancelled() => uid,
+                result => {
+                    // 已取消的后台任务只写终态，不解析模型、准备工作区或启动 Worker。
+                    let run = result.map_err(work_store_subagent_error).map(|_| {
+                        background::cancelled_before_launch(
+                            &request,
+                            &parent_session_id,
+                            &worker_session_ids,
+                        )
+                    });
                     return Self::finish_work_outcome(
                         &work_options,
                         &request,
@@ -282,7 +282,7 @@ impl AgentSession {
                         started_at_ms,
                         &clock,
                         &mut seq,
-                        Err(work_store_subagent_error(error)),
+                        run,
                         &std::sync::atomic::AtomicBool::new(false),
                         cancel.as_ref(),
                         launch.resume_file(),
@@ -294,7 +294,6 @@ impl AgentSession {
             None => crate::subagent::work::legacy_work_uid(&parent_session_id, request.work_id),
         };
 
-        // Timeout cancels the worker token and leaves the lifecycle to record its terminal state.
         let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // `timeoutSeconds` 是宿主给的值，可能是任意大的数；`Instant + Duration`
         // 溢出会 panic。溢出时按“没有截止时间”处理并留下诊断，Work 仍会启动。

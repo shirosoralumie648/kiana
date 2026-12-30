@@ -773,3 +773,284 @@ async fn background_work_rejects_a_foreign_work_store() {
     })
     .await;
 }
+
+async fn session_without_model(
+    root: &std::path::Path,
+) -> kiana_session::agent_session::AgentSession {
+    use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
+    use kiana_config::models::runtime::{
+        CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption,
+    };
+    use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
+
+    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(AuthStorage::in_memory(auth_data_from_value(
+            json!({}),
+        )))),
+        models_path: ModelsPathOption::Disabled,
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(root.to_string_lossy().into_owned()),
+        agent_dir: Some(root.join("agent").to_string_lossy().into_owned()),
+        model_runtime: Some(runtime),
+        skip_default_model_discovery: true,
+        continuity: Some(background_continuity(&root.join("continuity"))),
+        ..Default::default()
+    })
+    .await
+    .expect("offline session")
+    .session
+}
+
+async fn assert_cancelled_work(
+    session: &kiana_session::agent_session::AgentSession,
+    handle: &kiana_session::subagent::BackgroundWorkHandle,
+) {
+    let manager = session.background_task_manager().unwrap();
+    let task = wait_for_terminal(manager, &handle.task_id).await;
+    assert_eq!(task.status, BackgroundTaskStatus::Cancelled);
+    assert_eq!(task.terminal_seq, 1);
+    let store = session.durable_work_store().unwrap();
+    let record = store
+        .load(&session.session_id(), handle.work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.background_task_id.as_deref(),
+        Some(handle.task_id.as_str())
+    );
+    assert_eq!(record.run_id, handle.run_id);
+    assert_eq!(record.terminal_seq(), 1);
+    let result = record.terminal_result().unwrap();
+    assert!(matches!(result.terminal, WorkTerminal::Cancelled { .. }));
+    assert!(result.session_file.is_none());
+    assert!(result.execution.is_none());
+}
+
+#[tokio::test]
+async fn cancelling_queued_work_finishes_both_ledgers_before_any_permit_is_released() {
+    use kiana_core::child_process::{SpawnOptions, spawn_process};
+    use kiana_session::background::{
+        BackgroundTaskSpec, TaskOutcome, configure_background_concurrency,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    // 并发上限属于整个进程，单独运行此例，不能把同一测试程序的其他任务挤进队列。
+    let name =
+        test_name!("cancelling_queued_work_finishes_both_ledgers_before_any_permit_is_released");
+    if !std::env::args_os()
+        .skip(1)
+        .eq(["--exact", name].map(std::ffi::OsString::from))
+    {
+        let child = spawn_process(
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            &["--exact".into(), name.into()],
+            &SpawnOptions::default(),
+        )
+        .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert!(configure_background_concurrency(1));
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let session = session_without_model(root.path()).await;
+        let manager = session.background_task_manager().unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let blocker = manager
+            .start(
+                BackgroundTaskSpec::new(session.session_id(), "turn", "local"),
+                move |_| async move {
+                    wait.await.expect("release blocker");
+                    TaskOutcome::completed("released")
+                },
+            )
+            .await
+            .unwrap();
+        for via_host in [false, true] {
+            let host = CancellationToken::new();
+            let handle = session
+                .spawn_subagent_with_work_in_background(
+                    general_purpose(),
+                    Default::default(),
+                    "queued",
+                    Some(host.clone()),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                manager.task(&handle.task_id).await.unwrap().unwrap().status,
+                BackgroundTaskStatus::Queued
+            );
+            if via_host {
+                host.cancel();
+            } else {
+                assert!(
+                    session
+                        .cancel_background_task(&handle.task_id)
+                        .await
+                        .unwrap()
+                );
+                assert!(!host.is_cancelled());
+            }
+            assert_cancelled_work(&session, &handle).await;
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            wait_for_terminal(manager, &blocker.task_id).await.status,
+            BackgroundTaskStatus::Completed
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancellation_at_work_start_closes_the_run_without_creating_a_worker() {
+    use kiana_session::subagent::{WorkEvent, WorkEventKind, WorkEventSink};
+    use tokio_util::sync::CancellationToken;
+
+    struct StopOnStart(CancellationToken);
+    impl WorkEventSink for StopOnStart {
+        fn emit(&self, event: &WorkEvent) {
+            if matches!(event.event, WorkEventKind::Started { .. }) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let session = session_without_model(root.path()).await;
+        let host = CancellationToken::new();
+        let handle = session
+            .spawn_subagent_with_work_in_background(
+                general_purpose(),
+                Default::default(),
+                "cancel on start",
+                Some(host.clone()),
+                WorkOptions::default().with_event_sink(Arc::new(StopOnStart(host.clone()))),
+            )
+            .await
+            .unwrap();
+        assert_cancelled_work(&session, &handle).await;
+        assert!(host.is_cancelled());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_repairs_cancelled_work_once_without_overwriting_a_finished_run() {
+    use kiana_session::background::BackgroundTaskTerminal;
+    run(async {
+        let root = tempfile::tempdir().unwrap();
+        let session = session_without_model(root.path()).await;
+        let parent = session.session_id();
+        let store = session.durable_work_store().unwrap();
+        let dir = root.path().join("continuity/background");
+        let journal = DurableTaskJournal::new(dir.clone());
+        for id in [921, 922, 999, 1000] {
+            let task_id = format!("task_cancelled_{id}");
+            let run_id = RunId::new(format!("run-{id}"));
+            let mut task =
+                running_journal_record(&task_id, &parent, &dir.join(format!("{task_id}.output")));
+            task.work_id = Some(id.min(999));
+            task.run_id = Some(run_id.0.clone());
+            task.status = BackgroundTaskStatus::Cancelled;
+            task.terminal_seq = 1;
+            task.terminal = Some(BackgroundTaskTerminal {
+                status: BackgroundTaskStatus::Cancelled,
+                reason: Some("cancelled".into()),
+                exit_code: None,
+                usage: Default::default(),
+                acceptance: None,
+                verification: None,
+                finished_at_ms: 2,
+            });
+            journal.save(task).await.unwrap();
+            if id < 999 {
+                let request = build_work_request(
+                    &general_purpose(),
+                    &Default::default(),
+                    "work",
+                    root.path(),
+                    &WorkOptions {
+                        work_id: Some(WorkId(id)),
+                        run_id: Some(run_id),
+                        ..Default::default()
+                    },
+                );
+                store
+                    .begin(
+                        WorkRecord::new(request.clone(), &parent, None, None, 1)
+                            .with_background_task_id(&task_id),
+                    )
+                    .await
+                    .unwrap();
+                if id == 922 {
+                    let mut result = WorkResult::failure(&request, "placeholder", 1, 2);
+                    result.terminal = WorkTerminal::Success { output: None };
+                    store.finish(&parent, &result).await.unwrap();
+                }
+            }
+        }
+        drop(journal);
+        let first = session.recover_work().await.unwrap().unwrap();
+        assert!(!first.terminalized.contains(&WorkId(999)));
+        assert!(store.load(&parent, WorkId(999)).await.unwrap().is_none());
+        assert_eq!(store.allocate_work_id(&parent).await.unwrap(), WorkId(923));
+        let diagnostics = session.continuity_diagnostics();
+        for id in [999, 1000] {
+            let task_id = format!("task_cancelled_{id}");
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|line| line.contains(&task_id) && line.contains(&format!("run-{id}")))
+            );
+            let task = session
+                .background_task_manager()
+                .unwrap()
+                .task(&task_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.status, BackgroundTaskStatus::Cancelled);
+        }
+        assert!(first.terminalized.contains(&WorkId(921)));
+        assert!(
+            session
+                .recover_work()
+                .await
+                .unwrap()
+                .unwrap()
+                .terminalized
+                .is_empty()
+        );
+        for id in [921, 922] {
+            let record = store.load(&parent, WorkId(id)).await.unwrap().unwrap();
+            assert_eq!(record.terminal_seq(), 1);
+            assert_eq!(record.run_id.0, format!("run-{id}"));
+            assert_eq!(
+                record.background_task_id,
+                Some(format!("task_cancelled_{id}"))
+            );
+            assert_eq!(
+                record.terminal_result().unwrap().terminal.status(),
+                if id == 922 { "success" } else { "cancelled" }
+            );
+        }
+    })
+    .await;
+}

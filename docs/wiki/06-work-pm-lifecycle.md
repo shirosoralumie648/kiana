@@ -31,6 +31,10 @@ Project PM 规划完成后追加 project_pm_planned 事件，避免把建议误�
 
 子助手有独立 token 上限时，在剩余量不超过此前每轮平均用量的两倍时提示尽快收尾；提醒不增加预算，也不保证有足够 token 完成结论。
 
+后台助手在启动前、排队时或运行中收到取消信号后，先把取消结果写入工单，再通知父会话。排队中的助手不用等运行名额。取消同时撤销受管模型请求许可，收尾期间不能再发起请求。
+
+启动恢复按所属会话、任务、工单和运行编号核对旧取消记录。匹配的未完成运行补记取消，保留已有终态和需要人工对账的记录。若旧版在建立工单前就取消，后台任务记录会保留取消结果，恢复诊断列出任务、工单和运行编号，便于核对。恢复过程不根据任务摘要新建工单或占用编号。（#1177，最后核对 2026-12-30）
+
 Project PM 回执使用 kiana.work.project-pm.v1，包含 owner、Work UID、稳定
 projectPmId、leadSessionId、workerSessionId、revision、phase 和 milestones。Worker
 结束后会追加同一项目的 worker_result 回执，带 Run、终态和 workerSucceeded。后台路径会先追加

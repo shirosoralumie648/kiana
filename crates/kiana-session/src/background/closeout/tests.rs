@@ -106,7 +106,13 @@ async fn old_task_grant_stays_closed_when_next_turn_starts() {
             .is_err()
     );
     let old = manager
-        .register_grant("old", "session", "turn-1", ChargeSource::WorkBudget)
+        .register_grant(
+            "old",
+            "session",
+            "turn-1",
+            ChargeSource::WorkBudget,
+            CancellationToken::new(),
+        )
         .unwrap();
     assert!(old.submit(&mut || {}).is_ok());
     manager
@@ -128,7 +134,13 @@ async fn old_task_grant_stays_closed_when_next_turn_starts() {
         .unwrap();
     manager.clear_closeout("session");
     let new = manager
-        .register_grant("new", "session", "turn-2", ChargeSource::WorkBudget)
+        .register_grant(
+            "new",
+            "session",
+            "turn-2",
+            ChargeSource::WorkBudget,
+            CancellationToken::new(),
+        )
         .unwrap();
     assert!(
         old.submit(&mut || panic!("denied attempt submitted"))
@@ -174,6 +186,7 @@ async fn receipt_tracks_one_started_attempt_across_closeout_and_finish() {
             .prepare(
                 BackgroundTaskSpec::new("session", "turn-1", "agent")
                     .with_work_backed(source == ChargeSource::WorkBudget),
+                None,
                 false,
                 BackgroundTaskStatus::Running,
             )
@@ -216,6 +229,7 @@ async fn queued_task_does_not_start_after_closeout() {
             .prepare(
                 BackgroundTaskSpec::new("queued-session", "turn-1", "agent")
                     .with_charge_source(ChargeSource::WorkBudget),
+                None,
                 true,
                 BackgroundTaskStatus::Queued,
             )
@@ -249,7 +263,7 @@ async fn queued_task_does_not_start_after_closeout() {
                     worker_permits,
                     crate::background::TaskLaunch {
                         grant,
-                        cleanup_queued: false,
+                        kind: crate::background::LaunchKind::Ordinary,
                     },
                 )
                 .await;
@@ -850,4 +864,55 @@ fn permission_window_and_remaining_budget_gate_launch() {
     assert!(closeout_blocks_launch(Some(&awaiting), ChargeSource::MeteredChannel, 10).is_some());
     assert!(closeout_blocks_launch(Some(&awaiting), ChargeSource::LocalOnly, 10).is_none());
     assert!(closeout_blocks_launch(None, ChargeSource::WorkBudget, 10).is_none());
+}
+
+#[tokio::test]
+async fn cancelled_work_cleanup_keeps_the_revoked_dispatch_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, notifier) = test_manager(&temp);
+    let host = CancellationToken::new();
+    let prepared = manager
+        .prepare(
+            BackgroundTaskSpec::new("session", "turn", "agent").with_work_backed(true),
+            Some(host.clone()),
+            false,
+            BackgroundTaskStatus::Queued,
+        )
+        .await
+        .unwrap();
+    let task_id = prepared.task_id;
+    let (cleaned, observed) = oneshot::channel();
+    manager
+        .begin_closeout(CloseoutScope::Session {
+            parent_session_id: "session".into(),
+        })
+        .await
+        .unwrap();
+    host.cancel();
+    manager
+        .run_task(
+            &task_id,
+            prepared.context,
+            move |context| async move {
+                assert!(context.is_cancelled());
+                let grant = super::current_task_grant().expect("cleanup still has its grant");
+                assert!(grant.admit().is_err());
+                assert!(grant.submit(&mut || panic!("cancelled dispatch")).is_err());
+                cleaned.send(()).unwrap();
+                TaskOutcome::cancelled()
+            },
+            None,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            crate::background::TaskLaunch {
+                grant: prepared.grant,
+                kind: crate::background::LaunchKind::Work,
+            },
+        )
+        .await;
+    observed.await.expect("work cleanup");
+    assert_eq!(notifier.len(), 1);
+    assert_eq!(
+        manager.task(&task_id).await.unwrap().unwrap().status,
+        BackgroundTaskStatus::Cancelled
+    );
 }
