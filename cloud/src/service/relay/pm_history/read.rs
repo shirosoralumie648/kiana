@@ -142,6 +142,12 @@ pub(super) async fn detail(db: &D1Database, desk: &str, id: &str, revision: u64)
     let mut ticket: Value = serde_json::from_str(stored["payload"].as_str().ok_or(INVALID)?)?;
     if let Some(row) = ticket.as_object_mut() {
         row.remove("answered");
+        row.remove("receiptReceivedAt");
+        row.remove("historyExcluded");
+    }
+    if ticket["manualReview"].is_object() {
+        ticket["manualReview"]["executorChecked"] = json!(false);
+        ticket["manualReview"]["executorNote"] = json!("没有本次运行及产物的设备复查证据");
     }
     let timeline: Vec<Value> = stmt(
         db,

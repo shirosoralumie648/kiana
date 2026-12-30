@@ -16,6 +16,29 @@ mod planner_hint;
 mod screen;
 mod time_view;
 
+fn project_history(history: &Value, project: &str) -> Option<Value> {
+    let keys = [
+        "outcomes",
+        "retainedManualAcceptances",
+        "retainedUnknownChecks",
+        "unscoredRetainedReceipts",
+    ];
+    if history["version"] != 1 || keys.iter().any(|key| !history[*key].is_array()) {
+        return None;
+    }
+    let mut view = json!({"version": 1});
+    for key in keys {
+        let rows: Vec<_> = history[key]
+            .as_array()?
+            .iter()
+            .filter(|row| row["project"].as_str() == Some(project))
+            .cloned()
+            .collect();
+        view[key] = json!(rows);
+    }
+    Some(view)
+}
+
 const HELP: &str = "kiana work pm [status] [--json]
 kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--accept 验收项]...
     [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
@@ -266,14 +289,10 @@ async fn run(
     }
     let view = match words.as_slice() {
         ["history", project] => {
-            let desk: kiana_pm_core::Desk = serde_json::from_value(client.request(None).await?)
-                .map_err(|_| "无法解析当前设备回执。".to_owned())?;
-            let rows: Vec<_> = desk
-                .outcomes()
-                .into_iter()
-                .filter(|row| row.project == *project)
-                .collect();
-            output.write_line_stdout(&stringify(&json!(rows)));
+            let history = client.history().await?;
+            let selected = project_history(&history, project)
+                .ok_or_else(|| CloudError::from("服务器不提供可核实的设备履历，结果未知。"))?;
+            output.write_line_stdout(&stringify(&selected));
             return Ok(());
         }
         [] | ["status"] => client.request(None).await?,
@@ -623,3 +642,6 @@ mod tests {
         assert!(failure < action);
     }
 }
+
+#[cfg(test)]
+mod history_tests;

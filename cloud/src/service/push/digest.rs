@@ -132,6 +132,17 @@ async fn next(db: &D1Database, desk: &str) -> Api<Option<u64>> {
                 SELECT min(max(pause_until,inflight_until)) FROM pm_push_device
                 WHERE desk=?1 AND expires_at>?2 AND inflight_id IS NULL AND (inflight_ready=1 OR inflight_retry=1)
             )
+            UNION ALL
+            SELECT min(due) AS due FROM (
+                SELECT min(max(t.next_at,p.pause_until)) AS due FROM pm_push_digest_transport t
+                JOIN pm_push p ON t.trusted=0 AND p.session_digest=t.session_digest AND p.endpoint=t.endpoint
+                JOIN browser_sessions b ON b.digest=p.session_digest
+                WHERE t.desk=?1 AND p.expires_at>?2 AND b.expires_at>?2 AND t.state='queued'
+                UNION ALL
+                SELECT min(max(t.next_at,p.pause_until)) FROM pm_push_digest_transport t
+                JOIN pm_push_device p ON t.trusted=1 AND p.session_digest=t.session_digest AND p.endpoint=t.endpoint
+                WHERE t.desk=?1 AND p.expires_at>?2 AND t.state='queued'
+            )
         )",
         &[desk.into(), ms(now())],
     )
@@ -230,6 +241,9 @@ fn deferred_sql(table: Table) -> String {
         urgent=json_extract(deferred,'$.urgent'),
         event=json_extract(deferred,'$.urgent'),
         urgent_until=?,
+        digest_capture=CASE WHEN due_at<=?3 AND pause_recover=0 AND pending<>'{{}}' THEN lower(hex(randomblob(16))) ELSE digest_capture END,
+        digest_capture_scope=CASE WHEN due_at<=?3 AND pause_recover=0 AND pending<>'{{}}' THEN pending ELSE digest_capture_scope END,
+        digest_capture_due=CASE WHEN due_at<=?3 AND pause_recover=0 AND pending<>'{{}}' THEN due_at ELSE digest_capture_due END,
         {waiting},
         delivered_count=CASE WHEN due_at<=? AND pause_recover=0 THEN
             (SELECT count(*) FROM json_each({name}.pending)) ELSE delivered_count END,
@@ -257,13 +271,17 @@ fn pending_sql(table: Table) -> String {
     );
     format!(
         "UPDATE {name} SET event='accepted',due_at=NULL,
-        inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
+        digest_capture=CASE WHEN pending<>'{{}}' THEN lower(hex(randomblob(16))) ELSE digest_capture END,
+        digest_capture_scope=CASE WHEN pending<>'{{}}' THEN pending ELSE digest_capture_scope END,
+        digest_capture_due=CASE WHEN pending<>'{{}}' THEN due_at ELSE digest_capture_due END,
+        inflight_until=CASE WHEN pending='{{}}' AND ((inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1) THEN ? ELSE inflight_until END,
+        inflight_ready=CASE WHEN pending='{{}}' AND (inflight_id IS NULL OR inflight_retry=1) THEN 1 ELSE inflight_ready END,
         delivered_count=(SELECT count(*) FROM json_each({name}.pending)),
         {waiting},
         pause_summary=CASE WHEN pause_recover=1 THEN (SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,{name}.pending)) ORDER BY key LIMIT 20)) ELSE pause_summary END,
         pause_recover=0,pending='{{}}'
         WHERE desk=? AND expires_at>? AND due_at<=? AND pause_until<=? AND pause_recover=0
-        RETURNING endpoint,session_digest,{} AS trusted",
+        RETURNING endpoint,session_digest,{} AS trusted, CASE WHEN delivered_count>0 THEN 1 ELSE 0 END AS digest_only",
         table.trusted()
     )
 }
@@ -346,6 +364,22 @@ pub(in crate::service) async fn flush(
     targets.extend(super::resume_paused_alerts(&db, env, &desk, at).await?);
     targets.extend(retry_inflight(&db, env, &desk, current, at).await?);
     for table in [Table::Legacy, Table::Device] {
+        let live = if table == Table::Legacy {
+            "AND EXISTS(SELECT 1 FROM browser_sessions b WHERE b.digest=p.session_digest AND b.expires_at>?2)"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT DISTINCT p.endpoint,p.session_digest,{} AS trusted,1 AS digest_only FROM {} p
+            JOIN pm_push_digest_transport t ON t.trusted={} AND t.session_digest=p.session_digest AND t.endpoint=p.endpoint
+            WHERE p.desk=?1 AND p.expires_at>?2 AND p.pause_until<=?2 AND t.state='queued' AND t.next_at<=?2 {live}", table.trusted(), table.name(), table.trusted());
+        targets.extend(
+            stmt(&db, &sql, &[desk.as_str().into(), ms(at)])?
+                .all()
+                .await?
+                .results::<Target>()?,
+        );
+    }
+    for table in [Table::Legacy, Table::Device] {
         let alerts = super::device::pending_alerts(table, "?5");
         let empty = format!(
             "UPDATE {} SET inflight_retry=0,inflight_ready=0,inflight_until=0,inflight_attempts=0
@@ -382,17 +416,46 @@ pub(in crate::service) async fn flush(
         .results()?;
         targets.extend(rows);
     }
-    let mut seen = std::collections::HashSet::new();
-    targets.retain(|target| {
-        seen.insert((
+    let mut seen: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+    let mut unique: Vec<Target> = Vec::new();
+    for target in targets {
+        let key = (
             target.trusted,
             target.session_digest.clone(),
             target.endpoint.clone(),
-        ))
-    });
-    let next_due = next(&db, &desk).await;
-    super::deliver::deliver(state, env, db, keys, targets);
-    next_due
+        );
+        if let Some(&index) = seen.get(&key) {
+            unique[index].digest_only &= target.digest_only;
+        } else {
+            seen.insert(key, unique.len());
+            unique.push(target);
+        }
+    }
+    let targets = unique;
+    let safe: Vec<_> = targets
+        .into_iter()
+        .filter(|target| endpoint(&target.endpoint, env).is_ok())
+        .collect();
+    let next_due = next(&db, &desk).await?;
+    if !safe.is_empty() {
+        let storage = state.storage();
+        state.wait_until(async move {
+            super::deliver::send_ref(&db, &keys, safe).await;
+            if let Ok(Some(due)) = next(&db, &desk).await
+                && storage
+                    .get_alarm()
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none_or(|alarm| alarm > due as i64)
+            {
+                let _ = storage
+                    .set_alarm(due.saturating_sub(now()).max(1) as i64)
+                    .await;
+            }
+        });
+    }
+    Ok(next_due.map(|due| due.max(at.saturating_add(1_000))))
 }
 
 #[derive(Deserialize)]
@@ -442,8 +505,14 @@ async fn resume_due(db: &D1Database, desk: &str, current: &Desk, at: u64) -> Api
             let send = if blocked { json!({}) } else { due };
             let keep = kiana_json::stringify_native(&keep);
             let send = kiana_json::stringify_native(&send);
+            let missing = format!(
+                "SELECT json_group_object(j.key,j.value) FROM json_each(?4) j WHERE NOT EXISTS (SELECT 1 FROM pm_push_digest_transport t JOIN json_each(t.remaining) h ON h.value=j.value WHERE t.trusted={} AND t.session_digest={}.session_digest AND t.desk={}.desk AND t.state='held')",
+                table.trusted(),
+                table.name(),
+                table.name()
+            );
             let sql = format!(
-                "UPDATE {} SET pause_due=?,pause_due_retry_at=?,pause_legacy_summary=?,pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?)) ORDER BY key LIMIT 20)),  inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END, inflight_ready=CASE WHEN ?=1 AND inflight_id IS NULL THEN 1 ELSE inflight_ready END, inflight_until=CASE WHEN ?=1 AND inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND pause_due=? AND pause_legacy_summary=? RETURNING endpoint,session_digest,{} AS trusted",
+                "UPDATE {} SET pause_due=?,pause_due_retry_at=?,pause_legacy_summary=?,pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?)) ORDER BY key LIMIT 20)), inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END, inflight_ready=CASE WHEN ?=1 AND inflight_id IS NULL AND (?4='{{}}' OR ?3=1) THEN 1 ELSE inflight_ready END, inflight_until=CASE WHEN ?=1 AND inflight_id IS NULL AND inflight_ready=0 AND (?4='{{}}' OR ?3=1) THEN ? ELSE inflight_until END, digest_capture=CASE WHEN ({missing})<>'{{}}' THEN lower(hex(randomblob(16))) ELSE digest_capture END,digest_capture_scope=CASE WHEN ({missing})<>'{{}}' THEN ({missing}) ELSE digest_capture_scope END,digest_capture_due=CASE WHEN ({missing})<>'{{}}' THEN ?7-30000 ELSE digest_capture_due END,digest_release_scope=?4 WHERE session_digest=? AND desk=? AND expires_at>? AND pause_until<=? AND pause_due=? AND pause_legacy_summary=? RETURNING endpoint,session_digest,{} AS trusted,CASE WHEN ?4<>'{{}}' AND ?3=0 THEN 1 ELSE 0 END AS digest_only",
                 table.name(),
                 table.trusted()
             );
@@ -578,20 +647,23 @@ async fn resume(
                 "SELECT value,0 AS age,CAST(key AS INTEGER) AS position FROM json_each(CASE WHEN ?16=1 THEN ?17 ELSE '[]' END)
                  UNION ALL SELECT value,1,CAST(key AS INTEGER) FROM json_each(items)",
             );
-            let sql = format!("UPDATE {} SET paused_items=?,paused_pending=?,pause_retry_at=?,
-                pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?)) ORDER BY key LIMIT 20)),
+            let sql = format!("UPDATE {} SET paused_items=?1,paused_pending=?2,pause_retry_at=?3,
+                pause_summary=(SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(pause_summary,?4)) ORDER BY key LIMIT 20)),
                 pause_recover=CASE WHEN due_at IS NULL THEN 0 ELSE pause_recover END,
                 inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,
-                inflight_ready=CASE WHEN ?=1 AND inflight_id IS NULL THEN 1 ELSE inflight_ready END,
-                inflight_until=CASE WHEN ?=1 AND inflight_id IS NULL AND inflight_ready=0 THEN ? ELSE inflight_until END,
-                event=CASE WHEN ?=1 THEN ? ELSE event END,
-                urgent=CASE WHEN ?=1 AND ?<>'accepted' THEN ? ELSE urgent END,
-                urgent_until=CASE WHEN ?=1 AND ?<>'accepted' THEN ? ELSE urgent_until END,
+                inflight_ready=CASE WHEN ?5=1 AND inflight_id IS NULL AND (?19>0 OR ?28=1 OR ?4='{{}}') THEN 1 ELSE inflight_ready END,
+                inflight_until=CASE WHEN ?6=1 AND inflight_id IS NULL AND inflight_ready=0 AND (?19>0 OR ?28=1 OR ?4='{{}}') THEN ?7 ELSE inflight_until END,
+                event=CASE WHEN ?8=1 THEN ?9 ELSE event END,
+                urgent=CASE WHEN ?10=1 AND ?11<>'accepted' THEN ?12 ELSE urgent END,
+                urgent_until=CASE WHEN ?13=1 AND ?14<>'accepted' THEN ?15 ELSE urgent_until END,
                 {waiting},
                 delivered_count=CASE WHEN ?18=1 THEN ?19 ELSE delivered_count END,
-                paused_overflow=?27
+                paused_overflow=?27,
+                digest_capture=CASE WHEN ?4<>'{{}}' THEN lower(hex(randomblob(16))) ELSE digest_capture END,
+                digest_capture_scope=CASE WHEN ?4<>'{{}}' THEN ?4 ELSE digest_capture_scope END,
+                digest_capture_due=CASE WHEN ?4<>'{{}}' THEN ?7-30000 ELSE digest_capture_due END
                 WHERE session_digest=?20 AND desk=?21 AND expires_at>?22 AND pause_until<=?23 AND pause_retry_at=?24 AND paused_items=?25 AND paused_pending=?26 AND paused_overflow=?29
-                RETURNING endpoint,session_digest,{} AS trusted", table.name(), table.trusted());
+                RETURNING endpoint,session_digest,{} AS trusted,CASE WHEN ?4<>'{{}}' AND ?19=0 AND ?28=0 THEN 1 ELSE 0 END AS digest_only", table.name(), table.trusted());
             let has_items = u64::from(!items.is_empty());
             let work = u64::from(has_items != 0 || count != 0);
             let deliver = u64::from(work != 0 || overflow);

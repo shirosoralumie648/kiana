@@ -17,16 +17,28 @@ fn read_snapshot(bytes: &[u8]) -> io::Result<Desk> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
     if value.get("version").is_some() {
         let snapshot: Snapshot = serde_json::from_value(value).map_err(io::Error::other)?;
-        if !matches!(snapshot.version, 2 | 3) {
+        if !matches!(snapshot.version, 2..=4) {
             return Err(io::Error::other("unsupported account PM snapshot version"));
         }
-        if snapshot.version == 2 {
-            return old_snapshot(snapshot.desk);
+        let mut desk = if snapshot.version == 2 {
+            old_snapshot(snapshot.desk)?
+        } else {
+            snapshot.desk
+        };
+        if snapshot.version < 4 {
+            for ticket in &mut desk.tickets {
+                ticket.receipt_received_at = None;
+                ticket.history_excluded = true;
+            }
         }
-        Ok(snapshot.desk)
+        Ok(desk)
     } else {
-        let desk = serde_json::from_value(value).map_err(io::Error::other)?;
-        old_snapshot(desk)
+        let mut desk = old_snapshot(serde_json::from_value(value).map_err(io::Error::other)?)?;
+        for ticket in &mut desk.tickets {
+            ticket.receipt_received_at = None;
+            ticket.history_excluded = true;
+        }
+        Ok(desk)
     }
 }
 
@@ -75,7 +87,7 @@ impl Store for AccountDesk {
         write_atomic(
             &self.path,
             &private_json(&Snapshot {
-                version: 3,
+                version: 4,
                 desk: state.clone(),
             })?,
             AtomicWriteMode::Private,
@@ -89,7 +101,7 @@ mod tests {
     use kiana_pm_core::{Action, Request, apply};
 
     #[tokio::test]
-    async fn old_and_v2_snapshots_migrate_to_v3_and_future_versions_fail_closed() {
+    async fn old_and_v2_snapshots_migrate_to_v4_and_future_versions_fail_closed() {
         let root = tempfile::tempdir().unwrap();
         let desk = AccountDesk::open(root.path(), "https://accounts.example", "first").unwrap();
         for bytes in [
@@ -99,18 +111,23 @@ mod tests {
                 desk: Desk::default(),
             })
             .unwrap(),
+            private_json(&Snapshot {
+                version: 3,
+                desk: Desk::default(),
+            })
+            .unwrap(),
         ] {
             write_atomic(&desk.path, &bytes, AtomicWriteMode::Private).unwrap();
             let loaded = desk.load().await.unwrap();
             desk.save(&loaded).await.unwrap();
             let written = private_bytes(&desk.path, 2 * 1024 * 1024).unwrap();
             let value: serde_json::Value = serde_json::from_slice(&written).unwrap();
-            assert_eq!(value["version"], 3);
+            assert_eq!(value["version"], 4);
             assert!(serde_json::from_slice::<Desk>(&written).is_err());
             assert_eq!(read_snapshot(&written).unwrap().revision, loaded.revision);
         }
         let future = private_json(&Snapshot {
-            version: 4,
+            version: 5,
             desk: Desk::default(),
         })
         .unwrap();

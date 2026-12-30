@@ -76,6 +76,7 @@ class PauseAlerts(unittest.TestCase):
         ALTER TABLE pm_push_device ADD COLUMN alarm_retry_at INTEGER DEFAULT 0;
         ALTER TABLE pm_push ADD COLUMN inflight_attempts INTEGER DEFAULT 0;
         ALTER TABLE pm_push_device ADD COLUMN inflight_attempts INTEGER DEFAULT 0;
+        CREATE TABLE pm_push_digest_transport(trusted INTEGER,session_digest TEXT,endpoint TEXT,state TEXT);
         CREATE TABLE notice_push_pending(session_digest TEXT PRIMARY KEY,at_ms INTEGER);
         CREATE TABLE notice_delivery(id TEXT PRIMARY KEY,state TEXT,last_result TEXT,updated_at INTEGER,lease_until INTEGER);
         CREATE TABLE notice_push_deferred(delivery_id TEXT,session_digest TEXT,trusted INTEGER,generation INTEGER,at_ms INTEGER,state TEXT DEFAULT 'pending',PRIMARY KEY(delivery_id,session_digest,trusted));
@@ -419,6 +420,20 @@ class PauseAlerts(unittest.TestCase):
         self.assertEqual(
             self.db.execute("SELECT inflight_until FROM pm_push_device WHERE session_digest='c'").fetchone(), (0,)
         )
+
+    def test_alarm_recovery_finds_only_live_queued_digest_subscriptions(self):
+        delivery = pathlib.Path(
+            os.environ.get(
+                "KIANA_NOTICE_DELIVERY_SOURCE", pathlib.Path(__file__).parents[1] / "src/service/notices/delivery.rs"
+            )
+        ).read_text()
+        scan = re.search(r'"(SELECT account_id FROM \(.*?LIMIT 100)"', delivery, re.S).group(1)
+        self.db.execute("INSERT INTO pm_push_digest_transport VALUES(1,'d','mock-d','queued')")
+        self.assertEqual(self.db.execute(scan, (200,)).fetchall(), [("user",)])
+        self.db.execute("UPDATE pm_push_digest_transport SET state='unknown'")
+        self.assertEqual(self.db.execute(scan, (200,)).fetchall(), [])
+        self.db.execute("UPDATE pm_push_digest_transport SET state='queued',endpoint='wrong'")
+        self.assertEqual(self.db.execute(scan, (200,)).fetchall(), [])
 
     def test_expired_quota_claim_clears_only_matching_snapshot_and_new_event_wakes(self):
         digest = pathlib.Path(

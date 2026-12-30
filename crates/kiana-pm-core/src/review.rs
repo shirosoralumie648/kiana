@@ -74,17 +74,17 @@ impl Desk {
         if parent.state != State::NeedsReview || parent.manual_review.is_some() {
             return Err(Error::Conflict);
         }
-        let executor_checked = parent
-            .device
-            .as_deref()
-            .is_some_and(|device| devices.iter().any(|d| d.id == device && d.online));
+        // No protocol currently supplies evidence of a recheck bound to this
+        // run and its artifacts. Connectivity alone cannot establish one.
+        let executor_checked = false;
         let decider = Decider {
             who: actor_label(&actor, actor_kind, actor_device.as_deref()),
             actor,
             actor_kind,
             actor_device,
             executor_checked,
-            executor_note: (!executor_checked).then(|| "执行结果未在设备上复查".to_owned()),
+            executor_note: (!executor_checked)
+                .then(|| "没有本次运行及产物的设备复查证据".to_owned()),
         };
         let mut out = Vec::new();
         match decision {
@@ -109,7 +109,7 @@ impl Desk {
         ticket.manual_review = Some(review);
         let mut text = format!("已人工验收通过（{}）。", decider.who);
         if !decider.executor_checked {
-            text.push_str("执行结果未在设备上复查。");
+            text.push_str("没有本次运行及产物的设备复查证据。");
         }
         self.record(now, "pm", text, Some(task_id));
     }
@@ -210,7 +210,7 @@ impl Desk {
             text.push_str("，等待选择设备。");
         }
         if !decider.executor_checked {
-            text.push_str("执行结果未在设备上复查。");
+            text.push_str("没有本次运行及产物的设备复查证据。");
         }
         self.record(now, "pm", text, Some(&parent.task_id));
         self.record(

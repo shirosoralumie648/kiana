@@ -76,8 +76,11 @@ fn manual_accept_records_who_where_and_distinguishes_from_auto() {
         assert_eq!(review.actor_kind, "device");
         assert_eq!(review.actor_device.as_deref(), Some("phone"));
         assert_eq!(review.at, 10);
-        assert!(review.executor_checked);
-        assert_eq!(review.executor_note, None);
+        assert!(!review.executor_checked);
+        assert_eq!(
+            review.executor_note.as_deref(),
+            Some("没有本次运行及产物的设备复查证据")
+        );
         // The receipt is kept as an audit record, including sanitized per-check rows.
         assert_eq!(done.receipt.as_ref().unwrap()["runId"], "run-1");
         assert_eq!(
@@ -107,7 +110,21 @@ fn manual_accept_records_who_where_and_distinguishes_from_auto() {
         assert_eq!(view["state"], "accepted_manual");
         assert_eq!(view["manualReview"]["actorDevice"], "phone");
         assert_eq!(state.outcomes().len(), 1);
-        assert!(state.outcomes()[0].passed);
+        assert!(!state.outcomes()[0].passed);
+        let conflicting = Frame::TaskResult {
+            task_id: ticket.task_id.clone(),
+            status: MeshTaskStatus::Completed,
+            output: Some(json!({"ticketId":"other-ticket","state":"accepted",
+                "receipt":{"workId":99,"runId":"other-run","checks":"passed",
+                    "checkResults":[{"family":"run_answered","status":"passed"}]}})),
+            error_message: None,
+        };
+        let replayed = receive(&store, "runner", &conflicting, 11).await.unwrap();
+        assert_eq!(
+            replayed.ticket(&ticket.task_id).unwrap().receipt,
+            done.receipt
+        );
+        assert!(!replayed.outcomes()[0].passed);
     });
 }
 
@@ -183,6 +200,8 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
         assert_eq!(parent.objective, ticket.objective);
         assert_eq!(parent.acceptance_criteria, ticket.acceptance_criteria);
         assert_eq!(parent.receipt, ticket.receipt);
+        assert_eq!(state.outcomes().len(), 1);
+        assert!(!state.outcomes()[0].passed);
         assert_eq!(parent.reason_code, ticket.reason_code);
         assert_eq!(parent.device, ticket.device);
         assert_eq!(parent.project, ticket.project);
@@ -193,7 +212,7 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
             Some("请补充 <tag> & \"引号\" 的测试")
         );
         assert_eq!(review.rework_task_id.as_deref(), Some(child_id.as_str()));
-        assert!(review.executor_checked);
+        assert!(!review.executor_checked);
 
         let child = state.ticket(&child_id).unwrap();
         assert_eq!(child.rework_of.as_deref(), Some(ticket.task_id.as_str()));
@@ -268,13 +287,13 @@ fn manual_accept_records_when_executor_is_offline_or_revoked() {
         assert!(!review.executor_checked);
         assert_eq!(
             review.executor_note.as_deref(),
-            Some("执行结果未在设备上复查")
+            Some("没有本次运行及产物的设备复查证据")
         );
         assert!(
             state
                 .conversation
                 .iter()
-                .any(|m| m.text.contains("执行结果未在设备上复查"))
+                .any(|m| m.text.contains("没有本次运行及产物的设备复查证据"))
         );
 
         // A revoked device no longer appears in the device view at all.
@@ -294,7 +313,7 @@ fn manual_accept_records_when_executor_is_offline_or_revoked() {
         assert!(!review2.executor_checked);
         assert_eq!(
             review2.executor_note.as_deref(),
-            Some("执行结果未在设备上复查")
+            Some("没有本次运行及产物的设备复查证据")
         );
     });
 }
@@ -616,6 +635,126 @@ fn oversized_rework_handoff_reports_its_limit_without_changing_parent() {
         assert_eq!(
             after.ticket(&ticket.task_id).unwrap().receipt,
             desk.ticket(&ticket.task_id).unwrap().receipt
+        );
+    });
+}
+
+#[test]
+fn legacy_online_marker_is_not_recheck_evidence() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "legacy-marker").await;
+        apply(
+            &store,
+            &pool,
+            review_request("legacy-review", &ticket.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        {
+            let mut desk = store.0.borrow_mut();
+            let review = desk
+                .tickets
+                .iter_mut()
+                .find(|t| t.task_id == ticket.task_id)
+                .unwrap()
+                .manual_review
+                .as_mut()
+                .unwrap();
+            review.executor_checked = true; // Old versions recorded online status here.
+            review.executor_note = None;
+        }
+        let desk = store.0.borrow();
+        let snapshot = desk.snapshot(&pool);
+        let view = snapshot["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["taskId"].as_str() == Some(ticket.task_id.as_str()))
+            .unwrap();
+        assert_eq!(view["manualReview"]["executorChecked"], false);
+        assert_eq!(
+            view["manualReview"]["executorNote"],
+            "没有本次运行及产物的设备复查证据"
+        );
+        assert!(
+            desk.ticket(&ticket.task_id)
+                .unwrap()
+                .manual_review
+                .as_ref()
+                .unwrap()
+                .executor_checked
+        );
+    });
+}
+
+#[test]
+fn unknown_check_is_not_a_pass_after_manual_accept() {
+    block_on(async {
+        let store = Memory::default();
+        let pool = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &pool, "unknown-check").await;
+        store
+            .0
+            .borrow_mut()
+            .tickets
+            .iter_mut()
+            .find(|t| t.task_id == ticket.task_id)
+            .unwrap()
+            .receipt
+            .as_mut()
+            .unwrap()["checks"] = json!("unverified");
+        let (desk, _) = apply(
+            &store,
+            &pool,
+            review_request("accept-unknown", &ticket.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(desk.outcomes().is_empty());
+        assert_eq!(
+            desk.ticket(&ticket.task_id)
+                .unwrap()
+                .receipt
+                .as_ref()
+                .unwrap()["checks"],
+            "unverified"
+        );
+    });
+}
+
+#[test]
+fn reconnect_before_manual_accept_is_not_recheck_evidence() {
+    block_on(async {
+        let store = Memory::default();
+        let online = [device("runner", "gallery")];
+        let ticket = review_ready(&store, &online, "reconnect").await;
+        let mut offline = device("runner", "gallery");
+        offline.online = false;
+        assert!(
+            !store.0.borrow().snapshot(&[offline])["devices"][0]["online"]
+                .as_bool()
+                .unwrap()
+        );
+        let (desk, _) = apply(
+            &store,
+            &online,
+            review_request("reconnected-review", &ticket.task_id, "accept", None, true),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !desk
+                .ticket(&ticket.task_id)
+                .unwrap()
+                .manual_review
+                .as_ref()
+                .unwrap()
+                .executor_checked
         );
     });
 }

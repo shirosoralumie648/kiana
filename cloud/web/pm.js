@@ -93,8 +93,9 @@ function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
   unwatch();reading=false;dirty=false;composing=false;
   clearDecision();submissionAbort?.abort();
-  chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
+  reminderReset();chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
+  globalThis.pmHandoff?.reset();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
   input.value=$('#criteria').value='';clearTime(); options=fresh();draftReview=null;draftPending=false;pendingRetry=null;retrySelected=false;draftReviewNotice();draftPendingNotice();scopeLabel();
   $('main').hidden=$('#pm-tabs').hidden=$('#settings').hidden=true;
@@ -135,7 +136,9 @@ function retain(next){
   const updated=first||view.revision!==next.revision;
   const changed=updated||JSON.stringify(view.devices)!==JSON.stringify(next.devices);
   view=next;ready=true;
+  reminderSync();
   setupComposer(account);
+  globalThis.pmHandoff?.refreshSoon();
   document.dispatchEvent(new CustomEvent("console-approvals",{detail:next}));
   $('#access').hidden=true;
   $('#pm-setup').hidden=next.devices.some(d=>d.online && d.ceiling.projects.length)
@@ -162,7 +165,12 @@ async function refresh(request=null){
   const turn=++sequence;
   reading=true;
   const header=accountHeaders();
-  if(request){header['content-type']='application/json';busy=true;controls();warn();}
+  if(request){
+    header['content-type']='application/json';
+    const handoff=request.action.type==='message'&&globalThis.pmHandoff?.requestHeader();
+    if(handoff)header['X-Kiana-Draft-Handoff']=handoff;
+    busy=true;controls();warn();
+  }
   const controller=request?.action.type==='message'?new AbortController():null;
   if(controller)submissionAbort=controller;
   const timeout=AbortSignal.timeout(request?60000:8000);
@@ -236,6 +244,10 @@ function actionKey(value){
 }
 async function send(action){
   if(!usable()||busy||!ready)return false;
+  if(action.type==='message'&&globalThis.pmHandoff?.busy()){
+    globalThis.warn?.('请先展开草稿交接，刷新并核对领取、撤销或发送状态。');
+    return false;
+  }
   const key=actionKey(action);
   const isRetry=retry?.key===key;
   const id=isRetry?retry.id:crypto.randomUUID();
@@ -259,6 +271,7 @@ async function send(action){
     showDelivery(pmText("决定已提交，设备处理结果尚未确认。","Decision submitted; the executor result is not confirmed."));
   }
   if(action.type==='message'){
+    globalThis.pmHandoff?.submitted(id);
     input.value='';clearTime();saveDraft();options=fresh();scopeLabel();controls();
     showTab('chat');
     if(view.tickets.some(t=>t.taskId.startsWith('pm-'+id+'-')&&waiting(t)))showTab('needs');
@@ -397,6 +410,7 @@ $('#composer').onsubmit=e=>{
   const text=input.value.trim();
   if(!text||busy)return;
   if(draftPending&&!retrySelected)return warn(pmText('上次提交未确认，请先核对工单并选择处理方式。','The previous submission is unconfirmed. Check tickets and choose how to proceed.'));
+  if(globalThis.pmHandoff?.requestHeader()&&(!options.project||!options.device))return warn('请在派工选项中选择项目和设备并核对权限。');
   if(draftReview){draftReviewNotice();return warn(pmText('请先打开派工选项并核对恢复的草稿范围。','Review the restored draft scope before sending.'));}
   if(options.device&&!view?.devices.some(d=>d.id===options.device&&d.online&&d.ceiling.projects.includes(options.project)))return warn(pmText('所选设备或项目不可用，请重新核对范围。','The selected device or project is unavailable. Review the scope.'));
   if(new TextEncoder().encode(text).length>4096)return warn('消息超过 4096 字节，请缩短后发送。');
