@@ -13,7 +13,7 @@ pub(super) enum Review {
 impl Review {
     pub(super) fn view(&self) -> Value {
         match self {
-            Self::Dispatch(card, _) => card.view(),
+            Self::Dispatch(card, _) => card.terminal_view(),
             Self::Private(brief) => serde_json::json!({"private":true, "card":brief}),
         }
     }

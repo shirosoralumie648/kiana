@@ -108,6 +108,29 @@ impl DispatchCard {
         self.ticket.is_none() && (!self.after.is_empty() || !self.parallel.is_empty())
     }
 
+    /// Ultra candidates do not run under the receiving Work's contract.
+    /// Check the complete host data, never a truncated list of coverage rows.
+    pub fn allows_comparison(&self) -> bool {
+        use crate::work_d0::control::manual_acceptance::is_manual_review_criterion;
+        self.draft.is_some()
+            && !self.origin.is_empty()
+            && self
+                .origin
+                .iter()
+                .all(|quote| quote.valid() && quote.excerpt.is_none())
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|plan| plan.valid() && plan.out_of_scope.is_empty())
+            && self.charter.as_ref().is_none_or(|c| c.must_not.is_empty())
+            && self.opinions.is_empty()
+            && !self.checks.is_empty()
+            && !self
+                .checks
+                .iter()
+                .any(|check| is_manual_review_criterion(check))
+    }
+
     pub fn sources(&self) -> &[String] {
         &self.sources
     }

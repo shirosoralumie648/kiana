@@ -10,6 +10,7 @@ const STALE: &str = "项目、派工卡或权限已变化，请重新核对。";
 pub(super) fn eligible(view: &Value) -> bool {
     let card = &view["card"];
     view["private"] != true
+        && view["comparisonAllowed"] == true
         && view["policy"].is_object()
         && view["deferred"] != true
         && card["linked"] == true
@@ -104,7 +105,8 @@ impl Ui {
                     return Err(STALE.into());
                 }
                 let fresh = client.review_dispatch(exec.as_deref(), None, None)?;
-                if &fresh.view() != expected {
+                let current = fresh.terminal_view();
+                if !eligible(&current) || &current != expected {
                     return Err(STALE.into());
                 }
                 // No duplicate ticket or ordinary child dispatch. Only the
