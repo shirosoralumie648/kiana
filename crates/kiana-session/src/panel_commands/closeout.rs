@@ -25,6 +25,10 @@ pub(super) async fn execute_closeout(session: &AgentSession, args: &str) -> Resu
                 )
                 .await
         }
+        ["closeout", "finish", task_id] => {
+            manager.finish_task_calls(&session_id, task_id).map_err(|e| e.to_string())?;
+            return Ok("仅完成已发出的请求。外部命令仍可能产生费用。".into());
+        }
         ["closeout", "stop"] => {
             manager
                 .apply_closeout(&session_id, CloseoutChoice::new(CloseoutPolicy::Stop))
@@ -59,7 +63,7 @@ pub(super) async fn execute_closeout(session: &AgentSession, args: &str) -> Resu
         }
         _ => {
             return Err(
-                "用法：/tasks closeout [finish | continue <分钟> [任务ID] | stop | cancel <任务ID>]".into(),
+                "用法：/tasks closeout [finish [任务ID] | continue <分钟> [任务ID] | stop | cancel <任务ID>]".into(),
             );
         }
     }

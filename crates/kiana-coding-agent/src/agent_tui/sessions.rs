@@ -148,6 +148,7 @@ impl Ui {
         self.rejected_steering = inputs.rejected_steering;
         self.reclaim_paths = inputs.reclaim_paths;
         self.recovered_steer = inputs.recovered_steer;
+        self.background.reset_conversation();
         self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();
         self.bash.mode = false;

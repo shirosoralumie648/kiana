@@ -69,6 +69,22 @@ pub(crate) struct Rpc {
 }
 
 impl Rpc {
+    // In-process only. The session owns the system turn and its scoped delivery.
+    pub(crate) fn review_background(
+        &self,
+        sid: String,
+        receipt: (String, u64),
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
+        let session = self.current_session();
+        tokio::task::spawn_local(async move {
+            session
+                .continue_background_command(&sid, &receipt, &cancel)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
     pub(crate) fn current_session(&self) -> kiana_session::AgentSession {
         self.runtime.session()
     }

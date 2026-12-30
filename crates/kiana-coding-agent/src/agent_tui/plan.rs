@@ -229,6 +229,7 @@ impl Ui {
         if let Some(run) = &self.approval {
             run.cancel.cancel()
         } else {
+            self.background.cancel.cancel();
             self.session.request_abort()
         }
     }
