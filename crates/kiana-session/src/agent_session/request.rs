@@ -472,7 +472,10 @@ impl Core {
             self.attach_requirement_overlays(&mut next);
             return next;
         };
-        if is_virtual_model(&model) || !self.exceeds_compaction_threshold(&model, &projection) {
+        if self.agent.is_continuing_text()
+            || is_virtual_model(&model)
+            || !self.exceeds_compaction_threshold(&model, &projection)
+        {
             let mut next = AgentContext {
                 messages: scoped.messages,
                 ..context

@@ -101,7 +101,7 @@ use kiana_ai::types::{
     SystemRole, TextContent, TextKind, ToolResultMessage, TranscriptContext, UserContent,
     UserContentBlock, UserMessage, UserRole,
 };
-use kiana_ai::utils::overflow::{is_context_overflow, is_recoverable_length};
+use kiana_ai::utils::overflow::is_context_overflow;
 use kiana_ai::utils::retry::{
     RetryCallbacks, RetryPolicy, is_retryable_assistant_error, retry_delay_ms_js,
 };

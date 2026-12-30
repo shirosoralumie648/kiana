@@ -125,6 +125,7 @@ impl SessionStream {
                     ));
                 }
                 if session_matches
+                    && !agent_ref.get().is_some_and(Agent::is_continuing_text)
                     && settings_manager.get_cache_warming_mode() != CacheWarmingMode::Off
                 {
                     let agent = agent_ref

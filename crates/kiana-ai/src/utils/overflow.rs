@@ -30,7 +30,7 @@
 //!   （`is_retryable_error`）；在压缩已启用（`compaction_settings().enabled`）且消息属于
 //!   当前模型（`model_for_message`）时触发一次恢复：`stop_reason == Stop` 的静默溢出只做
 //!   压缩、不重试，其它溢出做一次压缩后重试；`overflow_recovery_attempted` 阻止第二次尝试。
-//!   [`is_recoverable_length`] 用于 `length` 提前结束时的同类有界压缩重试。
+//!   [`is_recoverable_length`] 只比较输出量和预期上限，不能单独证明窗口已满。
 //!
 //! # 约束
 //!
@@ -259,8 +259,7 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
 /// - 比较为严格小于：输出恰好等于上限说明模型正常写满，不算“提前截断”。
 /// - `usage.output` 是 `u64`，这里按 `i64` 比较；超过 `i64::MAX` 的值会回绕为负数。
 ///
-/// 该判定与上下文窗口无关（不需要 `context_window`）；调用方 `kiana-session` 传入的是
-/// `model.max_tokens`（原值，不是按上下文裁剪后的值），与 TS 的调用约定一致。
+/// 要判断是否发生上下文溢出，请使用 [`is_context_overflow`]。
 pub fn is_recoverable_length(message: &AssistantMessage, desired_max_output: i64) -> bool {
     message.stop_reason == StopReason::Length
         && desired_max_output > 0
