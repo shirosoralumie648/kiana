@@ -60,6 +60,15 @@ class BatchStatus(unittest.TestCase):
         with mock.patch.object(gate_status, "api", side_effect=[[self.PR], None]):
             self.assertIn("#845 冲突 未知", gate_status.batch_status(self.NOW))
 
+    def test_ambiguous_gh_write_is_not_replayed(self):
+        with mock.patch.object(gate_status, "slug", return_value="example/kiana"), \
+                mock.patch("shutil.which", return_value="gh"), mock.patch("urllib.request.urlopen") as urlopen, \
+                mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("gh", 30)):
+            urlopen.return_value.__enter__.return_value.read.return_value = b"null"
+            for method in ("POST", "PATCH"):
+                self.assertIsNone(gate_status.api("issues", method, {"body": "test"}))
+            urlopen.assert_not_called()
+
     def test_truncated_batch_response_does_not_change_exit_code(self):
         state = dict(state="绿", sha="a" * 40, running=[])
         with mock.patch.object(gate_status, "read", return_value=state), \
