@@ -542,8 +542,8 @@ impl Core {
                 return false;
             }
         };
-        let emit_result = runner
-            .emit_boundary(
+        let emit_result = self
+            .with_boundary_inputs(runner.emit_boundary(
                 BoundaryBaseEvent::AgentBeforeSettle(AgentBeforeSettleEvent {
                     entries: Vec::new(),
                     r#continue: false,
@@ -552,7 +552,7 @@ impl Core {
                     event_type: AgentBeforeSettleEventType::AgentBeforeSettle,
                 }),
                 build,
-            )
+            ))
             .await;
         let result = match emit_result {
             Ok(result) => {

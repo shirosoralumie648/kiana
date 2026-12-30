@@ -70,8 +70,8 @@ impl Agent {
         self.subscribe_listener(Listener::Event(listener))
     }
 
-    /// Registers the persistence listener. It receives the one-shot delivery
-    /// acknowledgment along with the queued message's `MessageEnd` event.
+    /// Registers the persistence listener. The `MessageEnd` metadata identifies loop
+    /// reminders or carries a one-shot delivery acknowledgment for queued input.
     pub fn subscribe_with_delivery(&self, listener: AgentPersistenceListener) -> Subscription {
         self.subscribe_listener(Listener::Persistence(listener))
     }

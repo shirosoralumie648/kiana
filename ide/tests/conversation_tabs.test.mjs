@@ -6,7 +6,7 @@ import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { waitFor } from './fixture.mjs';
+import { startHostStream, waitFor } from './fixture.mjs';
 
 // 真实扩展 Host + Project 代码，对端是脚本化的 HTTP Host。
 // 只替换 vscode 窗口 API 和原生 sidecar 桥接，覆盖多对话、切换、持久化和冲突保护。
@@ -260,8 +260,7 @@ async function harness(t, options = {}) {
         session_id: call.params?.session_id,
         since: call.params?.since,
       });
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.write('data: {"kind":"reply"}\n\n');
+      startHostStream(response, hostData.seq);
       hostData.streams.add(response);
       response.on('close', () => hostData.streams.delete(response));
       return;

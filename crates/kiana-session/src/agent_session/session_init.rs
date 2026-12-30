@@ -234,19 +234,7 @@ impl AgentSession {
                 let Some(core) = lookup_core(send_user_id) else {
                     return;
                 };
-                let error_runner = core.runner();
-                spawn_local_dispatch(async move {
-                    if let Err(error) = core.send_user_message(content, options).await
-                        && let Some(runner) = error_runner
-                    {
-                        runner.emit_error(ExtensionError {
-                            extension_path: "<runtime>".to_string(),
-                            event: "send_user_message".to_string(),
-                            error: error.to_string(),
-                            stack: None,
-                        });
-                    }
-                });
+                core.send_extension_user_message(content, options);
             });
         let append_id = session_id;
         let append_entry: kiana_ext_api::types::AppendEntryHandler =

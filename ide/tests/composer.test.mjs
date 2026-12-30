@@ -6,7 +6,7 @@ import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { waitFor } from './fixture.mjs';
+import { startHostStream, waitFor } from './fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const {
@@ -484,8 +484,7 @@ async function open(t, options = {}) {
     for await (const part of request) raw += part;
     const url = new URL(request.url, 'http://local');
     if (url.searchParams.get('stream')) {
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.write('data: {"kind":"reply"}\n\n');
+      startHostStream(response, host.seq);
       stream = response;
       return;
     }
@@ -1237,7 +1236,7 @@ test('Git 状态入口展示分组和子模块范围并打开所选子模块', a
     };
     await Project.prototype.gitStatus.call(project);
     assert.equal(calls[0][0], 'vscode.openFolder');
-    assert.equal(calls[0][1].fsPath, '/project/sub');
+    assert.equal(calls[0][1].fsPath, join(project.root, 'sub'));
     assert.equal(calls[0][2], true);
     calls.length = 0;
     vscode.window.showQuickPick = async (items) => {

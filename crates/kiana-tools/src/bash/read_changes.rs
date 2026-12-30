@@ -1,10 +1,9 @@
 //! Bounded, scope-local comparison of files observed before a local shell call.
 use crate::find::PathFilter;
-use crate::read::{ReadScope, fingerprint_bytes};
+use crate::read::ReadScope;
 use std::path::{Path, PathBuf};
 
 const MAX_FILES: usize = 32;
-const MAX_BYTES: u64 = 256 * 1024;
 
 type ReadChanges = Option<(std::sync::Arc<crate::read::ReadStateRegistry>, PathFilter)>;
 
@@ -170,6 +169,7 @@ fn compare(
     (notes, unavailable)
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum Sample {
     Content(u64),
@@ -179,16 +179,22 @@ enum Sample {
     },
 }
 
+#[cfg(not(unix))]
+#[derive(Debug, PartialEq, Eq)]
+struct Sample;
+
 // Resolve every component without following symlinks, so a replaced directory cannot
 // redirect this background read to a different policy domain. Other platforms skip it.
 #[cfg(unix)]
 fn sample(path: &Path, stop: &tokio_util::sync::CancellationToken) -> std::io::Result<Sample> {
+    use crate::read::fingerprint_bytes;
     use std::ffi::CString;
     use std::io::{Error, ErrorKind, Read};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
+    const MAX_BYTES: u64 = 256 * 1024;
     if !path.is_absolute() {
         return Err(Error::new(ErrorKind::InvalidInput, "not absolute"));
     }
