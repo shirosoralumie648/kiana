@@ -80,7 +80,7 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
-    DispatchEdit,
+    Dispatch,
     Reissue(String),
     Confirm(Box<Action>),
     SourceText(String, String, String),
@@ -477,7 +477,7 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
-        if matches!(self.edit, Edit::DispatchEdit) {
+        if matches!(self.edit, Edit::Dispatch) {
             return self.submit_dispatch_edit(ui);
         }
         if let Edit::Reissue(id) = &self.edit {

@@ -28,6 +28,7 @@ pub use fleet_worker::FleetBatchWorker;
 pub use manifest::import_manifest;
 pub use run::{BatchControl, BatchRun, RunMode};
 pub use store::BatchStore;
+pub(crate) use store_review::VerifiedBill;
 
 /// Invalid manifests, inconsistent stored state, and storage failures.
 #[derive(Debug, Error)]

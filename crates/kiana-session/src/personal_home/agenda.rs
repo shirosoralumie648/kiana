@@ -121,7 +121,7 @@ impl Agenda {
             Err(_) => return Err("无法读取个人安排。".into()),
         };
         let mut ids = BTreeSet::new();
-        if !matches!(data.schema_version, 1 | 2 | 3 | 4)
+        if !matches!(data.schema_version, 1..=4)
             || !recurring::valid(&data)
             || !people::valid(&data)
             || data.profile != owner.profile_id

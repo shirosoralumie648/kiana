@@ -328,7 +328,7 @@ pub(super) fn dispatch_gate(
     if control.is_paused() || store.is_paused(&spec.batch_id)? {
         return Ok(Some(BatchStopReason::Paused));
     }
-    if records.iter().any(|record| accounting_unsettled(record)) {
+    if records.iter().any(accounting_unsettled) {
         return Ok(Some(BatchStopReason::AccountingUncertain));
     }
     let (cost, tokens) = spent(records);

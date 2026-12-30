@@ -4,6 +4,18 @@
 use super::*;
 use crate::requirements::{RequirementList, RequirementSource};
 
+/// Work's legacy parent walk can follow an empty ID, unlike get_branch. Preserve
+/// its exact behavior for imported histories containing such a key.
+fn focus_markers(manager: &SessionManager) -> impl Iterator<Item = &SessionEntry> {
+    let legacy = manager.get_entry("").is_some();
+    let cached = (!legacy).then(|| manager.current_branch_custom_entries().rev());
+    let original = legacy.then(|| crate::work_context::work_branch_rev(manager));
+    cached
+        .into_iter()
+        .flatten()
+        .chain(original.into_iter().flatten())
+}
+
 /// Registered by an interactive host only. Headless and batch requests
 /// never wait for a decision that no client can deliver.
 #[derive(Clone)]
@@ -428,16 +440,14 @@ impl Core {
 
     pub(super) fn on_pm_home(&self) -> bool {
         self.with_session(|manager| {
-            crate::work_context::personal_home(crate::work_context::work_branch_rev(manager))
-                && !crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager))
-                    .2
+            crate::work_context::personal_home(focus_markers(manager))
+                && !crate::work_context::scope_focus(focus_markers(manager)).2
         })
     }
 
     pub(super) fn work_focus_state(&self) -> (bool, bool) {
         self.with_session(|manager| {
-            let (work_id, uid, legacy) =
-                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+            let (work_id, uid, legacy) = crate::work_context::scope_focus(focus_markers(manager));
             (work_id.is_some() || uid.is_some(), legacy)
         })
     }
@@ -572,5 +582,50 @@ impl Core {
             self.rewake_ready.notify_one();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work_context::{
+        ACTIVE_WORK_CUSTOM_TYPE, LEGACY_SCOPE_CUSTOM_TYPE, personal_home, scope_focus,
+    };
+    use kiana_session_core::session_manager::{CustomEntry, CustomEntryType};
+
+    #[test]
+    fn focus_markers_keep_home_and_legacy_across_branch_changes_and_empty_ids() {
+        for id in ["home", ""] {
+            let home = FileEntry::Entry(SessionEntry::Custom(CustomEntry {
+                kind: CustomEntryType::Marker,
+                id: id.into(),
+                parent_id: None,
+                timestamp: "0".into(),
+                custom_type: ACTIVE_WORK_CUSTOM_TYPE.into(),
+                data: Some(serde_json::json!({"engineFocus": true, "pmHome": true})),
+            }));
+            let child = FileEntry::Entry(SessionEntry::Custom(CustomEntry {
+                kind: CustomEntryType::Marker,
+                id: "child".into(),
+                parent_id: Some(id.into()),
+                timestamp: "1".into(),
+                custom_type: "unrelated".into(),
+                data: None,
+            }));
+            let mut manager =
+                SessionManager::in_memory("/tmp", None, Some(vec![home, child])).unwrap();
+            assert!(personal_home(focus_markers(&manager)));
+            assert!(!scope_focus(focus_markers(&manager)).2);
+            manager
+                .append_custom_entry(
+                    LEGACY_SCOPE_CUSTOM_TYPE,
+                    Some(crate::work_context::legacy_marker_data(true)),
+                )
+                .unwrap();
+            assert!(scope_focus(focus_markers(&manager)).2);
+            manager.branch("child").unwrap();
+            assert!(personal_home(focus_markers(&manager)));
+            assert!(!scope_focus(focus_markers(&manager)).2);
+        }
     }
 }

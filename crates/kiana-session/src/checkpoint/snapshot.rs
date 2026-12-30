@@ -69,3 +69,45 @@ impl ProjectPaths {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn checkpoint_replaces_exclude_atomically_and_refuses_symlinks() {
+        let state = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let workdir = work.path().canonicalize().unwrap();
+        fs::write(workdir.join("file"), "one").unwrap();
+        let manager = CheckpointManager::new(state.path(), CheckpointOptions::default());
+        manager.take(&workdir, "first", true).unwrap();
+        let paths = manager.project_paths(&workdir);
+        let mode = || fs::metadata(&paths.exclude).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+
+        let original = state.path().join("original");
+        fs::set_permissions(&paths.exclude, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::hard_link(&paths.exclude, &original).unwrap();
+        fs::write(&original, "old rules").unwrap();
+        manager.take(&workdir, "refresh", true).unwrap();
+        assert_eq!(mode(), 0o640);
+        assert_eq!(fs::read(&original).unwrap(), b"old rules");
+        assert_eq!(
+            fs::read_to_string(&paths.exclude).unwrap(),
+            manager.excludes_content(&workdir, &paths)
+        );
+
+        let metadata = fs::read(&paths.metadata).unwrap();
+        fs::remove_file(&paths.exclude).unwrap();
+        symlink(&original, &paths.exclude).unwrap();
+        fs::write(workdir.join("file"), "two").unwrap();
+        assert!(matches!(
+            manager.take(&workdir, "linked", true),
+            Err(CheckpointError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(fs::read(&original).unwrap(), b"old rules");
+        assert_eq!(fs::read(&paths.metadata).unwrap(), metadata);
+    }
+}

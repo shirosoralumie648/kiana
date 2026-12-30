@@ -60,12 +60,8 @@ where
     let mut kept = Vec::new();
     let mut truncated = false;
     let mut chunk = [0u8; 8192];
-    loop {
-        let result = match reader.as_mut() {
-            Some(pipe) => pipe.read(&mut chunk).await,
-            None => break,
-        };
-        match result {
+    while let Some(pipe) = reader.as_mut() {
+        match pipe.read(&mut chunk).await {
             Ok(0) => break,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {

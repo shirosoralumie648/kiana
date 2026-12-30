@@ -181,13 +181,13 @@ impl SessionManager {
     }
 
     pub(super) fn verify_selection_prefix(&self, path: &str) -> Result<(), SessionManagerError> {
-        if let (Some(snapshot), Some(expected)) = (&self.selected_snapshot, self.selected_digest) {
-            if Self::hash_selected_prefix(path, snapshot, snapshot.len())? != expected {
-                return Err(SessionManagerError::SessionFileConflict {
-                    path: path.to_string(),
-                    reason: "selected file prefix changed".to_string(),
-                });
-            }
+        if let (Some(snapshot), Some(expected)) = (&self.selected_snapshot, self.selected_digest)
+            && Self::hash_selected_prefix(path, snapshot, snapshot.len())? != expected
+        {
+            return Err(SessionManagerError::SessionFileConflict {
+                path: path.to_string(),
+                reason: "selected file prefix changed".to_string(),
+            });
         }
         Ok(())
     }

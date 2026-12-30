@@ -497,7 +497,7 @@ impl Waits {
                 w.prior_evidence.is_empty()
                     && !(w.status == ReplyWaitStatus::Answered && w.last_reason.is_some())
             });
-        if !matches!(data.schema_version, 1 | 2 | 3 | 4)
+        if !matches!(data.schema_version, 1..=4)
             || (data.schema_version < required
                 && !(data.schema_version == 3 && required == 4)
                 && !legacy_fraction)
@@ -556,7 +556,7 @@ fn save(root: &Path, data: &Waits) -> Result<(), String> {
                 let version = serde_json::from_slice::<Value>(&old)
                     .ok()
                     .and_then(|v| v.get("schema_version").and_then(Value::as_u64));
-                if let Some(version @ (1 | 2 | 3)) = version.filter(|v| *v < u64::from(schema)) {
+                if let Some(version @ 1..=3) = version.filter(|v| *v < u64::from(schema)) {
                     let recovered = version == 3
                         && serde_json::from_slice::<Waits>(&old)
                             .is_ok_and(|old_data| old_data.required_schema() == 4);

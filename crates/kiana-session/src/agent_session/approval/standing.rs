@@ -102,23 +102,19 @@ impl Core {
             }
         });
         if existing.is_none() {
-            self.record_approval_decision(
-                approval_id,
+            let expired = decision == ApprovalDecisionKind::Expired;
+            let record = ApprovalDecisionRecord {
+                approval_id: approval_id.to_string(),
                 decision,
-                if decision == ApprovalDecisionKind::Expired {
-                    "policy"
-                } else {
-                    decided_by
-                },
-                now,
-                if decision == ApprovalDecisionKind::Expired {
+                decided_by: if expired { "policy" } else { decided_by }.to_string(),
+                decided_at_ms: now,
+                reason: if expired {
                     Some("approval expired".to_string())
                 } else {
-                    reason.clone()
+                    reason
                 },
-                Some(&view),
-                expected.map(|(_, id)| id),
-            )?;
+            };
+            self.record_approval_decision(&record, Some(&view), expected.map(|(_, id)| id))?;
         }
         Ok((view, decision, now))
     }
@@ -127,14 +123,12 @@ impl Core {
     // that same decision if the ledger was temporarily unavailable.
     pub(super) fn record_approval_decision(
         &self,
-        approval_id: &str,
-        decision: ApprovalDecisionKind,
-        decided_by: &str,
-        now: u64,
-        reason: Option<String>,
+        decision_record: &ApprovalDecisionRecord,
         expected: Option<&crate::approval_broker::ApprovalView>,
         instance_id: Option<&str>,
     ) -> Result<(), AgentSessionError> {
+        let approval_id = decision_record.approval_id.as_str();
+        let decision = decision_record.decision;
         if decision == ApprovalDecisionKind::ApprovedAlways
             && !self
                 .approval_broker_handle()
@@ -142,14 +136,7 @@ impl Core {
         {
             return Err(AgentSessionError::other("standing approval is unavailable"));
         }
-        let decision_record = ApprovalDecisionRecord {
-            approval_id: approval_id.to_string(),
-            decision,
-            decided_by: decided_by.to_string(),
-            decided_at_ms: now,
-            reason,
-        };
-        let data = decision_data(&decision_record);
+        let data = decision_data(decision_record);
         self.with_session_mut(|manager| {
             if let Some(expected) = expected {
                 let branch = manager.get_branch(None);

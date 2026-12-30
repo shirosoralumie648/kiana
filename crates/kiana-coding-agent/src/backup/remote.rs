@@ -365,8 +365,8 @@ pub(super) async fn select_metadata(
                 )
             }
         };
-        let first = reader.first(&head, keys).await.map_err(&unknown)?;
-        let (item, _) = Item::decode(&first.1).map_err(&unknown)?;
+        let first = reader.first(&head, keys).await.map_err(unknown)?;
+        let (item, _) = Item::decode(&first.1).map_err(unknown)?;
         if keys.name(&format!("project/{}", item.project())) != head.project {
             return Err(unknown("备份项目标识不一致。".into()));
         }
