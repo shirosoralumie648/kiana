@@ -1,12 +1,14 @@
 //! Ordinary question transport is separate from permission and plan approvals.
 use super::*;
 
+type QuestionSender = Arc<dyn Fn(u64, &Value) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub(super) struct QuestionChannel {
     enabled: Arc<Mutex<bool>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
-    send: Arc<dyn Fn(u64, &Value) -> bool + Send + Sync>,
+    send: QuestionSender,
 }
 
 impl RpcUiContext {
@@ -15,7 +17,7 @@ impl RpcUiContext {
         enabled: Arc<Mutex<bool>>,
         pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
         generation: Arc<std::sync::atomic::AtomicU64>,
-        send: Arc<dyn Fn(u64, &Value) -> bool + Send + Sync>,
+        send: QuestionSender,
     ) -> Self {
         self.question_channel = Some(QuestionChannel {
             enabled,
