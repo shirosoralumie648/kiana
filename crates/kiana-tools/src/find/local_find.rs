@@ -1,5 +1,7 @@
 //! `find` 默认本地分支：优先用 `fd`，没有 `fd` 时用 `ripgrep --files` 列文件再按文件名匹配。
 
+mod partial;
+
 use super::*;
 use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::tools_manager::{
@@ -272,6 +274,7 @@ struct Collected {
     search_path: PathBuf,
     candidates: Vec<FindMatch>,
     matched: usize,
+    failed: bool,
     stderr: String,
     exit_code: Option<i32>,
     aborted: bool,
@@ -352,6 +355,7 @@ async fn spawn_and_collect(
     let retain_limit = retain_limit(&execute.options, effective_limit);
     let mut candidates = BinaryHeap::new();
     let mut matched = 0usize;
+    let mut saw_output = false;
     let abort = async {
         match signal {
             Some(signal) => signal.cancelled().await,
@@ -370,15 +374,18 @@ async fn spawn_and_collect(
             }
             line = lines.next_bytes(filtered) => {
                 match line {
-                    Ok(Some(line)) => record_line_candidate(
-                        execute,
-                        search_path,
-                        &matcher,
-                        retain_limit,
-                        &mut candidates,
-                        &mut matched,
-                        &line,
-                    ),
+                    Ok(Some(line)) => {
+                        saw_output = true;
+                        record_line_candidate(
+                            execute,
+                            search_path,
+                            &matcher,
+                            retain_limit,
+                            &mut candidates,
+                            &mut matched,
+                            &line,
+                        );
+                    }
                     Ok(None) | Err(_) => break,
                 }
             }
@@ -398,12 +405,13 @@ async fn spawn_and_collect(
         None => String::new(),
     };
     let exit_code = status.ok().and_then(|status| status.code());
-    // rg 只有正常结束（0，或空 stderr 的 1=没有常规文件匹配）时才补符号链接；
-    // 出错时不拿补充结果掩盖 rg 的失败。
-    let supplement_ok = program != "ripgrep"
-        || exit_code == Some(0)
-        || (exit_code == Some(1) && kiana_json::js_string::js_trim(&stderr).is_empty());
-    if !aborted && supplement_ok {
+    // rg 的空结果要在 glob 和权限过滤前判断，且不能把补充扫描的符号链接算作进程输出。
+    let rg_empty = program == "ripgrep"
+        && exit_code == Some(1)
+        && !saw_output
+        && kiana_json::js_string::js_trim(&stderr).is_empty();
+    let failed = exit_code != Some(0) && !rg_empty;
+    if !aborted && !failed {
         for path in supplemental {
             if signal.is_some_and(CancellationToken::is_cancelled) {
                 aborted = true;
@@ -424,46 +432,11 @@ async fn spawn_and_collect(
         search_path: search_path.to_path_buf(),
         candidates: candidates.into_vec(),
         matched,
+        failed,
         stderr,
         exit_code,
         aborted,
     })
-}
-
-async fn finish_collected(
-    execute: &FindExecute,
-    program: &str,
-    collected: Collected,
-    signal: Option<&CancellationToken>,
-    effective_limit: f64,
-) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-    if collected.aborted || signal.is_some_and(CancellationToken::is_cancelled) {
-        return Err(tool_error("Operation aborted"));
-    }
-    let filtered = execute.options.path_filter.is_some();
-    let stderr = kiana_json::js_string::js_trim(&collected.stderr);
-    // `rg --files` 没有匹配文件时以退出码 1 结束且 stderr 为空，这是正常的空结果而非错误。
-    let rg_no_match = program == "ripgrep" && collected.exit_code == Some(1) && stderr.is_empty();
-    if collected.matched == 0 && collected.exit_code != Some(0) && !rg_no_match {
-        let error_message = if !filtered && !stderr.is_empty() {
-            stderr.to_string()
-        } else {
-            format!(
-                "{program} exited with code {}",
-                js_exit_code(collected.exit_code)
-            )
-        };
-        return Err(tool_error(error_message));
-    }
-    execute
-        .ordered_result(
-            &collected.search_path,
-            collected.candidates,
-            collected.matched,
-            signal,
-            effective_limit,
-        )
-        .await
 }
 
 async fn run_fd(
@@ -515,7 +488,7 @@ async fn run_fd(
         signal,
     )
     .await?;
-    finish_collected(execute, "fd", collected, signal, effective_limit).await
+    partial::finish_collected(execute, "fd", collected, signal, effective_limit).await
 }
 
 fn full_path_glob(pattern: &str) -> String {
@@ -594,7 +567,7 @@ async fn run_rg_fallback(
         signal,
     )
     .await?;
-    finish_collected(execute, "ripgrep", collected, signal, effective_limit).await
+    partial::finish_collected(execute, "ripgrep", collected, signal, effective_limit).await
 }
 
 #[cfg(test)]
