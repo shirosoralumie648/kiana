@@ -368,7 +368,7 @@ fn a_local_hint_never_confers_a_new_binding_or_enters_the_desk() {
         terminal_location(root, "photos").unwrap(),
         project.canonicalize().unwrap()
     );
-    for view in [inspect(root).unwrap(), overview(root).unwrap()] {
+    for view in [inspect(root).unwrap(), overview(root, false).unwrap()] {
         assert!(!kiana_json::stringify(&view).contains("local-only-dir"));
     }
     // Older profiles have just the opaque binding. Explicit re-link restores it.
@@ -413,7 +413,7 @@ fn a_rejected_review_key_never_replaces_the_users_contract() {
     .unwrap();
     assert_ne!(batch()[0].review_key, original);
     assert!(stale.confirm(root, None, true).is_err());
-    let row = &overview(root).unwrap()["tickets"][0];
+    let row = &overview(root, false).unwrap()["tickets"][0];
     assert_eq!(row["activity"]["confirmRequested"], true);
     assert_eq!(row["state"], "queued");
 }
