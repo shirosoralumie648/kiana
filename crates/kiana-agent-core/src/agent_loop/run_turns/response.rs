@@ -107,6 +107,7 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_loop::request::reminder_message;
     use crate::budget::{BudgetConfig, budget_handle};
 
     #[test]

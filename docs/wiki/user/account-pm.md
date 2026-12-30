@@ -70,15 +70,17 @@ kiana work pm status --json
 
 **在做**（#792，最后核对 2026-12-29）：网页可填写一次性最早开始和交付截止，终端可用 `kiana work pm time TASK_ID none --confirm` 确认没有时间要求，或用 `time TASK_ID 最早开始毫秒 截止毫秒 时区 --confirm` 设置 UTC 毫秒（不用的一项写 `-`）。定点自动派发尚不可用，需到时间后回来手动确认。
 
-`--wait` 和 `work -p` 最多等待 120 秒。需要选择设备、出现审批或任务结束时提前返回。查看 `tickets` 内的 `state`、`attention`、`choices` 和 `approvals` 确定下一步。命令成功代表成功访问了管家。只有 `accepted` 表示已取得执行设备的验收回执。无法自动确认的目标进入 `needs_review`，请回项目复核。
+`--wait` 和 `work -p` 最多等待 120 秒。需要选择设备、出现新的待审批请求或任务结束时提前返回。查看 `tickets` 内的 `state`、`attention`、`choices` 和 `approvals` 确定下一步。命令成功代表成功访问了管家。只有 `accepted` 表示已取得执行设备的验收回执。无法自动确认的目标进入 `needs_review`，请回项目复核。
 
-从结果中复制对应的 `taskId` 与 `requestId`，只执行与你的决定相符的一条命令。
+从同一张审批卡复制 `taskId`、`requestId` 和 `instanceId`，只执行与你的决定相符的一条命令。旧设备不提供实例时，回执行设备处理。
+
+提交后，`pendingApprovals` 中的决定仍在等执行设备回报。加上 `--wait` 可继续等待。同一张卡不会让等待提前结束。查看 `approvalReceipts` 中对应请求和决定的 `outcome`，只有 `applied` 表示设备已应用决定。没有回执时请在执行设备核对。
 
 ```sh
 kiana work pm choose TASK_ID Builder gallery
 kiana work pm choose TASK_ID Builder gallery --accept "file:README.md exists" --confirm
-kiana work pm approve TASK_ID REQUEST_ID --confirm
-kiana work pm deny TASK_ID REQUEST_ID "请先说明用途"
+kiana work pm approve TASK_ID REQUEST_ID INSTANCE_ID --confirm --wait
+kiana work pm deny TASK_ID REQUEST_ID INSTANCE_ID "请先说明用途"
 kiana work pm cancel TASK_ID
 kiana work pm accept TASK_ID
 kiana work pm rework TASK_ID "请补上 README 中的安装步骤"
@@ -144,6 +146,8 @@ kiana work pm status
 ```
 
 此部署仍使用账号登录和中继。客户端凭据只发往登记时的账号服务，自托管 PM 通过绑定设备和本次请求的短时一次性凭证验证调用。账号服务和自托管服务器都必须可信。仅使用时有效的授权不能让 PM 在服务器本地执行项目命令。
+
+自托管管家收到待审批卡后，与该工单的执行设备协商审批回执。设备未确认支持或卡片缺少审批实例时，请回执行设备处理。回执入账后才向设备确认收讫。工单结束后，未过期的原路由仍可传回原决定的回执和收讫确认，不能再发起审批或改变工单终态。
 
 ## 数据和切换
 

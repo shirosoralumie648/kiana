@@ -69,6 +69,29 @@ impl Route {
         })
     }
 
+    // Caller has already checked the route endpoints, direction and expiry.
+    // Only the endpoints own the ledger binding a receipt to its decision.
+    pub(crate) fn late_approval(&self, message: Option<&WorkMessage>, account_pm: bool) -> bool {
+        if !self.work {
+            return false;
+        }
+        match message {
+            Some(
+                WorkMessage::ApprovalResultV2 {
+                    request_id,
+                    decision_id,
+                    ..
+                }
+                | WorkMessage::ApprovalReceiptAckV2 {
+                    request_id,
+                    decision_id,
+                },
+            ) => !request_id.is_empty() && !decision_id.is_empty(),
+            Some(WorkMessage::ApprovalCapabilityV2 {}) => account_pm,
+            _ => false,
+        }
+    }
+
     pub fn destination(&self, sender: &str, frame: &Frame) -> Option<&str> {
         let outbound = self.from == sender;
         if !outbound && self.to != sender {
@@ -195,6 +218,39 @@ mod tests {
         assert!(route.destination("pm", &result).is_none());
         assert_eq!(route.destination("pm", &ack), Some(route.to.as_str()));
         assert!(route.destination(&route.to, &ack).is_none());
+    }
+
+    #[test]
+    fn finished_work_only_relays_receipts_and_existing_account_negotiation() {
+        use kiana_protocol::mesh_sync::relay::work::{WorkApprovalOutcome, WorkDecision};
+        let mut route = Route::start("host", &task(), 1).unwrap();
+        route.finished = true;
+        let receipt = WorkMessage::ApprovalResultV2 {
+            request_id: "r".into(),
+            decision_id: "d".into(),
+            outcome: WorkApprovalOutcome::Applied,
+        };
+        let ack = WorkMessage::ApprovalReceiptAckV2 {
+            request_id: "r".into(),
+            decision_id: "d".into(),
+        };
+        let decision = WorkMessage::ApprovalDecisionV2 {
+            request_id: "r".into(),
+            instance_id: "i".into(),
+            decision_id: "d".into(),
+            decision: WorkDecision::Once,
+            reason: None,
+        };
+        assert!(!route.late_approval(Some(&receipt), false));
+        route.work = true;
+        assert!(route.late_approval(Some(&receipt), false));
+        assert!(route.late_approval(Some(&ack), false));
+        assert!(!route.late_approval(Some(&decision), false));
+        assert!(!route.late_approval(Some(&WorkMessage::ApprovalCapabilityProbeV2 {}), false));
+        let capability = WorkMessage::ApprovalCapabilityV2 {};
+        assert!(!route.late_approval(Some(&capability), false));
+        assert!(route.late_approval(Some(&capability), true));
+        assert!(!route.late_approval(None, true));
     }
 
     #[test]

@@ -111,6 +111,8 @@ Chat Completions 的非空 `delta.refusal` 通过独立的文本块流式展示�
 
 模型可见工具的参数说明必须完整：每个 `properties` 参数（包括嵌套对象属性与数组 `items`）都要有非空 `description`，写清填什么、何时填、默认值和多个参数之间的关系。`crates/kiana-session/tests/agent_session_dynamic_tools.rs` 会递归检查默认会话可见的全部工具参数，`web_search`、`web_fetch`、`internal_docs`、`git_status`、`git_diff` 与 `ide_diagnostics` 也有对应检查。`task` 家族的 schema 按当前角色和宿主能力生成：普通 Agent 不暴露 `work_id`、`final_submission`、`sub_pm` 等 Work 专用参数，没有后台任务管理器时不暴露 `run_in_background`，Project PM 的 `acceptance_criteria` 仍为必填。`background_task` / `cancel_background_task` 只在会话有后台任务管理器时注册为默认工具，绑定父会话 id，子代理工具池排除它们；前台 `bash` 到达超时后转后台的 promotion 也走同一个管理器，结果带 `promotedFromTimeout` 与已有输出尾部。`get_tool_definition`、`get_all_tools`、请求投影和工具装载都在同一份动态 schema 上应用这些裁剪。
 
+提问和派工工具的说明按参数组织，避免重复占用小窗口的回答预算。Work 压缩后仍保留当前角色可用的工具声明和用户本轮原话。预检扣除安全余量后，若剩余空间不足以生成最低长度的回答，本轮仍会在发送前报错（#845）。
+
 系统提示词 `<tools>` 段与发给模型的工具清单由同一份 `declared_tools` 生成：没有 `prompt_snippet` 的已声明工具也以 `- <name>` 列出，不再追加“In addition to the tools above…”占位句；隐藏工具仍不列出，规则也只引用已声明工具。`ide_diagnostics` 只在诊断启用且 IDE 已连接时注册；IDE 连接或断开后，非流式会话会重建扩展，使工具表随连接状态更新。
 
 子代理验收按角色区分：Project PM 派工仍要求 `acceptance_criteria` 非空并采用 `RequirePassed`；普通 Agent 委派采用 `AllowUnverified`，只读助手（`explore`、`plan`、`reviewer`）以及没有可自动检查条件的任务可以省略 `acceptance_criteria`，结果记为 `Unverified` 而不是失败。Work 的独立验收要求不变。
@@ -206,6 +208,8 @@ IDE 设置保存默认模型时，Host 让仍无实际模型的已打开会话�
 
 同一个会话的系统提示词和工具表只定一次：首次构造请求时，会话把系统提示词各段的文本、工具名顺序、git status 快照、指令文件（AGENTS.md、CLAUDE.md）内容和 skills 段存为 `kiana.prompt.snapshot` 记录（`schemaVersion: 2`，`revision` 递增），之后续聊原样重放这份系统提示词和工具表，不再重新编译，也不按名字重排工具。续聊之间的变化（git 状态、规则文件改了哪几行、技能与工具的增删、系统段变化）只在请求末尾追加一条 `Session context changed (the earlier system prompt and messages are unchanged):` 的短说明，不改写前面的消息；没有变化就不加。用户主动换系统提示词、换模型或压缩后允许重建快照。子目录 AGENTS.md 第一次读到时写进对话记录，之后不再挪动；压缩后规则不在上下文里会再补一次。没有这份快照的旧会话照常编译一次并补上。
 
+按网站批准会话或项目联网后，已放行域名会更新到环境段。工具结果后可能跟着一条使用 `user` 角色的上下文变化说明。这条说明属于当前轮次，终端测试仍核对本轮工具结果和命令执行次数。
+
 同一分支和焦点下，Work 编译用量回执不改变模型消息，不阻止确认已送达的规则更新；焦点或消息变化仍阻止确认。
 
 每个 Work、管家主页和普通对话依据焦点标记各自恢复系统提示词快照；当前投影没有系统消息时重新发送完整提示词，返回已有对话时复用其快照和原有前缀（#860）。
@@ -218,6 +222,7 @@ IDE 设置保存默认模型时，Host 让仍无实际模型的已打开会话�
 - 不能关闭思考的型号（`off` 映射为 `null`）在界面和选择器中最低档显示为「最少思考」，请求发送最低支持的思考强度；不会发送 `thinking: {type:"disabled"}` 或省略思考参数。`claude-opus-5-5`、`claude-opus-5-6` 选最低档时发送 adaptive thinking 和 `output_config.effort` 的最低值，mid-convo effort 标记使用同一个值。
 - 自定义 Claude 型号找不到时，按同族最新已知型号构造请求并沿用其规则，警告写明基座型号（例如按 `claude-opus-5-5` 的规则处理）；其他 provider 的自定义型号警告文案不变。
 - Agent 循环产生的提醒（预算、循环保护、跨参数失败、编辑后验证等）写入会话历史后保留，后续请求只在前一次消息序列后追加，不改写已有前缀；旧提醒不会被删除或替换。
+- 新写入的循环提醒会标明来源，压缩时不占最近三条用户原话的保留名额。重开会话后，提醒仍按原顺序和时间进入模型请求。用户输入与提醒完全相同的文字仍算用户消息，旧会话中未标明来源的消息保持原归类。
 - 首次请求已有计划时先建立请求范围，再开始计数；范围变化时仍重新计数。
 - 计划提醒按末尾追加：连续多轮或多次工具调用没有更新时最多中途提醒一次，准备结束时若仍有未完成步骤最多再提醒一次。明确取消或搁置后保留计划但不催旧步骤；明确继续后恢复提醒，已完成步骤不再催办。支持部分中英文明确操作句、当前计划的追问和补充条件；不能识别所有自由表述，归属不清时不强制追加收尾轮，通知里提供“继续原计划”入口。计划模式下后置说明明确旧步骤仅作参考；先前执行说明仍保留在消息前缀，系统提示词不变。会话重开和 Work checkpoint 从授权的原始分支恢复提醒归属，其他 Work 的步骤不用于本轮通知。
 - Anthropic 请求收到 400 `invalid_request_error` 且消息指出 thinking/signature/block_binding/prefix mismatch 无效时，剥掉历史中的 thinking 块后重试一次并记录诊断；第二次仍失败才把错误交给用户。压缩前缀与对话撤销/恢复后也会显式剥离或校验边界处的 thinking/signature：压缩截断的前缀整体剥离，撤销/恢复后请求投影命中截断处最后一条 assistant 消息时剥离其思考块和签名，不依赖 400 兜底。

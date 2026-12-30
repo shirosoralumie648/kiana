@@ -7,6 +7,22 @@ pub(in crate::agent_session) struct PromptQueueHandoff {
     closed: AtomicBool,
     collecting_start_notes: AtomicBool,
     reopened: tokio::sync::Notify,
+    closing: tokio::sync::Notify,
+    boundary_inputs: Mutex<Option<Vec<BoundaryInput>>>,
+}
+
+struct BoundaryInput {
+    content: UserContent,
+    options: SendUserMessageOptions,
+}
+
+struct CollectBoundaryInputs<'a>(&'a PromptQueueHandoff);
+
+impl Drop for CollectBoundaryInputs<'_> {
+    fn drop(&mut self) {
+        // The dispatch future may be dropped before the callback returns.
+        *lock(&self.0.boundary_inputs) = None;
+    }
 }
 
 pub(super) struct StartNotes<'a>(&'a AtomicBool);
@@ -25,6 +41,7 @@ impl PromptQueueHandoff {
 
     pub(in crate::agent_session) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.closing.notify_waiters();
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -66,6 +83,77 @@ impl Drop for RunPromptDelivery<'_> {
 }
 
 impl Core {
+    // sendUserMessage returns synchronously. Do not let a spawned prompt race
+    // the final queue check, or run input hooks inside the extension dispatch.
+    pub(in crate::agent_session) async fn with_boundary_inputs<T>(
+        &self,
+        dispatch: impl std::future::Future<Output = T>,
+    ) -> T {
+        let handoff = &self.prompt_queue_handoff;
+        // AgentEnd also fires after abort. Collect those inputs even when
+        // closed so they cannot start a fresh turn after the run reopens.
+        if !self.is_streaming_active() {
+            return dispatch.await;
+        }
+        let guard = CollectBoundaryInputs(handoff);
+        *lock(&handoff.boundary_inputs) = Some(Vec::new());
+        let result = dispatch.await;
+        let inputs = lock(&handoff.boundary_inputs).take().unwrap_or_default();
+        drop(guard);
+        for input in inputs {
+            // Abort closes delivery until this run returns. Waiting for it to
+            // reopen here would block the very run responsible for reopening it.
+            let closing = handoff.closing.notified();
+            if handoff.is_closed() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = closing => break,
+                () = self.deliver_extension_input(input.content, Some(input.options)) => {}
+            }
+        }
+        result
+    }
+
+    pub(in crate::agent_session) fn send_extension_user_message(
+        self: Arc<Self>,
+        content: UserContent,
+        options: Option<SendUserMessageOptions>,
+    ) {
+        if let Some(options) = options.as_ref()
+            && options.deliver_as.is_some()
+            && let Some(inputs) = lock(&self.prompt_queue_handoff.boundary_inputs).as_mut()
+        {
+            inputs.push(BoundaryInput {
+                content,
+                options: options.clone(),
+            });
+            return;
+        }
+        spawn_local_dispatch(async move {
+            self.deliver_extension_input(content, options).await;
+        });
+    }
+
+    async fn deliver_extension_input(
+        &self,
+        content: UserContent,
+        options: Option<SendUserMessageOptions>,
+    ) {
+        let error_runner = self.runner();
+        if let Err(error) = self.send_user_message(content, options).await
+            && let Some(runner) = error_runner
+        {
+            runner.emit_error(ExtensionError {
+                extension_path: "<runtime>".to_string(),
+                event: "send_user_message".to_string(),
+                error: error.to_string(),
+                stack: None,
+            });
+        }
+    }
+
     pub(in crate::agent_session) fn send_extension_message(
         self: Arc<Self>,
         message: CustomMessage,
