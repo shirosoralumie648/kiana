@@ -14,11 +14,19 @@ fn approval_presence_is_correlated_and_read_only() {
         presence: WorkApprovalPresence::Pending,
     };
     for message in [query, result] {
-        let MeshWireFrame::StreamChunk { content, .. } = message.frame("task").unwrap() else {
+        let MeshWireFrame::StreamChunk { content, .. } = message
+            .frame("task")
+            .expect("approval presence queries and results must fit a task frame")
+        else {
             panic!("stream")
         };
-        assert_eq!(WorkMessage::parse(&content).unwrap(), message);
-        let value = kiana_json::parse(&content).unwrap();
+        assert_eq!(
+            WorkMessage::parse(&content)
+                .expect("the presence chunk must decode back to a work message"),
+            message
+        );
+        let value = kiana_json::parse(&content)
+            .expect("presence content must be JSON for correlation field checks");
         assert_eq!(value["probeId"], "probe");
         assert_eq!(value["requestId"], "request");
         assert_eq!(value["instanceId"], "instance");
@@ -48,19 +56,24 @@ fn older_work_decoder_rejects_the_new_query_without_reinterpreting_it() {
         request_id: "r".into(),
         instance_id: "v".into(),
     };
-    let MeshWireFrame::StreamChunk { content, .. } = query.frame("task").unwrap() else {
+    let MeshWireFrame::StreamChunk { content, .. } = query
+        .frame("task")
+        .expect("the new presence query must frame before legacy decoding")
+    else {
         panic!("stream")
     };
-    let value = kiana_json::parse(&content).unwrap();
+    let value = kiana_json::parse(&content)
+        .expect("the legacy decoder must receive valid presence query JSON");
     assert!(serde_json::from_value::<LegacyMessage>(value).is_err());
-    let legacy = kiana_json::parse(r#"{"type":"approval_capability_probe_v2"}"#).unwrap();
+    let legacy = kiana_json::parse(r#"{"type":"approval_capability_probe_v2"}"#)
+        .expect("the legacy v2 capability probe fixture must be valid JSON");
     assert!(matches!(
         serde_json::from_value::<LegacyMessage>(legacy),
         Ok(LegacyMessage::ApprovalCapabilityProbeV2 {})
     ));
     let decision =
         kiana_json::parse(r#"{"type":"approval_decision","requestId":"r","decision":"once"}"#)
-            .unwrap();
+            .expect("the legacy one-time approval decision fixture must be valid JSON");
     if let Ok(LegacyMessage::ApprovalDecision {
         request_id,
         decision,
