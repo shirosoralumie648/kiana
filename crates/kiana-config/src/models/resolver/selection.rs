@@ -28,17 +28,29 @@ pub fn is_known_non_chat_model(model: &Model) -> bool {
         || id.starts_with("text-embedding-")
         || id.starts_with("omni-moderation-")
         || id.starts_with("gpt-image-")
+        || id == "gpt-realtime"
         || id.starts_with("gpt-realtime-")
+        || id == "gpt-audio"
+        || id.starts_with("gpt-audio-")
+        || id.ends_with("-tts")
+        || id.contains("-tts-")
         || id.starts_with("gpt-live-")
         || id.contains("-transcribe")
 }
 
-pub(super) fn prompt(mut result: InitialModelResult) -> InitialModelResult {
-    if result.model.is_none() {
-        result.fallback_message =
-            Some("没有可自动选择的可信模型；请配置渠道，并用 /model 或 --model 选择。".into());
+/// Explain a nonempty picker without claiming the user has no credentials.
+pub fn model_selection_hint(available: &[Model]) -> Option<String> {
+    let count = available
+        .iter()
+        .filter(|m| !is_known_non_chat_model(m))
+        .count();
+    match count {
+        0 if available.is_empty() => None,
+        0 => Some("当前渠道只有非对话模型。请添加对话模型，再用 --model 或 /model 选择。".into()),
+        _ => Some(format!(
+            "有 {count} 个可用模型，但没定用哪个。请用 --model 或 /model 选择。"
+        )),
     }
-    result
 }
 
 pub(super) fn restore_failure(provider: &str, id: &str, reason: &str) -> RestoreModelResult {
@@ -53,53 +65,79 @@ pub(super) fn restore_failure(provider: &str, id: &str, reason: &str) -> Restore
 pub(super) fn preferred<'a>(
     available: &'a [Model],
     provider: Option<&str>,
-    _runtime: &dyn ModelResolverRuntime,
-) -> Option<&'a Model> {
-    // Account catalogs are availability lists, not rankings or capability claims.
-    // Preserve an explicitly selected provider, and never let response order pick
-    // an arbitrary model from an authenticated catalog.
-    let candidates: Vec<&Model> = available
+    runtime: &dyn ModelResolverRuntime,
+) -> (Option<&'a Model>, Option<String>) {
+    let candidates = || {
+        available
+            .iter()
+            .filter(|m| provider.is_none_or(|p| m.provider == p))
+    };
+    let definitions = runtime.configured_model_ids();
+    let mut configured = definitions
         .iter()
-        .filter(|m| provider.is_none_or(|p| m.provider == p))
-        .collect();
+        .filter_map(|(p, id)| candidates().find(|m| &m.provider == p && &m.id == id && usable(m)));
+    if let Some(model) = configured.next() {
+        let notice = configured.next().map(|_| {
+            let id: String = model.id.chars().filter(|c| !c.is_control()).collect();
+            format!("用的是 {id}，可以用 /model 换。")
+        });
+        return (Some(model), notice);
+    }
+    // Account catalogs establish availability, never ranking.
     for (preferred_provider, id) in DEFAULT_MODEL_PER_PROVIDER.iter() {
-        if let Some(model) = candidates.iter().copied().find(|model| {
-            model.provider == *preferred_provider && model.id == *id && eligible(model, true)
+        if let Some(model) = candidates().find(|model| {
+            model.provider == *preferred_provider
+                && model.id == *id
+                && eligible(model, true, runtime)
         }) {
-            return Some(model);
+            return (Some(model), None);
         }
     }
-    candidates
-        .into_iter()
-        .filter(|model| eligible(model, false))
-        .min_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)))
+    let model = candidates()
+        .filter(|model| eligible(model, false, runtime))
+        .min_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
+    let notice = model.is_none().then(|| {
+        model_selection_hint(available).unwrap_or_else(|| {
+            "没有可自动选择的可信模型；请配置渠道，并用 /model 或 --model 选择。".into()
+        })
+    });
+    (model, notice)
 }
 
-fn eligible(model: &Model, recommended: bool) -> bool {
-    let tools = model
+fn tools(model: &Model) -> Option<bool> {
+    model
         .compat
         .as_ref()
         .and_then(|c| c.get("supportsTools"))
-        .and_then(|v| v.as_bool());
-    // The generated chat catalog is evidence of chat support; a sparse
-    // gateway row defaults to text and cannot establish that fact by itself.
-    let known_chat = kiana_ai::providers::all::get_builtin_model(&model.provider, &model.id)
-        .is_some_and(|seed| {
-            seed.api == model.api
-                && seed.base_url.trim_end_matches('/') == model.base_url.trim_end_matches('/')
-        });
+        .and_then(|v| v.as_bool())
+}
 
-    known_chat
-        && !is_known_non_chat_model(model)
+fn usable(model: &Model) -> bool {
+    !is_known_non_chat_model(model)
         && model
             .model_type
             .is_none_or(|t| t == kiana_ai::types::ModelType::Chat)
+        && (model.input.is_empty()
+            || model
+                .input
+                .contains(&kiana_ai::types::ModelInputModality::Text))
+        && tools(model) != Some(false)
+}
+
+fn eligible(model: &Model, recommended: bool, runtime: &dyn ModelResolverRuntime) -> bool {
+    let known_chat = kiana_ai::providers::all::get_builtin_model(&model.provider, &model.id)
+        .is_some_and(|seed| {
+            seed.api == model.api
+                && (seed.base_url.trim_end_matches('/') == model.base_url.trim_end_matches('/')
+                    || (recommended && runtime.configured_endpoint(model)))
+        });
+    known_chat
+        && usable(model)
         && model
             .input
             .contains(&kiana_ai::types::ModelInputModality::Text)
         && model.context_window.is_some_and(|n| n >= 16_384)
-        && tools != Some(false)
-        && (recommended || tools == Some(true))
+        && (recommended || tools(model) == Some(true))
 }
 
 pub(super) fn custom_model(
@@ -244,4 +282,19 @@ fn join_notice(first: Option<String>, second: String) -> String {
         Some(existing) if !existing.is_empty() => format!("{existing}. {second}"),
         _ => second,
     }
+}
+
+pub(super) fn combined(
+    options: &super::FindInitialModelOptions<'_>,
+    settings: Option<&Settings>,
+) -> InitialModelResult {
+    let (mut result, notice) = super::find_initial_model_for_session(options, settings);
+    if let Some(mut message) = notice {
+        if let Some(warning) = result.fallback_message {
+            message.push(' ');
+            message.push_str(&warning);
+        }
+        result.fallback_message = Some(message);
+    }
+    result
 }

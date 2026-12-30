@@ -59,6 +59,14 @@ pub(crate) struct AppendTransactionMarker {
     leaf_selected: bool,
 }
 
+/// Both views are lazy and expire together, even when a message append can
+/// extend the projection. Marker-only readers never need to clone messages.
+#[derive(Debug, Default)]
+struct BranchCache {
+    entries: Option<Arc<[SessionEntry]>>,
+    custom_ids: Option<Arc<[String]>>,
+}
+
 /// 会话管理器。
 ///
 /// 职责：持有会话文件的全部条目（`file_entries`）与派生索引（`by_id`、标签表、leaf
@@ -120,7 +128,7 @@ pub struct SessionManager {
     needs_migration: bool,
     /// 最近一次构建的会话投影。结构变化或仍有借用的快照需要重新构建。
     projection_cache: Mutex<Option<Arc<SessionProjection>>>,
-    active_branch_cache: Mutex<Option<Arc<[SessionEntry]>>>,
+    active_branch_cache: Mutex<Option<BranchCache>>,
 }
 
 impl Clone for SessionManager {
@@ -249,5 +257,38 @@ impl ReadonlySessionManager for SessionManager {
     }
     fn get_session_name(&self) -> Option<String> {
         SessionManager::get_session_name(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_agent_core::AgentMessage;
+    use kiana_ai::types::{AssistantMessage, Message};
+
+    #[test]
+    fn marker_queries_reuse_ids_without_materializing_the_transcript() {
+        let mut manager = SessionManager::in_memory(".", None, None).unwrap();
+        manager.append_custom_entry("marker", None).unwrap();
+        let cached_ids = || {
+            assert_eq!(manager.current_branch_custom_entries().count(), 1);
+            let cache = manager.active_branch_cache.lock().unwrap();
+            let branch = cache.as_ref().unwrap();
+            assert!(branch.entries.is_none());
+            Arc::clone(branch.custom_ids.as_ref().unwrap())
+        };
+        assert!(Arc::ptr_eq(&cached_ids(), &cached_ids()));
+        let full = manager.current_branch_shared();
+        assert_eq!(manager.current_branch_custom_entries().count(), 1);
+        assert!(Arc::ptr_eq(&full, &manager.current_branch_shared()));
+        drop(manager.build_session_projection_shared());
+        manager
+            .append_message(AgentMessage::Standard(Message::Assistant(
+                AssistantMessage::default(),
+            )))
+            .unwrap();
+        assert!(manager.active_branch_cache.lock().unwrap().is_none());
+        assert_eq!(manager.current_branch_shared().len(), 2);
+        assert_eq!(manager.current_branch_custom_entries().count(), 1);
     }
 }

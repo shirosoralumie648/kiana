@@ -99,9 +99,8 @@ fn a_full_desk_preserves_live_tickets_and_the_latest_result() {
             let request=serde_json::from_value(json!({"id":format!("job{i}"),"action":{
                 "type":"message","text":"a".repeat(4096),"acceptanceCriteria":vec!["b".repeat(512);8]
             }})).unwrap();
-            let (state, _) = apply(&store, &pool, request, i).await.unwrap();
-            let id = state.tickets.last().unwrap().task_id.clone();
-            confirm_no_time_and_choose(&store, &pool, &id, &format!("confirm{i}"), i).await;
+            let (_, frames) = apply(&store, &pool, request, i).await.unwrap();
+            assert_eq!(frames.len(), 1);
         }
         let task = store.load().await.unwrap().tickets[0].task_id.clone();
         let frame = Frame::TaskResult {

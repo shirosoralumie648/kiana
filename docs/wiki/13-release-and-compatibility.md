@@ -71,6 +71,8 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新增执行证据时，单条 Run 版本由 v1 升为 v2，账本文档和 Work 信封版本不变。旧 Run 及进程丢失的中断记录缺少执行证据时，保持原终态和验收结果，动作是否发生仍未知。首次保存带执行证据的工单回执时，项目组合升到 v11。旧版项目组合读取器会拒绝 v11，旧版 Work 读取器无法保留新增事实。升级前备份项目会话和项目组合，并停止旧程序写入。回退使用升级前的备份。
 
+项目管家收到的 Worker 终态新增 Rust 枚举值 `SubagentStopReason::ApprovalExpired`，穷举匹配需补这一项。Work 账本沿用已有的 `approval_expired` 停止码，工单回执仍以 `permission_denied` 阻止自动重试。项目组合首次写入带审批过期原因（`reasonCode` 为 `approval_expired`）的当前或历史回执时升到 v12。旧回执不补写原因。旧程序无法读取 v12，回退前请恢复升级前的备份。
+
 显式迁移到 v3 账本时，这些事实保留在迁移备份中。v3 活动投影仍只读取原有终态。
 
 新回执只保存与原 Work、Run 和工单合同匹配的执行证据。运行器正常结束时仍以账本的独立验收记录为准。模型失败只保存固定类别及主机证实的动作状态。独立 token 上限只保存该运行实际获配和消耗的额度，以及停止时已开始的模型轮数。现有回执与历史回执使用相同的校验规则。
@@ -88,6 +90,10 @@ Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新�
 网关模型发现缓存使用 `gateway:v2` 身份。旧缓存不会按相同地址直接复用。可在联网时按当前身份重新发现。安装包无需单独部署浏览器资源，个人工作台网页随 CLI 编译。该界面不增加公网监听、远端控制能力或通用主机协议路由。
 
 Rust 源码中直接构造 `kiana_ai::types::Usage` 或 `SessionStatsTokens` 完整结构体的调用方需补 `cache_read_evidence: None` 或使用默认字段展开；新字段为可选，缺省代表历史未知。旧 JSON 可由新版读取，新字段在缺省时不写出；旧版读取新证据的保留能力取决于客户端，不应交替写入。会话 v3 升级 v4 前备份原件。协议流中的用量仍由 SDK 以通用 JSON 承载；独立 headless 结果差分不提供证据。
+
+## Rust 测试与评测代码兼容
+
+直接依赖仓库源码的 Rust 调用方，构造 `kiana_ai::providers::mock::MockStep::Respond` 时需传入 `Box::new(response)`，按值匹配后用 `*response` 取出 `MockResponse`。`MockTrajectory::push(response)` 和 `MockStep::from(response)` 仍接收原值。该类型未通过三个 SDK 导出，协议和存盘格式不变。
 
 ## 账号审批回执兼容（在做 #784）
 
@@ -318,6 +324,10 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 ## Headless 明确拒答
 
 `json` 与 `stream-json` 的终态在模型明确拒答时报告失败，并以可选 `content_blocks` 按顺序提供 `kind`（`text` 或 `refusal`）和 `text`，保留正文与拒答的边界；`text` 是展示文本，可能含拒答前缀；未拒答时维持既有载荷。停止原因仍保留上游原因，旧 JSON 客户端可忽略新增字段；Rust 源码中直接构造 `ResultObject` 的 struct literal 需要补充该字段。当前调用未产生 assistant 时不沿用上一轮的拒答和文本。内建会话从本次完成事件读取消息；旧的自定义宿主若未实现本轮消息接口，只在同一会话的旧消息前缀不变时识别追加消息，若调用中改写或压缩历史，无法确认本次消息时终态返回失败且文本为空。
+
+## Rust 扩展的工具输入（#1167）
+
+`kiana_ext_api::tool_types` 里的内置工具输入和 `ReplaceEdit` 用 `extra` 保留其余参数。它们在 JSON 里仍按原名放在同一层，JS 扩展可以直接读写 `event.input.workdir` 等字段。Rust 代码用完整结构体字面量构造这些输入时，需补 `..Default::default()`，替换文本也可用 `ReplaceEdit::new(old, new)`。旧版能读取原有字段，经过旧版扩展回调时仍可能丢失新增参数。
 
 ## 兼容性责任矩阵
 

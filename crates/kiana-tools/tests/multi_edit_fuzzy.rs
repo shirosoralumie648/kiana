@@ -2,14 +2,7 @@ use kiana_ext_api::tool_types::ReplaceEdit;
 use kiana_tools::multi_edit::{EditStrategy, FileEditOutcome, plan_file_edits};
 
 fn plan(original: &str, old: &str, new: &str) -> FileEditOutcome {
-    plan_file_edits(
-        "fixture.py",
-        original,
-        &[ReplaceEdit {
-            old_text: old.to_owned(),
-            new_text: new.to_owned(),
-        }],
-    )
+    plan_file_edits("fixture.py", original, &[ReplaceEdit::new(old, new)])
 }
 
 #[test]

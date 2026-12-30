@@ -1150,12 +1150,12 @@ fn input_timeout(params: &JsonValue) -> Option<f64> {
 fn parse_tool_input(params: &JsonValue) -> BashToolInput {
     BashToolInput {
         command: params
-            .as_object()
-            .and_then(|object| object.get("command"))
+            .get("command")
             .and_then(JsonValue::as_str)
             .unwrap_or_default()
             .to_string(),
         timeout: input_timeout(params),
+        ..BashToolInput::default()
     }
 }
 

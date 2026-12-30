@@ -1,4 +1,4 @@
-//! Confirm a full rule reread only when its actual tool result is in the request.
+//! Confirm a full rule reread or initial nested overlay only from the outgoing request.
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -9,6 +9,13 @@ pub(super) struct RereadConfirmation {
 }
 
 impl Core {
+    pub(super) fn nested_overlay(&self, path: &str) -> Option<AgentMessage> {
+        lock(&self.pending_instruction_overlays)
+            .iter()
+            .find(|overlay| overlay.message_key.strip_prefix("instruction:") == Some(path))
+            .map(|overlay| overlay.message.clone())
+    }
+
     pub(super) fn reread_paths_in_request(
         &self,
         context: &kiana_ai::types::TranscriptContext,
@@ -19,6 +26,30 @@ impl Core {
         }
         let files = self.instruction_snapshot().files;
         let mut confirmed = Vec::new();
+        // Never use a historical overlay to clear an outstanding update. Newly
+        // discovered files enter the same post-response confirmation as rereads.
+        for file in &files {
+            if file.truncated
+                || snapshot
+                    .instructions
+                    .iter()
+                    .any(|old| old.path == file.path)
+                || snapshot
+                    .pending_instructions
+                    .iter()
+                    .any(|pending| pending.path == file.path)
+            {
+                continue;
+            }
+            let Some(AgentMessage::Standard(overlay)) = self.nested_overlay(&file.path) else {
+                continue;
+            };
+            if context.0.messages.contains(&overlay)
+                && matches!(self.read_instruction(&file.path, Some(file.origin)), InstructionRead::Allowed(current) if current == file.content)
+            {
+                confirmed.push((file.path.clone(), file.content.clone()));
+            }
+        }
         for pending in &snapshot.pending_instructions {
             let (true, Some(target), Some(notice_key)) = (
                 pending.requires_reread,

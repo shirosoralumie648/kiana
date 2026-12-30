@@ -1492,6 +1492,14 @@ async fn unsettled_accounting_stops_dispatch_and_survives_reopen() {
     assert_eq!(*calls.borrow(), 1);
 }
 
+fn invoice(cost_usd: f64, tokens: u64) -> VerifiedBill<'static> {
+    VerifiedBill {
+        cost_usd,
+        tokens,
+        source: "invoice",
+    }
+}
+
 #[test]
 fn manual_accounting_requires_current_trusted_observation_and_preserves_it() {
     use super::store::BatchPartialAccounting;
@@ -1509,7 +1517,7 @@ fn manual_accounting_requires_current_trusted_observation_and_preserves_it() {
     store.save_item(&spec.batch_id, &item).unwrap();
     assert!(
         store
-            .settle_accounting(&spec.batch_id, 1, 2, "42", 0.5, 9, "invoice")
+            .settle_accounting(&spec.batch_id, 1, 2, "42", invoice(0.5, 9))
             .is_err()
     );
     item.partial_accounting = Some(BatchPartialAccounting {
@@ -1522,30 +1530,30 @@ fn manual_accounting_requires_current_trusted_observation_and_preserves_it() {
     store.save_item(&spec.batch_id, &item).unwrap();
     assert!(
         store
-            .settle_accounting(&spec.batch_id, 1, 1, "42", 0.5, 9, "invoice")
+            .settle_accounting(&spec.batch_id, 1, 1, "42", invoice(0.5, 9))
             .is_err()
     );
     assert!(
         store
-            .settle_accounting(&spec.batch_id, 1, 2, "42", 0.2, 9, "invoice")
+            .settle_accounting(&spec.batch_id, 1, 2, "42", invoice(0.2, 9))
             .is_err()
     );
     assert!(
         store
-            .settle_accounting(&spec.batch_id, 1, 2, "42", 0.5, 7, "invoice")
+            .settle_accounting(&spec.batch_id, 1, 2, "42", invoice(0.5, 7))
             .is_err()
     );
     assert!(
         store
-            .settle_accounting(&spec.batch_id, 1, 2, "42", f64::NAN, 9, "invoice")
+            .settle_accounting(&spec.batch_id, 1, 2, "42", invoice(f64::NAN, 9))
             .is_err()
     );
     store
-        .settle_accounting(&spec.batch_id, 1, 2, "42", 0.5, 9, "invoice")
+        .settle_accounting(&spec.batch_id, 1, 2, "42", invoice(0.5, 9))
         .unwrap();
     assert!(
         store
-            .settle_accounting(&spec.batch_id, 1, 2, "42", 0.5, 9, "invoice")
+            .settle_accounting(&spec.batch_id, 1, 2, "42", invoice(0.5, 9))
             .is_err()
     );
     let item = store.load_items(&spec).unwrap().remove(0);
@@ -1594,7 +1602,7 @@ async fn corrupted_manual_settlement_blocks_reviewed_retry_after_reopen() {
     });
     store.save_item(&spec.batch_id, &item).unwrap();
     store
-        .settle_accounting(&spec.batch_id, 1, 1, "42", 0.5, 9, "invoice")
+        .settle_accounting(&spec.batch_id, 1, 1, "42", invoice(0.5, 9))
         .unwrap();
     store
         .review_manual_delivery(&spec.batch_id, 1, 1, "none", "missing")

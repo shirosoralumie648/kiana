@@ -31,7 +31,7 @@
 //! 1. A：解析 cwd / agentDir，组装 SettingsManager / SessionManager / DefaultResourceLoader，
 //!    然后计算会话环境并创建 ModelRuntime（外部提供 loader 时不 reload、不打点）；
 //! 2. B：从会话 branch 恢复上次的模型与 thinking level；恢复不了或没有历史会话时走
-//!    `find_initial_model_with_settings`，差异写进 `model_fallback_message`；
+//!    `find_initial_model_for_session`，差异写进 `model_fallback_message`；
 //! 3. C-D：确定 thinking level 与工具名单（允许 / 排除 / `+name`-`-name` 修饰符）；
 //! 4. E-F：包装 convertToLlm（图片屏蔽）、创建 CacheWarmer 与各钩子闭包；
 //! 5. H：构造 `Agent`（`initial_state.tools` 恒为空、`system_prompt` 恒为 `""`，
@@ -83,7 +83,7 @@ use kiana_config::cache::warmer::{
 };
 use kiana_config::client_identity::get_client_identity;
 use kiana_config::logging::{LogLevel, log};
-use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model_with_settings};
+use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model_for_session};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::env::EffectiveEnv;
 use kiana_config::settings::schema::{SteeringMode, TransportSetting};
@@ -342,6 +342,15 @@ pub async fn create_agent_session(
     Box::pin(create_agent_session_with_env(options, None, None)).await
 }
 
+fn append_model_notice(message: &mut Option<String>, notice: String) {
+    if let Some(existing) = message {
+        existing.push_str(". ");
+        existing.push_str(&notice);
+    } else {
+        *message = Some(notice);
+    }
+}
+
 pub(crate) async fn create_agent_session_with_env(
     options: CreateAgentSessionOptions,
     services_env: Option<Arc<EffectiveEnv>>,
@@ -538,7 +547,7 @@ pub(crate) async fn create_agent_session_with_env(
     if model.is_none() && !skip_default_model_discovery {
         // 默认发现只在"没有可恢复模型"时兜底；scoped_models 传空是因为
         // 交互模式的 Ctrl+P 循环列表不应影响首模型选择（spec 阶段 B11）。
-        let result = find_initial_model_with_settings(
+        let (result, selection_notice) = find_initial_model_for_session(
             &FindInitialModelOptions {
                 scoped_models: &[],
                 is_continuing: has_existing_session,
@@ -548,23 +557,21 @@ pub(crate) async fn create_agent_session_with_env(
                 model_thinking_levels: None,
                 model_runtime: &model_runtime,
             },
-            &settings,
-        )
-        .await;
+            Some(&settings),
+        );
         model = result.model;
-        discovered_thinking = Some((result.thinking_level, result.fallback_message));
-        match &model {
-            None => {
-                model_fallback_message = discovered_thinking
-                    .as_ref()
-                    .and_then(|(_, warning)| warning.clone())
-                    .or_else(|| Some(format_no_models_available_message()));
+        if let Some(found) = &model {
+            discovered_thinking = Some((result.thinking_level, result.fallback_message));
+            if let Some(existing) = &mut model_fallback_message {
+                existing.push_str(&format!(". Using {}/{}", found.provider, found.id));
             }
-            Some(found) => {
-                if let Some(existing) = &mut model_fallback_message {
-                    existing.push_str(&format!(". Using {}/{}", found.provider, found.id));
-                }
+            if let Some(notice) = selection_notice {
+                append_model_notice(&mut model_fallback_message, notice);
             }
+        } else {
+            model_fallback_message = selection_notice
+                .or(result.fallback_message)
+                .or_else(|| Some(format_no_models_available_message()));
         }
     }
 
@@ -606,12 +613,7 @@ pub(crate) async fn create_agent_session_with_env(
                 (level, warning)
             };
             if let Some(warning) = warning {
-                if let Some(message) = &mut model_fallback_message {
-                    message.push_str(". ");
-                    message.push_str(&warning);
-                } else {
-                    model_fallback_message = Some(warning);
-                }
+                append_model_notice(&mut model_fallback_message, warning);
             }
             clamp_thinking_level(found, level)
         }

@@ -46,13 +46,18 @@ async fn next_system_message(harness: &Harness) -> SystemMessage {
     next_plan_request(harness).await.0
 }
 
-async fn next_plan_request(harness: &Harness) -> (SystemMessage, String) {
+async fn next_plan_request(harness: &Harness) -> (SystemMessage, String, Vec<String>) {
     let captured = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&captured);
     harness.set_responses(vec![FauxResponseStep::message_factory(move |input| {
         let sink = Arc::clone(&sink);
         let context = input.context.as_context();
         let system = get_current_system_message(&context.messages);
+        // Prompt notes are request overlays, not user turns in session.messages().
+        let notes = common::user_texts_in_context(context)
+            .into_iter()
+            .filter(|text| text.starts_with("Session context changed"))
+            .collect();
         let reminder = context
             .messages
             .iter()
@@ -67,7 +72,7 @@ async fn next_plan_request(harness: &Harness) -> (SystemMessage, String) {
             })
             .unwrap_or_default();
         async move {
-            *sink.lock().unwrap() = system.map(|s| (s, reminder));
+            *sink.lock().unwrap() = system.map(|s| (s, reminder, notes));
             faux_assistant_message("Done", Default::default())
         }
     })]);
@@ -158,7 +163,11 @@ async fn permission_and_plan_changes_keep_the_cached_system_prompt_prefix() {
         let first = next_system_message(&harness).await;
 
         harness.session.set_permission_mode(PermissionMode::ReadOnly);
-        let after_permission_change = next_system_message(&harness).await;
+        let (after_permission_change, _, notes) = next_plan_request(&harness).await;
+        assert!(
+            notes.iter().any(|note| note.contains("Permission mode: read-only — ")),
+            "{notes:?}"
+        );
         assert_eq!(
             first.sections, after_permission_change.sections,
             "changing permission mode must append context instead of rewriting the cached system prompt"
@@ -166,17 +175,12 @@ async fn permission_and_plan_changes_keep_the_cached_system_prompt_prefix() {
 
         harness.session.set_permission_mode(PermissionMode::Default);
         harness.session.enter_plan_mode().expect("enter plan mode");
-        let after_plan_change = next_system_message(&harness).await;
+        let (after_plan_change, reminder, _) = next_plan_request(&harness).await;
         assert_eq!(
             first.sections, after_plan_change.sections,
             "entering plan mode must preserve the cached system prompt prefix"
         );
-        assert!(harness
-            .session
-            .messages()
-            .iter()
-            .any(|message| common::get_message_text(message)
-                .contains("Session context changed")));
+        assert!(reminder.contains("You are in plan mode."), "{reminder}");
         harness.cleanup();
     })
     .await;
@@ -206,7 +210,7 @@ async fn system_guidance_is_static_and_reminders_follow_policy() {
                 ..Default::default()
             }).await;
             harness.session.set_plan_state(plan(active));
-            let (message,reminder) = next_plan_request(&harness).await;
+            let (message, reminder, _) = next_plan_request(&harness).await;
             let section = planning_text(&message).unwrap();
             assert!(!section.contains("plan mode.") && !section.contains("Current plan steps"));
             assert!(section.starts_with("<planning>\n"));
@@ -285,7 +289,7 @@ async fn plan_guidance_only_names_declared_control_tools() {
             })
             .await;
             harness.session.set_plan_state(plan(true));
-            let (_, reminder) = next_plan_request(&harness).await;
+            let (_, reminder, _) = next_plan_request(&harness).await;
             assert!(reminder.contains("You are in plan mode."), "{excluded:?}");
             assert_eq!(
                 reminder.contains("`AskUserQuestion`"),
@@ -410,13 +414,20 @@ async fn planning_prompt_is_byte_stable_and_reports_removed_tools() {
                 .filter(|name| name != "update_plan")
                 .collect(),
         );
-        let message = next_system_message(&harness).await;
+        let (message, _, notes) = next_plan_request(&harness).await;
+        assert_eq!(first_request.sections, message.sections);
+        assert_eq!(
+            get_system_message_text(&first_request),
+            get_system_message_text(&message)
+        );
         assert!(planning_text(&message).is_some());
         assert!(get_system_message_text(&message).contains("<planning>"));
         assert!(
-            harness.session.messages().iter().any(
-                |message| common::get_message_text(message).contains("Session context changed")
-            )
+            notes.iter().any(|note| note.lines().any(|line| {
+                line.strip_prefix("Tools removed: ")
+                    .is_some_and(|tools| tools.split(", ").any(|name| name == "update_plan"))
+            })),
+            "{notes:?}"
         );
         harness.cleanup();
     })

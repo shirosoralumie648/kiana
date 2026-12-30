@@ -234,14 +234,14 @@ pub type MockResponder = Arc<dyn Fn(&MockRequestRecord) -> MockResponse + Send +
 #[derive(Clone)]
 pub enum MockStep {
     /// 固定响应。
-    Respond(MockResponse),
+    Respond(Box<MockResponse>),
     /// 按请求动态生成响应。
     Dynamic(MockResponder),
 }
 
 impl From<MockResponse> for MockStep {
     fn from(response: MockResponse) -> Self {
-        MockStep::Respond(response)
+        MockStep::Respond(Box::new(response))
     }
 }
 
@@ -281,7 +281,7 @@ impl MockTrajectory {
 
     /// 追加一条文本响应。
     pub fn then_text(self, text: impl Into<String>) -> Self {
-        self.push(MockStep::Respond(MockResponse::text(text)))
+        self.push(MockResponse::text(text))
     }
 }
 
@@ -706,7 +706,7 @@ impl MockLlm {
             .and_then(|options| options.base.signal.clone());
         spawn_forward(async move {
             let response = match step {
-                Some(MockStep::Respond(response)) => response,
+                Some(MockStep::Respond(response)) => *response,
                 Some(MockStep::Dynamic(responder)) => responder(&record),
                 None => MockResponse::text(format!(
                     "No more mock responses queued for trajectory \"{}\"",
@@ -1214,7 +1214,7 @@ mod tests {
         admin.register(
             "dynamic",
             MockTrajectory::new()
-                .push(MockStep::Respond(MockResponse::text("start")))
+                .push(MockResponse::text("start"))
                 .push(MockStep::dynamic(|request: &MockRequestRecord| {
                     if request.last_user_text().contains("FAILED") {
                         MockResponse::text("fixed")
@@ -1441,18 +1441,16 @@ mod tests {
         let admin = MockLlmAdmin::new();
         admin.register(
             "explicit",
-            MockTrajectory::new().push(MockStep::Respond(MockResponse::text("ok").with_usage(
-                Usage {
-                    input: 10,
-                    output: 5,
-                    total_tokens: 15,
-                    cost: UsageCost {
-                        total: 0.25,
-                        ..Default::default()
-                    },
-                    ..Usage::default()
+            MockTrajectory::new().push(MockResponse::text("ok").with_usage(Usage {
+                input: 10,
+                output: 5,
+                total_tokens: 15,
+                cost: UsageCost {
+                    total: 0.25,
+                    ..Default::default()
                 },
-            ))),
+                ..Usage::default()
+            })),
         );
         let handle = admin
             .provider("explicit", MockModelOptions::default())

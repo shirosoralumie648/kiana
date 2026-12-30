@@ -1204,10 +1204,7 @@ mod tests {
     use super::*;
 
     fn edit(old: &str, new: &str) -> ReplaceEdit {
-        ReplaceEdit {
-            old_text: old.to_string(),
-            new_text: new.to_string(),
-        }
+        ReplaceEdit::new(old, new)
     }
 
     fn apply(content: &str, edits: &[ReplaceEdit]) -> FileEditPlan {

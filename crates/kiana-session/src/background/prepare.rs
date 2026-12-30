@@ -19,6 +19,7 @@ impl BackgroundTaskManager {
     pub(super) async fn prepare(
         self: &Arc<Self>,
         spec: BackgroundTaskSpec,
+        host: Option<CancellationToken>,
         abort_on_cancel: bool,
         initial_status: BackgroundTaskStatus,
     ) -> Result<PreparedTask, BackgroundTaskError> {
@@ -36,6 +37,10 @@ impl BackgroundTaskManager {
             &spec.parent_session_id,
             &spec.parent_turn_id,
             charge_source,
+            // 与任务、付费许可共用同一个子 token，取消从排队起就能同步送达，不能反向取消宿主。
+            host.as_ref()
+                .map(CancellationToken::child_token)
+                .unwrap_or_default(),
         )?;
         let grant_guard = GrantGuard {
             manager: Arc::clone(self),

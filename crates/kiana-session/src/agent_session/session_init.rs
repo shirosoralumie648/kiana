@@ -27,7 +27,8 @@ impl AgentSession {
         if let Some(schema) = &config.structured_output_schema {
             validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self::new_with_env(config, None, false, None, false, (true, true))
+        let init = Self::new_with_env(config, None, false, None, false, (true, true));
+        Box::pin(init)
             .now_or_never()
             .expect("synchronous session initialization")
             .unwrap_or_else(|error| panic!("{error}"))
@@ -47,16 +48,14 @@ impl AgentSession {
         {
             excluded.extend(TASK_TOOL_FAMILY[1..].iter().map(ToString::to_string));
         }
-        let core = Arc::new(
-            Core::new(
-                config,
-                effective_env,
-                warn_prebuilt_runtime,
-                remote_tools,
-                background_probe,
-            )
-            .await?,
-        );
+        let core = Box::pin(Core::create_shared(
+            config,
+            effective_env,
+            warn_prebuilt_runtime,
+            remote_tools,
+            background_probe,
+        ))
+        .await?;
         let resource_loader_id = wiring::configure_core(&core, takeover_overrides);
         core.install_structured_output_finish_turn();
         core.install_agent_hooks();
@@ -227,23 +226,7 @@ impl AgentSession {
                 details: options.message.details,
                 timestamp: now_ms() as f64,
             };
-            // TS: `this.sendCustomMessage(...).catch(err => runner.emitError(...))`：不阻塞
-            // 调用方，但失败必须走扩展错误通道。
-            let error_runner = core.runner();
-            spawn_local_dispatch(async move {
-                if let Err(error) = core
-                    .send_custom_message(message, options.trigger_turn, options.deliver_as)
-                    .await
-                    && let Some(runner) = error_runner
-                {
-                    runner.emit_error(ExtensionError {
-                        extension_path: "<runtime>".to_string(),
-                        event: "send_message".to_string(),
-                        error: error.to_string(),
-                        stack: None,
-                    });
-                }
-            });
+            core.send_extension_message(message, options.trigger_turn, options.deliver_as);
         });
         let send_user_id = session_id;
         let send_user_message: kiana_ext_api::types::SendUserMessageHandler =

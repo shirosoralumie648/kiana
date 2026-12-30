@@ -45,9 +45,15 @@ impl WorkProposal {
         Ok(())
     }
 
+    // Account plans can require manual confirmation, never schedule a
+    // dependency on another job or assert that an event already happened.
+    pub(super) fn waits_for_confirmation(&self) -> bool {
+        self.after == ["user_confirmation"]
+    }
+
     pub(super) fn validate_account(&self) -> Result<(), Error> {
         self.validate().map_err(|_| Error::Invalid)?;
-        if !self.after.is_empty()
+        if (!self.after.is_empty() && !self.waits_for_confirmation())
             || self.access.is_none()
             || self.reason.is_none()
             || !safe_criteria(&self.acceptance_criteria)

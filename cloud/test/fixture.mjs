@@ -37,6 +37,15 @@ export async function waitFor(check, ms = 12000) {
   throw Error('Timed out waiting for ' + String(check).slice(0,100));
 }
 
+// For sequential exchanges, assert the next frame without scanning past errors.
+export async function expectWork(socket,taskId,expected) {
+  await waitFor(()=>socket.messages.length,6000);
+  const frame=socket.messages.shift();
+  assert.equal(frame.type,'stream_chunk');
+  assert.equal(frame.taskId,taskId);
+  assert.deepEqual(JSON.parse(frame.content),expected);
+}
+
 async function github(workerOrigin) {
   const flows = new Map();
   const access = new Map();

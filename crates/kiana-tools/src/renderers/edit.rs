@@ -211,10 +211,7 @@ fn get_renderable_preview_input(args: Option<&JsonValue>) -> Option<(String, Vec
                 let object = item.as_object()?;
                 let old_text = object.get("oldText")?.as_str()?;
                 let new_text = object.get("newText")?.as_str()?;
-                Some(Edit {
-                    old_text: old_text.to_string(),
-                    new_text: new_text.to_string(),
-                })
+                Some(Edit::new(old_text, new_text))
             })
             .collect();
         if let Some(edits) = parsed {
@@ -224,13 +221,7 @@ fn get_renderable_preview_input(args: Option<&JsonValue>) -> Option<(String, Vec
 
     let old_text = args.get("oldText").and_then(JsonValue::as_str)?;
     let new_text = args.get("newText").and_then(JsonValue::as_str)?;
-    Some((
-        path,
-        vec![Edit {
-            old_text: old_text.to_string(),
-            new_text: new_text.to_string(),
-        }],
-    ))
+    Some((path, vec![Edit::new(old_text, new_text)]))
 }
 
 /// `JSON.stringify({ path, edits })`。
@@ -612,13 +603,7 @@ mod preview_key_tests {
 
     #[test]
     fn preview_key_serializes_the_model_edit_shape() {
-        let input = (
-            "example".into(),
-            vec![Edit {
-                old_text: "α".into(),
-                new_text: "\n".into(),
-            }],
-        );
+        let input = ("example".into(), vec![Edit::new("α", "\n")]);
         assert_eq!(
             preview_args_key(Some(&input)).unwrap(),
             r#"{"path":"example","edits":[{"oldText":"α","newText":"\n"}]}"#

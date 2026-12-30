@@ -852,3 +852,31 @@ async fn configured_models_are_not_reported_as_unverified() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_thinking_keeps_automatic_model_choice_visible() {
+    for (settings, flags) in [
+        (json!({}), vec!["--thinking", "off"]),
+        (
+            json!({"modelThinkingLevels":{"e2e/e2e-model":"off"}}),
+            vec![],
+        ),
+    ] {
+        let workspace = create_workspace();
+        let root = workspace.path();
+        write_models(root, "https://example.invalid/v1");
+        write_json(&root.join("agent/settings.json"), &settings);
+        let mut args = flags;
+        args.extend(["--app", "agent", "-p", "/status --runtime --json"]);
+        let output = run_cli(root, &args).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr
+                .matches("用的是 e2e-model，可以用 /model 换。")
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+}

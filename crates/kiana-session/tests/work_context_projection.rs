@@ -794,7 +794,9 @@ async fn work_focus_isolates_system_messages_and_prompt_deltas_across_works_and_
 
 #[tokio::test]
 async fn background_task_notifications_do_not_leak_across_works_or_agents() {
-    use kiana_session::background::{BackgroundTaskSpec, TaskOutcome};
+    use kiana_session::background::{
+        BackgroundTaskError, BackgroundTaskSpec, ChargeSource, TaskOutcome,
+    };
 
     run(async {
         let state = tempfile::tempdir().expect("state");
@@ -885,11 +887,25 @@ async fn background_task_notifications_do_not_leak_across_works_or_agents() {
             "Work A notification must stay queued while unfocused in Agents mode"
         );
 
-        // Start an unscoped background task in Agents mode.
-        let task_agents = session
+        // Between prompts the closeout gate must still reject unknown charges.
+        let blocked = session
             .start_background_task(
                 BackgroundTaskSpec::new(session.session_id(), "turn-agents", "bash")
                     .with_description("agents-job"),
+                |_| async { panic!("an unclassified command must not run during closeout") },
+            )
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(BackgroundTaskError::CloseoutBlocked { .. })
+        ));
+
+        // The in-memory result below does no I/O and starts no paid call.
+        let task_agents = session
+            .start_background_task(
+                BackgroundTaskSpec::new(session.session_id(), "turn-agents", "bash")
+                    .with_description("agents-job")
+                    .with_charge_source(ChargeSource::LocalOnly),
                 |_ctx| async move { TaskOutcome::completed("done-from-agents") },
             )
             .await

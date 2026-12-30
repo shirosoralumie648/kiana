@@ -51,6 +51,13 @@ pub(super) struct Progress {
 }
 
 impl Receipt {
+    pub(super) fn approval_expired(&self) -> bool {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.reason_code.as_deref())
+            == Some(kiana_pm_core::reasons::APPROVAL_EXPIRED)
+    }
+
     pub(super) fn has_execution_evidence(&self) -> bool {
         self.progress
             .as_ref()
@@ -60,6 +67,7 @@ impl Receipt {
     pub(super) fn valid(&self, criteria_count: usize, version: u32) -> bool {
         use crate::subagent::work_store::WorkLifecycle;
         self.work_id > 0
+            && (version >= APPROVAL_EXPIRY_VERSION || !self.approval_expired())
             && valid_text(&self.work_uid, 128)
             && self.run_id.as_ref().is_none_or(|id| valid_text(id, 128))
             && WorkLifecycle::parse(&self.lifecycle).is_some_and(|s| s.as_str() == self.lifecycle)
@@ -85,6 +93,7 @@ impl Receipt {
                         .as_deref()
                         .is_none_or(crate::receipt::valid_revision)
                     && (p.escalated || p.blocker.is_none())
+                    && p.stop_reason != Some(crate::subagent::SubagentStopReason::ApprovalExpired)
                     && (p.stop_reason.is_none()
                         || self.run_id.is_some() && p.worker_status.as_deref() == Some("failed"))
                     && (p.check_results.is_empty()

@@ -27,7 +27,8 @@ test('云端和设备端源码固定原因类别、接单前复查与模型跟�
     assert.ok(reasons.includes(label), `reasons.rs 缺少固定文案：${label}`);
   }
   const domain = await read('cloud/src/domain.rs');
-  assert.ok(domain.includes('kiana_pm_core::reasons::is_known(reason)'));
+  assert.ok(domain.includes('kiana_pm_core::reasons::is_readiness_reason(reason)'));
+  assert.ok(reasons.includes('.filter(|reason| is_readiness_reason(reason))'));
   const devices = await read('cloud/src/service/devices.rs');
   assert.ok(devices.includes('"canAccept":online && ready'));
   assert.ok(devices.includes('kiana_pm_core::reasons::label'));

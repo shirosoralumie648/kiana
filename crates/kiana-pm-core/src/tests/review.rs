@@ -169,14 +169,8 @@ fn rework_creates_linked_ticket_and_never_rewrites_parent_record() {
         )
         .await
         .unwrap();
-        assert!(out.is_empty());
-        let child_id = format!("pm-{}-0", "rw1");
-        assert_eq!(
-            state.ticket(&child_id).unwrap().attention.as_deref(),
-            Some("choose_time")
-        );
-        let (state, out) =
-            confirm_no_time_and_choose(&store, &pool, &child_id, "rw1-confirm", 10).await;
+        let child_id = "pm-rw1-0".to_owned();
+        assert!(!state.ticket(&child_id).unwrap().time_unresolved);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].device, "runner");
         match &out[0].frame {
@@ -386,9 +380,9 @@ fn rework_keeps_objective_within_brief_limit() {
         let store = Memory::default();
         let pool = [device("runner", "gallery")];
         let text = format!("@gallery 看看 README 写了什么 {}", "a".repeat(3800));
-        let (state, _) = apply(&store, &pool, say("long", &text), 1).await.unwrap();
+        let (state, frames) = apply(&store, &pool, say("long", &text), 1).await.unwrap();
         let task_id = state.tickets[0].task_id.clone();
-        confirm_no_time_and_choose(&store, &pool, &task_id, "long-confirm", 1).await;
+        assert_eq!(frames.len(), 1);
         let failed = Frame::TaskResult {
             task_id: task_id.clone(),
             status: MeshTaskStatus::Completed,
@@ -413,7 +407,7 @@ fn rework_keeps_objective_within_brief_limit() {
         )
         .await
         .unwrap();
-        assert!(out.is_empty());
+        assert_eq!(out.len(), 1);
         let child = done
             .tickets
             .iter()
@@ -496,9 +490,9 @@ fn rework_json_table_survives_eight_failed_checks_and_duplicate_review() {
                     time: None,
                 },
             };
-            let (state, _) = apply(&store, &pool, request, 1).await.unwrap();
+            let (state, frames) = apply(&store, &pool, request, 1).await.unwrap();
             let task_id = state.tickets[0].task_id.clone();
-            confirm_no_time_and_choose(&store, &pool, &task_id, "table-confirm", 1).await;
+            assert_eq!(frames.len(), 1);
             let checks: Vec<_> = (0..count)
                 .map(|_| json!({"family":"file_exists", "status":"failed"}))
                 .collect();

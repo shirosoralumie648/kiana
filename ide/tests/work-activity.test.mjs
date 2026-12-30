@@ -139,8 +139,9 @@ test('Work.refresh reaches Project.render and a failure action targets its Work 
 
   project.focusWorkTicket('failed-1');
   assert.equal(visible, true);
-  assert.deepEqual(
-    messages.filter((message) => message.action === 'focusWorkTicket').at(-1),
-    { action: 'focusWorkTicket', scope: project.scope, id: 'failed-1' },
-  );
+  assert.deepEqual(messages.filter((message) => message.action === 'focusWorkTicket').at(-1), {
+    action: 'focusWorkTicket',
+    scope: project.scope,
+    id: 'failed-1',
+  });
 });

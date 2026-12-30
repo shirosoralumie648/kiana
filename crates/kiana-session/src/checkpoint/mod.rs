@@ -582,7 +582,11 @@ impl CheckpointManager {
             )
         })?;
         paths.initialize_repository()?;
-        fs::write(&paths.exclude, self.excludes_content(workdir, &paths))?;
+        kiana_core::atomic_file::write_atomic(
+            &paths.exclude,
+            self.excludes_content(workdir, &paths).as_bytes(),
+            AtomicWriteMode::PreserveOrPrivate,
+        )?;
         fs::create_dir_all(&paths.index_dir)?;
 
         let previous = read_metadata(&paths.metadata)?;

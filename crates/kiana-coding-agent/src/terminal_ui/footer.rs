@@ -173,28 +173,7 @@ pub(crate) fn draw<A: Clone + PartialEq>(
     }
     let space =
         width.saturating_sub(width_of_status(&status) + if status.is_empty() { 0 } else { 2 });
-    let mut x = 0;
-    let mut labels: Vec<String> = Vec::new();
-    let mut clickable = 0usize;
-    for hint in hints {
-        let n = hint.width();
-        if hint.key.is_some() && clickable == 4 {
-            continue;
-        }
-        if x + n > space {
-            continue;
-        }
-        if let Some(key) = hint.key {
-            let group = format!("{key} {}", hint.label);
-            hits.shortcuts(x, row, &group, bind_hint);
-            labels.push(theme.key(key, &hint.label));
-            clickable += 1;
-        } else {
-            labels.push(theme.ink(Hint, &hint.label));
-        }
-        x += n + KEY_GAP.len();
-    }
-    let left = labels.join(KEY_GAP);
+    let left = draw_shortcuts(theme, (space, row), hits, hints, 4, bind_hint);
     let right = status
         .iter()
         .map(|item| theme.ink(item.color, &item.label))
@@ -212,6 +191,38 @@ pub(crate) fn draw<A: Clone + PartialEq>(
         x += n + visible_width(STATUS_GAP);
     }
     text
+}
+
+pub(crate) fn draw_shortcuts<A: Clone + PartialEq>(
+    theme: Theme,
+    (space, row): (usize, usize),
+    hits: &mut Hits<A>,
+    hints: &[Shortcut<'_>],
+    limit: usize,
+    bind_hint: fn(&str) -> Option<A>,
+) -> String {
+    let mut x = 0;
+    let mut labels: Vec<String> = Vec::new();
+    let mut clickable = 0usize;
+    for hint in hints {
+        let n = hint.width();
+        if hint.key.is_some() && clickable == limit {
+            continue;
+        }
+        if x + n > space {
+            continue;
+        }
+        if let Some(key) = hint.key {
+            let group = format!("{key} {}", hint.label);
+            hits.shortcuts(x, row, &group, bind_hint);
+            labels.push(theme.key(key, &hint.label));
+            clickable += 1;
+        } else {
+            labels.push(theme.ink(Hint, &hint.label));
+        }
+        x += n + KEY_GAP.len();
+    }
+    labels.join(KEY_GAP)
 }
 
 #[cfg(test)]

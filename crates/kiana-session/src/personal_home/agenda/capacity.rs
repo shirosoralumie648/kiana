@@ -111,11 +111,11 @@ fn merged_windows(plan: &Plan, now: i64) -> Vec<(i64, i64)> {
     windows.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::new();
     for (start, end) in windows {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
         }
         merged.push((start, end));
     }
@@ -187,10 +187,9 @@ fn report(data: &Agenda, plan: &Plan, now: i64) -> String {
             Some(e) => {
                 if let (Some(due), Ok(deadline)) =
                     (&item.due, DateTime::parse_from_rfc3339(&e.deadline))
+                    && due != &deadline.date_naive().to_string()
                 {
-                    if due != &deadline.date_naive().to_string() {
-                        lines.push(format!("#{} 的截止日期与待办日期不一致，请核对。", item.id));
-                    }
+                    lines.push(format!("#{} 的截止日期与待办日期不一致，请核对。", item.id));
                 }
                 lines.push(format!(
                     "#{} {}：{} 分钟，截止 {}{}",

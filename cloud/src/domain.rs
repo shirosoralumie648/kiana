@@ -111,7 +111,7 @@ pub struct Ceiling {
 impl Ceiling {
     pub fn valid(&self) -> bool {
         let readiness_ok = match (self.ready, self.reason.as_deref()) {
-            (Some(false), Some(reason)) => kiana_pm_core::reasons::is_known(reason),
+            (Some(false), Some(reason)) => kiana_pm_core::reasons::is_readiness_reason(reason),
             (Some(false), None) => false,
             (_, None) => true,
             (_, Some(_)) => false,
@@ -150,6 +150,22 @@ mod tests {
         assert!(!valid_code("KIAN-00000a"));
         assert!(valid_code(&user_code()));
         assert_ne!(digest(&nonce()), digest(&nonce()));
+    }
+
+    #[test]
+    fn approval_expiry_is_a_receipt_reason_only() {
+        use kiana_pm_core::reasons::{APPROVAL_EXPIRED, is_known, not_ready_reason};
+
+        assert!(is_known(APPROVAL_EXPIRED));
+        assert_eq!(not_ready_reason("device_not_ready:approval_expired"), None);
+        assert!(
+            !Ceiling {
+                ready: Some(false),
+                reason: Some(APPROVAL_EXPIRED.into()),
+                ..Default::default()
+            }
+            .valid()
+        );
     }
 
     #[test]

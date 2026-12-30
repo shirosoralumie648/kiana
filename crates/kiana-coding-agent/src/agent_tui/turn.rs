@@ -189,7 +189,12 @@ impl Ui {
             self.session.extension_runner().get_command(name).is_some()
         });
         if !extension && readonly_commands::selected_model_id(&self.session).is_none() {
-            return Err("尚未选择对话模型。用 /model 查看可用模型，/runtime 核对配置。".into());
+            return Err(kiana_config::models::resolver::model_selection_hint(
+                &self.session.model_runtime().get_available_snapshot(),
+            )
+            .unwrap_or_else(|| {
+                "尚未选择对话模型。用 /model 查看可用模型，/runtime 核对配置。".into()
+            }));
         }
         if self.approval.is_some() {
             return Err("请先完成计划确认。".into());

@@ -4,10 +4,6 @@ mod actions;
 mod navigate;
 
 impl Ui {
-    fn show_help(&mut self) {
-        self.help = Some(crate::terminal_ui::help::Help::localized(true, self.locale));
-    }
-
     pub(super) async fn key(&mut self, k: &str) -> Result<()> {
         let previous = self.quit_confirmation.take();
         if let Some(help) = &mut self.help {

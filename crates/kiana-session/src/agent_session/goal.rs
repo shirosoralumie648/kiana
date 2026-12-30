@@ -570,6 +570,21 @@ pub fn environment_stop_message(
     })
 }
 
+/// Fold persisted goal updates in branch order.
+pub fn fold(entries: &[SessionEntry]) -> SessionGoalState {
+    fold_entries(entries.iter())
+}
+
+fn fold_entries<'a>(entries: impl Iterator<Item = &'a SessionEntry>) -> SessionGoalState {
+    let mut state = SessionGoalState::default();
+    for entry in entries {
+        if let SessionEntry::Custom(custom) = entry {
+            observe_entry(&mut state, &custom.custom_type, custom.data.as_ref());
+        }
+    }
+    state
+}
+
 mod evidence;
 mod objective;
 mod protect;

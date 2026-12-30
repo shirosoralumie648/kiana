@@ -71,6 +71,7 @@ fn js_number_vectors_match_ts_json_stringify() {
         let input = BashToolInput {
             command: "true".to_string(),
             timeout: Some(vector.value),
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_string(&input).unwrap(),

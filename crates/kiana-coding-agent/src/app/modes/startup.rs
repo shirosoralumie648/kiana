@@ -8,7 +8,7 @@ pub(super) struct StartupValidation<'a> {
     pub(super) settings_manager: &'a SettingsManager,
     pub(super) session_cwd: &'a str,
     pub(super) diagnostics: &'a RuntimeDiagnostics,
-    pub(super) missing_required_model: bool,
+    pub(super) missing_required_model: Option<String>,
     pub(super) models_config_error: Option<&'a str>,
     pub(super) output: &'a Output,
 }

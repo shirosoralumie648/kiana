@@ -1457,7 +1457,12 @@ fn openai_non_chat_filter_does_not_hide_other_providers_or_chat_models() {
         "text-embedding-3-large",
         "omni-moderation-latest",
         "gpt-image-2",
+        "gpt-realtime",
         "gpt-realtime-preview",
+        "gpt-audio",
+        "gpt-audio-mini",
+        "gpt-4o-mini-tts",
+        "gpt-4o-mini-tts-2025-12-15",
         "gpt-live-1.2",
         "gpt-4o-transcribe",
     ] {

@@ -4,6 +4,7 @@ mod authorization;
 mod confinement;
 mod denied_effect;
 mod direct;
+mod extension_input;
 mod pm;
 mod prompt;
 mod provenance;
@@ -879,20 +880,12 @@ impl Core {
             );
         }
         let mut event = tool_call_event_from_json(value)?;
-        match runner.emit_tool_call(&mut event).await {
-            Ok(result) => {
-                // handler 的就地修改写回共享参数（TS 的 event.input 就是同一个对象）。
-                if let Ok(serde_json::Value::Object(object)) = serde_json::to_value(&event)
-                    && let Some(input) = object.get("input")
-                {
-                    context.args.set(input.clone());
-                }
-                result.map(|result| BeforeToolCallResult {
-                    block: result.block,
-                    reason: result.reason,
-                    terminate: result.terminate,
-                })
-            }
+        match extension_input::dispatch(&runner, &mut event, &context.args).await {
+            Ok(result) => result.map(|result| BeforeToolCallResult {
+                block: result.block,
+                reason: result.reason,
+                terminate: result.terminate,
+            }),
             // TS `_beforeToolCall`：Error 实例原样 rethrow（agent-loop 取 `err.message`），
             // 只有非 Error 的抛出值才加 "Extension failed, blocking execution: " 前缀。
             Err(error) => Some(BeforeToolCallResult {

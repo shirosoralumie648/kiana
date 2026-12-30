@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {waitFor} from './fixture.mjs';
+import {expectWork,waitFor} from './fixture.mjs';
 import {pushFixture} from './push_fixture.mjs';
 
 test('trusted push device survives expired login and stops on revoke', {timeout:120000}, async t=>{
@@ -72,14 +72,31 @@ test('trusted push device survives expired login and stops on revoke', {timeout:
   assert.equal(wakeRes.status,200);
   const wake=await wakeRes.json();
   assert.equal(wake.test,true);
-  assert.equal(wake.trusted,true);
+  // Trust belongs to the device status. The worker receives only the wake claim.
+  assert.equal(wake.trusted,undefined);
+  assert.equal(wake.enabled,true);
+  assert.equal(wake.wakeClaimed,true);
+  assert.match(wake.claimId,/^[a-zA-Z0-9_-]{43}$/u);
+  assert.match(wake.claimVersion,/^[a-zA-Z0-9_-]{43}$/u);
   assert.equal(wake.items.length,0);
   assert.equal(wake.filters,undefined);
   assert.equal(wake.devices,undefined);
   // A concurrent/repeated read cannot consume the same claim twice.
-  assert.equal((await (await f.send(path+'?wake=2',{cookie:pushCookie})).json()).test,false);
-  assert.equal((await f.send(path+'?ack=1',{cookie:pushCookie,data:{ackClaim:wake.claimId,ackVersion:wake.claimVersion}})).status,200);
-  assert.equal((await (await f.send(path+'?wake=2',{cookie:pushCookie})).json()).test,false);
+  const expectNoClaim=async()=>{
+    const response=await f.send(path+'?wake=2',{cookie:pushCookie});
+    assert.equal(response.status,200);
+    const body=await response.json();
+    assert.equal(body.enabled,true);
+    assert.equal(body.wakeClaimed,false);
+    assert.equal(body.claimId,undefined);
+    assert.equal(body.claimVersion,undefined);
+    assert.equal(body.test,undefined);
+  };
+  await expectNoClaim();
+  const ack={cookie:pushCookie,data:{ackClaim:wake.claimId,ackVersion:wake.claimVersion}};
+  assert.equal((await f.send(path+'?ack=1',ack)).status,200);
+  assert.equal((await f.send(path+'?ack=1',ack)).status,409);
+  await expectNoClaim();
 
   // 在电脑上撤销这台手机后，令牌立即失效并记入账号安全事件。
   const revokeRes=await post(browser,{revoke:listed.id});
@@ -106,6 +123,7 @@ test('trusted push device survives expired login and stops on revoke', {timeout:
       tool:'read',project:'docs',summary:'check readme',reason:'read',allowOnce:true,allowTicket:false,
       expiresAt:Date.now()+60000
     })});
+    await expectWork(socket,taskId,{type:'approval_capability_probe_v2'});
   };
   await approve('revoked','ticket-revoked','ask-revoked');
   await new Promise(resolve=>setTimeout(resolve,800));

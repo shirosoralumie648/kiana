@@ -199,7 +199,7 @@ fn startup_model_check(
     parsed: &Args,
     session: &AgentSession,
     model_runtime: &ModelRuntime,
-) -> (bool, Option<String>) {
+) -> (Option<String>, Option<String>) {
     let missing = app_mode != AppMode::Interactive
         && !parsed.serve
         && !parsed.pm_web
@@ -207,7 +207,13 @@ fn startup_model_check(
     let error = missing
         .then(|| models_config_error_for_runtime(model_runtime))
         .flatten();
-    (missing, error)
+    let help = missing.then(|| {
+        kiana_config::models::resolver::model_selection_hint(
+            &model_runtime.get_available_snapshot(),
+        )
+        .unwrap_or_else(|| NO_MODELS_HELP.to_owned())
+    });
+    (help, error)
 }
 
 // The desk owns a personal team scheduler. It does not start project cron
@@ -444,15 +450,17 @@ async fn validate_mode_startup(input: StartupValidation<'_>) -> CliResult<bool> 
     }
     time("createAgentSession", TimingLabel::Main);
 
-    if missing_required_model && let Some(config_error) = models_config_error {
+    if missing_required_model.is_some()
+        && let Some(config_error) = models_config_error
+    {
         output.write_line_stderr(&Style::detect().red(&format!(
             "{config_error}\n\n{MODELS_CONFIG_UNAVAILABLE_HELP}"
         )));
         return Err(CliExit::new(1));
     }
 
-    if missing_required_model {
-        output.write_line_stderr(&Style::detect().red(NO_MODELS_HELP));
+    if let Some(help) = missing_required_model {
+        output.write_line_stderr(&Style::detect().red(&help));
         return Err(CliExit::new(1));
     }
 

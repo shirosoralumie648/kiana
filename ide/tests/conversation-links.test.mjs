@@ -12,13 +12,7 @@ test('reply file buttons open real files from their trusted workspace at the req
   const root = join(temp, '项目 with spaces');
   const other = join(temp, 'other project');
   const outside = join(temp, 'outside.rs');
-  const paths = [
-    'src/main.rs',
-    '源码/main.rs',
-    'my project/main.rs',
-    'src/a#b.rs',
-    'src/a-b.rs',
-  ];
+  const paths = ['src/main.rs', '源码/main.rs', 'my project/main.rs', 'src/a#b.rs', 'src/a-b.rs'];
   for (const folder of [root, other]) await mkdir(folder, { recursive: true });
   for (const [index, path] of paths.entries()) {
     const file = join(root, path);
@@ -30,9 +24,15 @@ test('reply file buttons open real files from their trusted workspace at the req
     join(root, 'console.log'),
     Array.from({ length: 12 }, (_, line) => `marker6-${line + 1}`).join('\n'),
   );
-  await writeFile(join(root, 'main.rs'), Array.from({ length: 12 }, (_, line) => `marker7-${line + 1}`).join('\n'));
+  await writeFile(
+    join(root, 'main.rs'),
+    Array.from({ length: 12 }, (_, line) => `marker7-${line + 1}`).join('\n'),
+  );
   await writeFile(join(root, 'README.md'), 'marker8-1');
-  await writeFile(join(root, 'file.bar'), Array.from({ length: 12 }, (_, line) => `marker9-${line + 1}`).join('\n'));
+  await writeFile(
+    join(root, 'file.bar'),
+    Array.from({ length: 12 }, (_, line) => `marker9-${line + 1}`).join('\n'),
+  );
   await writeFile(join(other, 'same.rs'), 'other workspace marker');
   await writeFile(outside, 'outside workspace marker');
 
@@ -62,7 +62,12 @@ test('reply file buttons open real files from their trusted workspace at the req
     'file.bar:12',
   ];
   const reply = citations.map((path) => `\`${path}\``).join(' ');
-  context.conversationMarkdown(rootNode, reply, (path) => actions.push(path), () => {});
+  context.conversationMarkdown(
+    rootNode,
+    reply,
+    (path) => actions.push(path),
+    () => {},
+  );
   const collect = (current) => {
     if (current?.type === 'button') buttons.push(current);
     for (const child of current?.children ?? []) collect(child);
@@ -150,7 +155,12 @@ test('reply file buttons open real files from their trusted workspace at the req
   ].join(' ');
   const invalidRoot = node();
   const invalidActions = [];
-  context.conversationMarkdown(invalidRoot, invalidReply, (path) => invalidActions.push(path), () => {});
+  context.conversationMarkdown(
+    invalidRoot,
+    invalidReply,
+    (path) => invalidActions.push(path),
+    () => {},
+  );
   const invalidButtons = [];
   const collectInvalid = (current) => {
     if (current?.type === 'button') invalidButtons.push(current);
@@ -199,7 +209,12 @@ test('reply file buttons open real files from their trusted workspace at the req
   } catch (error) {
     if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error;
   }
-  if (await readFile(link, 'utf8').then(() => true, () => false)) {
+  if (
+    await readFile(link, 'utf8').then(
+      () => true,
+      () => false,
+    )
+  ) {
     const linkedMessages = [{ id: 'answer', role: 'assistant', text: '`outside-link.rs:1`' }];
     await conversationAction(
       { kind: 'open', value: 'outside-link.rs:1', id: 'answer' },
@@ -227,10 +242,10 @@ test('reply file buttons open real files from their trusted workspace at the req
     sameMessages,
     async () => {},
   );
-  assert.deepEqual(shown.slice(-2).map(({ document }) => document.lineAt(0)), [
-    'root workspace marker',
-    'other workspace marker',
-  ]);
+  assert.deepEqual(
+    shown.slice(-2).map(({ document }) => document.lineAt(0)),
+    ['root workspace marker', 'other workspace marker'],
+  );
   vscode.workspace.isTrusted = false;
   const countBeforeUntrusted = shown.length;
   await conversationAction(

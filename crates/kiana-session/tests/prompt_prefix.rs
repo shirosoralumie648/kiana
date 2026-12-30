@@ -944,18 +944,10 @@ async fn message_end_extension_can_append_after_instruction_acknowledgement() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().to_path_buf();
         let root = write(&cwd, "AGENTS.md", "old");
-        let loader = mock_loader(&cwd).await;
-        loader.set_instructions(instructions(vec![instruction(
-            &root,
-            "old",
-            InstructionOrigin::Project,
-        )]));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
-        let harness = create_harness(HarnessOptions {
-            temp_dir: Some(temp),
-            resource_loader: Some(loader),
-            extension_factories: vec![factory(move |api| {
+        let extensions = create_test_extensions_result(
+            vec![factory(move |api| {
                 let writer = Arc::clone(&api);
                 let seen = Arc::clone(&seen);
                 let _subscription = api.on(
@@ -975,6 +967,18 @@ async fn message_end_extension_can_append_after_instruction_acknowledgement() {
                     }),
                 );
             })],
+            &cwd.to_string_lossy(),
+        )
+        .await;
+        let loader = Arc::new(TestResourceLoader::new(extensions));
+        loader.set_instructions(instructions(vec![instruction(
+            &root,
+            "old",
+            InstructionOrigin::Project,
+        )]));
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(temp),
+            resource_loader: Some(loader),
             ..Default::default()
         })
         .await;
@@ -991,7 +995,26 @@ async fn message_end_extension_can_append_after_instruction_acknowledgement() {
                 .count(),
             1
         );
-        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let entries = harness.session_entries();
+        let appends: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                matches!(entry, SessionEntry::Custom(custom)
+                    if custom.custom_type == "extension.example")
+                .then_some(index)
+            })
+            .collect();
+        assert_eq!(appends.len(), 3);
+        let note = entries
+            .iter()
+            .position(|entry| {
+                matches!(entry, SessionEntry::CustomMessage(message)
+                    if message.custom_type == "kiana.prompt.note.v1")
+            })
+            .expect("confirmed instruction");
+        assert!(appends[0] < note && note < appends[1]);
         harness.cleanup();
     })
     .await;
@@ -1133,29 +1156,87 @@ async fn a_complete_reread_recovers_incremental_instruction_updates() {
         let cwd = project.path().to_string_lossy().into_owned();
         let root = write(project.path(), "AGENTS.md", "old");
         let loader = mock_loader(project.path()).await;
-        loader.set_instructions(instructions(vec![instruction(&root, "old", InstructionOrigin::Project)]));
-        let manager = SessionManager::create(&cwd, Some(session_dir.path().to_str().unwrap()), None).unwrap();
+        loader.set_instructions(instructions(vec![instruction(
+            &root,
+            "old",
+            InstructionOrigin::Project,
+        )]));
+        let manager =
+            SessionManager::create(&cwd, Some(session_dir.path().to_str().unwrap()), None).unwrap();
         let session_file = manager.get_session_file().unwrap().to_string();
-        let harness = create_harness(HarnessOptions { session_manager: Some(manager), resource_loader: Some(loader.clone()), ..Default::default() }).await;
-        prompt_once(&harness, "first").await;
-        write(project.path(), "AGENTS.md", &format!("{}OLD_TAIL", "x".repeat(5000)));
-        prompt_once(&harness, "partial").await;
-        write(project.path(), "AGENTS.md", "LATEST_RULE");
-        let warning = prompt_once(&harness, "changed").await;
-        assert!(user_texts(&warning.messages).iter().any(|text| text.contains("superseded")));
-        let requests = prompt_requests(&harness, "read current", vec![read(root.to_str().unwrap()), faux_text_response("read complete")]).await;
-        assert_eq!(requests.len(), 2);
-        assert!(json_text(&requests[1].messages).unwrap().contains("LATEST_RULE"));
-        harness.cleanup();
-        drop(harness);
+        // Keep the built-in read tool in the same project as the instructions and
+        // session manager. Transfer the directory back after disposing the first session.
+        let project = {
+            let harness = create_harness(HarnessOptions {
+                temp_dir: Some(project),
+                session_manager: Some(manager),
+                resource_loader: Some(loader.clone()),
+                ..Default::default()
+            })
+            .await;
+            prompt_once(&harness, "first").await;
+            std::fs::write(&root, format!("{}OLD_TAIL", "x".repeat(5000))).unwrap();
+            prompt_once(&harness, "partial").await;
+            std::fs::write(&root, "LATEST_RULE").unwrap();
+            let warning = prompt_once(&harness, "changed").await;
+            assert!(
+                user_texts(&warning.messages)
+                    .iter()
+                    .any(|text| text.contains("superseded"))
+            );
+            let requests = prompt_requests(
+                &harness,
+                "read current",
+                vec![
+                    read(root.to_str().unwrap()),
+                    faux_text_response("read complete"),
+                ],
+            )
+            .await;
+            assert_eq!(requests.len(), 2);
+            assert!(
+                json_text(&requests[1].messages)
+                    .unwrap()
+                    .contains("LATEST_RULE")
+            );
+            assert!(requests[1].messages.iter().any(|message| {
+                matches!(message, Message::ToolResult(result)
+                    if result.tool_name == "read" && !result.is_error
+                        && json_text(&result.content).unwrap().contains("LATEST_RULE"))
+            }));
+            std::fs::write(&root, "SAME_SESSION_RULE").unwrap();
+            let next = prompt_once(&harness, "after reread").await;
+            assert_prefix_unchanged(&requests[1], &next);
+            let suffix = user_texts(&next.messages[requests[1].messages.len()..]);
+            assert!(
+                suffix.iter().any(|text| {
+                    text.contains("Instructions changed in") && text.contains("SAME_SESSION_RULE")
+                }),
+                "{suffix:?}"
+            );
+            harness.cleanup();
+            harness.temp_dir
+        };
         let manager = SessionManager::open(&session_file, None, None).unwrap();
-        let resumed = create_harness(HarnessOptions { session_manager: Some(manager), resource_loader: Some(loader), ..Default::default() }).await;
-        write(project.path(), "AGENTS.md", "FINAL_RULE");
+        let resumed = create_harness(HarnessOptions {
+            temp_dir: Some(project),
+            session_manager: Some(manager),
+            resource_loader: Some(loader),
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(&root, "FINAL_RULE").unwrap();
         let final_request = prompt_once(&resumed, "continue").await;
         let notes = user_texts(&final_request.messages);
-        assert!(notes.iter().any(|text| text.contains("Instructions changed in") && text.contains("FINAL_RULE")), "{notes:?}");
+        assert!(
+            notes.iter().any(|text| {
+                text.contains("Instructions changed in") && text.contains("FINAL_RULE")
+            }),
+            "{notes:?}"
+        );
         resumed.cleanup();
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]

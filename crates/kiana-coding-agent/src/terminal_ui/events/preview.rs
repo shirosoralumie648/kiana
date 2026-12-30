@@ -116,10 +116,10 @@ pub(super) fn file_changes(name: &str, args: &Value, cwd: &str) -> Option<Value>
                 .as_array()?
                 .iter()
                 .map(|edit| {
-                    Some(ReplaceEdit {
-                        old_text: edit["oldText"].as_str()?.to_owned(),
-                        new_text: edit["newText"].as_str()?.to_owned(),
-                    })
+                    Some(ReplaceEdit::new(
+                        edit["oldText"].as_str()?,
+                        edit["newText"].as_str()?,
+                    ))
                 })
                 .collect::<Option<Vec<_>>>()?;
             if edits.is_empty() {

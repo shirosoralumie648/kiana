@@ -456,7 +456,7 @@ impl AgentSession {
 
         let session = self.clone();
         let handle = manager
-            .start_local(spec, move |context| async move {
+            .start_local_with_cancel(spec, cancel, move |context| async move {
                 // `begin` 前把 task id 写进 Work 记录：崩溃后启动恢复才能把两条账对齐。
                 let mut prepared = prepared;
                 prepared.record = prepared
@@ -469,18 +469,6 @@ impl AgentSession {
                 let work_id = prepared.request.work_id;
                 let run_id = prepared.request.run_id.clone();
                 let parent_session_id = prepared.record.parent_session_id.clone();
-                // 宿主 token 可能在启动前就已取消：先同步置位，避免 Work 已经开始跑
-                // 第一条消息后才观察到取消。
-                if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-                    context.cancel.cancel();
-                }
-                let forwarder = cancel.map(|host| {
-                    let target = context.cancel.clone();
-                    tokio::task::spawn_local(async move {
-                        host.cancelled().await;
-                        target.cancel();
-                    })
-                });
                 let run = session
                     .run_work_lifecycle(
                         prepared.request,
@@ -491,9 +479,6 @@ impl AgentSession {
                         prepared.launch,
                     )
                     .await;
-                if let Some(forwarder) = forwarder {
-                    forwarder.abort();
-                }
                 let stored = run
                     .as_ref()
                     .is_ok_and(|result| result.store_error.is_none());
@@ -530,7 +515,10 @@ impl AgentSession {
                 // never transfers an attempt or grants authority to its owner.
                 if verify {
                     // Host verification is independent of execution and deterministic checks.
-                    let verdict = if stored && session.session_id() == parent_session_id {
+                    let verdict = if stored
+                        && !context.is_cancelled()
+                        && session.session_id() == parent_session_id
+                    {
                         Box::pin(session.verify_work_run(work_id, &run_id))
                             .await
                             .map(|decision| decision.verdict)

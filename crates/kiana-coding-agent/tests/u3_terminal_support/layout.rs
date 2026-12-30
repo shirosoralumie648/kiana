@@ -425,24 +425,26 @@ fn run_case(provider: &str, width: u16, language: Language) {
     let mut terminal = Terminal::spawn(agent_command(&fixture), width, ROWS);
     let agent = Frame::capture(&mut terminal, Surface::Agent, width, language);
     agent.last_hint(language.choose("Enter 发送", "Enter Send"));
-    // The footer reserves the send and command shortcuts and the permission
-    // badge before the model. At 60 columns the English labels do not all fit.
-    let permission = language.choose("? 改文件先问", "? Ask before edits");
-    let (_, permission_row) = agent.find(permission);
-    agent.check(
-        permission_row == agent.rows.len() - 1,
-        permission_row,
-        "permission badge is not in the footer",
-    );
-    if width == 60 && matches!(language, Language::En) {
+    for label in [MODEL, language.choose("? 改文件先问", "? Ask before edits")] {
+        let (_, row) = agent.find(label);
         agent.check(
-            agent.positions(MODEL).is_empty(),
-            permission_row,
-            "model should be omitted when the footer cannot fit it",
+            row == agent.rows.len() - 1,
+            row,
+            &format!("{label:?} is not in the footer"),
         );
-        agent.find("Shift+Drag Select text");
-    } else {
-        agent.find(MODEL);
+    }
+    // At 60 columns the English pointer and command hints yield to the model.
+    if matches!(language, Language::En) {
+        if width == 60 {
+            let row = agent.rows.len() - 1;
+            agent.check(
+                !agent.rows[row].contains("Shift+Drag") && !agent.rows[row].contains("Ctrl+P"),
+                row,
+                "optional hints should not displace the model",
+            );
+        } else {
+            agent.last_hint("Shift+Drag Select text");
+        }
     }
 
     command(&mut terminal, "Render the geometry fixture");

@@ -364,9 +364,9 @@ async fn should_not_create_summary_when_navigating_without_summarize_option() {
             .prompt("Second".to_string(), Default::default())
             .await
             .unwrap();
-        let entries_before = harness.session_entries().len();
+        let entries_before = harness.session_entries();
         let root = tree_root(&harness);
-        harness
+        let result = harness
             .session
             .navigate_tree(
                 entry_id(&root),
@@ -377,13 +377,25 @@ async fn should_not_create_summary_when_navigating_without_summarize_option() {
             )
             .await
             .unwrap();
-        assert_eq!(harness.session_entries().len(), entries_before);
-        let summaries = harness
-            .session_entries()
-            .into_iter()
-            .filter(|entry| entry.kind() == "branch_summary")
-            .count();
-        assert_eq!(summaries, 0);
+        assert!(!result.cancelled);
+        assert!(result.summary_entry.is_none());
+        let entries = harness.session_entries();
+        let (selection, history) = entries.split_last().expect("branch selection");
+        assert_eq!(history, entries_before.as_slice());
+        let SessionEntry::Custom(selection) = selection else {
+            panic!("expected branch selection, got {}", selection.kind());
+        };
+        assert_eq!(selection.custom_type, "kiana.branch.selection");
+        assert_eq!(
+            selection.data,
+            Some(serde_json::json!({"schemaVersion": 1}))
+        );
+        assert_eq!(selection.parent_id, entry_parent_id(&root));
+        assert_eq!(
+            harness.session_manager().get_leaf_id(),
+            selection.parent_id.as_deref()
+        );
+        assert!(entries.iter().all(|entry| entry.kind() != "branch_summary"));
         harness.cleanup();
     })
     .await;

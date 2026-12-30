@@ -46,6 +46,19 @@ fn original_scoped_history_keeps_pause_across_projection_truncation_and_work_swi
 }
 
 #[test]
+fn without_a_plan_id_only_the_scoped_fallback_determines_relevance() {
+    let mut manager = SessionManager::in_memory("/tmp", None, None).unwrap();
+    manager.append_message(user("继续原计划")).unwrap();
+    let plan = SessionPlanState::default();
+    let fallback = [user("暂时搁置原计划")];
+    assert_eq!(
+        branch_relevance(&manager.get_branch(None), &plan, &fallback),
+        Relevance::Paused
+    );
+    assert_eq!(branch_relevance(&[], &plan, &fallback), Relevance::Paused);
+}
+
+#[test]
 fn followups_do_not_resume_a_paused_or_uncertain_plan() {
     assert_eq!(
         relevance(&[user("继续原计划"), user("下一步怎样？")], false),

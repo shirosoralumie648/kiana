@@ -530,10 +530,31 @@ async fn readonly_skill_sync_and_reset_cannot_restore_old_model_after_takeover()
         ))]);
         let old = first.runtime.session();
         // Project skills are loaded only after this workspace is trusted.
+        let loaded = || {
+            old.resource_loader()
+                .get_skills()
+                .skills
+                .iter()
+                .any(|s| s.name == "temporary")
+        };
+        assert!(!loaded(), "untrusted project skill must remain unavailable");
         old.settings_manager().set_project_trusted(true);
         old.refresh_skills()
             .await
             .expect("load trusted project skill");
+        assert!(loaded(), "refresh must discover the trusted project skill");
+        assert!(old.get_all_tools().iter().any(|tool| tool.name == "skill"));
+        old.activate_skill("temporary")
+            .expect("activate before revocation");
+        assert_eq!(old.model().unwrap().id, "faux-2");
+        old.settings_manager().set_project_trusted(false);
+        old.refresh_skills().await.expect("remove project skills");
+        assert!(!loaded());
+        assert!(old.active_skill_activations().is_empty());
+        assert_eq!(old.model().unwrap().id, "faux-1");
+        assert!(old.activate_skill("temporary").is_err());
+        old.settings_manager().set_project_trusted(true);
+        old.refresh_skills().await.expect("restore project skills");
         old.prompt("first".into(), PromptOptions::default())
             .await
             .expect("persist");
@@ -587,6 +608,48 @@ async fn readonly_skill_sync_and_reset_cannot_restore_old_model_after_takeover()
         );
         second.dispose().await;
         first.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoking_project_trust_keeps_user_skill_activations() {
+    run(async {
+        let host = runtime_host(RuntimeHostOptions {
+            load_skills: true,
+            ..Default::default()
+        })
+        .await;
+        for (base, name) in [
+            (
+                std::path::Path::new(&host.agent_dir).to_path_buf(),
+                "keep-user",
+            ),
+            (
+                std::path::Path::new(&host.cwd).join(".kiana"),
+                "drop-project",
+            ),
+        ] {
+            let dir = base.join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} skill\n---\nBody\n"),
+            )
+            .unwrap();
+        }
+        let session = host.runtime.session();
+        session.settings_manager().set_project_trusted(true);
+        session.refresh_skills().await.unwrap();
+        session.activate_skill("keep-user").unwrap();
+        session.activate_skill("drop-project").unwrap();
+        session.settings_manager().set_project_trusted(false);
+        session.refresh_skills().await.unwrap();
+        let active = session.active_skill_activations();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].skill_name, "keep-user");
+        assert!(session.activate_skill("drop-project").is_err());
+        host.dispose().await;
     })
     .await;
 }

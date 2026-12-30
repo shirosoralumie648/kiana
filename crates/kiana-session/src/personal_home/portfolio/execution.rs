@@ -191,13 +191,7 @@ fn receipt(
                 && work.acceptance_criteria == ticket.acceptance_criteria
         })
         .and_then(|r| r.acceptance.as_ref());
-    let failure = result.and_then(|r| match &r.terminal {
-        crate::subagent::WorkTerminal::TimedOut { .. } => Some(kiana_pm_core::reasons::TIMEOUT),
-        crate::subagent::WorkTerminal::Failed { error, stop_reason } => {
-            classify_failure(error, stop_reason.as_deref())
-        }
-        _ => None,
-    });
+    let failure = record::failure_reason(session, work);
     let unverified = acceptance
         .is_some_and(|a| a.report.status == crate::acceptance::AcceptanceStatus::Unverified);
     let reason_code = failure
@@ -233,6 +227,12 @@ fn receipt(
             // Only known stop codes can leave the project. Error messages
             // may contain commands, provider responses and private paths.
             stop_reason: result.and_then(|r| match &r.terminal {
+                crate::subagent::WorkTerminal::Failed {
+                    stop_reason: Some(code),
+                    ..
+                } if code == "approval_expired" => {
+                    Some(crate::subagent::SubagentStopReason::PermissionDenied)
+                }
                 crate::subagent::WorkTerminal::Failed {
                     stop_reason: Some(code),
                     ..
@@ -431,6 +431,7 @@ async fn execute_claimed(
     }
     let mut summary = receipt(session, &latest, ticket, policy);
     if let (Err(error), Some(progress)) = (&outcome, &mut summary.progress)
+        && progress.reason_code.as_deref() != Some(kiana_pm_core::reasons::APPROVAL_EXPIRED)
         && let Some(code) = classify_failure(&error.to_string(), None)
     {
         progress.reason_code = Some(code.to_owned());

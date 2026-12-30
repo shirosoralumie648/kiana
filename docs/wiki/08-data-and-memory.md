@@ -172,6 +172,8 @@ Work 使用稳定的 Work UID 与可读 ID 区分所属对象。每个运行保�
 
 权限策略分 `Private`（新旧均 `0600`）、`ProjectShared`（保留已有权限，新建 `0644`）、`PreserveOrPrivate`（保留已有权限，新建 `0600`），以及恢复、回滚和撤销使用的 `WritePolicy`（按指定权限新建或精确设置）。checkpoint 恢复对已有文件保留原权限和可执行位，新文件按 git 权限位创建（`100755` 为 `0755`，其余 `0644`）；回滚使用备份权限；撤销使用恢复前的权限位（`& 0o777`）。测试可经 `write_atomic_with` 或 `replace_atomic_with` 注入落盘失败，确认原文件字节不变且不留下 `.tmp.` 文件。
 
+保存 checkpoint 时，私有 Git 仓库的 `exclude` 文件在项目锁内原子替换。Unix 上保留已有权限，新建文件使用 `0600`。目标是符号链接时停止保存，不改写链接指向的文件。
+
 以下写入有意不走该实现：
 
 - [`kiana-tools/src/atomic_write.rs`](../../crates/kiana-tools/src/atomic_write.rs)：异步写入、no-clobber 语义和自定义错误码。

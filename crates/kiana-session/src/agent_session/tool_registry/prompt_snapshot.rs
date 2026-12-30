@@ -349,10 +349,8 @@ impl Core {
         let mut allowed_paths = HashSet::new();
         let mut availability_note = false;
         for path in paths {
-            let origin = files
-                .iter()
-                .find(|file| file.path == path)
-                .map(|file| file.origin);
+            let loaded = files.iter().find(|file| file.path == path);
+            let origin = loaded.map(|file| file.origin);
             let read = self.read_instruction(&path, origin);
             if matches!(&read, InstructionRead::Unavailable) {
                 if !availability_note && !snapshot.unavailable_instructions.contains(&path) {
@@ -404,7 +402,15 @@ impl Core {
                 .iter()
                 .find(|file| file.path == path)
                 .map(|file| file.content.clone());
-            if old == current {
+            // The full nested overlay carries the initial text. Wait for its actual
+            // delivery before recording a baseline, just as for a full reread.
+            if old == current
+                || (old.is_none()
+                    && loaded.is_some_and(|file| {
+                        !file.truncated && current.as_ref() == Some(&file.content)
+                    })
+                    && self.nested_overlay(&path).is_some())
+            {
                 continue;
             }
             let diff = match (&old, &current) {
@@ -455,7 +461,6 @@ impl Core {
         let skills_section =
             split_skill_reminder(current.sections.get("skills").map(String::as_str)).0;
         let skills_section = (!skills_section.is_empty()).then_some(skills_section);
-        let guard = scope::branch_guard(&self.branch());
         let snapshot = {
             let mut state = lock(&self.prompt_snapshot);
             let revision = state.revision.saturating_add(1).min(MAX_PROMPT_REVISION);
@@ -472,7 +477,7 @@ impl Core {
             };
             state.revision = revision;
             state.snapshot = Some(snapshot.clone());
-            state.snapshot_guard = Some(guard);
+            state.snapshot_guard = None;
             state.pending_note = None;
             state.eligible_note = None;
             state.eligible_reread = None;

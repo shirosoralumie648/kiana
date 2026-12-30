@@ -24,7 +24,10 @@ pub(super) async fn run(
             output.write_line_stderr(error);
             output.write_line_stderr(MODELS_CONFIG_UNAVAILABLE_HELP);
         } else {
-            output.write_line_stderr(NO_MODELS_HELP);
+            let hint = kiana_config::models::resolver::model_selection_hint(
+                &runtime.session().model_runtime().get_available_snapshot(),
+            );
+            output.write_line_stderr(hint.as_deref().unwrap_or(NO_MODELS_HELP));
         }
         1
     } else {

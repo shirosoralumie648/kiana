@@ -100,8 +100,9 @@ pub fn stream(
 /// `{"messageStart":{"role":"assistant"}}`）；`Err` 表示迭代器抛出（modeled mid-stream
 /// exception / unmodeled error）。
 ///
-/// 与 `run_stream` 的尾部逻辑一致：先逐项回调 `on_provider_stream_event` 再交给
-/// [`handle_stream_item`]；结束后检查取消令牌、`stop_reason` 是否仍为 `pending`、
+/// 与 `run_stream` 的尾部逻辑一致：先逐项回调 `on_provider_stream_event`，再用与
+/// [`handle_stream_item`](super::handle_stream_item) 共用的状态机处理事件。
+/// 结束后检查取消令牌、`stop_reason` 是否仍为 `pending`、
 /// 是否落在 error/aborted；成功则 flush 并推 `done`，失败走
 /// `finish_stream_error`。
 ///

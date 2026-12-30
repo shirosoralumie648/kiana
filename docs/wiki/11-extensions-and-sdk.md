@@ -25,6 +25,8 @@ Kiana 有几种不同的外部接口。它们解决不同问题，版本也分�
 
 ## 扩展从声明到执行
 
+扩展在 `before_agent_start` 中用 `sendMessage` 发送 `triggerTurn: false` 的说明时，除显式指定 `deliverAs: nextTurn` 的消息外，说明在首次请求前写入会话，随历史进入请求一次。写入失败时通过 `send_message` 报错并停止本轮请求。用户补充和触发新一轮的消息仍须等待交接（#1178、#1101）。
+
 ```text
 扩展文件与内建扩展
     → kiana-resources 发现并加载

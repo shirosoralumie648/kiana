@@ -500,10 +500,13 @@ impl Core {
             });
         let runner = self.runner();
         let mut result = match &runner {
-            Some(runner) => runner
-                .emit_before_agent_start(trigger.clone(), base_options)
-                .await
-                .map_err(|error| AgentSessionError::other(error.to_string()))?,
+            Some(runner) => {
+                let _notes = self.prompt_queue_handoff.collect_start_notes();
+                runner
+                    .emit_before_agent_start(trigger.clone(), base_options)
+                    .await
+                    .map_err(|error| AgentSessionError::other(error.to_string()))?
+            }
             None => kiana_extensions::runner::BeforeAgentStartCombinedResult {
                 messages: Vec::new(),
                 system_prompt_options: normalize_build_system_prompt_options(&base_options),

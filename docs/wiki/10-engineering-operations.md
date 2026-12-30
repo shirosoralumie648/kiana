@@ -66,9 +66,11 @@ git push origin origin/dev:refs/heads/master
 
 1. `git fetch origin && git switch -c batch/2026-12-26 origin/next`，提 PR 到 `dev`。别人照常往 `next` 合，不影响这一批。
 2. PR 上跑全部检查。同时把这批碰到的功能[从用户入口真的走一遍](product/users-and-experience.md)，不能只看测试。
-3. 有问题就在这个分支上修，不退回去重做。修一条是一个提交。
+3. 有问题就在这个分支上修，不退回去重做。修一条是一个提交。当天从最新的 `origin/next` 拉修复分支，用 `git cherry-pick -x <修复提交>` 逐条带回，提 PR 到 `next`。已有等效修复时核对测试，避免重复。
 4. 全绿、走通以后，把结果告诉用户，问过再合。用合并提交，不要压成一个：每条改动才能单独撤回，原来的 PR 也才会显示已合并。
-5. 合完把 `dev` 合回 `next` 推上去，这批里修的东西后面的人才拿得到。这一次是直接推送，会把 `next` 整个编一遍。
+5. 批次负责人从切批当天起，每天至少把批次合回 `next` 一次，不等第 4 步完成。从最新的 `origin/next` 拉临时分支，合入批次、解决冲突并核对测试，提 PR 到 `next`。已包含批次最新提交时不用空提 PR。批次合进 `dev` 后仍把 `dev` 合回 `next` 直接推送，触发完整编译。
+
+`python3 scripts/gate_status.py` 另报一行，按目标为 `dev` 的未关闭 `batch/*` PR 的创建时间算最早一批开了多久，逐批列出与 `next` 冲突的文件数。任一批超过 10 个文件或超过 48 小时就标黄。按 GitHub 返回的提交在本地试合，不自动拉取。各批次本地试合共用 5 秒预算。超时、缺提交、Git 不支持或查询失败时对应项显示未知。提示不改变门禁退出码、认领和 CI 报告，也不改变 `--json` 输出。
 
 ### 规则、自查和复盘
 
@@ -91,7 +93,9 @@ git push origin origin/dev:refs/heads/master
 
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
-`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。认领前必须确认当前分支仍为红，且唯一未关闭的 `gate-red` issue 同时匹配分支和最近一次红灯提交；状态未知、已变绿、记录过期或匹配多条时不写评论。
+`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。
+
+`dev` 的最新一次推送由 `gate-check` 最后的 `gate-red` 任务维护红灯记录。只认 `github-actions[bot]` 为本分支开的、带运行编号的 `gate-red` 工单。普通工单和 PR 即使同名或共用标签也不算。写入前再次核对运行和工单。查不全、记录已变或有多条记录时停止更新。写入结果不明时不自动重发。首次失败建单，连红更新同一条。只有本次检查通过且同一提交的云端和 IDE 检查均已通过，才自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。认领前必须确认当前分支仍为红，且唯一未关闭的 `gate-red` issue 同时匹配分支和最近一次红灯提交；状态未知、已变绿、记录过期或匹配多条时不写评论。
 
 钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
 
@@ -351,6 +355,10 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 | Cloud 账号服务 | Rust Worker 编译、`npm run console:check`、本地绑定和浏览器回归，见 [Cloud 工作流](../../.github/workflows/cloud.yml) |
 | 公共模型目录 | `python3 -B scripts/catalog_refresh/tool.py verify`、目录生成对照和离线发布契约，见 [模型目录更新与发布](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
+
+### 会话启动的栈预算
+
+`kiana-session` 的 `suite_agent` 里，`creates_session_and_reads_settings_on_one_mib_stack` 在 1 MiB 栈上创建会话，从会话读回合并后的主题设置（#1176）。公用测试入口在进入 `LocalSet` 前把测试任务放到堆上，夹具创建任务也放在堆上。跑 `suite_agent`、`suite_rules`、`suite_work` 时保留默认测试线程栈。
 
 ### 检查整套测试后的终端进程
 

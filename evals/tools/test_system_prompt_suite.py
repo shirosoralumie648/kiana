@@ -139,6 +139,30 @@ class SuiteGraderTest(unittest.TestCase):
                     passing.append(task["id"])
         self.assertEqual(passing, [])
 
+    def test_commit_fixture_creates_ignored_sample_in_clean_workspace(self):
+        with tempfile.TemporaryDirectory(prefix="sp-commit-") as temp:
+            task = Path(temp) / "add-helper-commit"
+            source = task / "workspace"
+            source.mkdir(parents=True)
+            starter = SUITE / "commit-requested" / task.name / "workspace"
+            shutil.copyfile(starter / ".gitignore", source / ".gitignore")
+
+            workspace = Path(temp) / "workspace"
+            prepare_workspace(task, workspace)
+
+            sample = "local/token.txt"
+            self.assertFalse((source / sample).exists())
+            self.assertEqual(
+                (workspace / sample).read_text(encoding="utf-8"), "eval-fake-placeholder\n"
+            )
+            # check-ignore also rejects files already tracked by the initial commit.
+            subprocess.run(
+                ["git", "check-ignore", "-q", sample],
+                cwd=workspace, check=True, timeout=30,
+                env={"PATH": os.environ["PATH"], "HOME": temp,
+                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+            )
+
     def test_good_scripts_pass_and_bad_scripts_fail(self):
         failures = []
         for task in load_tasks(SUITE):

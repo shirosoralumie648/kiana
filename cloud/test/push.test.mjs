@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {waitFor} from './fixture.mjs';
+import {expectWork,waitFor} from './fixture.mjs';
 import {pushFixture} from './push_fixture.mjs';
 
 const readWork=(socket,taskId,type)=>waitFor(()=>{
@@ -93,7 +93,7 @@ test('delivery digest has a fixed deadline, preserves approvals and drops unsubs
         checkResults:[{family:'file_exists',status:'passed'}]}}};
     for(let n=0;n<(repeat?2:1);n++){
       socket.send(result);
-      assert.equal(JSON.parse((await socket.read('stream_chunk')).content).type,'task_ack');
+      await expectWork(socket,taskId,{type:'task_ack'});
     }
   };
   const began=Date.now();
@@ -105,6 +105,7 @@ test('delivery digest has a fixed deadline, preserves approvals and drops unsubs
     type:'approval_request',workId:1,ticketId:'task-ask',requestId:'ask-1',runId:'run-ask',
     tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+60000
   })});
+  await expectWork(socket,ask,{type:'approval_capability_probe_v2'});
   await waitFor(()=>phone()===1&&desktop()===2);
   assert.equal((await get()).event,'approval');
   await complete('second');
@@ -119,7 +120,7 @@ test('delivery digest has a fixed deadline, preserves approvals and drops unsubs
   assert.equal(status.urgent,'approval');
   assert.ok(elapsed>=2900&&elapsed<8000,'fixed digest deadline '+elapsed);
   socket.send({type:'task_terminal',taskId:ask,status:'failed',errorMessage:'permission_ceiling'});
-  await socket.read('stream_chunk');
+  await expectWork(socket,ask,{type:'task_ack'});
   await waitFor(()=>phone()===3&&desktop()===7);
   assert.equal((await get()).event,'review');
   t.diagnostic(JSON.stringify({immediate:desktop(),combined:phone(),missedApprovals:0,elapsed,explicitPreferenceChanges:1}));
@@ -453,17 +454,19 @@ test('legacy worker receives approval then one combined multi-item and anonymous
   const done=await start('old-sw-delivery');
   socket.send({type:'task_terminal',taskId:done,status:'completed',output:{state:'accepted',ticketId:'old-sw-result',
     receipt:{workId:1,runId:'old-sw-done',checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
-  await socket.read('stream_chunk');
+  await expectWork(socket,done,{type:'task_ack'});
   const done2=await start('old-sw-delivery-two');
   socket.send({type:'task_terminal',taskId:done2,status:'completed',output:{state:'accepted',ticketId:'old-sw-result-two',
     receipt:{workId:3,runId:'old-sw-done-two',checks:'passed',checkResults:[{family:'file_exists',status:'passed'}]}}});
-  await socket.read('stream_chunk');
+  await expectWork(socket,done2,{type:'task_ack'});
   const asking=await start('old-sw-approval');
   socket.send({type:'stream_chunk',taskId:asking,content:JSON.stringify({
     type:'approval_request',workId:2,ticketId:'old-sw-approval',requestId:'old-sw-ask',runId:'old-sw-run',
     tool:'read',project:'docs',summary:'readme',reason:'read',allowOnce:true,allowTicket:false,expiresAt:Date.now()+60000
   })});
-  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length>=2);
+  // Both deliveries already woke the phone. Resume only after the approval is queued.
+  await expectWork(socket,asking,{type:'approval_capability_probe_v2'});
+  await waitFor(()=>f.messages.filter(x=>x==='/device-phone').length===3);
   assert.equal(f.messages.filter(x=>x==='/device-phone-desktop').length,0);
   await post(computer,{pauseUntil:0});
   await waitFor(()=>f.messages.filter(x=>x==='/device-phone-desktop').length===1);

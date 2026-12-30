@@ -377,12 +377,12 @@ impl SettingsManager {
 
     /// `getGlobalSettings()`。
     pub fn get_global_settings(&self) -> Settings {
-        self.read_state().global_settings.typed.clone()
+        self.read_state().global_settings.typed.as_ref().clone()
     }
 
     /// `getProjectSettings()`。
     pub fn get_project_settings(&self) -> Settings {
-        self.read_state().project_settings.typed.clone()
+        self.read_state().project_settings.typed.as_ref().clone()
     }
 
     /// 最近一次成功解析的有效配置。克隆句柄后可在读锁外查值、来源和指纹。

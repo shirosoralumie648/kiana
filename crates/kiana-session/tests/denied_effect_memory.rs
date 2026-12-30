@@ -32,6 +32,8 @@ use crate::common::{
     get_message_text, run, settings_from_json, simple_tool_definition,
 };
 
+mod tool_input;
+
 struct CardUi {
     inner: Arc<ScriptedUi>,
     answers: Mutex<VecDeque<Option<PermissionCardChoice>>>,

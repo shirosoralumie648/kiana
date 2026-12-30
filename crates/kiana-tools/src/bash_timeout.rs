@@ -5,9 +5,11 @@
 
 use crate::bash::{BashOperationError, TimeoutPolicy, js_number_text};
 
+type RawOutputCallback = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 tokio::task_local! {
     static MANAGED_TIMEOUT: ();
-    static RAW_OUTPUT: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+    static RAW_OUTPUT: RawOutputCallback;
 }
 
 /// Run a shell tool call whose execution lifetime is managed by the host.
@@ -72,13 +74,13 @@ pub(crate) fn with_preview_notice<T>(f: impl FnOnce() -> T) -> T {
 
 /// Capture the raw shell byte stream for a host-managed task.
 pub async fn with_raw_output<F: std::future::Future>(
-    callback: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>,
+    callback: RawOutputCallback,
     execution: F,
 ) -> F::Output {
     RAW_OUTPUT.scope(callback, execution).await
 }
 
-pub(crate) fn raw_output_callback() -> Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>> {
+pub(crate) fn raw_output_callback() -> Option<RawOutputCallback> {
     let callback = RAW_OUTPUT.try_with(Clone::clone).ok();
     if let Some(callback) = &callback {
         callback(&[]);
@@ -88,7 +90,7 @@ pub(crate) fn raw_output_callback() -> Option<std::sync::Arc<dyn Fn(&[u8]) + Sen
 
 /// Capture even after the preview accumulator has failed, until the stream closes.
 pub(crate) fn capture_if_accepting(
-    callback: &Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    callback: &Option<RawOutputCallback>,
     data: &[u8],
     accepting: bool,
 ) -> bool {

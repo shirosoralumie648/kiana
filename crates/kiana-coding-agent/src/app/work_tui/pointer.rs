@@ -54,6 +54,7 @@ pub(super) fn shortcut(key: &str) -> Option<Target> {
         "D" => Target::Key("d"),
         "E" => Target::Key("e"),
         "F" => Target::Key("f"),
+        "I" => Target::Key("i"),
         "K" => Target::Key("k"),
         "M" => Target::Key("m"),
         "N" => Target::Key("n"),

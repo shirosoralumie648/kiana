@@ -380,6 +380,7 @@ fn tool_inputs_and_details_round_trip() {
     let bash = BashToolInput {
         command: "ls".into(),
         timeout: None,
+        ..Default::default()
     };
     assert_eq!(serde_json::to_string(&bash).unwrap(), r#"{"command":"ls"}"#);
     let _: PowerShellToolInput = bash.clone();
@@ -397,6 +398,7 @@ fn tool_inputs_and_details_round_trip() {
         path: "/f".into(),
         offset: None,
         limit: Some(10.0),
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&read).unwrap(),
@@ -412,7 +414,9 @@ fn tool_inputs_and_details_round_trip() {
         edits: vec![ReplaceEdit {
             old_text: "a".into(),
             new_text: "b".into(),
+            ..Default::default()
         }],
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&edit).unwrap(),
@@ -432,6 +436,7 @@ fn tool_inputs_and_details_round_trip() {
         serde_json::to_string(&WriteToolInput {
             path: "/f".into(),
             content: String::new(),
+            ..Default::default()
         })
         .unwrap(),
         r#"{"path":"/f","content":""}"#
@@ -445,6 +450,7 @@ fn tool_inputs_and_details_round_trip() {
         literal: None,
         context: Some(2.0),
         limit: None,
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&grep).unwrap(),
@@ -459,6 +465,7 @@ fn tool_inputs_and_details_round_trip() {
         pattern: "*.rs".into(),
         path: None,
         limit: Some(1000.0),
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&find).unwrap(),
@@ -468,6 +475,7 @@ fn tool_inputs_and_details_round_trip() {
         serde_json::to_string(&LsToolInput {
             path: Some("/w".into()),
             limit: None,
+            ..Default::default()
         })
         .unwrap(),
         r#"{"path":"/w"}"#
@@ -491,6 +499,7 @@ fn tool_input_numbers_accept_js_number_semantics() {
         path: "/f".into(),
         offset: Some(2.0),
         limit: None,
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&read_int).unwrap(),
@@ -515,6 +524,7 @@ fn tool_input_numbers_accept_js_number_semantics() {
     let bash = BashToolInput {
         command: "ls".into(),
         timeout: Some(2.0),
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&bash).unwrap(),

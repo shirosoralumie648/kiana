@@ -21,6 +21,7 @@ pub(super) fn declare_scoped_tools(
     {
         return;
     }
+    crate::agent_session::tool_loadout::prefix::place_first(&mut context.messages);
     let Some(tools) = &context.tools else { return };
     let declarations: Vec<_> = tools
         .iter()

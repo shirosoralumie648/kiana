@@ -154,10 +154,13 @@ async fn skill_rows_show_unsupported_items() {
             ui.pick(Picker::Resources);
             ui.selected = 4; // next
             ui.manager.review_visible.set(10);
-            ui.resource_key(Picker::Resources, "enter").unwrap();
+            assert!(ui.resource_key(Picker::Resources, "\r").unwrap());
             assert_eq!(ui.manager.review_visible.get(), 0);
             ui.selected = 1; // allow
-            assert!(ui.resource_key(Picker::Resources, "enter").is_err());
+            assert_eq!(
+                ui.resource_key(Picker::Resources, "\r").unwrap_err(),
+                "请放大窗口并查看完整连接内容后再决定。"
+            );
             session.dispose();
         })
         .await;

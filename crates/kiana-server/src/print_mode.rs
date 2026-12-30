@@ -242,6 +242,10 @@ pub trait PrintSession: Send + Sync {
     fn model_runtime_error(&self) -> Option<String> {
         None
     }
+    /// Available choices when an invocation has no selected model.
+    fn model_selection_hint(&self) -> Option<String> {
+        None
+    }
     /// Returns the current budget state when the session tracks it.
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         None
@@ -664,6 +668,12 @@ impl PrintSession for AgentSessionPrintSession {
     fn model_runtime_error(&self) -> Option<String> {
         models_config_error_for_runtime(self.0.model_runtime())
             .or_else(|| self.0.model_runtime().get_error())
+    }
+
+    fn model_selection_hint(&self) -> Option<String> {
+        kiana_config::models::resolver::model_selection_hint(
+            &self.0.model_runtime().get_available_snapshot(),
+        )
     }
 
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
@@ -1500,11 +1510,7 @@ impl PrintRun {
         let mut prompt_error = self.prompt(&session, text, prompt_options).await.err();
         if baseline.is_none() && !structured && interrupt.is_none() {
             return prompt_error.map_or(Ok(0), |error| {
-                let runtime_error = session.model_runtime_error();
-                Err(terminal_prompt_error_for_runtime(
-                    &error,
-                    runtime_error.as_deref(),
-                ))
+                Err(guidance::prompt_error(&*session, &error))
             });
         }
 
@@ -1548,11 +1554,7 @@ impl PrintRun {
         if self.mode == PrintOutputMode::Text
             && let Some(error) = prompt_error
         {
-            let runtime_error = session.model_runtime_error();
-            return Err(terminal_prompt_error_for_runtime(
-                &error,
-                runtime_error.as_deref(),
-            ));
+            return Err(guidance::prompt_error(&*session, &error));
         }
 
         if let Some(baseline) = baseline {

@@ -76,6 +76,7 @@ impl Core {
         };
         self.select_desk_history(&projection, &mut refreshed);
         context.messages = refreshed.messages.clone();
+        self.restore_compacted_prompt(context);
         declare_scoped_tools(context, &refreshed);
         let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
             model,

@@ -11,7 +11,7 @@ use kiana_agent_core::budget::BudgetConfig;
 use kiana_agent_core::loop_guard::{
     DetectorThreshold, LoopDetectorKind, LoopGuard, LoopGuardConfig,
 };
-use kiana_ai::providers::mock::{MockLlmAdmin, MockResponse, MockStep, MockTrajectory};
+use kiana_ai::providers::mock::{MockLlmAdmin, MockResponse, MockTrajectory};
 use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_session::agent_session::PromptOptions;
@@ -71,6 +71,50 @@ async fn loop_guard_and_budget_are_attached_to_the_agent() {
 /// 第 6 次再重复才硬停并把终态写回会话与 JSONL。
 #[tokio::test]
 async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
+    check_loop_stop(false).await;
+}
+
+#[tokio::test]
+async fn loop_stop_preserves_message_end_diagnostics_in_memory_and_jsonl() {
+    check_loop_stop(true).await;
+}
+
+fn diagnostic_extension() -> kiana_ext_api::types::ExtensionFactory {
+    use kiana_agent_core::types::AgentMessage;
+    use kiana_ai::types::{AssistantMessageDiagnostic, Message};
+    use kiana_ext_api::events::{
+        ExtensionEvent, ExtensionEventKind, ExtensionEventResult, MessageEndEventResult,
+    };
+
+    crate::common::factory(|api| {
+        let _subscription = api.on(
+            ExtensionEventKind::MessageEnd,
+            crate::common::standard(|event, _| {
+                Box::pin(async move {
+                    if let ExtensionEvent::MessageEnd(end) = event
+                        && let AgentMessage::Standard(Message::Assistant(mut assistant)) =
+                            end.message
+                    {
+                        assistant.diagnostics = Some(vec![AssistantMessageDiagnostic {
+                            kind: "extension_diagnostic".into(),
+                            ..Default::default()
+                        }]);
+                        return Ok(Some(ExtensionEventResult::MessageEnd(
+                            MessageEndEventResult {
+                                message: Some(AgentMessage::Standard(Message::Assistant(
+                                    assistant,
+                                ))),
+                            },
+                        )));
+                    }
+                    Ok(None)
+                })
+            }),
+        );
+    })
+}
+
+async fn check_loop_stop(with_extension: bool) {
     run(async {
         let fixture = sdk_fixture(None).await;
         let admin = MockLlmAdmin::new();
@@ -84,7 +128,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             } else {
                 MockResponse::tool_call("bash", arguments)
             };
-            trajectory = trajectory.push(MockStep::Respond(response));
+            trajectory = trajectory.push(response);
         }
         trajectory = trajectory.then_text("done");
         admin.register("loop", trajectory);
@@ -109,8 +153,16 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             .refresh(kiana_ai::models::ModelsRefreshOptions::default())
             .await;
 
-        let loader =
-            empty_loader(&fixture.cwd, &fixture.agent_dir, &fixture.settings_manager).await;
+        let loader = session_support::build_loader(
+            &fixture.cwd,
+            &fixture.agent_dir,
+            &fixture.settings_manager,
+            with_extension
+                .then(diagnostic_extension)
+                .into_iter()
+                .collect(),
+        )
+        .await;
         let sessions = fixture.temp_dir.path().join("sessions");
         let session_manager = SessionManager::create(&fixture.cwd, sessions.to_str(), None)
             .expect("file-backed session manager");
@@ -135,6 +187,10 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         .await
         .expect("create session");
 
+        if with_extension {
+            created.session.bind_extensions(Default::default()).await;
+        }
+
         // A hard stop completes the turn and annotates the original assistant response.
         created
             .session
@@ -146,7 +202,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             .unwrap()
             .stopped()
             .cloned()
-            .expect("loop guard should hard-stop at the fifth identical call");
+            .expect("loop guard should hard-stop at the sixth identical call");
         assert_eq!(stopped.kind, LoopDetectorKind::ConsecutiveToolCalls);
         assert_eq!(stopped.count, 6);
         assert_eq!(
@@ -169,6 +225,12 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             .find(|item| item.kind == "kiana_loop_stop")
             .expect("loop stop diagnostic");
         assert_eq!(diagnostic.details.as_ref().unwrap()["count"], 6);
+        if with_extension {
+            let diagnostics = assistant.diagnostics.as_ref().unwrap();
+            assert_eq!(diagnostics.len(), 2);
+            assert_eq!(diagnostics[0].kind, "extension_diagnostic");
+            assert_eq!(diagnostics[1].kind, "kiana_loop_stop");
+        }
         let stop_message = assistant
             .error_message
             .as_deref()
@@ -199,6 +261,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
                     last_persisted_stop = Some((
                         message["stopReason"].as_str().unwrap_or("").to_string(),
                         message["errorMessage"].as_str().unwrap_or("").to_string(),
+                        message["diagnostics"].clone(),
                     ));
                     assert!(pending.is_empty(), "unpaired tool calls: {pending:?}");
                     for block in message["content"].as_array().expect("assistant content") {
@@ -229,6 +292,10 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         assert_eq!(
             last_persisted_stop.as_ref().map(|item| item.1.as_str()),
             Some(stop_message)
+        );
+        assert_eq!(
+            last_persisted_stop.expect("persisted assistant").2,
+            json!(assistant.diagnostics)
         );
 
         created

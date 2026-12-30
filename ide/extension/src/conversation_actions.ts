@@ -50,11 +50,7 @@ async function workspacePath(root: string, raw: string) {
   if (!root || !vscode.workspace.isTrusted || /[\u0000-\u001f\\]/u.test(raw)) return;
   if (/^[A-Za-z]:/u.test(raw) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(raw)) return;
   const match = /^(.+?)(?::([1-9]\d{0,6}))?$/u.exec(raw);
-  if (
-    !match?.[1] ||
-    isAbsolute(match[1]) ||
-    match[1].split('/').some((part) => !part || part === '..')
-  )
+  if (!match?.[1] || isAbsolute(match[1]) || match[1].split('/').some((part) => !part || part === '..'))
     return;
   const extension = /\.([A-Za-z0-9]+)$/u.exec(match[1])?.[1]?.toLowerCase();
   if (!match[2] && !match[1].includes('/') && !bareFileExtensions.has(extension ?? '')) return;
