@@ -89,6 +89,10 @@ Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新�
 
 Rust 源码中直接构造 `kiana_ai::types::Usage` 或 `SessionStatsTokens` 完整结构体的调用方需补 `cache_read_evidence: None` 或使用默认字段展开；新字段为可选，缺省代表历史未知。旧 JSON 可由新版读取，新字段在缺省时不写出；旧版读取新证据的保留能力取决于客户端，不应交替写入。会话 v3 升级 v4 前备份原件。协议流中的用量仍由 SDK 以通用 JSON 承载；独立 headless 结果差分不提供证据。
 
+## Rust 测试与评测代码兼容
+
+直接依赖仓库源码的 Rust 调用方，构造 `kiana_ai::providers::mock::MockStep::Respond` 时需传入 `Box::new(response)`，按值匹配后用 `*response` 取出 `MockResponse`。`MockTrajectory::push(response)` 和 `MockStep::from(response)` 仍接收原值。该类型未通过三个 SDK 导出，协议和存盘格式不变。
+
 ## 账号审批回执兼容（在做 #784）
 
 账号审批决定增加 `instanceId`，旧客户端不传时会被拒绝，请升级客户端或在执行设备处理。Rust 调用方构造 `Action::Decide` 时须提供所见实例；终端命令从状态输出复制审批实例。账号快照升级至 v3，旧程序不能读取或写回 v3；升级前备份并停止旧版本写入，回退需恢复升级前备份。设备未协商新回执协议、回执丢失或请求已过期时保留未知，不能把发送成功当成应用成功。

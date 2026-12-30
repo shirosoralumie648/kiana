@@ -11,7 +11,7 @@ use kiana_agent_core::budget::BudgetConfig;
 use kiana_agent_core::loop_guard::{
     DetectorThreshold, LoopDetectorKind, LoopGuard, LoopGuardConfig,
 };
-use kiana_ai::providers::mock::{MockLlmAdmin, MockResponse, MockStep, MockTrajectory};
+use kiana_ai::providers::mock::{MockLlmAdmin, MockResponse, MockTrajectory};
 use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_session::agent_session::PromptOptions;
@@ -84,7 +84,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             } else {
                 MockResponse::tool_call("bash", arguments)
             };
-            trajectory = trajectory.push(MockStep::Respond(response));
+            trajectory = trajectory.push(response);
         }
         trajectory = trajectory.then_text("done");
         admin.register("loop", trajectory);
