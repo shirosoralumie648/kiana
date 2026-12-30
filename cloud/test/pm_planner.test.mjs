@@ -46,7 +46,9 @@ test('account PM splits one sentence, waits for card review, then routes to two 
     if(ran.approvals.length){
       assert.equal(ran.approvals.length,1);
       assert.equal(ran.approvals[0].tool,'bash');
-      const done=await call(a,'approve',ran.taskId,ran.approvals[0].requestId,'--confirm','--wait');
+      const {requestId,instanceId}=ran.approvals[0];
+      assert.ok(typeof instanceId==='string'&&instanceId.length>0);
+      const done=await call(a,'approve',ran.taskId,requestId,instanceId,'--confirm','--wait');
       ran=done.tickets.find(t=>t.taskId===execute.taskId);
     }
     assert.equal(ran.device,b.device.id);
