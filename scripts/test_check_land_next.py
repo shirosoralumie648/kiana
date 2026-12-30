@@ -34,6 +34,7 @@ class Landing(unittest.TestCase):
         git(self.work, "switch", "-q", "-c", "fix/1")
         self.head = self.write(self.work, "crates/a/new.rs", "mine\n")
         self.compiled, self.merged = [], 0
+        self.manifests = []
 
     def write(self, root, name, text):
         (root / name).write_text(text)
@@ -45,8 +46,11 @@ class Landing(unittest.TestCase):
         self.merged += 1
         return ""
 
-    def land(self, on_compile=lambda count: True):
+    def land(self, on_compile=lambda count: True, on_manifest=lambda count: True):
         def runner(folder, command, root):
+            if command == ["python3", "-B", "scripts/check_workspace_lints.py"]:
+                self.manifests.append((root / "crates/a/Cargo.toml").read_text())
+                return on_manifest(len(self.manifests))
             self.compiled.append(sorted(p.name for p in (root / "crates/a").glob("*.rs")))
             return on_compile(len(self.compiled))
 
@@ -70,6 +74,17 @@ class Landing(unittest.TestCase):
         self.assertEqual(self.land(someone_merges_during_the_first), "")
         self.assertEqual(self.compiled, [["lib.rs", "new.rs"], ["lib.rs", "new.rs", "other.rs"]])
         self.assertEqual(self.merged, 1)
+
+    def test_inheritance_is_checked_again_on_the_merged_tree(self):
+        def move_next(count):
+            if count == 1:
+                self.write(self.origin, "crates/a/Cargo.toml", "[package]\n")
+            return True
+
+        result = self.land(move_next, on_manifest=lambda count: count == 1)
+        self.assertEqual(self.manifests, ["", "[package]\n"])
+        self.assertIn("check_workspace_lints.py", result)
+        self.assertEqual(self.merged, 0)
 
     def test_a_newer_next_that_breaks_the_pull_request_stops_it(self):
         def breaks_together(count):

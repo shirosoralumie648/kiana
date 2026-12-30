@@ -31,7 +31,7 @@ impl FileMenu {
 pub(super) fn location(output: &str) -> Option<(String, usize)> {
     static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:^|[\s(\x60])([\p{L}\p{N}_./\\-]+):([1-9]\d{0,7})(?:[:)\s\x60,]|$)")
-            .unwrap()
+            .expect("the file location pattern is a valid static regex")
     });
     let cap = LOCATION.captures(output)?;
     Some((cap[1].to_owned(), cap[2].parse().ok()?))

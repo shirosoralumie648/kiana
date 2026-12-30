@@ -17,7 +17,7 @@ fn location_at(path: &Path) -> Result<String, CloudError> {
     let location = &settings["pm"]["location"];
     match location.as_str() {
         None if location.is_null() => Ok("local".into()),
-        Some("local" | "cloud") => Ok(location.as_str().unwrap().into()),
+        Some(value @ ("local" | "cloud")) => Ok(value.into()),
         Some(url) => validate_origin(url).map_err(|_| CloudError::InvalidPmLocation),
         None => Err(CloudError::CheckPmLocation),
     }

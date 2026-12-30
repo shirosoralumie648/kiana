@@ -12,6 +12,7 @@ pub(crate) const MIN_IDLE_WINDOW: Duration = Duration::from_secs(1);
 pub(crate) fn process_cpu_seconds() -> Option<f64> {
     #[cfg(unix)]
     {
+        // SAFETY: rusage 的时间和计数字段均允许零值，只有 getrusage 成功后才读取。
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         // SAFETY: `getrusage` 只写入调用方提供的结构体。
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {

@@ -87,20 +87,20 @@ const QUESTION_MARK_REPLACEMENT: &str = "[^/]";
 /// 中间 `*` 的替换结果。
 const STAR_REPLACEMENT: &str = "[^\\/]*";
 
-// 以下正则逐条对应 npm `ignore` 的 REPLACERS 项（步骤号见 `make_regex_prefix` 的注释）。
-// JS 侧凡是带 `(?=...)` 的步骤都无法直接翻译（`regex` crate 不支持 lookaround），
-// 对应逻辑改由下方手写扫描函数完成。
-static RE_TRAILING_SPACES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"((?:\\\\)*?)(\\? +)$").unwrap());
-static RE_BACKSLASH_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\\+?) ").unwrap());
-static RE_ESCAPE_META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\\$.|*+(){^]").unwrap());
+// 对应 npm `ignore` 的 REPLACERS，步骤号见 `make_regex_prefix`。
+// regex 不支持 lookaround，相关步骤由下方手写扫描函数完成。
+fn fixed(pattern: &'static str) -> Regex {
+    Regex::new(pattern).expect("hard-coded ignore replacement regex is valid")
+}
+
+static RE_TRAILING_SPACES: LazyLock<Regex> = LazyLock::new(|| fixed(r"((?:\\\\)*?)(\\? +)$"));
+static RE_BACKSLASH_SPACE: LazyLock<Regex> = LazyLock::new(|| fixed(r"(\\+?) "));
+static RE_ESCAPE_META: LazyLock<Regex> = LazyLock::new(|| fixed(r"[\\$.|*+(){^]"));
 static RE_TRAILING_WILDCARD_MATCH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[^\\])((?:\\\\)*)\\\*$").unwrap());
-static RE_UNESCAPE_BACKSLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\\").unwrap());
-static RE_ESCAPED_BRACKET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\\[([^\]/]*?)(\\*)($|\])").unwrap());
-static RE_RESTORE_PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("\u{0000}(\\d+)\u{0000}").unwrap());
+    LazyLock::new(|| fixed(r"(^|[^\\])((?:\\\\)*)\\\*$"));
+static RE_UNESCAPE_BACKSLASH: LazyLock<Regex> = LazyLock::new(|| fixed(r"\\\\"));
+static RE_ESCAPED_BRACKET: LazyLock<Regex> = LazyLock::new(|| fixed(r"\\\[([^\]/]*?)(\\*)($|\])"));
+static RE_RESTORE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| fixed("\u{0000}(\\d+)\u{0000}"));
 
 /// POSIX 类的码点区间（git `wildmatch.c` 的 ASCII 类别）。
 ///

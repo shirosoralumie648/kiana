@@ -13,7 +13,9 @@ pub(crate) fn unsafe_leading_env(words: &[String]) -> bool {
         .iter()
         .take_while(|word| is_env_assignment(word))
         .any(|word| {
-            let name = word.split_once('=').unwrap().0;
+            let (name, _) = word
+                .split_once('=')
+                .expect("is_env_assignment requires an equals sign");
             !matches!(
                 name,
                 "CI" | "NO_COLOR" | "FORCE_COLOR" | "TERM" | "TZ" | "LANG"

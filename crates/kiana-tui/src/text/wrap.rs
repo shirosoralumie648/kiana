@@ -153,8 +153,10 @@ fn group_punctuation(tokens: Vec<String>) -> Vec<String> {
                 .last()
                 .is_some_and(is_open_punctuation)
         });
-        if (first.is_some_and(is_close_punctuation) || previous_open) && !grouped.is_empty() {
-            grouped.last_mut().unwrap().push_str(&token);
+        if (first.is_some_and(is_close_punctuation) || previous_open)
+            && let Some(last) = grouped.last_mut()
+        {
+            last.push_str(&token);
         } else {
             grouped.push(token);
         }

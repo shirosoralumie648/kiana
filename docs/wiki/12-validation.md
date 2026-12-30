@@ -424,6 +424,10 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 
+### 管家上下文对照实验
+
+普通题和更正题都会在最终提问前注册一次[采集回调](../../crates/kiana-evals/src/context_trial/capture.rs)，只记录该回调收到的第一个请求。未采集到请求时返回 `no provider request captured`。采集锁中毒时返回 `provider request capture lock poisoned`，不使用可能失效的记录。
+
 ### Wiretap 缓存前缀检查与容器密钥隔离
 
 [`evals/tools/wiretap_proxy.py`](../../evals/tools/wiretap_proxy.py) 的前缀检查比较相邻请求的 `(system_hash, tools_hash, [message_hashes])`（口径修正见 #511），`analyze_trial_dir` 把断点写进 `wiretap_summary.json` 的 `kv_breaks` 与 `turns[].prefix_status`，`triage_engine.py` 再把 `system`、`tools` 或 `messages[i]` 变化归为 `C3_KV_CACHE_BUST`。当前规则：

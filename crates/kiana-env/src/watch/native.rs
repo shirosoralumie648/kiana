@@ -90,27 +90,27 @@ impl FileWatcher<'_> {
                 continue;
             }
             let (dev, ino) = (entry.dev, entry.ino);
-            if self.native.is_none() {
+            let native = if let Some(native) = &mut self.native {
+                native
+            } else {
                 let sender = self.events_sender.clone();
                 // 回调用克隆的发送端把事件送回主循环线程；接收端断开时 `send` 只返回错误，被丢弃。
-                match RecommendedWatcher::new(
+                let Ok(native) = RecommendedWatcher::new(
                     move |event| drop(sender.send(event)),
                     notify::Config::default(),
-                ) {
-                    Ok(native) => self.native = Some(native),
-                    Err(_) => {
-                        // 连 watcher 实例都建不起来：原生模式不可用，整个请求退化为 polling。
-                        self.switch_to_polling();
-                        return false;
-                    }
-                }
-            }
+                ) else {
+                    // 连 watcher 实例都建不起来：原生模式不可用，整个请求退化为 polling。
+                    self.switch_to_polling();
+                    return false;
+                };
+                self.native.insert(native)
+            };
             let mode = if recursive {
                 RecursiveMode::Recursive
             } else {
                 RecursiveMode::NonRecursive
             };
-            match self.native.as_mut().unwrap().watch(Path::new(&path), mode) {
+            match native.watch(Path::new(&path), mode) {
                 Ok(()) => {
                     // 记录规范路径（解析符号链接后的写法），事件来自平台时用它翻译回监视路径。
                     // 与原路径相同则不存：翻译时两者没有区别，`watched_spelling` 无需为它比较。

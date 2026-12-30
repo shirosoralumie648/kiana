@@ -197,7 +197,7 @@ fn wasm_module_bytes<'js>(
 ) -> EngineResult<Vec<u8>> {
     let convert: Function<'js> = helpers.get("bytes")?;
     let view: TypedArray<'js, u8> = convert.call((value, MAX_MODULE_BYTES))?;
-    // No JavaScript runs while the engine's bytes are borrowed.
+    // SAFETY: view remains live and no JS can mutate or detach its buffer during the copy.
     let bytes = unsafe { view.as_bytes() }
         .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly bytecode buffer is detached"))?;
     if bytes.len() > MAX_MODULE_BYTES {

@@ -143,7 +143,13 @@ impl<T: BashTransport> BashSession<T> {
         let mut session = Self {
             transport,
             bash: config.bash,
-            prompt: render_prompt(config.prompt.split_once("${?}").unwrap().0),
+            prompt: render_prompt(
+                config
+                    .prompt
+                    .split_once("${?}")
+                    .expect("BashConfig::new embeds the exit status in PS1")
+                    .0,
+            ),
             continuation: render_prompt(&config.continuation),
             pending: Vec::new(),
             busy: true,

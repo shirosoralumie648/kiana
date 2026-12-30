@@ -65,3 +65,6 @@ path = "src/context_trial/main.rs"
 
 [[test]]
 name = "suite"
+
+[lints]
+workspace = true

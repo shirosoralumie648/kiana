@@ -96,7 +96,7 @@ def command(item, files):
     out = []
     for word in item["run"]:
         if word == "{crates}":
-            out += [part for crate in crates for part in ("-p", crate)]
+            out += ["--workspace"] if "Cargo.toml" in files else [part for crate in crates for part in ("-p", crate)]
         else:
             out.append(sys.executable if word == "python3" else word)
     return out
@@ -109,7 +109,7 @@ def shown(item, files):
 def run_one(item, files, root):
     started = time.monotonic()
     words = command(item, files)
-    if "{crates}" in item["run"] and "-p" not in words:
+    if "{crates}" in item["run"] and "-p" not in words and "--workspace" not in words:
         return dict(name=item["name"], status=PASS, seconds=0, output="")
     if not shutil.which(words[0]):
         return dict(name=item["name"], status=SKIPPED, seconds=0, output=f"这台机器没有 {words[0]}")
