@@ -27,6 +27,7 @@ export async function deactivate() {
 // scope also fences delayed posts from an old selection or a removed root.
 export class Panel implements vscode.WebviewViewProvider {
   view: vscode.WebviewView | undefined;
+  readyView: vscode.WebviewView | undefined;
   readonly activity = new Activity();
   current!: Project;
   selectionRevision = 0;
@@ -172,7 +173,14 @@ export class Panel implements vscode.WebviewViewProvider {
     const m = input as Record<string, unknown>;
     const project = this.current;
     if (m.action === 'ready') return project.webviewReady();
-    if (m.scope !== project.scope) return;
+    if (m.scope !== project.scope) {
+      // A late queue submission has already cleared the old project's composer.
+      if (m.action === 'queue') {
+        const origin = this.items().find((p) => p.scope === m.scope);
+        if (origin) void origin.safe(() => origin.receive(m));
+      }
+      return;
+    }
     if (m.action === 'selectProject') {
       const next = this.items().find((p) => p.scope === m.value);
       if (next) this.select(next);
@@ -192,11 +200,14 @@ export class Panel implements vscode.WebviewViewProvider {
       .replaceAll('$CSP', web.cspSource)
       .replaceAll('$NONCE', nonce)
       .replaceAll('$MEDIA', base);
-    web.onDidReceiveMessage((m) => this.receive(m));
+    web.onDidReceiveMessage((m) => {
+      if (this.view === view) this.receive(m);
+    });
     view.onDidChangeVisibility(() => this.current.visible(view.visible));
     view.onDidDispose(() => {
       if (this.view !== view) return;
       this.view = undefined;
+      this.readyView = undefined;
       this.current.visible(false);
     });
   }

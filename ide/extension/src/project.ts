@@ -60,10 +60,10 @@ import {
   type ConversationStore,
 } from './conversations';
 
-// `entry` is the end of the conversation when the message was sent, `seq` the
-// Host's receipt. Together they tell whether the turn left any trace.
 type ModelRequest = { host: Host; version: number; sessionId: string; again: boolean; done: Promise<void> };
 
+// `entry` is the end of the conversation when the message was sent, `seq` the
+// Host's receipt. Together they tell whether the turn left any trace.
 type Waiting = { text: string; entry: string | undefined; seq?: number; tags?: ComposerTag[] };
 
 type CandidateItem = {
@@ -188,6 +188,7 @@ export class Project {
   private queueSeq = 0;
   private queuePaused = new Map<string, string>();
   private queueAdvancing = false;
+  private readonly editingQueues = new Set<string>();
   private sentHistory = new Map<string, string[]>();
   private composerNotices = new Map<string, string>();
   private modelChoices: { provider: string; id: string; label: string }[] = [];
@@ -196,7 +197,6 @@ export class Project {
   private candidateRequest = 0;
   private candidateCancel: vscode.CancellationTokenSource | undefined;
   private pendingSelection: ComposerTag | undefined;
-  private readyView: vscode.WebviewView | undefined;
   private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
@@ -209,6 +209,9 @@ export class Project {
   private toolOutput = '';
   private readonly outputTerminal = new ConversationTerminal();
   private mode: 'agent' | 'work' = 'agent';
+  private modeRevision = 0;
+  private readonly returnedQueues = new Map<string, NonNullable<ConversationState['unsent']>>();
+
   private readonly storeKey: string;
   private store: ConversationStore = emptyStore();
   private states = new Map<string, ConversationState>();
@@ -375,7 +378,10 @@ export class Project {
         await this.refresh(view);
         if (!current()) return;
       },
-      (frame, cursor) => this.event(frame, cursor),
+      (frame, cursor) => {
+        if (this.host === host && !this.disposed && cursor.session === this.snapshot?.session_id)
+          this.event(frame, cursor);
+      },
       () => {
         this.status = '正在重新连接';
         this.planningDialogs = [];
@@ -606,6 +612,26 @@ export class Project {
     }
   }
 
+  private async resubscribe(host: Host, accepts: (session: string) => boolean) {
+    const ready = await host.resync(accepts);
+    if (
+      !ready ||
+      this.disposed ||
+      this.host !== host ||
+      !host.ready ||
+      !this.snapshot ||
+      !accepts(this.snapshot.session_id)
+    )
+      throw new HostError('E_UNAVAILABLE');
+  }
+
+  private finishSwitch() {
+    this.switching = false;
+    this.render();
+    if (!this.error && !this.busy && !this.failure && !this.snapshot?.interruption)
+      void this.advanceQueue();
+  }
+
   /** 新开一个空白对话；当前任务在跑时也允许，旧对话的状态先保存。 */
   async newConversation() {
     if (this.switching) return;
@@ -622,10 +648,9 @@ export class Project {
       this.failure = '';
       this.fallbackNotice = '';
       this.sessionGeneration++;
+      const previous = this.snapshot?.session_id;
       await host.newSession();
-      const view = await host.snapshot();
-      await this.refresh(view);
-      host.resync();
+      await this.resubscribe(host, (id) => !!id && id !== previous);
       this.editor?.changed();
       this.render();
     } catch (err) {
@@ -633,8 +658,7 @@ export class Project {
       this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
       this.schedule();
     } finally {
-      this.switching = false;
-      this.render();
+      this.finishSwitch();
     }
   }
 
@@ -668,9 +692,7 @@ export class Project {
       this.sessionGeneration++;
       await host.switchSession(record.sessionPath || record.id);
       switched = true;
-      const view = await host.snapshot();
-      await this.refresh(view);
-      host.resync();
+      await this.resubscribe(host, (current) => current === id);
       addTab(this.store, id);
       await this.persistStore();
       this.render();
@@ -689,8 +711,7 @@ export class Project {
       }
       return false;
     } finally {
-      this.switching = false;
-      this.render();
+      this.finishSwitch();
     }
   }
 
@@ -742,6 +763,7 @@ export class Project {
     const wasActive = this.snapshot?.session_id === id || this.store.active === id;
     removeRecord(this.store, id);
     this.states.delete(id);
+    this.returnedQueues.delete(id);
     this.reviews.delete(id);
     await this.persistStore();
     if (wasActive) {
@@ -754,6 +776,7 @@ export class Project {
   }
 
   private async forkConversation(entry: string) {
+    if (this.switching) return;
     const host = this.host;
     const parent = this.snapshot?.session_id;
     if (!host?.ready || !parent) {
@@ -766,12 +789,13 @@ export class Project {
       this.render();
       return;
     }
+    this.switching = true;
+    this.render();
     try {
       this.error = '';
       this.sessionGeneration++;
       const result = await host.fork(entry);
-      const view = await host.snapshot();
-      await this.refresh(view);
+      await this.resubscribe(host, (id) => !!id && id !== parent);
       const id = this.snapshot?.session_id;
       if (id && id !== parent) {
         const record = ensureConversation(this.store, id, Date.now(), { source: 'ide', parentId: parent });
@@ -783,12 +807,14 @@ export class Project {
         this.store.active = id;
         await this.persistStore();
       }
-      host.resync();
       this.editor?.changed();
       this.render();
     } catch (err) {
-      this.error = '无法从这条消息分支：' + reason(err);
-      this.render();
+      this.sessionUncertain = true;
+      this.error = '无法确认分支后的对话，请等待重新读取：' + reason(err);
+      this.schedule();
+    } finally {
+      this.finishSwitch();
     }
   }
 
@@ -830,7 +856,7 @@ export class Project {
     await this.newConversation();
     if (this.disposed) return;
     const id = this.snapshot?.session_id;
-    if (!id || id === before || !summary) return;
+    if (!id || id === before || !summary || !this.host?.ready || this.sessionUncertain) return;
     this.unsent = { id: ++this.unsentCount, mode: 'agent', text: summary };
     const record = ensureConversation(this.store, id, Date.now(), { source: 'ide' });
     if (!record.customTitle) record.title = '续：' + autoTitle(summary.split('\n')[1] ?? '');
@@ -840,7 +866,7 @@ export class Project {
 
   /** Webview 重新加载后要求下一次渲染带上完整历史列表。 */
   webviewReady() {
-    this.readyView = this.view;
+    this.panel.readyView = this.view;
     this.postedConversationsKey = '';
     this.render();
     if (this.pendingSelection) {
@@ -851,7 +877,7 @@ export class Project {
   }
 
   private webviewIsReady(): boolean {
-    return !!this.view && this.readyView === this.view;
+    return !!this.view && this.panel.readyView === this.view;
   }
 
   private event(frame: Frame, cursor: Cursor) {
@@ -1424,6 +1450,21 @@ export class Project {
     this.sentHistory.set(sessionId, list);
   }
 
+  private changeMode(mode: 'agent' | 'work') {
+    if (mode !== this.mode) this.modeRevision++;
+    this.mode = mode;
+  }
+
+  private queueRevision(): string {
+    return [
+      this.scope,
+      this.panel.selectionRevision,
+      this.modeRevision,
+      this.sessionGeneration,
+      this.host?.syncVersion,
+    ].join('/');
+  }
+
   private queueKey(): string {
     return this.snapshot?.session_id ?? '';
   }
@@ -1457,12 +1498,23 @@ export class Project {
     });
   }
 
-  private enqueue(text: string, tags: ComposerTag[]) {
-    if (this.mode !== 'agent') {
-      this.composerNotice = 'Work 模式暂不支持排队，消息已放回输入框。';
-      this.giveBack(text, this.mode, tags);
-      return;
+  private returnAgentQueue(text: string, tags: ComposerTag[], session: string) {
+    const previous = this.returnedQueues.get(session);
+    const draft = {
+      id: ++this.unsentCount,
+      mode: 'agent' as const,
+      text: previous ? previous.text + '\n\n' + text : text,
+      tags: [...(previous?.tags ?? []), ...tags],
+    };
+    this.returnedQueues.set(session, draft);
+    if (session !== this.snapshot?.session_id) {
+      const saved = this.states.get(session);
+      if (saved && saved.unsent?.mode !== 'work') saved.unsent = draft;
     }
+    this.render();
+  }
+
+  private enqueue(text: string, tags: ComposerTag[]) {
     if (!this.snapshot) {
       this.composerNotice = '还没有连上会话，排队没有加入。消息已放回输入框。';
       this.giveBack(text, 'agent', tags);
@@ -1499,26 +1551,57 @@ export class Project {
     if (!this.busy && !this.submitting) void this.advanceQueue();
   }
 
+  private currentQueue(m: Record<string, unknown>) {
+    return (
+      this.webviewIsReady() &&
+      this.mode === 'agent' &&
+      m.mode === 'agent' &&
+      !this.switching &&
+      !this.sessionUncertain &&
+      this.host?.ready &&
+      !!this.snapshot &&
+      m.conversationId === this.snapshot.session_id &&
+      m.queueRevision === this.queueRevision()
+    );
+  }
+
   private async queueEdit(id: number) {
-    if (!this.webviewIsReady()) return;
+    const view = this.view;
     const key = this.queueKey();
-    const list = this.queues.get(key) ?? [];
-    const item = list.find((entry) => entry.id === id);
-    if (!item) return;
-    const delivered = await this.view?.webview.postMessage({
-      action: 'queueEdit',
-      scope: this.scope,
-      text: item.text,
-      tags: item.tags ?? [],
-    });
-    if (delivered === false) return;
-    if (this.queues.get(key) !== list) return;
-    const index = list.findIndex((entry) => entry.id === id);
-    if (index < 0) return;
-    list.splice(index, 1);
-    if (!list.length) this.queues.delete(key);
-    this.composerNotice = '';
-    this.render();
+    const list = this.queues.get(key);
+    const item = list?.find((entry) => entry.id === id);
+    if (!view || !list || !item || this.editingQueues.has(key)) return;
+    const revision = this.queueRevision();
+    this.editingQueues.add(key);
+    try {
+      const delivered = await view.webview.postMessage({
+        action: 'queueEdit',
+        scope: this.scope,
+        mode: 'agent',
+        conversationId: key,
+        queueRevision: revision,
+        id: ++this.unsentCount,
+        text: item.text,
+        tags: item.tags ?? [],
+      });
+      if (delivered === false || this.panel.view !== view) return;
+      if (this.queues.get(key) !== list) return;
+      const index = list.indexOf(item);
+      if (index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.queues.delete(key);
+      if (this.queueKey() === key && this.queueRevision() === revision) this.composerNotice = '';
+    } finally {
+      this.editingQueues.delete(key);
+      const current = this.selected && this.queueKey() === key && this.queueRevision() === revision;
+      if (this.queues.get(key)?.length && !this.queuePaused.has(key)) {
+        if (this.queues.get(key)?.includes(item))
+          this.queuePaused.set(key, '编辑器未收到排队消息，请重新编辑或继续排队。');
+        else if (!current) this.queuePaused.set(key, '编辑期间切换了对话或入口，请核对后继续排队。');
+      }
+      this.render();
+      if (current) void this.advanceQueue();
+    }
   }
 
   private queueDelete(id: number) {
@@ -1563,10 +1646,11 @@ export class Project {
   }
 
   private async advanceQueue(): Promise<void> {
+    if (this.switching || this.sessionUncertain) return;
     if (this.queueAdvancing || this.disposed || this.mode !== 'agent' || !this.host?.ready) return;
     const key = this.queueKey();
     const list = this.queues.get(key);
-    if (!list?.length || this.queuePaused.has(key)) return;
+    if (!list?.length || this.queuePaused.has(key) || this.editingQueues.has(key)) return;
     if (this.busy || this.submitting) return;
     if (this.destinationChanged(list[0].destination, this.queueDestination())) {
       this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
@@ -2002,7 +2086,7 @@ export class Project {
   focusWorkTicket(taskId: string) {
     const ticket = this.work?.tickets.find((item) => item.taskId === taskId);
     if (!ticket) return;
-    this.mode = 'work';
+    this.changeMode('work');
     this.recordOpen = false;
     this.view?.show?.(true);
     this.work?.show(true);
@@ -2837,7 +2921,7 @@ export class Project {
         return this.reconnect();
       case 'mode':
         if (m.value !== 'agent' && m.value !== 'work') return;
-        this.mode = m.value;
+        this.changeMode(m.value);
         if (this.mode === 'work') this.recordOpen = false;
         this.work?.show(this.view?.visible === true);
         this.render();
@@ -2897,10 +2981,40 @@ export class Project {
         if (isText(m.text)) await this.steer(m.text, parseTags(m.tags), m.confirmSensitive === true);
         return;
       case 'queue':
-        if (isText(m.text)) this.enqueue(m.text, parseTags(m.tags));
+        if (!isText(m.text)) return;
+        if (m.mode === 'work') {
+          if (
+            !this.selected ||
+            this.mode !== 'work' ||
+            m.queueRevision !== this.queueRevision() ||
+            m.conversationId !== this.snapshot?.session_id
+          )
+            return;
+          this.composerNotice = 'Work 模式暂不支持排队，消息已放回输入框。';
+          this.giveBack(m.text, 'work', parseTags(m.tags));
+          return;
+        }
+        if (
+          this.mode !== 'agent' ||
+          !this.selected ||
+          this.switching ||
+          this.sessionUncertain ||
+          !this.host?.ready ||
+          !isText(m.conversationId) ||
+          m.conversationId !== this.snapshot?.session_id ||
+          m.queueRevision !== this.queueRevision()
+        ) {
+          this.returnAgentQueue(
+            m.text,
+            parseTags(m.tags),
+            isText(m.conversationId) ? m.conversationId : this.queueKey(),
+          );
+          return;
+        }
+        this.enqueue(m.text, parseTags(m.tags));
         return;
       case 'queueEdit':
-        if (typeof m.id === 'number') this.queueEdit(m.id);
+        if (this.currentQueue(m) && typeof m.id === 'number') await this.queueEdit(m.id);
         return;
       case 'queueDelete':
         if (typeof m.id === 'number') this.queueDelete(m.id);
@@ -2909,7 +3023,12 @@ export class Project {
         if (typeof m.id === 'number' && (m.delta === -1 || m.delta === 1)) this.queueMove(m.id, m.delta);
         return;
       case 'queueResume':
-        this.queueResume();
+        if (
+          this.currentQueue(m) &&
+          m.id === this.queues.get(this.queueKey())?.[0]?.id &&
+          !this.editingQueues.has(this.queueKey())
+        )
+          this.queueResume();
         return;
       case 'candidates':
         return this.candidates(m);
@@ -3164,6 +3283,12 @@ export class Project {
         detail: file.disposition ? '已处理' : '待审查',
       })),
     ]);
+    // Deliver only to the active Agent session, never to the Work composer.
+    const returned = agent && this.webviewIsReady() && this.returnedQueues.get(conversationId);
+    if (returned) {
+      this.unsent = returned;
+      this.returnedQueues.delete(conversationId);
+    }
     void this.view?.webview.postMessage({
       action: 'state',
       mode: this.mode,
@@ -3250,6 +3375,7 @@ export class Project {
       imageCapable: agent ? this.imageCapable() : false,
       modelChoices: agent ? this.modelChoices : [],
       activeFile: agent ? this.activeFile : undefined,
+      queueRevision: this.queueRevision(),
       queue: agent ? this.queueState() : [],
       queuePaused: agent ? (this.queuePaused.get(this.snapshot?.session_id ?? '') ?? '') : '',
       history: agent ? (this.sentHistory.get(this.snapshot?.session_id ?? '') ?? []) : [],
