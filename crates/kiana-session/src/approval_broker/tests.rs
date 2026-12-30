@@ -154,3 +154,30 @@ fn standing_approval_cannot_be_reused_after_another_branch_revokes_it() {
     assert!(grant_revoked_for_dispatch(&branch, &entries, "later"));
     assert!(!grant_revoked_for_dispatch(&branch, &entries, "original"));
 }
+
+#[test]
+fn concurrent_approval_expiry_needs_the_winning_stop_and_the_same_run() {
+    fn expiry(approval_id: &str) -> SessionEntry {
+        let mut entry = decision_entry("e4", approval_id, "expired", 100);
+        let SessionEntry::Custom(custom) = &mut entry else {
+            unreachable!()
+        };
+        custom.data.as_mut().unwrap()["decidedBy"] = "policy".into();
+        entry
+    }
+    let stopped = |entries: &[SessionEntry], stop, run| {
+        run_stopped_by_expiry(Some(stop), "uid-1", 1, run, || entries.to_vec())
+    };
+    let mut entries = vec![
+        request_entry("e1", "a", 100),
+        request_entry("e2", "b", 100),
+        decision_entry("e3", "b", "approved", 40),
+    ];
+    assert!(!stopped(&entries, "approval_expired", "run-1"));
+    entries.push(expiry("a"));
+    assert!(stopped(&entries, "approval_expired", "run-1"));
+    assert!(!stopped(&entries, "approval_expired", "run-2"));
+    entries[2] = decision_entry("e3", "a", "denied", 40);
+    entries[3] = expiry("b");
+    assert!(!stopped(&entries, "permission_denied", "run-1"));
+}

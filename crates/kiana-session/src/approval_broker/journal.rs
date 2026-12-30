@@ -55,3 +55,25 @@ pub fn parse_decision(entry: &SessionEntry) -> Option<ApprovalDecisionRecord> {
     }
     serde_json::from_value(custom.data.clone()?).ok()
 }
+
+/// The first terminal callback determines why the Run stopped. A concurrent
+/// request can expire after a denial, or be approved before another expires.
+pub(crate) fn run_stopped_by_expiry(
+    stop: Option<&str>,
+    work_uid: &str,
+    work_id: i64,
+    run_id: &str,
+    entries: impl FnOnce() -> Vec<SessionEntry>,
+) -> bool {
+    stop == Some("approval_expired")
+        && fold_approvals(&entries(), now_ms())
+            .into_iter()
+            .any(|view| {
+                view.record.work_uid.as_deref() == Some(work_uid)
+                    && view.record.work_id == work_id
+                    && view.record.run_id == run_id
+                    && view.decision.is_some_and(|d| {
+                        d.decision == ApprovalDecisionKind::Expired && d.decided_by == "policy"
+                    })
+            })
+}

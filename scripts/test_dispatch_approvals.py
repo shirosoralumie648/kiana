@@ -81,8 +81,10 @@ class Approval(unittest.TestCase):
         self.key("\x1b", "私人管家")
         self.press("\x04")
         self.assertEqual(self.proc.wait(timeout=10), 0)
-        self.wait_for_receipt()
+        row = self.wait_for_receipt()
         self.assertIn("approval expired", self.audit())
+        self.assertEqual(row["receipt"]["progress"]["reasonCode"], "approval_expired")
+        self.assertIn("审批过期，未及时处理", row["delivery"])
 
     def test_ticket_permission_is_recorded_per_call(self):
         self.launch_ticket([("bash", {"command": "printf FIRST_CALL"}),

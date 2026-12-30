@@ -85,6 +85,8 @@ pub enum SubagentStopReason {
     ModelLengthCapped,
     /// A PM worker reached a permission boundary. The parent must surface it.
     PermissionDenied,
+    /// 审批超时先于其他失败触发了终态。
+    ApprovalExpired,
     /// 工具/模型错误。
     Error,
 }
@@ -100,6 +102,7 @@ impl SubagentStopReason {
             Self::LoopCapped => "loop_capped",
             Self::ModelLengthCapped => "model_length_capped",
             Self::PermissionDenied => "permission_denied",
+            Self::ApprovalExpired => "approval_expired",
             Self::Error => "error",
         }
     }
@@ -220,14 +223,7 @@ impl SubagentTerminalState {
 
     /// 构造失败终态。
     pub fn failed(error: impl Into<String>) -> Self {
-        Self {
-            terminal: SubagentTerminal::Failed,
-            stop_reason: None,
-            result: None,
-            error: Some(error.into()),
-            usage: SubagentUsage::default(),
-            seq: 0,
-        }
+        Self::with_terminal(SubagentTerminal::Failed, Some(error.into()))
     }
 
     /// 构造取消/超时终态。

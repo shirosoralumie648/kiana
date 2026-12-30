@@ -62,7 +62,7 @@ impl NestedToolScope {
                     &request,
                     args,
                     (reason.clone(), reason, false),
-                    |_| {},
+                    |_, _| {},
                 )
                 .await
                 .map_err(|error| Self::hook_error(tool_name, error))?,

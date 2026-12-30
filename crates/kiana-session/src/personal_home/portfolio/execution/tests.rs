@@ -307,3 +307,61 @@ fn a_delivered_follow_up_keeps_the_outcome() {
         State::NeedsReview
     );
 }
+
+#[test]
+fn approval_expiry_upgrades_only_the_affected_portfolio_and_survives_archival() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "photos").unwrap();
+    enqueue(
+        root,
+        "photos",
+        "Run checks",
+        vec!["file:index.txt exists".into()],
+    )
+    .unwrap();
+    let old = fallback_receipt();
+    update(root, |state| {
+        state.version = EXECUTION_EVIDENCE_VERSION;
+        state.tickets[0].receipt = Some(old.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        projection::snapshot(root).unwrap().version,
+        EXECUTION_EVIDENCE_VERSION
+    );
+    let mut expired = old.clone();
+    expired.progress = Some(
+        serde_json::from_value(serde_json::json!({
+            "revision": 3, "escalated": false, "workerStatus": "failed",
+            "stopReason": "permission_denied", "reasonCode": "approval_expired"
+        }))
+        .unwrap(),
+    );
+    assert!(!expired.valid(1, EXECUTION_EVIDENCE_VERSION));
+    update(root, |state| {
+        let ticket = &mut state.tickets[0];
+        ticket.state = State::NeedsReview;
+        ticket.archive_receipt(Some(&expired));
+        ticket.receipt = Some(expired.clone());
+        Ok(())
+    })
+    .unwrap();
+    let saved = projection::snapshot(root).unwrap();
+    assert_eq!(saved.version, APPROVAL_EXPIRY_VERSION);
+    assert_eq!(saved.tickets[0].receipt_history[0].receipt, old);
+    assert_eq!(
+        projection::inspect(root).unwrap()["tickets"][0]["delivery"],
+        "未通过验收，需核对 · 审批过期，未及时处理"
+    );
+    update(root, |state| {
+        begin_run(&mut state.tickets[0]);
+        Ok(())
+    })
+    .unwrap();
+    let next = projection::snapshot(root).unwrap();
+    assert_eq!(next.tickets[0].receipt_history[1].receipt, expired);
+    assert_eq!(next.tickets[0].delivery(), "执行中，尚未验收");
+}

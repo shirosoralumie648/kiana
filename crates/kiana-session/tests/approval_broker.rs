@@ -557,6 +557,73 @@ async fn denied_work_approval_is_remembered_across_work_runs_and_tools() {
     .await;
 }
 
+fn bound_request() -> ApprovalRecord {
+    let now = kiana_session::approval_broker::now_ms();
+    ApprovalRecord {
+        approval_id: "bound-1".into(),
+        work_uid: None,
+        work_id: 1,
+        run_id: "run".into(),
+        tool_call_id: "call".into(),
+        tool: "read".into(),
+        prompt: "read A".into(),
+        reason: "review".into(),
+        args_digest: "digest".into(),
+        resource_scope: json!({}),
+        policy_version: 1,
+        profile_hash: None,
+        permission_mode: "workspace".into(),
+        created_at_ms: now,
+        expires_at_ms: now + 60_000,
+    }
+}
+
+#[tokio::test]
+async fn deadline_records_expiry_but_another_decision_invalidates_the_bound_card() {
+    use kiana_session::approval_broker::{
+        APPROVAL_REQUEST_CUSTOM_TYPE, ApprovalDecisionKind, request_data,
+    };
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let mut expired = bound_request();
+        expired.created_at_ms = 1;
+        expired.expires_at_ms = 2;
+        harness.append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&expired)));
+        let session = &harness.session;
+        let late = session.approve_work(&expired.approval_id).await.unwrap();
+        assert_eq!(late.status, ApprovalStatus::Expired);
+        assert_eq!(
+            late.decision.unwrap().decision,
+            ApprovalDecisionKind::Expired
+        );
+
+        let mut changed = bound_request();
+        changed.approval_id = "changed".into();
+        harness.append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&changed)));
+        let card = session.pending_approvals(false).await.remove(0);
+        let instance = session.approval_instance_id(&card).unwrap();
+        session.deny_work(&changed.approval_id, None).await.unwrap();
+        let error = session
+            .decide_work_bound(
+                &card,
+                &instance,
+                ApprovalDecisionKind::Approved,
+                "user",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("approval changed"));
+        let entries = session.session_manager().get_branch(None);
+        let decisions: Vec<_> = entries.iter().filter_map(parse_decision).collect();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].decided_by, "policy");
+        assert_eq!(decisions[1].decision, ApprovalDecisionKind::Denied);
+        harness.cleanup();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn bound_approval_rejects_replaced_id_and_racing_decisions() {
     use kiana_session::approval_broker::{
@@ -564,24 +631,7 @@ async fn bound_approval_rejects_replaced_id_and_racing_decisions() {
     };
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
-        let now = kiana_session::approval_broker::now_ms();
-        let record = ApprovalRecord {
-            approval_id: "bound-1".into(),
-            work_uid: None,
-            work_id: 1,
-            run_id: "run".into(),
-            tool_call_id: "call".into(),
-            tool: "read".into(),
-            prompt: "read A".into(),
-            reason: "review".into(),
-            args_digest: "digest".into(),
-            resource_scope: json!({}),
-            policy_version: 1,
-            profile_hash: None,
-            permission_mode: "workspace".into(),
-            created_at_ms: now,
-            expires_at_ms: now + 60_000,
-        };
+        let record = bound_request();
         harness.append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&record)));
         let old = harness.session.pending_approvals(false).await.remove(0);
         let old_id = harness.session.approval_instance_id(&old).unwrap();
