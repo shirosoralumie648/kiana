@@ -136,6 +136,11 @@ async fn collect_checks_and_config(
         ));
     }
 
+    // 只检查当前目录下固定的文件名，不查 PATH、不遍历目录、不加载项目代码。
+    if settings.project_trusted {
+        checks.extend(health::prettier_check(cwd));
+    }
+
     let models_path = agent_dir.join("models.json");
     let models_state = probe_models(&models_path).await;
     checks.push(evaluate_models(&models_path, &models_state));

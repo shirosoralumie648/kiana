@@ -705,3 +705,55 @@ fn sandbox_doctor_reports_backend_for_the_current_platform() {
         _ => assert_eq!(result.code, 1),
     }
 }
+
+#[test]
+fn doctor_suggests_project_prettier_only_with_trust_config_and_local_executable() {
+    let root = create_workspace();
+    let cwd = root.join("project");
+    let trust = ProjectTrustStore::new(root.join("agent").to_str().unwrap());
+    trust.set(cwd.to_str().unwrap(), Some(true)).unwrap();
+    let config = cwd.join(".prettierrc");
+    fs::File::create(&config).unwrap();
+    let report = || {
+        let result = run_doctor(&root, &["doctor", "--offline"], "formatter");
+        assert_eq!(result.code, 0, "{}", result.stdout);
+        result.stdout
+    };
+    assert!(!report().contains("formatter.prettier"));
+    fs::remove_file(&config).unwrap();
+    let bin = cwd.join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join(if cfg!(windows) {
+        "prettier.cmd"
+    } else {
+        "prettier"
+    });
+    {
+        use std::io::Write;
+        let marker = if cfg!(windows) {
+            "@echo invoked > prettier-invoked"
+        } else {
+            "#!/bin/sh\necho invoked > prettier-invoked\n"
+        };
+        fs::File::create(&tool)
+            .unwrap()
+            .write_all(marker.as_bytes())
+            .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(!report().contains("formatter.prettier"));
+    fs::File::create(&config).unwrap();
+    let trusted = report();
+    assert!(trusted.contains("formatter.prettier"));
+    assert!(trusted.contains(".prettierrc"));
+    assert!(trusted.contains("--check"));
+    assert!(trusted.contains("未启用自动格式化"));
+    trust.set(cwd.to_str().unwrap(), Some(false)).unwrap();
+    assert!(!report().contains("formatter.prettier"));
+    assert!(!cwd.join("prettier-invoked").exists());
+    fs::remove_dir_all(root).unwrap();
+}

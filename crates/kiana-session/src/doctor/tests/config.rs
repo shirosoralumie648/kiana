@@ -271,3 +271,28 @@ async fn probe_models_reports_line_for_broken_json_and_wrong_field() {
     assert!(error.contains("providers.bad.api"), "{error}");
     assert!(error.contains("(line 4 column "), "{error}");
 }
+
+#[cfg(unix)]
+#[test]
+fn prettier_probe_distinguishes_local_links_from_external_targets() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let bin = cwd.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("prettier");
+    let target = cwd.join("node_modules/prettier.cjs");
+    std::fs::File::create(cwd.join(".prettierrc.json")).unwrap();
+    std::fs::File::create(&target).unwrap();
+    symlink("../prettier.cjs", &tool).unwrap();
+    let probe = || crate::doctor::health::prettier_check(&cwd);
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(probe().is_none());
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(probe().is_some());
+    let outside = root.path().join("external.cjs");
+    std::fs::rename(&target, &outside).unwrap();
+    symlink(outside, target).unwrap();
+    assert!(probe().is_none());
+}
