@@ -396,6 +396,9 @@ def result_string_functions(source: RustFile) -> list[tuple[int, str]]:
         return []
     production_end, _ = source.production_structure
     code = source.code[:production_end]
+    # Only the declaration and arrow must be contiguous. _is_result_string strips whitespace.
+    if "pub" not in code or "->" not in code:
+        return []
     ignored = _test_module_ranges(code) + _macro_rules_ranges(code)
     functions = []
     for match in RESULT_STRING_FN.finditer(code):
@@ -462,16 +465,6 @@ def result_string_entries(files: list[RustFile]) -> dict[str, list[str]]:
     return entries
 
 
-def result_string_counts(files: list[RustFile]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for source in files:
-        count = len(result_string_functions(source))
-        if count:
-            name = _crate_name(source.path)
-            counts[name] = counts.get(name, 0) + count
-    return counts
-
-
 def read_result_string_baseline(path: Path) -> dict[str, int]:
     try:
         entries = json.loads(path.read_text(encoding="utf-8"))
@@ -517,11 +510,11 @@ def check_result_string_ratchet(
     pending_writes: list[Callable[[], None]] | None = None,
 ) -> dict:
     path = root / RESULT_STRING_BASELINE_PATH
-    counts = result_string_counts(files)
+    entries = result_string_entries(files)
+    counts = {name: len(details) for name, details in entries.items()}
     baseline = {} if mode == "init" else read_result_string_baseline(path)
     errors = []
     if mode != "init":
-        entries = result_string_entries(files)
         for name, count in sorted(counts.items()):
             limit = baseline.get(name, 0)
             if count > limit:
