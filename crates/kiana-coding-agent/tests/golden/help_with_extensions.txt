@@ -52,6 +52,7 @@ Work
 诊断
   kiana doctor [--json]          检查配置、凭据、沙箱和运行环境
   kiana doctor --bundle-preview  预览脱敏诊断包
+  kiana protocol assistants      查看外部助手和适配器的候选文件（不启动）
   kiana sessions doctor          只读检查会话文件
   kiana auth check --provider <名称>   检查渠道状态
   kiana stats                    查看会话统计

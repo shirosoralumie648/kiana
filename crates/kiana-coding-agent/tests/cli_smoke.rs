@@ -1187,6 +1187,15 @@ fn help_pattern_table() -> Vec<HelpPattern> {
             vec![exec_case(&["doctor", "--bundle-preview"], 0)],
         ),
         run_cases(
+            "protocol assistants",
+            vec![exec_case(&["protocol", "assistants"], 0).expect_stdout(&[
+                "Codex CLI",
+                "Claude Code",
+                "Gemini CLI",
+                "用量未知",
+            ])],
+        ),
+        run_cases(
             "sessions doctor",
             vec![exec_case(&["sessions", "doctor"], 0).expect_stdout(&[
                 "0 loadable, 0 with malformed lines, 0 invalid, 0 empty, 0 unreadable",
@@ -1389,7 +1398,7 @@ fn help_golden_commands_are_all_covered() {
         .map(|pattern| pattern.pattern.to_string())
         .collect();
     tested.sort();
-    assert_eq!(documented.len(), 33, "documented: {documented:?}");
+    assert_eq!(documented.len(), 34, "documented: {documented:?}");
     assert_eq!(tested, documented);
 }
 

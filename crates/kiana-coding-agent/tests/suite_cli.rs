@@ -56,6 +56,7 @@ mod package_command_paths;
 mod package_distribution;
 mod permission_cli;
 mod phone_remote;
+mod protocol_assistants;
 mod protocol_migration;
 mod regressions_5661_uppercase_header_values;
 mod regressions_7269_cli_end_of_options;
