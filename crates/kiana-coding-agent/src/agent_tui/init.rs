@@ -226,10 +226,10 @@ impl Draft {
     }
 
     pub(super) async fn poll(&mut self) -> bool {
-        if !self.job.as_ref().is_some_and(JoinHandle::is_finished) {
+        let Some(job) = self.job.take_if(|job| job.is_finished()) else {
             return false;
-        }
-        let result = self.job.take().unwrap().await;
+        };
+        let result = job.await;
         match result {
             Ok(Ok(proposal)) if self.base.as_ref() != Some(&proposal) => {
                 self.patch = clean(

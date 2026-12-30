@@ -2,11 +2,10 @@
 
 mod file_events;
 
-use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::SystemTime;
+use std::{fs::Metadata, time::SystemTime};
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -47,13 +46,14 @@ fn read_disk_stamp(metadata: &Metadata) -> Option<DiskStamp> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
+const POISONED: &str = "a panicking writer may have left the document cache inconsistent";
 impl LspClient {
     fn opened(&self) -> RwLockReadGuard<'_, IndexMap<Url, OpenDocument>> {
-        self.inner.documents.opened.read().unwrap()
+        self.inner.documents.opened.read().expect(POISONED)
     }
 
     fn opened_mut(&self) -> RwLockWriteGuard<'_, IndexMap<Url, OpenDocument>> {
-        self.inner.documents.opened.write().unwrap()
+        self.inner.documents.opened.write().expect(POISONED)
     }
 
     /// Returns the current server-facing version, if the document is tracked.

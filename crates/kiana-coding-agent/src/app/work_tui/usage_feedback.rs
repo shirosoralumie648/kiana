@@ -177,7 +177,10 @@ impl Ui {
         );
         if form.usage_reviewing() {
             if is("escape") {
-                self.form.as_mut().unwrap().usage_resume_edit();
+                self.form
+                    .as_mut()
+                    .ok_or("反馈草稿不可用。")?
+                    .usage_resume_edit();
                 self.offset = 0;
             } else if is("down") || is("up") {
                 self.handoff.usage_review_gate.scroll(
@@ -206,7 +209,9 @@ impl Ui {
                         self.message = "反馈已保存。".into();
                     }
                     Err(_) => {
-                        self.form.as_mut().unwrap().usage_resume_edit();
+                        if let Some(form) = self.form.as_mut() {
+                            form.usage_resume_edit();
+                        }
                         self.offset = 0;
                         return Err("提交未完成：反馈可能已记录，请重新核对后重试。".into());
                     }
@@ -215,7 +220,7 @@ impl Ui {
             return Ok(());
         }
         if is("escape") {
-            let draft = self.form.take().unwrap();
+            let draft = self.form.take().ok_or("反馈草稿不可用。")?;
             self.handoff.usage_feedback_drafts.insert(ticket, draft);
             self.message = "未保存反馈；草稿已保留。".into();
             return Ok(());
@@ -231,7 +236,7 @@ impl Ui {
             if updated != newer || form.usage_base_digest() != Some(original_digest.as_str()) {
                 self.form
                     .as_mut()
-                    .unwrap()
+                    .ok_or("反馈草稿不可用。")?
                     .usage_set_preview(original_digest, updated);
                 return Err("交付版本已变化，请重新选择要反馈的一版。".into());
             }
@@ -250,7 +255,7 @@ impl Ui {
             let summary = delivery_summary(&preview);
             self.form
                 .as_mut()
-                .unwrap()
+                .ok_or("反馈草稿不可用。")?
                 .usage_start_review(digest, summary)?;
             self.offset = 0;
             self.max_offset = usize::MAX;

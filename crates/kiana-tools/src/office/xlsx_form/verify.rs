@@ -211,7 +211,7 @@ fn compare_sheets(
             .iter()
             .find(|sheet| &sheet.name == name);
         let output_sheet = output_scan.sheets.iter().find(|sheet| &sheet.name == name);
-        match (template_sheet, output_sheet) {
+        let (template_sheet, output_sheet) = match (template_sheet, output_sheet) {
             (Some(_), None) => {
                 report.unexpected_changes.push(UnexpectedChange {
                     sheet: name.clone(),
@@ -230,14 +230,15 @@ fn compare_sheets(
                 });
                 continue;
             }
-            _ => {}
-        }
+            (Some(template), Some(output)) => (template, output),
+            (None, None) => unreachable!("names come from the union of both workbooks"),
+        };
         compare_sheet(
             report,
             coords,
             name,
-            template_sheet.unwrap(),
-            output_sheet.unwrap(),
+            template_sheet,
+            output_sheet,
             expected,
             cancel,
         )?;

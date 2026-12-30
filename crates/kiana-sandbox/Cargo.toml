@@ -30,3 +30,6 @@ name = "suite"
 
 [[test]]
 name = "seatbelt_live"
+
+[lints]
+workspace = true

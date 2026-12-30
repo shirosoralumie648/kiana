@@ -29,3 +29,6 @@ kiana-test-support = { workspace = true }
 
 [[test]]
 name = "suite"
+
+[lints]
+workspace = true

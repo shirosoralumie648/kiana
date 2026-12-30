@@ -34,6 +34,13 @@ members = [
 ]
 exclude = ["desktop"]
 
+[workspace.lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+print_stdout = "deny"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

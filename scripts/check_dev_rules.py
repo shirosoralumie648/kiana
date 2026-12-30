@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sys
 
+import check_workspace_lints
 import devloop
 
 MAX_GUIDE_LINES = 60
@@ -244,7 +245,12 @@ def check(root=devloop.ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=devloop.ROOT)
-    errors, shallow = check(parser.parse_args().root.resolve())
+    parser.add_argument("--only", choices=("rules", "workspace-lints"), help="只运行指定一组检查，默认两组都运行")
+    args = parser.parse_args()
+    root = args.root.resolve()
+    errors, shallow = ([], False) if args.only == "workspace-lints" else check(root)
+    if args.only != "rules":
+        errors.extend(check_workspace_lints.check(root))
     if shallow:
         print("这是只有最近提交的克隆，没有核对教训里的提交号。")
     print("\n".join(errors) if errors else "开发规则没有问题。")

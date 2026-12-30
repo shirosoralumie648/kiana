@@ -348,7 +348,10 @@ impl Editor {
                 lines.push(String::new());
                 cells = 0;
             } else {
-                lines.last_mut().unwrap().push_str(g.segment);
+                lines
+                    .last_mut()
+                    .expect("wrapping starts with one line and only appends")
+                    .push_str(g.segment);
                 cells += n;
             }
             byte += g.segment.len();
