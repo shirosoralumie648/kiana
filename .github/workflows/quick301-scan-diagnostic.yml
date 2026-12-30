@@ -1,0 +1,129 @@
+name: temporary-quick301-scan-diagnostic
+on:
+  push:
+    branches: [diag/d30-quick301-scan-r2-20261231]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dcf7f7ee7d8ad512c2bc354ff7f05ff1879dd5c7
+          persist-credentials: false
+          # A shallow repository disables lesson evidence checks in check_dev_rules.py.
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify both product revisions and prepare isolated worktrees
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=badd1bd86e9d32d394dd4f18bd963bb4d2642a16
+          tip=dcf7f7ee7d8ad512c2bc354ff7f05ff1879dd5c7
+          test "$(git rev-parse HEAD)" = "$tip"
+          test "$(git show -s --format=%P HEAD)" = "$base"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git show -s --format=%P "$GITHUB_SHA")" = "$tip"
+          test "$(git diff --name-only "$tip" "$GITHUB_SHA")" = .github/workflows/quick301-scan-diagnostic.yml
+          git diff --name-only "$base" "$tip" > "$RUNNER_TEMP/files"
+          test "$(wc -l < "$RUNNER_TEMP/files")" = 3
+          git worktree add --detach "$RUNNER_TEMP/before" "$base"
+          git worktree add --detach "$RUNNER_TEMP/after" "$tip"
+          python3 -m pip install --no-cache-dir --disable-pip-version-check -r scripts/requirements-dev.txt
+          printf 'nproc=%s\n' "$(nproc)"
+          python3 --version
+      - name: Compare the same seven fast checks and a documentation-only change
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t files < "$RUNNER_TEMP/files"
+          for tree in before after; do
+            cd "$RUNNER_TEMP/$tree"
+            git rev-parse HEAD
+            test -z "$(git status --porcelain)"
+            python3 scripts/precheck.py --fast --plan "${files[@]}" | tee "$RUNNER_TEMP/$tree.plan"
+          done
+          diff -u "$RUNNER_TEMP/before.plan" "$RUNNER_TEMP/after.plan"
+          test "$(wc -l < "$RUNNER_TEMP/after.plan")" = 7
+          grep -Fx '[快] 检查脚本自己的测试：python3 -B -m unittest discover -s scripts -p test_check_*.py' "$RUNNER_TEMP/after.plan"
+          failed=0
+          for scope in full docs; do
+            expected=7
+            if [[ "$scope" == docs ]]; then
+              files=(docs/wiki/10-engineering-operations.md)
+              expected=3
+            fi
+            for tree in before after; do
+              cd "$RUNNER_TEMP/$tree"
+              log="$RUNNER_TEMP/$tree-$scope.log"
+              printf '%s %s\n' "$scope" "$tree"
+              /usr/bin/time -f 'wall_seconds=%e' python3 -u scripts/precheck.py --fast "${files[@]}" 2>&1 | tee "$log" || failed=1
+              if [[ "$(grep -c '^  ✓ ' "$log")" != "$expected" ]] || grep -Eq '^  (–|✗) ' "$log"; then
+                failed=1
+              fi
+              git diff --exit-code HEAD || failed=1
+            done
+          done
+          exit "$failed"
+      - name: Compare tokens and architecture metrics for every tracked Rust file
+        if: (success() || failure()) && steps.prepare.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import importlib
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          def load(tree):
+              root = Path(os.environ["RUNNER_TEMP"]) / tree
+              paths = subprocess.check_output(["git", "ls-files", "-z", "--", "*.rs"], cwd=root)
+              sys.path.insert(0, str(root / "scripts"))
+              try:
+                  lexer = importlib.import_module("rust_lex")
+                  guard = importlib.import_module("check_architecture")
+                  if Path(lexer.__file__) != root / "scripts/rust_lex.py" or Path(guard.__file__) != root / "scripts/check_architecture.py":
+                      raise RuntimeError("unexpected source module")
+                  if guard.rust_tokens is not lexer.lex_rust:
+                      raise RuntimeError("wrong lexer")
+                  return root, paths, lexer, guard
+              finally:
+                  sys.path.pop(0)
+                  sys.modules.pop("rust_lex", None)
+                  sys.modules.pop("check_architecture", None)
+
+          old, new = load("before"), load("after")
+          if not old[1] or old[1] != new[1]:
+              raise RuntimeError("different or empty Rust file sets")
+          paths = os.fsdecode(old[1]).removesuffix("\0").split("\0")
+
+          def inspect(version, path):
+              root, _, lexer, guard = version
+              data = (root / path).read_bytes()
+              code, tokens = lexer.lex_rust(data.decode("utf-8", errors="surrogateescape"))
+              source = guard.RustFile(root, path)
+              return (data, code, [vars(t) for t in tokens], vars(source.lexed), source.production_structure,
+                      source.metrics, source.data_table, source.line_count, guard.result_string_functions(source))
+
+          differences = 0
+          for path in paths:
+              try:
+                  if inspect(old, path) == inspect(new, path):
+                      continue
+              except Exception as error:
+                  print(f"scan failed for {path!r}: {type(error).__name__}")
+              else:
+                  print(f"different scanner results for {path!r}")
+              differences += 1
+          if differences:
+              raise RuntimeError(f"{differences} scanner differences or errors in {len(paths)} Rust files")
+          print(f"identical Rust scanner results for {len(paths)} files")
+          PY
