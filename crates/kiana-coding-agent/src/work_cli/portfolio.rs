@@ -87,6 +87,7 @@ async fn execute(args: &[String], policy: SettingsLoadPolicy) -> Result<String, 
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let (agent, custom) = profile(policy);
     let root = kiana_session::workspace_home::root(&agent, custom.as_deref());
+    crate::pm_remote::ide::check_local(&root).map_err(|_| "管家已切换，请重新打开工作台。")?;
     let fields: Vec<_> = args.iter().map(String::as_str).collect();
     match fields.as_slice() {
         ["team", "flat", "--stdin"] => {

@@ -229,6 +229,10 @@ pub(super) fn workspace(
         .map(PathBuf::from)
         .map(|dir| Path::new(&cwd).join(dir));
     let root = kiana_session::workspace_home::root(Path::new(agent_dir), custom.as_deref());
+    if crate::pm_remote::ide::check_local(&root).is_err() {
+        output.write_line_stderr("管家已切换，请重新打开工作台。");
+        return Err(CliExit::new(2));
+    }
     let desk = kiana_session::personal_home::prepare_desk(&root).map_err(|error| {
         output.write_line_stderr(&format!("Cannot open Personal PM desk. {error}"));
         CliExit::new(1)

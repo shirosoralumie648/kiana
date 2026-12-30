@@ -357,6 +357,25 @@ test(
       assert.match(await page.locator('#composerNotice').innerText(), /一条消息最多附带 8 张图片/);
     });
 
+    await t.test('Work drafts wait for a confirmed desk and survive a temporary read failure', async () => {
+      const desk = { mode: 'work', workDraft: 1, workEpoch: 1 };
+      await fresh(desk);
+      await page.locator('#prompt').fill('first desk draft');
+      await show({ mode: 'work', ready: false });
+      await page.waitForFunction(() => document.querySelector('#prompt').disabled);
+      assert.equal(await page.locator('#prompt').inputValue(), '');
+      await show({ ...desk, workEpoch: 2 });
+      await page.waitForFunction(() => document.querySelector('#prompt').value === 'first desk draft');
+      await show({ scope: 'two' });
+      await page.waitForFunction(() => document.querySelector('#prompt').value === '');
+      await show({ mode: 'work', ready: false });
+      await page.waitForFunction(() => document.querySelector('#prompt').disabled);
+      assert.equal(await page.locator('#prompt').inputValue(), '');
+      await show({ mode: 'work', workEpoch: 3, workDraft: 3 });
+      await page.waitForFunction(() => !document.querySelector('#prompt').disabled);
+      assert.equal(await page.locator('#prompt').inputValue(), '');
+    });
+
     await t.test('Work mode refuses a pasted image with a notice', async () => {
       await fresh({ mode: 'work' });
       await page.evaluate(() => {
