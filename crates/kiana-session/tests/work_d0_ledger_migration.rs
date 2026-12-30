@@ -58,6 +58,53 @@ fn audit(work: &str, revision: u64) -> LedgerChange {
     }
 }
 
+#[test]
+fn acceptance_proof_keeps_the_existing_journal_format_with_and_without_manual_review() {
+    use kiana_session::work_d0::control::WorkAcceptanceProof;
+
+    let review = serde_json::json!({
+        "schemaVersion": 1, "intentRevision": 2, "graphRevision": 3,
+        "workdir": "/project", "unchecked": ["manual_review:tone"],
+        "key": {
+            "work_uid": WORK, "run_id": "run-1", "submission_seq": 1, "epoch": 1,
+            "criteria_version": 2, "criteria_hash": "criteria", "base": "rev", "head": "rev",
+            "artifact_digest": "artifact", "test_source_hash": "tests", "env": "local",
+            "runner_id": "local", "verifier_id": "local-host", "policy_version": 1,
+            "hash_scheme": "sha256-kiana-json"
+        }
+    });
+    for manual in [None, Some(review)] {
+        let mut proof_json = serde_json::json!({
+            "runId": "run-1", "verdict": "unverified", "workspaceRevision": "rev",
+            "reasons": ["needs review"], "evidenceRefs": [], "criteriaHash": "criteria",
+            "evidenceMismatches": 0, "evidenceUnverifiable": 0, "decidedAtMs": 42
+        });
+        if let Some(value) = manual {
+            proof_json["manualReview"] = value;
+        }
+        let original = serde_json::json!({
+            "kind": "change",
+            "change": {
+                "kind": "record_acceptance_proof",
+                "request": { "workUid": WORK, "caller": OWNER, "expected": 3 },
+                "proof": proof_json
+            }
+        });
+        let wire = kiana_json::stringify_native(&original);
+        let event: LedgerEvent =
+            serde_json::from_value(kiana_json::parse_native(&wire).unwrap()).unwrap();
+        let proof: WorkAcceptanceProof = serde_json::from_value(proof_json).unwrap();
+        let expected = LedgerEvent::Change {
+            change: LedgerChange::RecordAcceptanceProof {
+                request: request(WORK, OWNER, 3),
+                proof,
+            },
+        };
+        assert_eq!(event, expected);
+        assert_eq!(serde_json::to_value(event).unwrap(), original);
+    }
+}
+
 #[tokio::test]
 async fn work_d0_ledger_single_active_run_and_cas_revision_conflict() {
     let temp = tempfile::tempdir().unwrap();

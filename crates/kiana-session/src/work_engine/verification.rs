@@ -114,7 +114,7 @@ impl WorkEngine {
                 .map_or(0, |proof| proof.unverifiable),
             prohibitions: report.prohibitions,
             decided_at_ms: at_ms,
-            manual_review,
+            manual_review: manual_review.map(Box::new),
         };
         if let Some(current) = &record.current {
             DurableWorkLedgerV3::new(store.root(), &session_id)
