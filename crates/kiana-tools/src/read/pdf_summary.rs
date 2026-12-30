@@ -28,7 +28,7 @@ fn compress_pages(pages: &[usize]) -> String {
 
 fn describe_page(page: usize, record: &PdfPageRecord) -> String {
     let mode = record.mode.as_deref().unwrap_or("text");
-    if mode == "image" {
+    if mode == "image" && record.fragments.is_empty() {
         return format!("第 {page} 页 图片/扫描页（原图已保留，未提取文字与高亮样式）");
     }
     let ids: Vec<&str> = record
@@ -44,7 +44,9 @@ fn describe_page(page: usize, record: &PdfPageRecord) -> String {
     if record.truncated {
         text.push_str("（本页已截断）");
     }
-    if text.is_empty() {
+    if mode == "image" {
+        format!("第 {page} 页 原图，已有片段 {text}")
+    } else if text.is_empty() {
         format!("第 {page} 页 文字页")
     } else {
         format!("第 {page} 页 片段 {text}")
@@ -144,7 +146,7 @@ pub(crate) fn summary_text(
             .to_string(),
     );
     lines.push(
-        "文字页如含颜色高亮，当前只保留页码和原文，不提取高亮颜色/坐标；扫描/图片页只保留页码和原图。"
+        "文字页如含颜色高亮，当前只保留页码和原文，不提取高亮颜色/坐标；扫描/图片页只保留页码和原图。补看文字页原图时，同一文件版本已有的文字片段仍保留。"
             .to_string(),
     );
     let mut text = lines.join("\n");

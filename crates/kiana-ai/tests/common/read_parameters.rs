@@ -7,7 +7,7 @@ use kiana_ai::types::{ConstrainedSampling, ConstrainedSamplingConfig, StrictMode
 use serde_json::{Map, Value, json};
 
 /// 原始 `properties` 键顺序（与 `read_parameters_schema()` 一致）。
-pub const PROPERTY_ORDER: [&str; 7] = [
+pub const PROPERTY_ORDER: [&str; 8] = [
     "path",
     "offset",
     "limit",
@@ -15,6 +15,7 @@ pub const PROPERTY_ORDER: [&str; 7] = [
     "byteStart",
     "byteEnd",
     "pages",
+    "pdfImage",
 ];
 
 /// 固定的 `read` 参数声明文案。
@@ -29,7 +30,8 @@ pub fn read_parameters() -> Value {
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
             "byteStart": { "type": "number", "description": "Start byte offset within the selected line (0-based, inclusive). Requires offset, limit=1, and byteEnd." },
             "byteEnd": { "type": "number", "description": "End byte offset within the selected line (0-based, exclusive). Requires offset, limit=1, and byteStart." },
-            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
+            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." },
+            "pdfImage": { "type": "boolean", "description": "Render the explicitly selected PDF pages as images to inspect charts, colors, or layout." }
         }
     })
 }

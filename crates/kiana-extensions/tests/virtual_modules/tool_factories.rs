@@ -47,9 +47,11 @@ fn tool_factories_return_the_typescript_agent_tool_shape() {
             "prepareArguments",
         ] {
             let expected_field = match (family, field) {
-                // Kiana adds Office support and describes each edit pair for models.
+                // Kiana adds Office support, PDF image selection and edit pair descriptions.
                 // All other fields remain compared with the upstream TS fixture.
-                ("read", "description") | ("edit", "parameters") => &product_tools[family][field],
+                ("read", "description" | "parameters") | ("edit", "parameters") => {
+                    &product_tools[family][field]
+                }
                 _ => &expected_tool[field],
             };
             assert_eq!(&actual_tool[field], expected_field, "{family}.{field}");
@@ -102,7 +104,10 @@ fn tool_factories_return_the_typescript_agent_tool_shape() {
         definition["promptGuidelines"],
         expected_definition["promptGuidelines"]
     );
-    assert_eq!(definition["parameters"], expected_definition["parameters"]);
+    assert_eq!(
+        definition["parameters"],
+        product_tools["read"]["parameters"]
+    );
     assert_eq!(
         definition["outputSchema"],
         expected_definition["outputSchema"]
