@@ -26,7 +26,8 @@ class FakeHost {
   settingsResult = deferred();
   activeResult = deferred();
   async start() {}
-  watch(_cursor, connected) {
+  watch(_cursor, connected, _frame, _lost, health) {
+    this.health = health;
     this.connected = connected;
   }
   settings() {
@@ -59,6 +60,30 @@ Module._extensions['.ts'] = (module, filename) => {
 const { Project } = require(projectPath);
 Module._load = load;
 Module._extensions['.ts'] = extension;
+
+test('a recovered stream restarts model reads once without restoring tabs or advancing the queue', async () => {
+  const project = Object.create(Project.prototype);
+  const calls = [];
+  Object.assign(project, {
+    root: '/project',
+    panel: { context: { asAbsolutePath: () => '/fake' } },
+    render() {},
+    syncSessionModel: () => calls.push('session'),
+    loadModelChoices: () => calls.push('choices'),
+    restoreActive: async () => calls.push('restore'),
+    advanceQueue: async () => calls.push('queue'),
+  });
+  await project.connect();
+  const host = FakeHost.last;
+  host.ready = false;
+  host.syncVersion++;
+  host.health(true, 1);
+  assert.deepEqual(calls, []);
+  host.ready = true;
+  host.health(false, 2);
+  host.health(false, 3);
+  assert.deepEqual(calls, ['session', 'choices']);
+});
 
 test('old connection and planning requests cannot publish after the stream generation changes', async () => {
   const project = Object.create(Project.prototype);
