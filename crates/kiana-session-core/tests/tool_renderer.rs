@@ -64,7 +64,7 @@ fn decode_payload(path: &str) -> String {
 #[test]
 fn pre_render_skips_template_rendered_tools_and_merges_results() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let manager = SessionManager::open(TOOL_FIXTURE, None, None).expect("open");
+    let manager = SessionManager::open_read_only(TOOL_FIXTURE, None, None).expect("open");
     let output = dir.path().join("tools.html");
     let mut renderer = RecordingRenderer::default();
     let path = export_session_to_html(
@@ -120,7 +120,7 @@ fn empty_rendered_tools_key_is_omitted() {
     }
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let manager = SessionManager::open(TOOL_FIXTURE, None, None).expect("open");
+    let manager = SessionManager::open_read_only(TOOL_FIXTURE, None, None).expect("open");
     let output = dir.path().join("nothing.html");
     let mut renderer = NothingRenderer;
     let path = export_session_to_html(
@@ -158,7 +158,7 @@ fn empty_call_html_is_not_recorded() {
     }
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let manager = SessionManager::open(TOOL_FIXTURE, None, None).expect("open");
+    let manager = SessionManager::open_read_only(TOOL_FIXTURE, None, None).expect("open");
     let output = dir.path().join("empty-call.html");
     let mut renderer = EmptyCallRenderer;
     let path = export_session_to_html(
