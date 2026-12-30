@@ -406,7 +406,7 @@ impl Board {
             .iter()
             .map(|r| {
                 let mut row = json!(r);
-                let o = row.as_object_mut().unwrap();
+                let o = row.as_object_mut().expect("Run serializes as an object");
                 o.remove("projects");
                 o.remove("roles");
                 o.insert(
@@ -455,7 +455,7 @@ impl Board {
             .iter()
             .map(|t| {
                 let mut row = json!(t);
-                row.as_object_mut().unwrap().remove("key");
+                row.as_object_mut().expect("Turn is a struct").remove("key");
                 if self.report_outdated(t) {
                     row["reportOutdated"] = json!(true);
                 }
