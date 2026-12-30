@@ -100,16 +100,15 @@ impl McpServerConnection {
         // 4) 先登记 current_client（后续请求才能复用），再发布其余字段。
         self.set_current_client(Some(Arc::clone(client)));
         self.set_tools(tools);
-        if has_tools {
-            if let Some((_, recovered)) = self
+        if has_tools
+            && let Some((_, recovered)) = self
                 .inner
                 .tool_refresh_error
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_mut()
-            {
-                *recovered = true;
-            }
+        {
+            *recovered = true;
         }
         self.set_prompts(prompts);
         // TS: `client.serverCapabilities?.resources !== undefined` —— **存在性**，不是真值：

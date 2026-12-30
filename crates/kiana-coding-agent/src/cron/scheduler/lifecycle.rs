@@ -116,12 +116,11 @@ impl<S: CronStore> CronScheduler<S> {
         if dispatch_failed {
             report.failed.push(job.id.clone());
         }
-        if let Some((updated, notice)) = settlement_for(job, &execution) {
-            if self.compare_and_swap_job(updated).await?.is_some()
-                && let Some(notice) = notice
-            {
-                report.notices.push(notice);
-            }
+        if let Some((updated, notice)) = settlement_for(job, &execution)
+            && self.compare_and_swap_job(updated).await?.is_some()
+            && let Some(notice) = notice
+        {
+            report.notices.push(notice);
         }
         Ok(())
     }

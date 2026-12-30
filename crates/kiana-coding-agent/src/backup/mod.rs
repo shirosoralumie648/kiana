@@ -90,7 +90,7 @@ pub(super) struct Check {
 
 pub(super) struct Report {
     pub(super) items: Vec<Check>,
-    pub(super) destinations: Vec<restore::Destination>,
+    destinations: Vec<restore::Destination>,
     pub(super) not_included: Vec<String>,
     pub(super) hints: Vec<String>,
     pub(super) temp_cleaned: bool,

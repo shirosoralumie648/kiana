@@ -85,7 +85,9 @@ fn attach_output(state: &mut PromotionState, output: super::super::TaskOutputHan
     state.output = Some(output);
 }
 
-fn raw_callback(state: Arc<std::sync::Mutex<PromotionState>>) -> Arc<dyn Fn(&[u8]) + Send + Sync> {
+type RawOutputCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+fn raw_callback(state: Arc<std::sync::Mutex<PromotionState>>) -> RawOutputCallback {
     Arc::new(move |data| capture_raw(&mut state.lock().unwrap_or_else(|p| p.into_inner()), data))
 }
 
@@ -140,7 +142,6 @@ pub(super) async fn run_foreground_or_promote(
         limit: usize::try_from(manager.inner.options.max_output_bytes).unwrap_or(usize::MAX),
         ..PromotionState::default()
     }));
-    let raw = raw_callback(Arc::clone(&state));
     let started = Arc::new(tokio::sync::Notify::new());
     let progress = promotion_progress(Arc::clone(&state), Arc::clone(&started), host_on_update);
     let inner_cancel = CancellationToken::new();
@@ -148,7 +149,7 @@ pub(super) async fn run_foreground_or_promote(
     // Match any later sandbox approval to the arguments in the live tool call.
     let mut inner_future: BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>> =
         Box::pin(with_raw_output(
-            raw,
+            raw_callback(Arc::clone(&state)),
             with_managed_timeout(async move {
                 executor
                     .execute(&call_id, params, Some(&inner_signal), Some(progress))
@@ -502,7 +503,6 @@ pub(super) async fn run_background_bash(
         output: Some(context.output.clone()),
         ..PromotionState::default()
     }));
-    let raw = raw_callback(Arc::clone(&state));
     let combined = promotion_progress(
         state.clone(),
         Arc::new(tokio::sync::Notify::new()),
@@ -513,7 +513,7 @@ pub(super) async fn run_background_bash(
     let signal = context.cancel.clone();
     // 后台由任务管理器控制生命周期，底层继续校验 timeout 参数。
     let result = with_raw_output(
-        raw,
+        raw_callback(Arc::clone(&state)),
         with_managed_timeout(async {
             executor
                 .execute(&tool_call_id, params, Some(&signal), Some(combined))

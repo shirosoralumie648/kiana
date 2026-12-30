@@ -116,16 +116,6 @@ pub fn entry_data(state: &SessionGoalState) -> Result<Value, kiana_json::ParseEr
     )
 }
 
-pub fn fold(entries: &[SessionEntry]) -> SessionGoalState {
-    let mut state = SessionGoalState::default();
-    for entry in entries {
-        if let SessionEntry::Custom(custom) = entry {
-            observe_entry(&mut state, &custom.custom_type, custom.data.as_ref());
-        }
-    }
-    state
-}
-
 pub fn observe_entry(state: &mut SessionGoalState, custom_type: &str, data: Option<&Value>) {
     if custom_type != GOAL_STATE_ENTRY {
         return;
@@ -178,7 +168,7 @@ fn decode_v1(data: Option<&Value>) -> Result<SessionGoalState, GoalError> {
 impl AgentSession {
     pub fn goal_state(&self) -> SessionGoalState {
         self.core
-            .with_session(|manager| fold(&manager.get_branch(None)))
+            .with_session(|manager| fold_entries(manager.current_branch_custom_entries()))
     }
 
     /// 把新状态写进会话条目。

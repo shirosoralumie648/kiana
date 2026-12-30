@@ -130,8 +130,8 @@ pub(super) fn validate_document(doc: &Document) -> Result<(), WorkEngineError> {
         if bytes > 8 * 1024 * 1024 {
             return Err(invalid("Corrupt event content capacity."));
         }
-        if let Some(claim) = &entry.claim {
-            if claim.subscription_id != entry.subscription_id
+        if let Some(claim) = &entry.claim
+            && (claim.subscription_id != entry.subscription_id
                 || claim.event_id != entry.event.id
                 || claim.source_revision != entry.event.source_revision
                 || claim.event != entry.event
@@ -142,10 +142,9 @@ pub(super) fn validate_document(doc: &Document) -> Result<(), WorkEngineError> {
                 || !safe_time(claim.expires_at_ms)
                 || claim.claimed_at_ms < entry.event.delivered_at_ms
                 || claim.expires_at_ms <= claim.claimed_at_ms
-                || entry.attempts == 0
-            {
-                return Err(invalid("Corrupt event claim."));
-            }
+                || entry.attempts == 0)
+        {
+            return Err(invalid("Corrupt event claim."));
         }
         if let Some(receipt) = &entry.receipt {
             if entry.claim.is_none()

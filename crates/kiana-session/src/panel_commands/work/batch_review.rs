@@ -1,6 +1,7 @@
 //! Explicit batch accounting and delivery decisions.
 
 use super::WORK_COMMAND_USAGE;
+use crate::workflow::batch::VerifiedBill;
 
 pub(super) fn batch_review_command(
     store: &crate::workflow::batch::BatchStore,
@@ -44,7 +45,17 @@ pub(super) fn batch_review_command(
             let cost = cost.parse().map_err(|_| "费用必须是数字".to_string())?;
             let tokens = tokens.parse().map_err(|_| "token 必须是整数".to_string())?;
             store
-                .settle_accounting(batch_id, index, attempt, agent_id, cost, tokens, source)
+                .settle_accounting(
+                    batch_id,
+                    index,
+                    attempt,
+                    agent_id,
+                    VerifiedBill {
+                        cost_usd: cost,
+                        tokens,
+                        source,
+                    },
+                )
                 .map_err(|error| error.to_string())?;
             Ok("已记录人工核账及工作已停止的确认；不会自动重跑。".into())
         }

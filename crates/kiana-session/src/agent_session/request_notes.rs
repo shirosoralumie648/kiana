@@ -161,11 +161,22 @@ impl Core {
     ) {
         preserve_skill_updates(&mut context.messages);
         let owner = self.request_note_owner(scope);
-        let branch = crate::work_context::projection::scoped_history(&self.branch(), scope);
-        let plan = if scope.status.is_filtered() && scope.marker_found {
-            plan_state::fold(&branch)
+        let scoped_history = || {
+            let branch = self.with_session(SessionManager::current_branch_shared);
+            crate::work_context::projection::scoped_history(&branch, scope)
+        };
+        let (plan, branch) = if scope.status.is_filtered() && scope.marker_found {
+            let branch = scoped_history();
+            (plan_state::fold(&branch), branch)
         } else {
-            self.plan_state_snapshot()
+            let plan = self.plan_state_snapshot();
+            // Without a plan ID, branch_relevance uses only the scoped message fallback.
+            let branch = if plan.plan_id.is_some() {
+                scoped_history()
+            } else {
+                Vec::new()
+            };
+            (plan, branch)
         };
         let settings = self.settings_manager.get_planning_settings();
         let relevance = plan_reminder::branch_relevance(&branch, &plan, &scope.messages);
@@ -181,7 +192,7 @@ impl Core {
             let reminder = plan_prompt::reminder(
                 &settings,
                 &plan,
-                &declared,
+                declared,
                 relevance == plan_reminder::Relevance::Active,
                 self.is_unattended(),
             );
@@ -189,7 +200,7 @@ impl Core {
             let extra = notes.reminder.observe_request(
                 &settings,
                 &plan,
-                &declared,
+                declared,
                 user_messages,
                 relevance,
             );

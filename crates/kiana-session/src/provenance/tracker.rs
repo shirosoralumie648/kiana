@@ -103,6 +103,12 @@ fn capture_key(id: &str, context: &ProvenanceContext) -> String {
     )
 }
 
+struct ToolEvidence<'a> {
+    tool_name: &'a str,
+    args: &'a JsonValue,
+    result_details: &'a JsonValue,
+}
+
 /// Host-owned lifetime. Scheduler cancellation or steering can drop a prepared
 /// call before its after-hook, in which case no file delta should be inferred.
 pub(crate) struct ToolCapture {
@@ -138,10 +144,12 @@ impl ToolCapture {
         history: Option<&mut Option<Vec<crate::checkpoint::history::ToolFileChange>>>,
     ) -> Vec<FileProvenanceRecord> {
         self.tracker.finish_with_history(
-            name,
+            ToolEvidence {
+                tool_name: name,
+                args,
+                result_details: details,
+            },
             &self.token,
-            args,
-            details,
             error,
             self.identity.clone(),
             history,

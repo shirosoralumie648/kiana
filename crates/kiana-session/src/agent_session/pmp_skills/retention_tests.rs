@@ -14,7 +14,7 @@ fn scored(v: &Version, results: [(bool, bool); 3]) -> Score {
         .zip(results)
         .map(|((task, _, _), (baseline, candidate))| {
             let receipt = format!("{task} · base / candidate");
-            PairResult {
+            board::PairResult {
                 task,
                 baseline,
                 candidate,

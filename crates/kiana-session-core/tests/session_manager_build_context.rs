@@ -394,6 +394,48 @@ fn context_settings_read_non_string_thinking_level_and_model_change() {
     );
 }
 
+#[test]
+fn current_branch_custom_entries_borrow_only_selected_markers_in_order() {
+    use kiana_session_core::session_manager::SessionManager;
+
+    fn check(manager: &SessionManager, expected: &[&str]) {
+        let markers = manager.current_branch_custom_entries().collect::<Vec<_>>();
+        assert_eq!(
+            markers.iter().map(|entry| entry.id()).collect::<Vec<_>>(),
+            expected
+        );
+        for marker in markers {
+            assert!(std::ptr::eq(
+                marker,
+                manager.get_entry(marker.id()).unwrap()
+            ));
+        }
+        let reverse = manager
+            .current_branch_custom_entries()
+            .rev()
+            .map(SessionEntry::id);
+        assert!(reverse.eq(expected.iter().rev().copied()));
+    }
+
+    let mut manager = SessionManager::in_memory("/tmp", None, None).unwrap();
+    check(&manager, &[]);
+    let first = manager.append_custom_entry("first", None).unwrap();
+    let fork = manager.append_message(user_message("hello", 1)).unwrap();
+    check(&manager, &[&first]);
+    let last = manager.append_custom_entry("last", None).unwrap();
+    check(&manager, &[&first, &last]);
+    manager.branch(&fork).unwrap();
+    check(&manager, &[&first]);
+    let sibling = manager.append_custom_entry("sibling", None).unwrap();
+    check(&manager, &[&first, &sibling]);
+    let mut other = manager.clone();
+    other.branch(&last).unwrap();
+    check(&other, &[&first, &last]);
+    manager.reset_leaf();
+    check(&manager, &[]);
+    check(&other, &[&first, &last]);
+}
+
 /// 投影缓存：正常 append 与结构变化（branch/reset/replace/clone）后都必须返回
 /// 与自由函数重建一致的内容，且共享接口返回同一个 Arc。
 #[test]

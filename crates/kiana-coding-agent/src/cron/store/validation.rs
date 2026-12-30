@@ -5,9 +5,7 @@ pub(super) fn schedule_changed(job: &CronJob, previous: Option<&CronJob>) -> boo
 }
 
 pub(super) fn schedule_needs_validation(job: &CronJob, previous: Option<&CronJob>) -> bool {
-    previous.map_or(true, |old| {
-        schedule_changed(job, Some(old)) || (!old.enabled && job.enabled)
-    })
+    previous.is_none_or(|old| schedule_changed(job, Some(old)) || (!old.enabled && job.enabled))
 }
 
 pub(super) fn validate_schedule_for_store(job: &CronJob) -> Result<(), CronStoreError> {

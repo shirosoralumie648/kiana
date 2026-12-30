@@ -222,10 +222,10 @@ fn record_snapshot(
     if matches!(&snapshot.visibility, CheckVisibility::Incomplete(_)) {
         return Err(format_report(&snapshot, &report));
     }
-    if let RequiredOutcome::Incomplete(gap) = &report.required {
-        if !gap.reasons.is_empty() {
-            return Err(format_report(&snapshot, &report));
-        }
+    if let RequiredOutcome::Incomplete(gap) = &report.required
+        && !gap.reasons.is_empty()
+    {
+        return Err(format_report(&snapshot, &report));
     }
     with_store(root, Some(owner), true, |store| {
         let Some(current) = store.watches.get_mut(id) else {

@@ -45,14 +45,13 @@ pub(crate) fn batch_evidence_stream(
         if model.api == "openai-responses"
             && model.provider == "openai"
             && model.base_url.trim_end_matches('/') == "https://api.openai.com/v1"
-            && epoch.is_some()
+            && let Some(expected_epoch) = epoch
         {
             let options = options.get_or_insert_with(Default::default);
             if permits_host_observer(&options.base) {
                 let observed = evidence.clone();
                 let expected_task = task.clone();
                 let models = models.clone().expect("epoch requires model runtime");
-                let expected_epoch = epoch.expect("checked epoch");
                 options.base.on_payload = Some(Arc::new(move |payload, actual_model| {
                     let verified = actual_model.api == "openai-responses"
                         && actual_model.provider == "openai"

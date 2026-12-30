@@ -19,14 +19,14 @@ impl CronJob {
         &self,
         compiled: &CompiledSchedule,
     ) -> Option<LocalScheduleV1> {
-        if self.timezone.trim().eq_ignore_ascii_case("local") {
-            if let CompiledSchedule::Cron { timezone, .. } = compiled {
-                return Some(LocalScheduleV1 {
-                    version: 1,
-                    schedule: Some(self.schedule.clone()),
-                    offset_minutes: Some(timezone.minutes()),
-                });
-            }
+        if self.timezone.trim().eq_ignore_ascii_case("local")
+            && let CompiledSchedule::Cron { timezone, .. } = compiled
+        {
+            return Some(LocalScheduleV1 {
+                version: 1,
+                schedule: Some(self.schedule.clone()),
+                offset_minutes: Some(timezone.minutes()),
+            });
         }
         None
     }
