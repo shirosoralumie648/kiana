@@ -231,6 +231,44 @@ def execute(picked, root, say=print):
     return results
 
 
+def object_id(value):
+    return bool(value and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value))
+
+
+def base_commit(root, base):
+    """Identify ordinary references without interpreting paths, options or ranges."""
+    if ".." in base or not re.fullmatch(r"[\w][\w./-]*(?:[~^][0-9]*)*", base):
+        return None
+    commit = devloop.git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}",
+                         root=root, check=False).strip()
+    return commit if object_id(commit) else None
+
+
+def fast_scope(root, files, base):
+    if files:
+        return files, "unused"
+    if not base:
+        base = devloop.fork_point(root)
+        return devloop.changed_files_since(root, base), base or "none"
+    # Preserve the same git diff (including ambiguous-name errors) as --plan.
+    before = base_commit(root, base)
+    changes = devloop.changed_files(root, base)
+    return changes, before if before and before == base_commit(root, base) else "unknown"
+
+
+def fast_summary(results, seconds, base):
+    """Only include fixed labels, full Git identifiers and counts from this run."""
+    trees = {r.get("tree") for r in results}
+    tree = trees.pop() if len(trees) == 1 else None
+    scope = "files" if base == "unused" else "changes"
+    if not object_id(base) and base not in ("unused", "none"):
+        base = "unknown"
+    counts = [sum(r["status"] == status for r in results) for status in (PASS, FAIL, SKIPPED)]
+    return (f"快检回执 python3 scripts/precheck.py --fast scope={scope} base={base} "
+            f"tree={tree if object_id(tree) else 'unbound'} pass={counts[0]} fail={counts[1]} "
+            f"skipped={counts[2]} seconds={seconds:.0f}")
+
+
 def record_lines(results, seconds):
     """Lines the author can paste into the commit message, then complete."""
     count = {status: [r["name"] for r in results if r["status"] == status] for status in (PASS, SKIPPED)}
@@ -408,7 +446,11 @@ def main():
             print(f"无法核对待推送的提交，已停止推送。请确认本地对象和检查清单完整后重试。{error}", file=sys.stderr)
             return 1
 
-    files = args.files or devloop.changed_files(root, args.base)
+    base = None
+    if args.fast and not args.plan:
+        files, base = fast_scope(root, args.files, args.base)
+    else:
+        files = args.files or devloop.changed_files(root, args.base)
     picked = [p for p in needed(files, root) if not args.fast or p[0]["tier"] == FAST]
     if args.plan:
         for item, hit in picked:
@@ -423,6 +465,8 @@ def main():
     started = time.monotonic()
     results = execute(picked, root)
     seconds = time.monotonic() - started
+    if base is not None:
+        print(fast_summary(results, seconds, base))
     for hint in hints:
         print(f"  ! {hint}")
     gap = toolchain_gap(root) if any(item["run"][0] == "cargo" for item, _ in picked) else None

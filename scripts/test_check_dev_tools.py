@@ -201,6 +201,31 @@ class Hooks(Repo):
         self.push()
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "错字")
 
+    def test_manual_fast_summary_identifies_the_checked_tree_without_echoing_arguments(self):
+        base = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.run_git("update-ref", "refs/remotes/origin/next", base)
+        self.write("a.txt", "好")
+        self.run_git("add", "a.txt")
+        tree = self.run_git("write-tree").stdout.strip()
+        for args in [(), ("--base", base[:10]), ("--base", "origin/next")]:
+            done = self.tool("precheck.py", "--fast", *args)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"快检回执 python3 scripts/precheck.py --fast scope=changes base={base} "
+                          f"tree={tree} pass=1 fail=0 skipped=0 seconds=", done.stdout)
+        self.run_git("branch", "scripts", base)
+        for args in [(), ("--plan",)]:
+            ambiguous = self.tool("precheck.py", "--fast", "--base", "scripts", *args)
+            self.assertNotEqual(ambiguous.returncode, 0)
+            self.assertNotIn("快检回执", ambiguous.stdout)
+        self.write("a.txt", "错字")
+        failed = self.tool("precheck.py", "--fast", "--base", "private-ref", "a.txt", "private.txt")
+        self.assertEqual(failed.returncode, 1)
+        line, = [line for line in failed.stdout.splitlines() if line.startswith("快检回执")]
+        self.assertRegex(line, r"^快检回执 python3 scripts/precheck\.py --fast scope=files base=unused "
+                               r"tree=unbound pass=0 fail=1 skipped=0 seconds=[0-9]+$")
+        for args in [("--fast", "--plan"), ("--fast", "unused.rs"), ("a.txt",)]:
+            self.assertNotIn("快检回执", self.tool("precheck.py", *args).stdout)
+
     def test_fast_receipt_is_bound_to_the_checked_tree(self):
         self.write("a.txt", "好")
         self.write("dependency", "ok")
