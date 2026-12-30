@@ -49,3 +49,6 @@ name = "suite_history"
 
 [[test]]
 name = "export_html_package_override"
+
+[lints]
+workspace = true

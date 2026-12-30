@@ -4,9 +4,6 @@
 //! 用于排查启动故障或命令无响应。它补充渲染调试日志 `kiana-debug.log` 与
 //! `crashes.json`，独立于终端输出。CLI 提示经本模块的专用函数写入对应的标准流。
 //!
-//! `tracing-appender` 不在 `Cargo.lock` 中。轮转策略由 [`should_rotate`] 和
-//! [`rotation_plan`] 决定，[`RollingLog`] 通过 `std::fs` 执行计划。
-//!
 //! # 隐私边界
 //!
 //! 日志文件**只允许写元数据**：版本、操作系统、模式、诊断计数、退出码、文件路径。
@@ -22,9 +19,9 @@
 //!
 //! # 轮转约定
 //!
+//! - [`RollingLog`] 用 `std::fs` 落盘，轮转由 [`should_rotate`] 和 [`rotation_plan`] 决定。
 //! - 活跃文件为 `kiana.log`，轮转文件为 `kiana.log.1`（最新）… `kiana.log.{N}`（最旧）。
-//! - [`DEFAULT_MAX_LOG_FILES`] 计的是**文件总数**，包含活跃文件。默认 5 表示
-//!   `kiana.log` 加 4 份轮转；
+//! - [`DEFAULT_MAX_LOG_FILES`] 包含活跃文件，默认 5 份（`kiana.log` 和 4 份轮转）。
 //! - 触发条件：当前文件非空，且“当前长度 + 本次要写的字节数”超过
 //!   [`DEFAULT_MAX_LOG_BYTES`]。空文件即使单行超限也直接写入，避免反复轮转却写不进去；
 //! - [`rotation_plan`] 排定删除和重命名的顺序。执行轮转时允许文件缺失。
@@ -38,9 +35,12 @@ pub use crate::logging_runtime::{
     set_log_sink,
 };
 
-/// Write an explicit CLI message to the process stdout.
+/// 模型恢复提示只供人阅读，输出中断不影响模型选择。
 pub(crate) fn write_cli_stdout_line(message: &str) {
-    println!("{message}");
+    let result = writeln!(io::stdout().lock(), "{message}");
+    if let Err(error) = result {
+        kiana_core::tracing::warn!(kind = ?error.kind(), "Failed to write CLI model notice");
+    }
 }
 
 /// Write an explicit CLI message to the process stderr.

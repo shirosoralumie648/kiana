@@ -8,7 +8,7 @@
 //! 输入关闭回显，读取结束或提示取消时恢复终端设置。输入流关闭时不写入凭据文件。
 //! `tests/cli_login.rs` 以子进程验证交互、输出和退出码。
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Write, stdout};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -341,8 +341,10 @@ impl ReadlineInterface {
             })
             .await;
             // cpo-allow: 独立登录 CLI 为无回显的终端输入补一个换行。
-            println!();
-            return Ok(result?.map_or(QuestionOutcome::Eof, QuestionOutcome::Line));
+            let newline = writeln!(stdout());
+            let answer = result?;
+            newline.map_err(|error| AuthError::new(error.to_string()))?;
+            return Ok(answer.map_or(QuestionOutcome::Eof, QuestionOutcome::Line));
         }
         {
             let mut stdout = std::io::stdout().lock();
@@ -511,12 +513,12 @@ async fn answer_prompt(
 ) -> Result<String, AuthError> {
     match auth_prompt {
         AuthPrompt::Select { message, options } => {
-            // 编号从 1 开始；下面把用户输入减 1 后当作 0-based 下标。
+            let output_error = |error: std::io::Error| AuthError::new(error.to_string());
             // cpo-allow: 独立登录 CLI 的交互式选单标题。
-            println!("\n{message}");
+            writeln!(stdout(), "\n{message}").map_err(output_error)?;
             for (index, option) in options.iter().enumerate() {
                 // cpo-allow: 独立登录 CLI 显示可选择的登录方式。
-                println!("  {}. {}", index + 1, option.label);
+                writeln!(stdout(), "  {}. {}", index + 1, option.label).map_err(output_error)?;
             }
             let question = format!("Enter number (1-{}): ", options.len());
             let line = match interaction
@@ -528,8 +530,7 @@ async fn answer_prompt(
                 QuestionOutcome::Eof => return Err(interaction.eof_error()),
                 QuestionOutcome::Closed => return Err(closed_error()),
             };
-            // `parse_int_js` 的 `None`（非数字）与越界/负数下标都落到 `Invalid selection`；
-            // `usize::try_from` 同时挡掉 `-1` 之类的负值（TS 里 `options[-2]` 为 undefined）。
+            // 编号从 1 开始，非数字、负数和越界下标都返回 Invalid selection。
             let choice = parse_int_js(&line).map(|value| value - 1);
             let selected = choice.and_then(|index| {
                 usize::try_from(index)
@@ -633,13 +634,12 @@ impl AuthInteraction for CliInteraction {
         answer_prompt(&request.prompt, self).await
     }
 
+    #[expect(
+        clippy::print_stdout,
+        reason = "#514 独立 OAuth CLI 通过 stdout 通知授权步骤，notify 回调没有错误返回值"
+    )]
     fn notify(&self, event: &AuthEvent) {
-        // 输出文本是契约的一部分（docs/wiki/reference/spec/ai-core.md §3.1）：auth_url 与 device_code 都先打印
-        // 一个空行 + `Open this URL in your browser:`；instructions 为空串时不打印；
-        // device_code 的 openBrowserOnConfirm/copyCodeOnConfirm/interval/expires 在本 CLI
-        // 中不使用：本 crate 没有打开浏览器的代码（无 xdg-open / webbrowser 之类调用），各
-        // OAuth 实现也都传 `open_browser_on_confirm: None`（docs/wiki/reference/spec/ai-auth.md §3.4：本单元
-        // 从不设置它）；provider 只负责设备码轮询，用户需要自行打开 URL。
+        // ai-core.md §3.1 约定链接前留空行，跳过空指示。用户自行打开链接，提供商只轮询设备码。
         match event {
             AuthEvent::AuthUrl { url, instructions } => {
                 // cpo-allow: 独立登录 CLI 展示需在浏览器手动打开的 OAuth 链接。
@@ -776,43 +776,39 @@ async fn login_with_oauth(
     // 交互期间文件可能被其他进程修改。保存前重新验证并合并。
     let mut auth = load_auth()?;
     auth.insert(provider_id.to_string(), entry);
-    save_auth(&Value::Object(auth))?;
-    // cpo-allow: OAuth 登录 CLI 告知用户凭据已写入的文件路径。
-    println!("\nCredentials saved to {AUTH_FILE}");
+    save_and_report(stdout(), || save_auth(&Value::Object(auth)))?;
     Ok(CliOutcome::Done)
 }
 
-fn print_usage(providers: &[Arc<dyn Provider>]) {
+fn save_and_report(
+    mut out: impl Write,
+    save: impl FnOnce() -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    save()?;
+    // cpo-allow: OAuth 登录 CLI 告知用户凭据已写入的文件路径。
+    writeln!(out, "\nCredentials saved to {AUTH_FILE}")?;
+    Ok(())
+}
+
+fn print_usage(providers: &[Arc<dyn Provider>]) -> std::io::Result<()> {
     let provider_list = providers
         .iter()
         .map(|provider| format!("  {} {}", pad_end_20(provider.id()), provider.name()))
         .collect::<Vec<_>>()
         .join("\n");
     // cpo-allow: 独立 CLI 的帮助与用法输出。
-    println!(
+    writeln!(
+        stdout(),
         "Usage: kiana-ai <command> [provider]\n\nCommands:\n  login [provider]  Login to an OAuth provider\n  list              List available providers\n\nExample: kiana-ai login openai\n\nProviders:\n{provider_list}"
-    );
+    )
 }
 
-/// `main()`：解析 `process.argv.slice(2)` 并执行命令。
-///
-/// `args` 不含程序名（[`main`] 传的是 `argv[1..]`）；本函数不写 stderr、不退出进程，
-/// 只返回 [`CliOutcome`] 或错误——`Error:` 前缀与退出码由 [`main`] 负责。第一个参数为
-/// 空串与缺省行为相同。提供商 ID 由 [`login`] 校验。
-///
-/// TS: `cli.ts#main`
+/// 执行不含程序名的参数，首参数为空等同缺省。由 [`main`] 打印错误并设置退出码。
 pub async fn run(args: &[String]) -> Result<CliOutcome, CliError> {
     let providers = oauth_providers();
-    // TS 的 `if (!command ...)`：空字符串在 JS 里为假，与无参数走同一分支。
-    let command = args
-        .first()
-        .filter(|value| !value.is_empty())
-        .map(String::as_str);
-    match command {
-        None | Some("help") | Some("--help") | Some("-h") => {
-            // 用法与 provider 列表都来自同一个 `providers`，所以 help 和 list 的集合
-            // 永远一致。
-            print_usage(&providers);
+    match args.first().map(String::as_str) {
+        None | Some("" | "help" | "--help" | "-h") => {
+            print_usage(&providers)?;
             Ok(CliOutcome::Done)
         }
         Some("list") => {
@@ -820,7 +816,8 @@ pub async fn run(args: &[String]) -> Result<CliOutcome, CliError> {
             // `pad_end_20` 按 UTF-16 码元补齐。
             for provider in &providers {
                 // cpo-allow: 独立 CLI 的 list 命令输出提供商列表。
-                println!("{} {}", pad_end_20(provider.id()), provider.name());
+                let id = pad_end_20(provider.id());
+                writeln!(stdout(), "{id} {}", provider.name())?;
             }
             Ok(CliOutcome::Done)
         }
@@ -842,7 +839,7 @@ pub async fn run(args: &[String]) -> Result<CliOutcome, CliError> {
 async fn select_provider(providers: &[Arc<dyn Provider>]) -> Result<Option<String>, CliError> {
     for (index, provider) in providers.iter().enumerate() {
         // cpo-allow: 独立登录 CLI 的交互式提供商选单。
-        println!("  {}. {}", index + 1, provider.name());
+        writeln!(stdout(), "  {}. {}", index + 1, provider.name())?;
     }
     let readline = ReadlineInterface::new();
     let question = format!("Enter number (1-{}): ", providers.len());
@@ -942,13 +939,8 @@ mod tests {
 
     /// 每个用例一个唯一的临时文件（不依赖 cwd，测试可并行）。
     fn temp_path(name: &str) -> std::path::PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        std::env::temp_dir().join(format!(
-            "kiana-ai-cli-unit-{name}-{}-{unique}.json",
-            std::process::id()
-        ))
+        let id = uuid::Uuid::new_v4();
+        std::env::temp_dir().join(format!("kiana-ai-cli-unit-{name}-{id}.json"))
     }
 
     fn pretty(value: &Value) -> String {
@@ -1012,12 +1004,16 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
 
-            let mode = std::fs::metadata(&path)
-                .expect("metadata")
-                .permissions()
-                .mode();
+            let metadata = std::fs::metadata(&path).expect("metadata");
+            let mode = metadata.permissions().mode();
             assert_eq!(mode & 0o177, 0, "credentials require private permissions");
         }
+        // 保存提示断管时仍返回错误，但新文件不会回滚。
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let empty = Value::Object(Map::new());
+        save_and_report(writer, || save_auth_to(&path, &empty)).expect_err("broken output pipe");
+        assert_eq!(std::fs::read_to_string(&path).expect("saved file"), "{}");
         let _ = std::fs::remove_file(&path);
     }
 

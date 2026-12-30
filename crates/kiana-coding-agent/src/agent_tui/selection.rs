@@ -157,9 +157,8 @@ impl Ui {
         Ok(())
     }
 
-    fn session_rename_key(&mut self, key: &str) -> Result<bool, String> {
+    fn session_rename_key(&mut self, kind: Picker, key: &str) -> Result<bool, String> {
         let is = |s| matches_key(key, s);
-        let kind = self.picker.unwrap();
         if kind == Picker::Sessions && self.sessions.renaming.is_some() {
             if is("escape") || is("ctrl+c") {
                 self.sessions.renaming = None;
@@ -205,8 +204,10 @@ impl Ui {
 
     pub(super) async fn picker_key(&mut self, rpc: &mut Rpc, key: &str) -> Result<(), String> {
         let is = |s| matches_key(key, s);
-        let kind = self.picker.unwrap();
-        if self.session_rename_key(key)?
+        let kind = self
+            .picker
+            .expect("input dispatch checked that the picker is open");
+        if self.session_rename_key(kind, key)?
             || matches!(kind, Picker::Skills | Picker::Resources) && self.resource_key(kind, key)?
         {
             return Ok(());

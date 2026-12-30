@@ -98,7 +98,7 @@ fn key(state: &Portfolio, id: &str, binding: &str, versions: &[TicketAcceptedVer
                 .tickets
                 .iter()
                 .find(|row| row.id == version.ticket)
-                .unwrap();
+                .expect("gate built the ready versions from these tickets");
             let receipt = prior
                 .receipt
                 .as_ref()
@@ -300,7 +300,11 @@ pub(crate) fn refresh_ticket_unlocks(
     update(root, |state| {
         let groups = check(state)?;
         for notice in groups.iter().flat_map(|group| &group.unlocked) {
-            state.ticket_watches.get_mut(&notice.id).unwrap().queued = false;
+            state
+                .ticket_watches
+                .get_mut(&notice.id)
+                .expect("collect only emits notices for watches in this snapshot")
+                .queued = false;
         }
         Ok(groups)
     })

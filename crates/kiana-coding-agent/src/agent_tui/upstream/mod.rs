@@ -208,10 +208,10 @@ impl Wizard {
     }
 
     pub(super) async fn poll(&mut self) -> bool {
-        if !self.job.as_ref().is_some_and(JoinHandle::is_finished) {
+        let Some(job) = self.job.take_if(|job| job.is_finished()) else {
             return false;
-        }
-        match self.job.take().unwrap().await {
+        };
+        match job.await {
             Ok(Ok(listing)) if !listing.models.is_empty() => {
                 self.url = Editor::new(listing.base_url);
                 let old: std::collections::HashMap<_, _> = self

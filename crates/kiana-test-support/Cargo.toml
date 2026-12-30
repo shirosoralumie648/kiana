@@ -18,3 +18,6 @@ kiana-ai = { workspace = true, optional = true }
 [features]
 default = []
 model = ["dep:kiana-ai"]
+
+[lints]
+workspace = true

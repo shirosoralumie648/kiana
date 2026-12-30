@@ -34,3 +34,6 @@ tempfile = { workspace = true }
 
 [[test]]
 name = "suite"
+
+[lints]
+workspace = true

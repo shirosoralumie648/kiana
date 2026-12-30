@@ -226,7 +226,10 @@ fn refresh_banner(
         return shown.take().is_some();
     };
     let changed = shown.as_ref().map(|(_, text)| text.as_str()) != Some(label.as_str());
-    *shown = Some((visible.last().unwrap().0, label));
+    *shown = Some((
+        visible.last().expect("visible has a first reminder").0,
+        label,
+    ));
     changed
 }
 

@@ -171,12 +171,7 @@ impl Ui {
         {
             return true;
         }
-        if !self
-            .manager
-            .job
-            .as_ref()
-            .is_some_and(|job| job.is_finished())
-        {
+        let Some(job) = self.manager.job.take_if(|job| job.is_finished()) else {
             let interval = if self.manager.job.is_some()
                 || matches!(self.picker, Some(Picker::Resources | Picker::Skills))
             {
@@ -190,17 +185,11 @@ impl Ui {
             self.manager.last = Some(Instant::now());
             let changed = self.refresh_mcp();
             return self.auto_review_project_mcp() || changed;
-        }
+        };
         self.manager.login = None;
         self.account.key = None;
         self.query = Editor::default();
-        let result = self
-            .manager
-            .job
-            .take()
-            .unwrap()
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+        let result = job.await.unwrap_or_else(|e| Err(e.to_string()));
         let skills =
             self.picker == Some(Picker::Skills) || self.manager.page == Page::ConfirmInstall;
         let succeeded = result.is_ok();
