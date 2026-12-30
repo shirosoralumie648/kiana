@@ -426,8 +426,17 @@ fn concurrent_sets_preserve_both_keys() {
         for (child, args) in [(left, &writes[0]), (right, &writes[1])] {
             let output = child.wait_with_output().unwrap();
             assert_exit(&output, 0, args);
-            assert!(output.stderr.is_empty());
             let info = json_line(&output);
+            if args[1] == "hideThinkingBlock" {
+                assert_eq!(
+                    output.stderr,
+                    "这项现在没有作用：`hideThinkingBlock`。请改用 `ui.thinking`。\n".as_bytes()
+                );
+                assert_eq!(info["warnings"][0]["replacement"], "ui.thinking");
+            } else {
+                assert!(output.stderr.is_empty());
+                assert!(info.get("warnings").is_none());
+            }
             assert_eq!(info["modified"], true);
             results.push(info);
             let _: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1065,5 +1074,105 @@ fn legacy_config_validation_warns_without_blocking_get() {
         }
         assert_eq!(workspace.run(&["get", "theme"], 0).stdout, b"light\n");
         assert_eq!(fs::read(&path).unwrap(), fixture);
+    }
+}
+
+#[test]
+fn set_warns_for_inactive_keys_only_after_successful_write() {
+    let workspace = Workspace::new();
+    let output = workspace.run(&["set", "statusLine.type", "items"], 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("已设置 `statusLine.type`"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("这项现在没有作用：`statusLine.type`")
+    );
+    let repeated = workspace.run(&["set", "statusLine.type", "items", "--json"], 0);
+    assert_eq!(repeated.stderr, output.stderr);
+    assert_eq!(json_line(&repeated)["modified"], false);
+    assert_eq!(json_line(&repeated)["value"], "items");
+    let failed = workspace.run(&["set", "statusLine.type", "invalid", "--json"], 1);
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("这项现在没有作用"));
+    assert!(json_line(&failed).get("warnings").is_none());
+
+    let output = workspace.run(&["set", "notifications.enabled", "true", "--json"], 0);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("请改用 `ui.notify`"));
+    assert_eq!(json_line(&output)["value"], true);
+    assert_eq!(
+        json_line(&output)["warnings"],
+        json!([{
+            "code":"inactive-setting", "key":"notifications.enabled", "replacement":"ui.notify"
+        }])
+    );
+    let saved = kiana_json::parse(&fs::read_to_string(workspace.user()).unwrap()).unwrap();
+    assert_eq!(saved["statusLine"]["type"], "items");
+    assert_eq!(saved["notifications"]["enabled"], true);
+    assert!(saved.get("ui").is_none());
+
+    let output = workspace.run(&["unset", "statusLine.type", "--json"], 0);
+    assert!(output.stderr.is_empty());
+    assert!(json_line(&output).get("warnings").is_none());
+}
+
+#[test]
+fn setting_an_object_warns_only_for_supplied_inactive_leaves_and_hides_values() {
+    let workspace = Workspace::new();
+    let output = workspace.run(
+        &[
+            "set",
+            "terminalTitle",
+            "--json-value",
+            r#"{"enabled":true}"#,
+            "--json",
+        ],
+        0,
+    );
+    assert!(output.stderr.is_empty());
+    assert!(json_line(&output).get("warnings").is_none());
+    let output = workspace.run(
+        &[
+            "set",
+            "statusLine",
+            "--json-value",
+            r#"{"type":"command","command":"private-marker"}"#,
+            "--json",
+        ],
+        0,
+    );
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private-marker"));
+        assert!(!text.contains("statusLine.items"));
+        assert!(text.contains("statusLine.command"));
+        assert!(text.contains("statusLine.type"));
+    }
+    let response = json_line(&output);
+    assert_eq!(response["value"], Value::Null);
+    assert_eq!(response["warnings"].as_array().unwrap().len(), 2);
+    let saved = kiana_json::parse(&fs::read_to_string(workspace.user()).unwrap()).unwrap();
+    assert_eq!(saved["statusLine"]["command"], "private-marker");
+    assert_eq!(saved["terminalTitle"]["enabled"], true);
+}
+
+#[test]
+fn inactive_warnings_keep_numeric_and_enum_values_but_redact_freeform_inputs() {
+    let workspace = Workspace::new();
+    for (key, text, expected) in [
+        ("diff.contextLines", "7", json!(7)),
+        ("quietStartup", "header", json!("header")),
+        ("enableSkillCommands", "false", json!(false)),
+        ("statusLine.command", "private-marker", Value::Null),
+        ("statusLine.items", r#"["private-marker"]"#, Value::Null),
+        (
+            "web.fetch.proxy",
+            "https://private-marker.example",
+            Value::Null,
+        ),
+        ("terminalTitle.template", "private-marker", Value::Null),
+    ] {
+        let output = workspace.run(&["set", key, text, "--json"], 0);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-marker"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-marker"));
+        let response = json_line(&output);
+        assert_eq!(response.get("value"), Some(&expected), "{key}");
+        assert_eq!(response["warnings"][0]["key"], key);
     }
 }

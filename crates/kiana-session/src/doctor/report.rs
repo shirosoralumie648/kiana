@@ -7,7 +7,8 @@ use kiana_core::config::expand_tilde_path;
 use serde_json::{Value, json};
 
 use super::{
-    CONFIG_AUDIT_CHECK, CONFIG_WATCH_CHECK, Check, non_empty_env, summarize, summary_has_failure,
+    CONFIG_AUDIT_CHECK, CONFIG_INACTIVE_CHECK, CONFIG_WATCH_CHECK, Check, non_empty_env, summarize,
+    summary_has_failure,
 };
 
 /// 渲染配置层级块。空视图返回空串，块末尾不带换行。
@@ -108,6 +109,14 @@ pub fn render_json_report_with_config(
             || json!({ "status": "warn", "detail": "config watch check was not collected" }),
             config_status,
         );
+    let inactive = config_checks
+        .iter()
+        .chain(checks)
+        .find(|check| check.name == CONFIG_INACTIVE_CHECK)
+        .map_or_else(
+            || config_status(&super::inactive_settings_check(layers)),
+            config_status,
+        );
     let rows: Vec<_> = checks
         .iter()
         .map(|check| {
@@ -123,6 +132,7 @@ pub fn render_json_report_with_config(
     if let Some(config) = config.as_object_mut() {
         config.insert("watch".to_owned(), watch);
         config.insert("audit".to_owned(), audit);
+        config.insert("inactive".to_owned(), inactive);
     }
     let mut report = json!({
         "ok": !summary_has_failure(checks),

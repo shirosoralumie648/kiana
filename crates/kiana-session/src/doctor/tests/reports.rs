@@ -113,6 +113,10 @@ fn json_report_marks_missing_audit_check_as_warn() {
                     "status": "warn",
                     "detail": "config audit check was not collected",
                 },
+                "inactive": {
+                    "status": "ok",
+                    "detail": "所检查的配置层中未发现已知无作用的设置",
+                },
             },
         })
     );

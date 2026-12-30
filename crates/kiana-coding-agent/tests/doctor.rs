@@ -462,7 +462,7 @@ fn doctor_json_includes_config_layer_view() {
     let config = &report["config"];
     assert_eq!(
         object_keys(config),
-        ["fingerprint", "layers", "watch", "audit"]
+        ["fingerprint", "layers", "watch", "audit", "inactive"]
     );
     let layers = config["layers"].as_array().unwrap();
     assert_eq!(layers.len(), 11);
@@ -771,4 +771,99 @@ fn doctor_suggests_project_prettier_only_with_trust_config_and_local_executable(
     assert!(!report().contains("formatter.prettier"));
     assert!(!cwd.join("prettier-invoked").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn doctor_reports_config_inactive_warn_and_strict_fails() {
+    let root = create_workspace();
+    let settings = root.join("agent/settings.json");
+    let text = kiana_json::stringify(
+        &json!({"theme": "dark", "statusLine": {"type": "items", "command":"private-marker"}}),
+    );
+    fs::write(&settings, &text).unwrap();
+    let modified = fs::metadata(&settings).unwrap().modified().unwrap();
+
+    let human = run_doctor(&root, &["doctor"], "inactive-human");
+    assert_eq!(
+        human.code, 0,
+        "stdout: {}\nstderr: {}",
+        human.stdout, human.stderr
+    );
+    assert!(
+        human.stdout.contains("[WARN] config.inactive: "),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        human.stdout.contains("statusLine.type (global)"),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        human.stdout.contains("确认后再手动修改"),
+        "{}",
+        human.stdout
+    );
+
+    assert!(!human.stdout.contains("private-marker"));
+    let strict = run_doctor(&root, &["doctor", "--strict"], "inactive-strict");
+    assert_eq!(
+        strict.code, 1,
+        "stdout: {}\nstderr: {}",
+        strict.stdout, strict.stderr
+    );
+    assert!(
+        strict.stdout.contains("[WARN] config.inactive: "),
+        "{}",
+        strict.stdout
+    );
+
+    let json = run_doctor(&root, &["doctor", "--json"], "inactive-json");
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    assert!(!json.stdout.contains("private-marker"));
+    let report = kiana_json::parse(&json.stdout).unwrap();
+    assert_eq!(report["config"]["inactive"]["status"], "warn");
+    assert!(
+        report["config"]["inactive"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("statusLine.type")
+    );
+    assert!(
+        report["config"]["inactive"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("确认后再手动修改")
+    );
+
+    assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+    assert_eq!(
+        fs::metadata(&settings).unwrap().modified().unwrap(),
+        modified
+    );
+}
+
+#[test]
+fn doctor_reports_config_inactive_ok_for_clean_config() {
+    let root = create_workspace();
+
+    let json = run_doctor(&root, &["doctor", "--json"], "inactive-clean-json");
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let report = kiana_json::parse(&json.stdout).unwrap();
+    assert_eq!(report["config"]["inactive"]["status"], "ok");
+    assert_eq!(
+        report["config"]["inactive"]["detail"],
+        "所检查的配置层中未发现已知无作用的设置"
+    );
+    assert!(report["config"]["inactive"].get("hint").is_none());
+
+    let human = run_doctor(&root, &["doctor"], "inactive-clean-human");
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human
+            .stdout
+            .contains("[OK]   config.inactive: 所检查的配置层中未发现已知无作用的设置"),
+        "{}",
+        human.stdout
+    );
 }

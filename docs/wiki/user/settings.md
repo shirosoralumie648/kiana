@@ -12,6 +12,8 @@ kiana config set defaultModel glm-5.3 --string --scope user
 kiana config set defaultThinkingLevel high --string --scope user
 ```
 
+写入当前终端没有接入的已知设置时，`kiana config set` 仍保存原值，并在标准错误中提示“这项现在没有作用”。例如，`notifications.enabled` 会提示改用 `ui.notify`，`hideThinkingBlock` 会提示改用 `ui.thinking`。写入整个对象时，只提示本次传入的相关子项。运行 `kiana doctor` 可按配置来源查看这些键，检查不会删除或改写设置。
+
 批量修改时可编辑 `$EDITOR ~/.kiana/agent/settings.json`。`kiana config set` 的参数和作用域见 [CLI 参考](cli.md#kiana-config)。
 
 一个最小的用户设置示例：
@@ -248,8 +250,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `fullscreenWheelScrollLines` | number 或 `"auto"` | `auto` | 旧 Kiana TUI 的滚轮滚动设置 |
 | `hideThinkingBlock` | bool | `false` | 旧版会话的思考块开关。Agent 终端请使用 `ui.thinking` |
 | `showCacheMissNotices` | bool | `false` | 打开后，终端在最近一次缓存未命中时主动提示原因；`/status`、`/cost` 与 `/usage` 始终显示最近一次未命中原因 |
-| `quietStartup` | bool 或 `"header"` | `false` | 关闭启动期详细输出；`header` 只保留启动 header |
-| `collapseChangelog` | bool | `false` | 更新后显示精简 changelog |
+| `quietStartup` | bool 或 `"header"` | `false` | 旧版启动输出设置。当前终端不读取该键，`header` 也不会改变启动画面 |
+| `collapseChangelog` | bool | `false` | 旧版更新日志折叠设置，当前终端未接入 |
 | `terminal` | object | 见下表 | 终端显示能力与图片设置 |
 | `images` | object | 见下表 | 图片发送行为 |
 | `ui` | object | 见下表 | 语言、思考内容显示和粘贴折叠设置。当前终端的中文固定文案未接入语言包切换 |
@@ -281,7 +283,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `enableAnalytics` | bool | `false` | 使用统计开关；开启且缺少 `trackingId` 时会生成一个 |
 | `trackingId` | string | — | 统计 ID |
 | `deviceId` | string | — | 设备 ID；需要时自动生成 |
-| `lastChangelogVersion` | string | — | 上次已读的 changelog 版本，用于判断新条目 |
+| `lastChangelogVersion` | string | — | 旧版已读更新日志版本，当前终端未用它判断新条目 |
 
 ### 资源、工具与 codemode
 
@@ -292,7 +294,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `skills` | string[] | — | 额外 skills 文件或目录 |
 | `prompts` | string[] | — | 额外 prompt template 文件或目录 |
 | `themes` | string[] | — | 额外主题文件或目录 |
-| `enableSkillCommands` | bool | `true` | 控制命令解析器是否将技能注册为 `/skill:<name>` 命令。可用 `/skills` 查看会话提供的候选 |
+| `enableSkillCommands` | bool | `true` | 旧版技能命令开关，当前终端不读取该键。可用 `/skills` 查看会话提供的候选 |
 | `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认，纯 `+name` / `-name` 列表在继承列表上增删。未设置 `defaultTools` 的本地标准会话在可委派时还默认启用 `task`、`task_send`、`task_wait`、`task_interrupt`、`task_resume`。 [子代理](subagents.md) |
 | `tools` | object | 见下表 | 内建工具的单项配置 |
 | `web` | object | 见下表 | 网页抓取与搜索设置 |
@@ -574,7 +576,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `reserveTokens` | number | `16384` | 分支摘要预留 token |
-| `skipPrompt` | bool | `false` | 跳过摘要前的确认提示 |
+| `skipPrompt` | bool | `false` | 当前分支摘要流程未接入该键，设置后不会跳过确认 |
 
 ### `retry`
 
@@ -594,10 +596,10 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `showImages` | bool | `true` | 在终端内联渲染图片 |
-| `imageWidthCells` | number | `60` | 内联图片宽度（终端列） |
+| `showImages` | bool | `true` | 旧版内联图片开关，当前终端未接入 |
+| `imageWidthCells` | number | `60` | 旧版内联图片宽度（终端列），当前终端未接入 |
 | `clearOnShrink` | bool | `false` | 内容变少时清除空行；可能引起闪烁 |
-| `showTerminalProgress` | bool | `false` | 在终端标签栏显示 OSC 9;4 进度 |
+| `showTerminalProgress` | bool | `false` | 旧版终端标签栏进度开关，当前终端未接入 |
 | `hyperlinks` | bool 或 `"auto"` | — | 终端超链接能力 |
 | `images` | `kitty` / `iterm2` / `auto` / `false` | — | 强制图片协议或关闭图片；`true` 不是合法值 |
 | `trueColor` | bool 或 `"auto"` | — | 强制真彩能力 |
@@ -652,6 +654,8 @@ Agent 本地项目中，空闲时默认按 `Tab` 开关 Ultra Code。路径补�
 
 ### `diff`
 
+当前终端不读取下列四项。表中列出的是保留的旧版配置含义。
+
 | 嵌套键 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `syntaxHighlight` | bool | `false` | 按语言和当前主题着色 |
@@ -663,6 +667,8 @@ Agent 本地项目中，空闲时默认按 `Tab` 开关 Ultra Code。路径补�
 无额外钳制。这组键仍在配置 schema 中；原生审批卡直接在预览中为增删行着色。
 
 ### `statusLine`
+
+当前 Agent 和 Work 不读取这些设置，也不会执行其中的命令。下表说明旧版字段。
 
 | 嵌套键 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -676,16 +682,12 @@ Agent 本地项目中，空闲时默认按 `Tab` 开关 Ultra Code。路径补�
 `timeoutMs` 调整时会记录诊断，非数值回退默认值。`refreshIntervalMs` 在 schema 中允许
 `0` 至 `9007199254740991`，设置读取器无额外钳制。这组自定义状态栏配置保留在 Kiana settings 中，当前 Agent 会话未接入。
 
-WP15 的命令模式要求当前目录在项目信任存储中的有效决定为 `true`。命令从 stdin 接收
-`model`、`provider`、`cwd`、`sessionId`、`contextUsedPercent`（开启 `includeOps` 时附加 `ops`），
-页脚显示 stdout 的前三条非空行。超时或失败时保留上次成功的输出。
-
 ### `terminalTitle`
 
 | 嵌套键 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | 开启终端标题更新 |
-| `template` | string | `"{app} - {model} - {cwd}"` | 标题模板，支持应用名、模型和工作目录占位符 |
+| `template` | string | `"{app} - {model} - {cwd}"` | 保留的旧版标题模板，当前终端未应用 |
 
 两个键均可省略。`enabled` 默认开启，原生 Agent 与 Work 会把当前状态写入终端标签标题（Agent：等你确认 / 在做 / 做完了；Work 有待处理时显示需要你 N），退出或清除标题时恢复原标签；设为 `false` 后不再写入。设置管理器保留标题配置，当前原生终端没有应用 `template` 模板。
 
@@ -705,7 +707,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | 通知总开关。当前原生界面在终端内提示待办和错误，未接入该开关 |
-| `osc9` | bool | `false` | OSC 9 独立通道开关，须显式启用。此旧字段不控制当前 Agent 的 `ui.notify: "osc9"` 提醒 |
+| `osc9` | bool | `false` | 旧版 OSC 9 通道开关。当前 Agent 请使用 `ui.notify: "osc9"` |
 
 这两个键仍保留在设置 schema 和配置读取器中，但不能据此判断它们会控制当前 Agent 会话的通知。OSC 9 由支持该序列的终端本地处理，与 `KIANA_OFFLINE` 无关。
 
@@ -717,6 +719,8 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 
 ### `markdown`
 
+下列旧版渲染设置在当前终端中没有作用。
+
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `codeBlockIndent` | string | 两个空格 | 代码块缩进 |
@@ -726,7 +730,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `anthropicExtraUsage` | bool | `true` | Anthropic 订阅认证额外用量警告 |
+| `anthropicExtraUsage` | bool | `true` | 旧版 Anthropic 订阅额外用量提醒开关，当前终端未接入 |
 
 ### `codemode`
 

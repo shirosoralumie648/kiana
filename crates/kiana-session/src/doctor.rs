@@ -62,7 +62,7 @@ pub use bundle::{Bundle, export_error};
 pub use config_checks::{
     AuthState, ConfigFileState, ModelsState, SettingsProbe, collect_config_checks,
     collect_config_layers, collect_config_layers_with_policy, evaluate_auth, evaluate_config_file,
-    evaluate_models, probe_settings,
+    evaluate_models, inactive_settings_check, probe_settings,
 };
 pub use environment::{
     TerminalInfo, diagnostic_env_snapshot, evaluate_terminal, render_environment, version_check,
@@ -88,6 +88,7 @@ use system_checks::{free_bytes, probe_crashes, probe_sandbox};
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const CONFIG_AUDIT_CHECK: &str = "config.audit";
 const CONFIG_WATCH_CHECK: &str = "config.watch";
+const CONFIG_INACTIVE_CHECK: &str = "config.inactive";
 
 /// 按固定顺序收集所有检查。`agent_dir` 与 `cwd` 由调用方解析后传入，便于测试。
 pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
