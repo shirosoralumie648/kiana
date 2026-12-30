@@ -5,26 +5,29 @@ use serde_json::Value;
 use super::strict::FieldSchema;
 
 pub(super) fn work_schema() -> FieldSchema {
-    FieldSchema::object([(
-        "context",
-        FieldSchema::object([
-            ("compiler", FieldSchema::enum_of(&["off", "shadow", "on"])),
-            ("edits", FieldSchema::enum_of(&["off", "shadow", "enforce"])),
-            (
-                "manager",
-                FieldSchema::object([
-                    ("enabled", FieldSchema::boolean()),
-                    ("model", FieldSchema::string()),
-                    (
-                        "pmTier",
-                        FieldSchema::enum_of(&["strong", "standard", "small"]),
-                    ),
-                    ("strongModels", FieldSchema::array(FieldSchema::string())),
-                    ("smallModels", FieldSchema::array(FieldSchema::string())),
-                ]),
-            ),
-        ]),
-    )])
+    FieldSchema::object([
+        ("conversationHome", FieldSchema::boolean()),
+        (
+            "context",
+            FieldSchema::object([
+                ("compiler", FieldSchema::enum_of(&["off", "shadow", "on"])),
+                ("edits", FieldSchema::enum_of(&["off", "shadow", "enforce"])),
+                (
+                    "manager",
+                    FieldSchema::object([
+                        ("enabled", FieldSchema::boolean()),
+                        ("model", FieldSchema::string()),
+                        (
+                            "pmTier",
+                            FieldSchema::enum_of(&["strong", "standard", "small"]),
+                        ),
+                        ("strongModels", FieldSchema::array(FieldSchema::string())),
+                        ("smallModels", FieldSchema::array(FieldSchema::string())),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
 }
 
 /// Work 上下文编译模式。
