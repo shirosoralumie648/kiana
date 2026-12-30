@@ -8,7 +8,7 @@ use kiana_ai::auth::credential_store::InMemoryCredentialStore;
 use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
 use kiana_coding_agent::sdk_exports::{
     CreateModelRuntimeOptions, DefaultResourceLoader, DefaultResourceLoaderOptions, ModelRuntime,
-    ModelsPathOption, NoTools, SessionManager, SettingsManager,
+    ModelsPathOption, NoTools, ResourceLoader, SessionManager, SettingsManager,
 };
 use kiana_config::settings::env::EffectiveEnv;
 use kiana_session::agent_session::AgentSession;
@@ -97,13 +97,14 @@ impl EvaluationInbox {
         })
         .await
         .map_err(setup)?;
+        let loader: Box<dyn ResourceLoader> = Box::new(loader);
         let services = AgentSessionServices {
             cwd,
             agent_dir: agent,
             model_runtime: runtime,
             settings_manager: settings,
             effective_env: Some(Arc::new(EffectiveEnv::default())),
-            resource_loader: Arc::new(loader),
+            resource_loader: Arc::from(loader),
             diagnostics: Vec::new(),
         };
         let options = CreateAgentSessionFromServicesOptions {
