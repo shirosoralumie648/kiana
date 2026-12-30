@@ -55,7 +55,9 @@ impl Evidence<'_> {
     fn prohibition(&self, number: usize, text: &str) -> Row {
         let id = format!("must-not-{number}");
         let finding = self.findings.iter().find(|f| f.clause_id.as_str() == id);
-        let protected = text.strip_prefix("protect-file:");
+        let protected = text.strip_prefix("protect-file:").or_else(|| {
+            (text == crate::work_d0::control::protection::TEST_FILES).then_some("测试文件")
+        });
         let (status, why) = if self.stale {
             (Status::Stale, reason(Status::Stale, text))
         } else if self.preview && protected.is_some() {
