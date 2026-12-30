@@ -13,11 +13,12 @@ use serde_json::json;
 #[tokio::test]
 async fn oversized_input_fails_with_zero_provider_requests() {
     run(async {
+        // 给固定指令和工具留足空间，单靠用户消息触发普通超窗预检。
         let harness = create_harness(HarnessOptions {
             provider: Some("mock".to_string()),
             models: Some(vec![FauxModelDefinition {
                 id: "mock-1".to_string(),
-                context_window: Some(100),
+                context_window: Some(32_768),
                 max_tokens: Some(16),
                 ..Default::default()
             }]),
@@ -31,7 +32,7 @@ async fn oversized_input_fails_with_zero_provider_requests() {
         harness.set_responses(vec![faux_text_response("must not be consumed")]);
         harness
             .session
-            .prompt("x".repeat(4_000), PromptOptions::default())
+            .prompt("x".repeat(262_144), PromptOptions::default())
             .await
             .expect("the run fails via an error assistant message, not a prompt error");
 
@@ -56,9 +57,9 @@ async fn oversized_input_fails_with_zero_provider_requests() {
             })
             .collect();
         assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("context window") || error.contains("context length")),
+            errors.iter().any(|error| error.contains(
+                "input exceeds the context window before dispatch: context_window=32768,"
+            )),
             "typed precheck error must reach the assistant message: {errors:?}"
         );
         harness.cleanup();
