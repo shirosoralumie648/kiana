@@ -656,7 +656,13 @@ function submitQueue() {
   const text = $('prompt').value;
   const tags = currentTags();
   if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
-  post('queue', { text, tags });
+  if (!current.conversationId || !current.queueRevision) return;
+  post('queue', {
+    text,
+    tags,
+    conversationId: current.conversationId,
+    queueRevision: current.queueRevision,
+  });
   clearSent();
 }
 function clearSent() {

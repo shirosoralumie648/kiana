@@ -60,10 +60,10 @@ import {
   type ConversationStore,
 } from './conversations';
 
-// `entry` is the end of the conversation when the message was sent, `seq` the
-// Host's receipt. Together they tell whether the turn left any trace.
 type ModelRequest = { host: Host; version: number; sessionId: string; again: boolean; done: Promise<void> };
 
+// `entry` is the end of the conversation when the message was sent, `seq` the
+// Host's receipt. Together they tell whether the turn left any trace.
 type Waiting = { text: string; entry: string | undefined; seq?: number; tags?: ComposerTag[] };
 
 type CandidateItem = {
@@ -367,7 +367,10 @@ export class Project {
         await this.refresh(view);
         if (!current()) return;
       },
-      (frame, cursor) => this.event(frame, cursor),
+      (frame, cursor) => {
+        if (this.host === host && !this.disposed && cursor.session === this.snapshot?.session_id)
+          this.event(frame, cursor);
+      },
       () => {
         this.status = '正在重新连接';
         this.planningDialogs = [];
@@ -598,6 +601,26 @@ export class Project {
     }
   }
 
+  private async resubscribe(host: Host, accepts: (session: string) => boolean) {
+    const ready = await host.resync(accepts);
+    if (
+      !ready ||
+      this.disposed ||
+      this.host !== host ||
+      !host.ready ||
+      !this.snapshot ||
+      !accepts(this.snapshot.session_id)
+    )
+      throw new HostError('E_UNAVAILABLE');
+  }
+
+  private finishSwitch() {
+    this.switching = false;
+    this.render();
+    if (!this.error && !this.busy && !this.failure && !this.snapshot?.interruption)
+      void this.advanceQueue();
+  }
+
   /** 新开一个空白对话；当前任务在跑时也允许，旧对话的状态先保存。 */
   async newConversation() {
     if (this.switching) return;
@@ -614,10 +637,9 @@ export class Project {
       this.failure = '';
       this.fallbackNotice = '';
       this.sessionGeneration++;
+      const previous = this.snapshot?.session_id;
       await host.newSession();
-      const view = await host.snapshot();
-      await this.refresh(view);
-      host.resync();
+      await this.resubscribe(host, (id) => !!id && id !== previous);
       this.editor?.changed();
       this.render();
     } catch (err) {
@@ -625,8 +647,7 @@ export class Project {
       this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
       this.schedule();
     } finally {
-      this.switching = false;
-      this.render();
+      this.finishSwitch();
     }
   }
 
@@ -660,9 +681,7 @@ export class Project {
       this.sessionGeneration++;
       await host.switchSession(record.sessionPath || record.id);
       switched = true;
-      const view = await host.snapshot();
-      await this.refresh(view);
-      host.resync();
+      await this.resubscribe(host, (current) => current === id);
       addTab(this.store, id);
       await this.persistStore();
       this.render();
@@ -681,8 +700,7 @@ export class Project {
       }
       return false;
     } finally {
-      this.switching = false;
-      this.render();
+      this.finishSwitch();
     }
   }
 
@@ -746,6 +764,7 @@ export class Project {
   }
 
   private async forkConversation(entry: string) {
+    if (this.switching) return;
     const host = this.host;
     const parent = this.snapshot?.session_id;
     if (!host?.ready || !parent) {
@@ -758,12 +777,13 @@ export class Project {
       this.render();
       return;
     }
+    this.switching = true;
+    this.render();
     try {
       this.error = '';
       this.sessionGeneration++;
       const result = await host.fork(entry);
-      const view = await host.snapshot();
-      await this.refresh(view);
+      await this.resubscribe(host, (id) => !!id && id !== parent);
       const id = this.snapshot?.session_id;
       if (id && id !== parent) {
         const record = ensureConversation(this.store, id, Date.now(), { source: 'ide', parentId: parent });
@@ -775,12 +795,14 @@ export class Project {
         this.store.active = id;
         await this.persistStore();
       }
-      host.resync();
       this.editor?.changed();
       this.render();
     } catch (err) {
-      this.error = '无法从这条消息分支：' + reason(err);
-      this.render();
+      this.sessionUncertain = true;
+      this.error = '无法确认分支后的对话，请等待重新读取：' + reason(err);
+      this.schedule();
+    } finally {
+      this.finishSwitch();
     }
   }
 
@@ -822,7 +844,7 @@ export class Project {
     await this.newConversation();
     if (this.disposed) return;
     const id = this.snapshot?.session_id;
-    if (!id || id === before || !summary) return;
+    if (!id || id === before || !summary || !this.host?.ready || this.sessionUncertain) return;
     this.unsent = { id: ++this.unsentCount, mode: 'agent', text: summary };
     const record = ensureConversation(this.store, id, Date.now(), { source: 'ide' });
     if (!record.customTitle) record.title = '续：' + autoTitle(summary.split('\n')[1] ?? '');
@@ -1393,6 +1415,12 @@ export class Project {
     this.sentHistory.set(sessionId, list);
   }
 
+  private queueRevision(): string {
+    return [this.scope, this.panel.selectionRevision, this.sessionGeneration, this.host?.syncVersion].join(
+      '/',
+    );
+  }
+
   private queueKey(): string {
     return this.snapshot?.session_id ?? '';
   }
@@ -1532,6 +1560,7 @@ export class Project {
   }
 
   private async advanceQueue(): Promise<void> {
+    if (this.switching || this.sessionUncertain) return;
     if (this.queueAdvancing || this.disposed || this.mode !== 'agent' || !this.host?.ready) return;
     const key = this.queueKey();
     const list = this.queues.get(key);
@@ -2836,7 +2865,25 @@ export class Project {
         if (isText(m.text)) await this.steer(m.text, parseTags(m.tags), m.confirmSensitive === true);
         return;
       case 'queue':
-        if (isText(m.text)) this.enqueue(m.text, parseTags(m.tags));
+        if (!isText(m.text)) return;
+        if (
+          !this.selected ||
+          this.switching ||
+          this.sessionUncertain ||
+          !this.host?.ready ||
+          !isText(m.conversationId) ||
+          m.conversationId !== this.snapshot?.session_id ||
+          m.queueRevision !== this.queueRevision()
+        ) {
+          this.giveBack(
+            m.text,
+            'agent',
+            parseTags(m.tags),
+            isText(m.conversationId) ? m.conversationId : undefined,
+          );
+          return;
+        }
+        this.enqueue(m.text, parseTags(m.tags));
         return;
       case 'queueEdit':
         if (typeof m.id === 'number') this.queueEdit(m.id);
@@ -3186,6 +3233,7 @@ export class Project {
       imageCapable: agent ? this.imageCapable() : false,
       modelChoices: agent ? this.modelChoices : [],
       activeFile: agent ? this.activeFile : undefined,
+      queueRevision: this.queueRevision(),
       queue: agent ? this.queueState() : [],
       queuePaused: agent ? (this.queuePaused.get(this.snapshot?.session_id ?? '') ?? '') : '',
       history: agent ? (this.sentHistory.get(this.snapshot?.session_id ?? '') ?? []) : [],

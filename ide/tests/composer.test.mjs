@@ -557,7 +557,14 @@ async function open(t, options = {}) {
     root,
     project,
     panel,
-    receive: (message) => project.safe(() => project.receive(message)),
+    receive: (message) =>
+      project.safe(() =>
+        project.receive(
+          message.action === 'queue'
+            ? { conversationId: state.conversationId, queueRevision: state.queueRevision, ...message }
+            : message,
+        ),
+      ),
     send: (text, extra = {}) => project.safe(() => project.receive({ action: 'send', text, ...extra })),
     settled: () => waitFor(() => state.ready && !state.busy, 'Still busy: ' + JSON.stringify(state)),
   };

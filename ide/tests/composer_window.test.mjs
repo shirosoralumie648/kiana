@@ -373,7 +373,7 @@ test(
     });
 
     await t.test('Enter steers a busy turn and Ctrl+Enter queues instead of sending', async () => {
-      await fresh({ busy: true, turnId: 't1' });
+      await fresh({ busy: true, turnId: 't1', conversationId: 's1', queueRevision: 'v1' });
       const input = page.locator('#prompt');
       await input.fill('顺带看下');
       await input.press('Enter');
@@ -386,6 +386,8 @@ test(
       await input.press('Control+Enter');
       const queued = await lastOutgoing('queue');
       assert.equal(queued.text, '排队这个');
+      assert.equal(queued.conversationId, 's1');
+      assert.equal(queued.queueRevision, 'v1');
       const actions = await page.evaluate(() => window.outgoing.map((m) => m.action));
       assert.equal(actions.includes('send'), false);
     });

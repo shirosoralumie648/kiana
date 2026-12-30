@@ -171,7 +171,14 @@ export class Panel implements vscode.WebviewViewProvider {
     const m = input as Record<string, unknown>;
     const project = this.current;
     if (m.action === 'ready') return project.webviewReady();
-    if (m.scope !== project.scope) return;
+    if (m.scope !== project.scope) {
+      // A late queue submission has already cleared the old project's composer.
+      if (m.action === 'queue') {
+        const origin = this.items().find((p) => p.scope === m.scope);
+        if (origin) void origin.safe(() => origin.receive(m));
+      }
+      return;
+    }
     if (m.action === 'selectProject') {
       const next = this.items().find((p) => p.scope === m.value);
       if (next) this.select(next);
