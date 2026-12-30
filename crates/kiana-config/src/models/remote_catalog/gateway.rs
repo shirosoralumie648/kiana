@@ -142,7 +142,7 @@ impl GatewayCatalog {
             .await
             .map_err(|_| DiscoveryError::Store)?;
         Ok(entry
-            .filter(|entry| metadata::current_cache(&self.provider, entry))
+            .filter(metadata::current_cache)
             .map(|entry| self.project(entry, reason)))
     }
 
@@ -178,7 +178,7 @@ impl GatewayCatalog {
                 Err(error)
             }
             Err(error) => cached
-                .filter(|entry| metadata::current_cache(&self.provider, entry))
+                .filter(metadata::current_cache)
                 .map(|entry| self.project(entry, Some(error)))
                 .ok_or(error),
         }
@@ -239,9 +239,7 @@ impl GatewayCatalog {
         // Re-parse pre-metadata listings on the first online refresh. An old
         // cache entry may have inferred reasoning from the model name.
         if let Some(etag) = cached
-            .filter(|entry| {
-                metadata::current_cache(&self.provider, entry) && entry.extra.contains_key(DECLARED)
-            })
+            .filter(|entry| metadata::current_cache(entry) && entry.extra.contains_key(DECLARED))
             .and_then(|entry| entry.etag.as_deref())
         {
             let etag = HeaderValue::from_str(etag).map_err(|_| DiscoveryError::InvalidCatalog)?;
@@ -263,7 +261,7 @@ impl GatewayCatalog {
             .filter(|etag| !contains_credential(etag, auth))
             .map(str::to_owned);
         if response.status() == StatusCode::NOT_MODIFIED
-            && cached.is_some_and(|entry| metadata::current_cache(&self.provider, entry))
+            && cached.is_some_and(metadata::current_cache)
         {
             return Ok(None);
         }

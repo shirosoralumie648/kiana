@@ -8,14 +8,18 @@ use serde_json::{Value, json};
 
 const DERIVATION_VERSION: &str = "kiana_catalog_derivation";
 
-pub(super) fn current_cache(provider: &str, entry: &kiana_ai::models::ModelsStoreEntry) -> bool {
-    provider != "openai" || entry.extra.get(DERIVATION_VERSION).and_then(Value::as_u64) == Some(1)
+// Version 1 synthesized an 8192-token limit for sparse rows on every gateway.
+const CURRENT_DERIVATION: u64 = 2;
+
+pub(super) fn current_cache(entry: &kiana_ai::models::ModelsStoreEntry) -> bool {
+    entry.extra.get(DERIVATION_VERSION).and_then(Value::as_u64) == Some(CURRENT_DERIVATION)
 }
 
 pub(super) fn mark_cache(entry: &mut kiana_ai::models::ModelsStoreEntry) {
-    entry
-        .extra
-        .insert(DERIVATION_VERSION.to_owned(), Value::from(1));
+    entry.extra.insert(
+        DERIVATION_VERSION.to_owned(),
+        Value::from(CURRENT_DERIVATION),
+    );
 }
 
 /// What the listing actually declared, before seed defaults and user overrides.
@@ -353,9 +357,9 @@ impl CatalogMetadata {
         if let Some(cost) = &self.cost {
             model.cost.clone_from(cost);
         }
-        // Keep conservative operational limits for sparse listings. They are not
-        // declarations and therefore never appear in CatalogMetadata.
-        model.context_window = self.context_window.or(model.context_window).or(Some(8192));
+        // A missing context limit must not reject the first prompt locally.
+        // Keep the conservative output budget separate from the input limit.
+        model.context_window = self.context_window.or(model.context_window);
         model.max_tokens = self.max_tokens.or(model.max_tokens).or(Some(4096));
         model.reasoning = self.reasoning.or(model.reasoning);
         if let Some(tools) = self.tools

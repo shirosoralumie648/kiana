@@ -10,6 +10,23 @@ use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn initial_choice(
+    runtime: &ModelRuntime,
+    provider: &str,
+) -> kiana_config::models::resolver::InitialModelResult {
+    use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model};
+    find_initial_model(&FindInitialModelOptions {
+        scoped_models: &[],
+        is_continuing: false,
+        default_provider: Some(provider),
+        default_model_id: None,
+        default_thinking_level: None,
+        model_thinking_levels: None,
+        model_runtime: runtime,
+    })
+    .await
+}
+
 async fn runtime(dir: &Path) -> ModelRuntime {
     ModelRuntime::create(CreateModelRuntimeOptions {
         auth_path: Some(dir.join("auth.json").display().to_string()),
@@ -360,6 +377,10 @@ async fn account_catalog_replaces_seed_even_when_empty_and_respects_explicit_mod
             .is_empty()
     );
     assert_eq!(visible(&initial), ["listed", "my-private"]);
+    assert_eq!(
+        initial_choice(&initial, "openai").await.model.unwrap().id,
+        "my-private"
+    );
     let listed = initial.get_model("openai", "listed").unwrap();
     assert_eq!(listed.api, "openai-completions");
     assert_eq!(listed.context_window, Some(64000));
@@ -438,6 +459,14 @@ async fn sparse_and_rich_model_descriptions_are_distinct_and_cannot_supply_reque
     assert_eq!(reports[0].count, 4);
     let model = |id: &str| rt.get_model("gateway", id).unwrap();
     assert_eq!(model("qwen3-sparse").reasoning, None);
+    assert_eq!(model("qwen3-sparse").context_window, None);
+    let choice = initial_choice(&rt, "gateway").await;
+    assert!(choice.model.is_none());
+    let hint = choice.fallback_message.unwrap();
+    assert!(
+        hint.contains("4 个可用模型") && hint.contains("--model") && hint.contains("/model"),
+        "{hint}"
+    );
     let facts = rt
         .gateway_model_info("gateway", "qwen3-sparse")
         .unwrap()
