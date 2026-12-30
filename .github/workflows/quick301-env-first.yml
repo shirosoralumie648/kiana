@@ -1,0 +1,166 @@
+name: temporary-quick301-env-first
+on:
+  push:
+    branches: [diag/d30-quick301-env-first-r1-20261231]
+permissions:
+  contents: read
+jobs:
+  first-report:
+    if: github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 228a9daec9cef9ee642f7a2e1cbd79fec6afb86c
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the fixed checkout and the single-purpose diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          product=228a9daec9cef9ee642f7a2e1cbd79fec6afb86c
+          test "$(git rev-parse HEAD)" = "$product"
+          test "$(git show -s --format=%P "$GITHUB_SHA")" = "$product"
+          test "$(git diff --name-status "$product" "$GITHUB_SHA")" = $'A\t.github/workflows/quick301-env-first.yml'
+          printf 'nproc=%s\n' "$(nproc)"
+          test "$(nproc)" = 4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt
+      - name: Measure the first complete terminal diagnostic and check every outcome
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -B - <<'PY'
+          import errno
+          import json
+          import os
+          from pathlib import Path
+          import pty
+          import re
+          import subprocess
+          from time import monotonic_ns
+
+          src = Path("crates/kiana-core/src/config/env_bool.rs")
+          registry = "crates/kiana-config/src/settings/env_registry.rs"
+          name = "KIANA_QUICK301_UNLISTED_SWITCH"
+          required = [re.compile(r"(?<![A-Za-z0-9_./-])" + re.escape(word) + r"(?![A-Za-z0-9_./-])")
+                      for word in (name, registry)]
+          schema = Path("schemas/settings.schema.json")
+          golden = Path("crates/kiana-coding-agent/tests/golden/config_schema.json")
+          repair = (f"{schema} 和 {golden} 不一致（transport）。先运行 cargo run --locked "
+                    f"-p kiana-config --bin kiana-settings-schema -- --out {schema}，再把结果复制到后者")
+          errors = []
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def snapshot():
+              return (git("ls-files", "--stage", "-z"), git("diff", "--binary", "HEAD"),
+                      git("ls-files", "--others", "--exclude-standard", "-z"))
+
+          def measure(label, paths):
+              if set(git("diff", "--name-only", "HEAD").decode().splitlines()) != set(map(str, paths)):
+                  raise RuntimeError(f"{label}: unexpected paths")
+              before = snapshot()
+              lines, pending, first = [], b"", None
+              seen = set()
+              env_case = label in ("cold", "warm")
+              reader, writer = pty.openpty()
+              command = ["python3", "scripts/precheck.py", "--fast", "--base", "HEAD"]
+              # The clean control uses an explicit file, otherwise diff against HEAD would select nothing.
+              if label == "control":
+                  command.append(str(src))
+              start = monotonic_ns()
+              with subprocess.Popen(command, stdin=writer, stdout=writer, stderr=writer) as child:
+                  os.close(writer)
+                  try:
+                      while True:
+                          try:
+                              chunk = os.read(reader, 8192)
+                          except OSError as error:
+                              if error.errno == errno.EIO:
+                                  break
+                              raise
+                          if not chunk:
+                              break
+                          rows = (pending + chunk).split(b"\n")
+                          pending = rows.pop()
+                          for row in rows:
+                              line = row.rstrip(b"\r").decode("utf-8")
+                              if env_case and first is None:
+                                  seen.update(i for i, token in enumerate(required) if token.search(line))
+                                  if len(seen) == len(required):
+                                      first = monotonic_ns() - start
+                              lines.append(line)
+                  finally:
+                      os.close(reader)
+                  rc = child.wait()
+              elapsed = monotonic_ns() - start
+              unchanged = before == snapshot()
+              print(f"{label}: first_ns={first} total_ns={elapsed} exit={rc} unchanged={unchanged}", flush=True)
+              for line in lines:
+                  print(f"{label} | {line}")
+              outcomes = [m.groups() for line in lines if (m := re.match(r"^  ([✓✗–]) (.+?)(?:（|：)", line))]
+              # Plan only after the timed invocation so it cannot warm the first launch.
+              plan = subprocess.check_output([*command, "--plan"], text=True).splitlines()
+              expected = [line.removeprefix("[快] ").split("：", 1)[0] for line in plan]
+              if not all(line.startswith("[快] ") for line in plan) or expected.count("设置清单") != 1:
+                  raise RuntimeError(f"{label}: missing or invalid plan")
+              print(f"{label}: planned={expected}")
+              negative = label != "control"
+              wanted = [("✗" if negative and item == "设置清单" else "✓", item) for item in expected]
+              if pending or rc != int(negative) or outcomes != wanted or not unchanged:
+                  errors.append(f"{label}: unexpected result or state change")
+              if env_case and (first is None or first > 5_000_000_000):
+                  errors.append(f"{label}: missing environment report within five seconds")
+              if label == "setting" and repair not in "\n".join(lines):
+                  errors.append("setting: missing key, paths or update instructions")
+              if label == "control" and any(name in line for line in lines):
+                  errors.append("control: unexpected environment report")
+              return plan
+
+          if git("status", "--porcelain") or not src.is_file() or src.is_symlink():
+              raise RuntimeError("expected a clean product checkout")
+          original = src.read_bytes()
+          anchor = b"pub fn parse_env_bool(name: &str) -> Option<bool> {\n"
+          if original.count(anchor) != 1 or name.encode() in original:
+              raise RuntimeError("unexpected file or insertion point")
+          src.write_bytes(original.replace(anchor, anchor + f'    let _ = std::env::var_os("{name}");\n'.encode()))
+          # No precheck, planning run, or source scan before the first observation.
+          cold = measure("cold", [src])
+          warm = measure("warm", [src])
+          src.write_bytes(original)
+          control = measure("control", [])
+          if cold != warm or cold != control:
+              errors.append("different plans for the Rust source")
+
+          data = json.loads(schema.read_bytes())
+          if schema.read_bytes() != golden.read_bytes() or data["properties"]["transport"]["default"] != "auto":
+              raise RuntimeError("unexpected schema baseline")
+          data["properties"]["transport"]["default"] = "sse"
+          text = schema.read_text(encoding="utf-8")
+          start = text.index('"transport": {')
+          changed = text[:start] + text[start:].replace('"default": "auto"', '"default": "sse"', 1)
+          if json.loads(changed) != data:
+              raise RuntimeError("unexpected schema change")
+          schema.write_text(changed, encoding="utf-8")
+          unrelated = Path("unrelated-quick301.txt")
+          with unrelated.open("x", encoding="utf-8") as stream:
+              stream.write("staged\n")
+          git("add", "--", str(unrelated))
+          unrelated.write_bytes(b"staged\nunstaged\n")
+          measure("setting", [schema, unrelated])
+          if git("show", f":{unrelated}") != b"staged\n" or unrelated.read_bytes() != b"staged\nunstaged\n":
+              errors.append("setting: unrelated staged or unstaged contents changed")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          PY
