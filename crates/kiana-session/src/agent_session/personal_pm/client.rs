@@ -248,6 +248,19 @@ impl AgentSession {
         agenda::requested(text)
     }
 
+    /// 仅供本机终端首页直接键入的消息使用，排队、历史和模型回复不走这里。
+    pub fn submit_typed_agenda(
+        &self,
+        owner: &str,
+        input: &str,
+        confirmed: Option<&crate::personal_home::AgendaPreview>,
+    ) -> Result<
+        Option<crate::personal_home::AgendaSubmission>,
+        crate::personal_home::AgendaInputError,
+    > {
+        agenda::direct::submit(|| self.client_desk(), owner, input, confirmed)
+    }
+
     pub(crate) fn personal_agenda(&self, args: &[&str]) -> Result<String, String> {
         agenda::command(&self.client_desk()?, args)
     }

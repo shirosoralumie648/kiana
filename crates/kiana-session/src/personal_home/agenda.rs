@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 mod capacity;
+pub(crate) mod direct;
 mod people;
 mod recurring;
 mod reminders;
