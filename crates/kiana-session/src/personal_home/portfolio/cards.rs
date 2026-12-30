@@ -2,6 +2,7 @@
 //! contains no directory, confirmation capability or project binding. Clients
 //! may return a token but cannot supply replacement project or policy fields.
 use super::*;
+mod budget;
 mod editing;
 
 const STALE: &str = "项目、工单或前置条件已改变，请重新核对。";
@@ -58,6 +59,10 @@ pub struct DispatchCard {
     follow_up: Option<Quote>,
     #[serde(skip)]
     base_origin: Vec<Quote>,
+    #[serde(skip)]
+    running: bool,
+    #[serde(skip)]
+    queued_opinions: Vec<opinions::Opinion>,
 }
 
 /// Only the host can turn the exact reviewed ID/key into a child process.
@@ -194,6 +199,8 @@ impl DispatchCard {
             pin: String::new(),
             follow_up: None,
             base_origin: Vec::new(),
+            running: false,
+            queued_opinions: Vec::new(),
         };
         card.seal(&state)?;
         Ok(card)
@@ -237,6 +244,12 @@ impl DispatchCard {
             pin: String::new(),
             follow_up: None,
             base_origin: t.origin.clone(),
+            running: t.state == State::Running,
+            queued_opinions: if t.state == State::Queued {
+                t.opinions.clone()
+            } else {
+                Vec::new()
+            },
         };
         if let Some(note) = instructions {
             if t.state == State::Cancelled || !valid_text(note, 2048) {
@@ -290,6 +303,7 @@ impl DispatchCard {
                 return Err(STALE.into());
             }
             let wait_parallel = self.waits_for_review();
+            let reviewed_route = (launch && !wait_parallel).then(|| self.auto_project());
             if !self.parallel.is_empty() {
                 plan::validate_group(state, &self.project, &self.parallel, view.ok_or(STALE)?)?;
             }
@@ -361,6 +375,11 @@ impl DispatchCard {
                 return Err("已有同样的委托正在执行。".into());
             }
             let wait = wait_parallel || !dependencies::waiting_for(state, t).is_empty();
+            // Merging an equivalent queued brief may add earlier quotes or opinions.
+            // Never launch a different automatic route under the reviewed limits.
+            if !wait && reviewed_route.is_some_and(|route| route != budget::auto_project(t)) {
+                return Err(STALE.into());
+            }
             let review_key = (!wait).then(|| dependencies::review_key(state, t));
             if !wait && launch {
                 state

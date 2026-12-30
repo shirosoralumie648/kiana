@@ -8,6 +8,8 @@ use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
 use crate::subagent::{RunId, WorkOptions, new_run_id};
 
 mod decision;
+mod prompt;
+pub(super) use prompt::{dispatch_description, dispatch_prompt};
 mod record;
 mod reply;
 pub(crate) use decision::decision;
@@ -369,12 +371,7 @@ pub async fn take_reviewed_with_sources(
         State::Running,
         Some(receipt(session, &work, &ticket, policy.as_ref())),
     )?;
-    let prompt = ticket.delivery.as_ref().map_or_else(
-        || ticket.objective.clone(),
-        |plan| plan.prompt(&ticket.objective),
-    );
-    let prompt = super::origin::append_prompt(prompt, &ticket.origin);
-    let prompt = super::opinions::append_prompt(prompt, &ticket.opinions);
+    let prompt = ticket.dispatch_prompt();
     execute_claimed(session, &root, &ticket, policy.as_ref(), &work, prompt).await
 }
 
@@ -391,7 +388,7 @@ async fn execute_claimed(
     let id = &ticket.id;
     let request = TaskRequest {
         work_id: Some(work.work_id),
-        description: ticket.objective.chars().take(120).collect(),
+        description: dispatch_description(&ticket.objective),
         prompt,
         subagent_type: Some("general-purpose".into()),
         sub_pm: None,

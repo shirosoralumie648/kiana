@@ -179,8 +179,8 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       else {
         if (data.permissionWarning) body.append(node('p',data.permissionWarning,'dispatch-warning'));
         if (data.model) field('接单会话模型',data.model.provider + ' / ' + data.model.id);
-        field('执行权限与预算',policy.mode + ' · 会话上限 ' + policy.budget + ' · 路由 ' + policy.engagement +
-          '\n走项目 PM 时，规划和执行共享 ' + policy.projectPmBudget + ' token 上限。');
+        field('执行权限与预算',policy.mode + ' · 路由 ' + policy.engagement +
+          '\n' + (data.workBudget || '无法核对本次派工预算，请重新打开派工卡。'));
       }
       if (card.assignment) field('团队分工',card.assignment.member + ' · 仅限工具 ' + card.assignment.tools.join('、'));
       if (card.parent) field('关联原工单',card.parent);
