@@ -72,6 +72,25 @@ pub struct ConfirmedDispatch {
     pub follow_up_duplicate: bool,
 }
 
+/// Identity belongs to the immutable desk draft. Rebuild the card and its
+/// project binding on every review, keeping edits local to each review.
+pub(crate) struct ProposalItems {
+    objective: opinions::Item,
+    checks: Vec<opinions::Item>,
+}
+
+impl ProposalItems {
+    pub(crate) fn new(request: &plan::Proposal) -> Self {
+        Self {
+            objective: opinions::Item {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: request.objective.clone(),
+            },
+            checks: opinions::items(&request.acceptance_criteria),
+        }
+    }
+}
+
 impl DispatchCard {
     pub fn project(&self) -> &str {
         &self.project
@@ -87,6 +106,29 @@ impl DispatchCard {
 
     pub fn waits_for_review(&self) -> bool {
         self.ticket.is_none() && (!self.after.is_empty() || !self.parallel.is_empty())
+    }
+
+    /// Ultra candidates do not run under the receiving Work's contract.
+    /// Check the complete host data, never a truncated list of coverage rows.
+    pub fn allows_comparison(&self) -> bool {
+        use crate::work_d0::control::manual_acceptance::is_manual_review_criterion;
+        self.draft.is_some()
+            && !self.origin.is_empty()
+            && self
+                .origin
+                .iter()
+                .all(|quote| quote.valid() && quote.excerpt.is_none())
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|plan| plan.valid() && plan.out_of_scope.is_empty())
+            && self.charter.as_ref().is_none_or(|c| c.must_not.is_empty())
+            && self.opinions.is_empty()
+            && !self.checks.is_empty()
+            && !self
+                .checks
+                .iter()
+                .any(|check| is_manual_review_criterion(check))
     }
 
     pub fn sources(&self) -> &[String] {
@@ -159,12 +201,32 @@ impl DispatchCard {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn proposal(
         root: &Path,
         request: &plan::Proposal,
         key: &str,
         view: &DeskView,
     ) -> Result<Self> {
+        Self::review_proposal(root, request, key, view, &ProposalItems::new(request))
+    }
+
+    pub(crate) fn review_proposal(
+        root: &Path,
+        request: &plan::Proposal,
+        key: &str,
+        view: &DeskView,
+        items: &ProposalItems,
+    ) -> Result<Self> {
+        if !opinions::valid(
+            Some(&items.objective),
+            &request.objective,
+            &items.checks,
+            &[],
+            &request.acceptance_criteria,
+        ) {
+            return Err(STALE.into());
+        }
         check_proposal(root, &request.project, &request.after, view)?;
         let state = projection::snapshot(root)?;
         let mut card = Self {
@@ -173,15 +235,12 @@ impl DispatchCard {
             parallel_coverage: vec![],
             project: request.project.clone(),
             objective: request.objective.clone(),
-            objective_item: opinions::Item {
-                id: uuid::Uuid::new_v4().to_string(),
-                text: request.objective.clone(),
-            },
+            objective_item: items.objective.clone(),
             origin: request.origin.clone(),
             delivery: Some(request.delivery.clone()),
             parallel: request.parallel.clone(),
             checks: request.acceptance_criteria.clone(),
-            check_items: opinions::items(&request.acceptance_criteria),
+            check_items: items.checks.clone(),
             opinions: Vec::new(),
             after: request.after.clone(),
             draft: Some(key.into()),
