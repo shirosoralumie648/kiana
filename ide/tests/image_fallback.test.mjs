@@ -1208,17 +1208,18 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
         this.value = value;
       }
     },
-    Event: class {},
+    Event,
     requestAnimationFrame: (cb) => cb(),
     acquireVsCodeApi: () => ({ postMessage: (m) => posted.push(m) }),
     providerEditor: () => ({ state() {}, update() {}, clear() {} }),
     conversationView: () => () => {},
     renderPlanning: () => {},
-    document: {
+    document: Object.assign(new EventTarget(), {
+      hidden: false,
       getElementById: (id) => element(id),
       createElement: (tag) => ({ ...element('__anon_' + Math.random()), tagName: tag.toUpperCase() }),
       querySelectorAll: () => [],
-    },
+    }),
     window: {
       addEventListener: (type, fn) => {
         if (type === 'message') messageHandler = fn;
@@ -1297,4 +1298,19 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
     emit({ conversationId: 's2' });
     assert.equal(element('prompt').value, typed);
   }
+
+  const { document } = sandbox;
+  emit({ mode: 'work', workEpoch: 1, workDraft: 1 });
+  element('prompt').value = '管家草稿';
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(element('prompt').disabled, true);
+  assert.equal(element('prompt').value, '');
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(element('prompt').disabled, true);
+  assert.equal(element('prompt').value, '');
+  emit({ mode: 'work', workEpoch: 2, workDraft: 1 });
+  assert.equal(element('prompt').disabled, false);
+  assert.equal(element('prompt').value, '管家草稿');
 });
