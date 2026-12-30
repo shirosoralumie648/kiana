@@ -169,8 +169,8 @@ async fn real_work_reply_survives_reopen_and_rejects_wrong_receipt() {
         let (reopened_home, reopened) = open(&base, state.path(), &project).await;
         let reply = project_handoff_reply(&reopened, &id).await.unwrap();
         assert_eq!(reply.text, raw);
-        let (state,lifecycle,answer) = ProjectReply::for_result(&reopened,&id).await.unwrap();
-        assert_eq!(state, State::NeedsReview);
+        let (ticket_state,lifecycle,answer) = ProjectReply::for_result(&reopened,&id).await.unwrap();
+        assert_eq!(ticket_state, State::NeedsReview);
         assert_eq!(lifecycle,WorkLifecycle::Submitted);
         assert_eq!(answer.text,raw);
         let reloaded = projection::snapshot(&base).unwrap();
