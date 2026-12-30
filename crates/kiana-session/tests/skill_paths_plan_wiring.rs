@@ -1,5 +1,7 @@
 //! 第 5/6 周：`paths` 技能可见性使用**会话 cwd**；plan 状态恢复与 pruning 保护接线。
 
+use std::sync::{Arc, Mutex};
+
 use crate::common;
 use crate::large_stack;
 
@@ -37,7 +39,7 @@ fn read_step(path: &str) -> FauxResponseStep {
     ))
 }
 
-/// `paths` 匹配相对会话 cwd 解析：未触达前技能对模型隐藏，触达后出现在系统提示里。
+/// `paths` 匹配相对会话 cwd 解析：未触达前技能对模型隐藏，触达后通过请求中的索引变化说明告知模型。
 ///
 /// 进程 cwd 是 workspace 根，与临时会话 cwd 不同；若实现误用进程 cwd，触达后的 glob
 /// 不可能命中，测试会失败。
@@ -106,8 +108,16 @@ async fn paths_visibility_uses_the_session_cwd() {
         ));
         assert!(read_text.contains("hello"), "read failed: {read_text}");
 
-        // 下一轮发给模型的 system prompt 应包含技能（agent transcript 里的 system 消息）。
-        harness.set_responses(vec![faux_text_response("after")]);
+        // 索引变化说明随请求发送，不从会话的可见聊天记录中查找。
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&captured);
+        harness.set_responses(vec![FauxResponseStep::message_factory(move |request| {
+            *sink.lock().unwrap() = Some(user_texts_in_context(&request.context.0));
+            std::future::ready(kiana_ai::providers::faux::faux_assistant_message(
+                "after",
+                Default::default(),
+            ))
+        })]);
         harness
             .session
             .prompt("again".to_string(), PromptOptions::default())
@@ -120,14 +130,12 @@ async fn paths_visibility_uses_the_session_cwd() {
             before_prompt.as_bytes(),
             "the frozen system prompt must stay byte-identical"
         );
-        let note = harness
-            .session
-            .messages()
-            .iter()
-            .map(get_message_text)
-            .find(|text| text.contains("Available skills changed"))
-            .unwrap_or_else(|| panic!("missing skills change note"));
-        assert!(note.contains("path-skill"), "note={note}");
+        let texts = captured.lock().unwrap().take().expect("next request");
+        let notes: Vec<_> = texts.iter()
+            .filter(|text| text.contains("Available skills changed"))
+            .collect();
+        assert_eq!(notes.len(), 1, "skills change notes={notes:?}");
+        assert!(notes[0].contains("path-skill"), "note={}", notes[0]);
         harness.cleanup();
     })
     .await;
