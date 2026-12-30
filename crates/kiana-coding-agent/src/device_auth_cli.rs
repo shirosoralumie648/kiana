@@ -176,10 +176,10 @@ async fn install(mut grant: DeviceAuthGrant, output: &Output) -> Result<(), Clou
     )
     .await
     .map_err(|_| CloudError::Message("Temporary credential store unavailable".into()))?;
-    output.write_line_stdout(&format!(
-        "Temporary device session authorized: {}",
-        grant.session_id
-    ));
+    output.write_line_stdout(
+        &crate::cloud_error::locale_from_env()
+            .format("device.temporary_authorized", &[("id", &grant.session_id)]),
+    );
     Ok(())
 }
 
@@ -232,14 +232,13 @@ async fn pair(
     {
         return Err(CloudError::InvalidDeviceAuthResponse);
     }
-    output.write_line_stdout(&format!("Device pairing code: {}", start.user_code));
+    let locale = crate::cloud_error::locale_from_env();
+    output.write_line_stdout(&locale.format("device.pairing_code", &[("code", &start.user_code)]));
     if let Some(base) = origin {
         // Derive the browser URL from the configured issuer. Do not send the
         // polling secret to the browser or accept an alternate issuer here.
-        output.write_line_stdout(&format!(
-            "请在浏览器确认设备名称和验证码  {base}/pair?user_code={}",
-            start.user_code
-        ));
+        let url = format!("{base}/pair?user_code={}", start.user_code);
+        output.write_line_stdout(&locale.format("device.confirm", &[("url", &url)]));
     } else if let Some(mut uri) = start
         .verification_uri_complete
         .as_deref()
@@ -256,7 +255,9 @@ async fn pair(
             uri.query_pairs_mut()
                 .append_pair("user_code", &start.user_code);
         }
-        output.write_line_stdout(&format!("Approve this temporary device at {uri}"));
+        output.write_line_stdout(
+            &locale.format("device.confirm_temporary", &[("url", uri.as_str())]),
+        );
     }
     let deadline = Instant::now() + Duration::from_secs(start.expires_in);
     let body = poll_body(&start.device_code.0);

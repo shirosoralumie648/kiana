@@ -1118,17 +1118,17 @@ fn help_pattern_table() -> Vec<HelpPattern> {
         ),
         run_cases(
             "auth device-code",
-            vec![
-                exec_case(&["auth", "device-code"], 1)
-                    .expect_stderr(&["离线模式下已禁用云端连接", "关闭离线模式后重试。"]),
-            ],
+            vec![exec_case(&["auth", "device-code"], 1).expect_stderr(&[
+                "Cloud connection is disabled in offline mode",
+                "Turn off offline mode and try again.",
+            ])],
         ),
         run_cases(
             "login --device-code",
-            vec![
-                exec_case(&["login", "--device-code"], 1)
-                    .expect_stderr(&["离线模式下已禁用云端连接", "关闭离线模式后重试。"]),
-            ],
+            vec![exec_case(&["login", "--device-code"], 1).expect_stderr(&[
+                "Cloud connection is disabled in offline mode",
+                "Turn off offline mode and try again.",
+            ])],
         ),
         run_cases(
             "config get <键>",

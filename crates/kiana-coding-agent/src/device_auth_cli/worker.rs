@@ -84,9 +84,9 @@ async fn run_online(output: &Output, name: Option<String>) -> Result<(), CloudEr
             std::mem::take(&mut grant.access_token.0),
         )?;
         device.save()?;
-        output.write_line_stdout(&format!(
-            "设备已登记  {name}  {}\n运行 kiana devices list 查看账号设备。",
-            device.device_id
+        output.write_line_stdout(&cloud_error::locale_from_env().format(
+            "device.registered",
+            &[("id", &device.device_id), ("name", &name)],
         ));
         crate::product::after_login(output).await;
         return Ok(());
@@ -95,9 +95,7 @@ async fn run_online(output: &Output, name: Option<String>) -> Result<(), CloudEr
         output,
         async |path, body| request(&client, &base, path, body).await,
         async |_| {
-            output.write_line_stderr(
-                "Device-code preview: authorization succeeded. This command ends the temporary session and discards its credential.",
-            );
+            output.write_line_stderr(&cloud_error::locale_from_env().text("device.preview_done"));
         },
     )
     .await
