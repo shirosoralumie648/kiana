@@ -310,6 +310,16 @@ fn apply_startup_model_guard(
     if has_existing_session || !built.scoped_models.is_empty() || built.model.is_some() {
         return;
     }
+    apply_saved_default(parsed, runtime, settings, interactive, built);
+}
+
+fn apply_saved_default(
+    parsed: &Args,
+    runtime: &ModelRuntime,
+    settings: &SettingsManager,
+    interactive: bool,
+    built: &mut BuiltSessionOptions,
+) {
     let (Some(provider), Some(model_id)) = (
         settings.get_default_provider(),
         settings.get_default_model(),
@@ -324,9 +334,14 @@ fn apply_startup_model_guard(
             .get_model_thinking_level(&provider, &model_id)
             .or(settings.get_default_thinking_level())
     });
-    let Some(resolved) =
-        resolve_configured_default_model(&provider, &model_id, requested, None, runtime, None)
-    else {
+    let Some(resolved) = resolve_configured_default_model(
+        &provider,
+        &model_id,
+        requested,
+        None,
+        runtime,
+        Some(&settings.get_settings()),
+    ) else {
         return;
     };
     match resolved.model {
@@ -363,4 +378,86 @@ pub(super) fn takeover_sources(parsed: &Args, thinking_from_model: bool) -> (boo
         js_truthy(parsed.model.as_deref()).is_some(),
         parsed.thinking.is_some() || thinking_from_model,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_ai::auth::credential_store::InMemoryCredentialStore;
+    use kiana_config::models::runtime::CreateModelRuntimeOptions;
+    use kiana_config::settings::Settings;
+    use std::sync::Arc;
+
+    struct EmptyAuthContext;
+
+    #[async_trait::async_trait]
+    impl kiana_ai::auth::types::AuthContext for EmptyAuthContext {
+        async fn env(&self, _name: &str) -> Option<String> {
+            None
+        }
+        async fn file_exists(&self, _path: &str) -> bool {
+            false
+        }
+    }
+
+    async fn offline_runtime() -> ModelRuntime {
+        ModelRuntime::create(CreateModelRuntimeOptions {
+            auth_context: Some(Arc::new(EmptyAuthContext)),
+            refresh_on_create: Some(false),
+            ..CreateModelRuntimeOptions::with_credentials(Arc::new(InMemoryCredentialStore::new()))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_default_respects_effective_thinking_settings() {
+        use ModelThinkingLevel::{High, Low, Medium, Off};
+        let runtime = offline_runtime().await;
+        runtime
+            .set_runtime_api_key("openai", "fixture", Default::default())
+            .await
+            .unwrap();
+        let start = |cli, per_model: Option<ModelThinkingLevel>, global, budget: Option<f64>| {
+            let settings = SettingsManager::in_memory(Settings {
+                default_provider: Some("openai".into()),
+                default_model: Some("gpt-6-luna".into()),
+                always_thinking_enabled: Some(false),
+                default_thinking_level: global,
+                model_thinking_levels: per_model
+                    .map(|level| [("openai/gpt-6-luna".into(), level)].into()),
+                thinking_budgets: budget.map(|medium| {
+                    kiana_config::settings::ThinkingBudgetsSettings {
+                        medium: Some(medium),
+                        ..Default::default()
+                    }
+                }),
+                ..Default::default()
+            });
+            let parsed = Args {
+                thinking: cli,
+                ..Default::default()
+            };
+            let mut built =
+                build_session_options(&parsed, &[], false, false, None, &runtime, &settings);
+            apply_startup_model_guard(
+                &parsed,
+                &runtime,
+                &settings,
+                false,
+                AppMode::Print,
+                &mut built,
+            );
+            assert_eq!(
+                built.model.as_ref().map(|model| model.id.as_str()),
+                Some("gpt-6-luna")
+            );
+            built.thinking_level
+        };
+        assert_eq!(start(None, None, None, None), Some(Off));
+        assert_eq!(start(None, None, None, Some(256.0)), Some(Medium));
+        assert_eq!(start(None, None, Some(Low), None), Some(Low));
+        assert_eq!(start(None, Some(High), Some(Low), None), Some(High));
+        assert_eq!(start(Some(Off), Some(High), Some(Low), None), Some(Off));
+    }
 }
