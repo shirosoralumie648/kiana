@@ -1,6 +1,8 @@
 //! Navigation never starts a project. The only execution path is an explicit
 //! confirmation of the exact card painted in the previous frame.
 use super::*;
+mod hints;
+pub(super) use hints::draw_hints;
 use kiana_server::daemon::{DispatchChoice, DispatchReview};
 
 pub(super) enum Review {
@@ -36,62 +38,6 @@ impl Ui {
         Ok(())
     }
 
-    pub(super) fn card_hints(&self) -> &'static str {
-        if !self.card_painted {
-            return "Esc 放弃";
-        }
-        let Some(review) = &self.card else {
-            return "Esc 返回";
-        };
-        let view = review.view();
-        if view["private"] == true {
-            return if view["card"]["device"].is_string() {
-                "Y 确认发到账号频道   Esc 放弃"
-            } else {
-                "Y 确认加入清单   Esc 放弃"
-            };
-        }
-        let card = &view["card"];
-        if card["checkItems"].is_array()
-            && !card["ticket"].is_string()
-            && !card["parent"].is_string()
-            && !card["parallel"].is_array()
-        {
-            return if card["linked"] != true {
-                "I 逐项修改或批注   E 改一下   P 只出计划   Esc 放弃"
-            } else if view["policy"].is_null() {
-                "I 逐项修改或批注   Y 仅入队   E 改一下   P 只出计划   Esc 放弃"
-            } else {
-                "I 逐项修改或批注   Enter 开始   E 改一下   P 只出计划   Esc 放弃"
-            };
-        }
-        if card["linked"] != true {
-            "E 改一下   P 只出计划   Esc 放弃"
-        } else if card["ticket"].is_string() {
-            if view["policy"].is_null() {
-                "Esc 返回"
-            } else {
-                "Enter 开始   Esc 返回"
-            }
-        } else if card["parent"].is_string() {
-            if view["policy"].is_null() {
-                "Y 仅入队   E 修改要求   Esc 放弃"
-            } else if view["deferred"] == true {
-                "Enter 入队等待   E 修改要求   Esc 放弃"
-            } else {
-                "Enter 开始   E 修改要求   Esc 放弃"
-            }
-        } else if view["policy"].is_null() {
-            "Y 仅入队   E 改一下   P 只出计划   Esc 放弃"
-        } else if view["deferred"] == true {
-            "Enter 入队等待   E 改一下   P 只出计划   Esc 放弃"
-        } else if compare::eligible(&view) {
-            "Enter 开始   U □ 多方案比较   E 改一下   P 只出计划   Esc 放弃"
-        } else {
-            "Enter 开始   E 改一下   P 只出计划   Esc 放弃"
-        }
-    }
-
     pub(super) async fn card_key(&mut self, k: &str) -> Result<()> {
         let Some(review) = self.card.as_ref() else {
             self.previous();
@@ -104,14 +50,7 @@ impl Ui {
         let key = kiana_tui::keys::decode_printable_key(k)
             .unwrap_or_else(|| k.into())
             .to_ascii_lowercase();
-        if key == "i"
-            && self.card_painted
-            && !private
-            && card["checkItems"].is_array()
-            && !card["ticket"].is_string()
-            && !card["parent"].is_string()
-            && !card["parallel"].is_array()
-        {
+        if key == "i" && self.card_painted && hints::can_edit_items(&view) {
             self.form = Some(Form::dispatch_edit(card));
             return Ok(());
         }

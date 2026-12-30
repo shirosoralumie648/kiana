@@ -366,6 +366,7 @@ const ITEMS: &[Item] = &[
 
 pub(crate) struct Help {
     work: bool,
+    context: Vec<Item>,
     locale: Locale,
     query: Editor,
     offset: Cell<usize>,
@@ -382,12 +383,31 @@ impl Help {
     pub(crate) fn localized(work: bool, locale: Locale) -> Self {
         Self {
             work,
+            context: Vec::new(),
             locale,
             query: Editor::default(),
             offset: Cell::new(0),
             capacity: Cell::new(1),
             width: Cell::new(80),
         }
+    }
+
+    pub(crate) fn with_context(
+        mut self,
+        group: &'static str,
+        keys: Vec<(&'static str, &'static str)>,
+    ) -> Self {
+        self.context = keys
+            .into_iter()
+            .map(|(key, description)| Item {
+                group,
+                key,
+                description,
+                agent: !self.work,
+                work: self.work,
+            })
+            .collect();
+        self
     }
 
     fn max_offset(&self) -> usize {
@@ -449,16 +469,17 @@ impl Help {
         let mut lines = Vec::new();
         let mut last_group = "";
         let width = self.width.get().max(2);
-        let key_width = ITEMS
+        let items = self
+            .context
             .iter()
-            .filter(|item| if self.work { item.work } else { item.agent })
+            .chain(ITEMS)
+            .filter(|item| if self.work { item.work } else { item.agent });
+        let key_width = items
+            .clone()
             .map(|item| visible_width(&self.key_label(item)))
             .max()
             .unwrap_or(0);
-        for item in ITEMS
-            .iter()
-            .filter(|item| if self.work { item.work } else { item.agent })
-        {
+        for item in items {
             let key = self.key_label(item);
             let group = self.locale.text(item.group);
             let description = self.locale.text(item.description);
