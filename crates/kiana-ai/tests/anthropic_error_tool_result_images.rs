@@ -144,7 +144,7 @@ async fn moves_the_images_after_the_tool_results_of_the_turn() {
                 {
                     "type": "tool_result",
                     "tool_use_id": "call-1",
-                    "content": "Script failed\n(image attached after the tool results)\nScript error",
+                    "content": "Script failed\n[Error image 1]\n[Error image 2]\nScript error",
                     "is_error": true,
                 },
                 {
@@ -160,10 +160,12 @@ async fn moves_the_images_after_the_tool_results_of_the_turn() {
                     "is_error": false,
                 },
                 { "type": "text", "text": "Images from the error result of tool call call-1 (codemode):" },
+                { "type": "text", "text": "[Error image 1]" },
                 {
                     "type": "image",
                     "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" },
                 },
+                { "type": "text", "text": "[Error image 2]" },
                 {
                     "type": "image",
                     "source": { "type": "base64", "media_type": "image/png", "data": "CCCC" },

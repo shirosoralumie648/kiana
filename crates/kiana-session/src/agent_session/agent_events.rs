@@ -2,12 +2,14 @@
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
 use super::*;
+use kiana_agent_core::agent::sync_terminal_metadata;
 use kiana_agent_core::agent_loop::QueuedMessageDelivery;
 use session_thread::log_bridge_error;
 
 mod context_bridge;
 mod subscription;
 mod telemetry;
+mod terminal;
 
 impl Core {
     // -- 安装 Agent 钩子 ----------------------------------------------------
@@ -584,39 +586,6 @@ impl Core {
         }
     }
 
-    /// 防死循环硬停发生在工具执行后，`message_end` 落盘的 assistant 还是 `toolUse`；
-    /// 这里把终态字段原位回填到已落盘条目，并同步会话层的 `last_stop_reason`。
-    fn sync_terminal_assistant_message(&self, message: &AgentMessage) {
-        let Some(assistant) = as_assistant(message) else {
-            return;
-        };
-        if assistant.raw_stop_reason.as_deref() != Some("loopDetected") {
-            return;
-        }
-        let entry_id = self.find_persisted_message_entry_id(message).or_else(|| {
-            self.branch().iter().rev().find_map(|entry| match entry {
-                SessionEntry::Message(item)
-                    if item.message.timestamp() == Some(assistant.timestamp) =>
-                {
-                    Some(entry.id().to_string())
-                }
-                _ => None,
-            })
-        });
-        if let Some(entry_id) = entry_id {
-            self.with_session_mut(|manager| {
-                let _ = manager.replace_message(&entry_id, message.clone());
-            });
-            lock(&self.entry_ids_by_message).insert(message_key(message), entry_id);
-        }
-        {
-            let mut invocation = lock(&self.invocation);
-            invocation.last_stop_reason = Some(assistant.stop_reason);
-            invocation.last_assistant = Some(assistant.clone());
-        }
-        *lock(&self.last_assistant_message) = Some(assistant.clone());
-    }
-
     /// 把 run 内记录的消息替换应用到一组快照消息（对应 TS 原地替换后的可见性）。
     fn apply_message_replacements(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
         if lock(&self.message_replacements).is_empty() {
@@ -640,12 +609,27 @@ impl Core {
             return message.clone();
         }
         let key = message_key(message);
+        let loop_stop = message
+            .as_assistant()
+            .is_some_and(|a| a.raw_stop_reason.as_deref() == Some("loopDetected"));
         let mut prepared = None;
         let mut current = message;
         if !replacements.contains_key(&key)
             && let Some(entry) = replacements.values().rev().find(|entry| {
-                entry.replacement != *message
-                    && Self::same_assistant_tool_calls(&entry.original, message)
+                if entry.replacement == *message {
+                    return false;
+                }
+                if Self::same_assistant_tool_calls(&entry.original, message) {
+                    return true;
+                }
+                // Text-only loop stops have no call IDs. Match the complete
+                // original response with only the late terminal fields applied.
+                if loop_stop && entry.original.as_assistant().is_some() {
+                    let mut original = entry.original.clone();
+                    sync_terminal_metadata(std::slice::from_mut(&mut original), message);
+                    return original == *message;
+                }
+                false
             })
         {
             let mut replacement = entry.replacement.clone();
@@ -659,7 +643,11 @@ impl Core {
             }
             current = &entry.replacement;
         }
-        current.clone()
+        let mut effective = current.clone();
+        if loop_stop {
+            sync_terminal_metadata(std::slice::from_mut(&mut effective), message);
+        }
+        effective
     }
 
     /// 用替换消息更新 agent 状态（对应 TS 的 `_replaceMessageInPlace`）。

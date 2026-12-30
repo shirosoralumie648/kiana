@@ -684,6 +684,14 @@ fn http_work_replan_and_unverified_acceptance_require_explicit_bindings() {
             .extend(binding.as_object().unwrap().clone());
         let (status, response) = host.workflow("POST", "/work/command", request);
         assert_eq!(status, expected, "{command}: {response}");
+        if command == "acceptance.accept_unverified" {
+            let code = if expected == 400 {
+                "E_INVALID_PARAMS"
+            } else {
+                "E_CONFLICT"
+            };
+            assert_eq!(response["code"], code, "{response}");
+        }
     };
     let acceptance = |host: &Host| {
         host.rpc("acceptance.get", json!({"work_uid": uid}))["result"]["view"]["acceptance_key"]
@@ -749,35 +757,50 @@ fn http_work_replan_and_unverified_acceptance_require_explicit_bindings() {
     assert_ne!(second["result"]["items"][0]["id"], *id, "{second}");
     assert_eq!(second["result"]["items"][0]["read"], false, "{second}");
     let key = acceptance(&host);
+    assert!(key.is_object(), "{key}");
+    let (status, before) = host.workflow("GET", "/work", Value::Null);
+    assert_eq!(status, 200, "{before}");
+    let command = "acceptance.accept_unverified";
     mutate(
         &host,
-        "acceptance.accept_unverified",
-        "missing-reason",
-        json!({
-            "acceptance_key": key, "payload":{"confirm":true}
-        }),
+        command,
+        "missing-key",
+        json!({"payload":{"confirm":true,"reason_code":"manual_review"}}),
         400,
     );
     mutate(
         &host,
-        "acceptance.accept_unverified",
-        "with-reason",
-        json!({
-            "acceptance_key": key, "payload":{"confirm":true,"reason_code":"manual_review"}
-        }),
-        200,
+        command,
+        "missing-confirm",
+        json!({"acceptance_key":key,"payload":{"reason_code":"manual_review"}}),
+        400,
     );
-    let (_, listed) = host.workflow("GET", "/work", Value::Null);
-    assert_eq!(
-        listed["works"][0]["state"], "user_accepted_unverified",
-        "{listed}"
-    );
-    let accepted = host.rpc("acceptance.get", json!({"work_uid":uid}));
-    assert_eq!(
-        accepted["result"]["view"]["verdict"], "UserAcceptedUnverified",
-        "{accepted}"
-    );
-    assert_eq!(accepted["result"]["view"]["decider"], "UserOverride");
+    // A submission key is not a host review. The owner checks eligibility before the reason.
+    for (id, payload) in [
+        ("missing-reason", json!({"confirm":true})),
+        (
+            "with-reason",
+            json!({"confirm":true,"reason_code":"manual_review"}),
+        ),
+    ] {
+        mutate(
+            &host,
+            command,
+            id,
+            json!({"acceptance_key":key,"payload":payload}),
+            409,
+        );
+    }
+    let (status, listed) = host.workflow("GET", "/work", Value::Null);
+    assert_eq!(status, 200, "{listed}");
+    let current = &listed["works"][0];
+    assert_eq!(current["state"], "submitted", "{listed}");
+    assert_eq!(current["revision"], before["works"][0]["revision"]);
+    let pending = host.rpc("acceptance.get", json!({"work_uid":uid}));
+    let view = &pending["result"]["view"];
+    assert_eq!(view["acceptance_key"], key, "{pending}");
+    assert_eq!(view["verdict"], Value::Null, "{pending}");
+    assert_eq!(view["decider"], Value::Null, "{pending}");
 }
 
 #[test]
