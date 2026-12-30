@@ -895,6 +895,10 @@ function renderHistory() {
   if (!box) return;
   const rows = filteredConversations();
   const shown = rows.slice(0, historyLimit);
+  // 归档筛选可能只改变下一页，当前行可复用时也要更新剩余条数。
+  const more = $('historyMore');
+  more.hidden = rows.length <= historyLimit;
+  more.textContent = '显示更多（还有 ' + (rows.length - shown.length) + ' 个）';
   const sig = JSON.stringify([shown, renaming, deleting, current.conversationId]);
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
@@ -903,9 +907,6 @@ function renderHistory() {
       el('p', conversations.length ? '没有匹配的对话' : '还没有历史对话', 'history-empty'),
     );
   else box.replaceChildren(...shown.map(historyRow));
-  const more = $('historyMore');
-  more.hidden = rows.length <= historyLimit;
-  more.textContent = '显示更多（还有 ' + (rows.length - shown.length) + ' 个）';
 }
 function setHistory(open) {
   historyOpen = open;
