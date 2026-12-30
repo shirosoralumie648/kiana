@@ -237,7 +237,12 @@ fn default_output_name_uses_session_basename_in_cwd() {
 #[test]
 fn agent_state_adds_system_prompt_and_tools_in_key_order() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let manager = SessionManager::open(GOLDEN_FIXTURE, None, None).expect("open");
+    let source = dir.path().join("legacy.jsonl");
+    let original = std::fs::read(GOLDEN_FIXTURE).expect("fixture");
+    std::fs::write(&source, &original).expect("write fixture");
+    let manager = SessionManager::open_read_only(source.to_str().expect("utf8 path"), None, None)
+        .expect("open");
+    assert!(manager.needs_migration());
     let state = ExportSessionState {
         system_prompt: Some("You are a helpful assistant.".to_string()),
         tools: Some(vec![ExportToolInfo {
@@ -268,4 +273,7 @@ fn agent_state_adds_system_prompt_and_tools_in_key_order() {
         "\"tools\":[{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}]"
     ));
     assert!(!payload.contains("\"renderedTools\""));
+    assert_eq!(std::fs::read(&source).expect("source"), original);
+    // 目录里只应有旧会话和导出的 HTML，不应产生迁移备份或写锁。
+    assert_eq!(std::fs::read_dir(dir.path()).expect("files").count(), 2);
 }

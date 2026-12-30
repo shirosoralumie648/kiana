@@ -293,8 +293,8 @@ fn keep_original(
 ) -> CheckpointError {
     let recovery = stage.keep().join("original").join(name);
     CheckpointError::RestoreRecovery {
-        path: target.to_owned(),
-        reason: error.to_string(),
+        path: target.into(),
+        reason: error.to_string().into_boxed_str(),
         recovery,
     }
 }
@@ -336,6 +336,54 @@ mod tests {
             assert_eq!(fs::read_to_string(&target).unwrap(), "user saved");
             assert_eq!(fs::read(recovery).unwrap(), body);
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rollback_preserves_both_errors_and_non_unicode_recovery_paths() {
+        use crate::agent_session::{AgentSessionError, rewind::RewindError};
+
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(b"price-\xff")
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(name);
+        let stage = tempfile::tempdir_in(dir.path()).unwrap();
+        let name = target.file_name().unwrap();
+        let retained = stage.path().join("original").join(name);
+        let cause = changed(&target);
+        let reason_text = cause.to_string();
+        let rollback = keep_original(stage, name, &target, cause);
+        let CheckpointError::RestoreRecovery {
+            path,
+            reason,
+            recovery,
+        } = &rollback
+        else {
+            panic!("expected retained original: {rollback}");
+        };
+        assert_eq!(path.as_ref(), target.as_path());
+        assert_eq!(reason.as_ref(), reason_text);
+        assert_eq!(recovery, &retained);
+        let navigation = AgentSessionError::EntryNotFound { id: "turn".into() };
+        let expected = format!(
+            "Conversation rewind failed: {navigation}; workspace rollback failed: 无法安全恢复 {target:?}：{reason_text}。被移出的文件保存在 {retained:?}"
+        );
+        assert_eq!(
+            RewindError::Rollback {
+                navigation,
+                rollback
+            }
+            .to_string(),
+            expected
+        );
     }
 
     #[cfg(unix)]
