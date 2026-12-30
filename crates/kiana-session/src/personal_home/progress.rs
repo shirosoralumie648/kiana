@@ -107,6 +107,10 @@ fn project(t: &Value) -> Option<Item> {
     let group = match status {
         "cancelled" => return None,
         "accepted" => Group::Delivered,
+        "accepted_manual" => {
+            state = "由你确认，项目尚未验收".into();
+            Group::Delivered
+        }
         "needs_review" | "failed" if report.is_some_and(|r| r["read"] == true) => return None,
         "needs_review" | "failed" => Group::Action,
         "queued" if t["outdated"] == true => Group::Action,

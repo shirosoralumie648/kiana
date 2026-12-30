@@ -43,8 +43,24 @@ pub(super) enum ReviewPart {
     Section(&'static str, String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Project,
+    Reply,
+    Preview,
+    Answer,
+}
+
+pub(super) fn has_question(row: &Value) -> bool {
+    row["state"] == "needs_review"
+        && row["outdated"] == false
+        && row["receipt"]["progress"]["escalated"] == true
+        && row["receipt"]["runId"].is_null()
+        && row["waitingFor"].as_array().is_some_and(Vec::is_empty)
+}
+
 enum Update {
-    Preview(Preview),
+    Preview(Preview, Lookup),
     Reply(Ticket, String),
     Finished(bool),
 }
@@ -112,8 +128,8 @@ impl Ticket {
             .ok_or_else(|| UNAVAILABLE.into())
     }
 
-    async fn read(self, exec: Rc<dyn DeskExecutor>, reply: bool) -> Result<Update> {
-        if reply {
+    async fn read(self, exec: Rc<dyn DeskExecutor>, lookup: Lookup) -> Result<Update> {
+        if lookup == Lookup::Reply {
             let p = exec
                 .project_reply(&self.id, &self.alias)
                 .await
@@ -146,15 +162,18 @@ impl Ticket {
             if q.id != self.id || q.project != self.alias {
                 return Err(STALE.into());
             }
-            Ok(Update::Preview(Preview {
-                ticket: self,
-                at: Instant::now(),
-                request: Request::Answer {
-                    key: q.key,
-                    question: q.question,
-                    text: String::new(),
+            Ok(Update::Preview(
+                Preview {
+                    ticket: self,
+                    at: Instant::now(),
+                    request: Request::Answer {
+                        key: q.key,
+                        question: q.question,
+                        text: String::new(),
+                    },
                 },
-            }))
+                lookup,
+            ))
         }
     }
 }
@@ -253,12 +272,43 @@ impl Local {
 impl Ui {
     pub(super) fn request_project(&mut self, reply: bool) -> Result<()> {
         let t = Ticket::capture(self, self.project().ok_or("请先选择工单。")?)?;
+        self.request_ticket(
+            t,
+            if reply {
+                Lookup::Reply
+            } else {
+                Lookup::Project
+            },
+        )
+    }
+
+    pub(super) fn progress_question(&self) -> Option<&Value> {
+        if self.page != Page::Progress {
+            return None;
+        }
+        self.ticket(self.selected.strip_prefix("ticket/")?)
+            .filter(|t| has_question(t))
+    }
+
+    pub(super) fn request_question(&mut self, edit: bool) -> Result<()> {
+        let t = Ticket::capture(self, self.progress_question().ok_or(STALE)?)?;
+        self.request_ticket(
+            t,
+            if edit {
+                Lookup::Answer
+            } else {
+                Lookup::Preview
+            },
+        )
+    }
+
+    fn request_ticket(&mut self, t: Ticket, lookup: Lookup) -> Result<()> {
         let exec = t.check(self)?;
-        if reply {
+        if lookup == Lookup::Reply {
             if t.row["state"] != "accepted" || !t.row["receipt"]["runId"].is_string() {
                 return Err("仅能查看当前已验收的现场答复。".into());
             }
-        } else if t.row["state"] == "queued" {
+        } else if lookup == Lookup::Project && t.row["state"] == "queued" {
             let plan = t.plan(exec.as_ref())?;
             if !t.current(self) {
                 return Err(STALE.into());
@@ -269,20 +319,20 @@ impl Ui {
                 at: Instant::now(),
             })));
             return Ok(());
-        } else if t.row["state"] != "needs_review"
-            || t.row["receipt"]["progress"]["escalated"] != true
-            || !t.row["receipt"]["runId"].is_null()
-            || !t.row["waitingFor"].as_array().is_some_and(Vec::is_empty)
-        {
+        } else if !has_question(&t.row) {
             return Err(UNAVAILABLE.into());
         }
         self.local.status = format!(
             "正在向 {} 读取{}…",
             t.alias,
-            if reply { "答复" } else { "问题" }
+            if lookup == Lookup::Reply {
+                "答复"
+            } else {
+                "问题"
+            }
         );
         self.local.task = Some(tokio::task::spawn_local(async move {
-            tokio::time::timeout(Duration::from_secs(30), t.read(exec, reply))
+            tokio::time::timeout(Duration::from_secs(30), t.read(exec, lookup))
                 .await
                 .map_err(|_| "现场读取超时，请刷新后重试。")?
         }));
@@ -309,7 +359,7 @@ impl Ui {
     pub(super) fn site_action(&mut self, key: &str, review: Preview) -> Result<()> {
         let t = review.ticket;
         if let Request::Answer { question, text, .. } = &review.request
-            && matches!(key, "open" | "e")
+            && matches!(key, "open" | "e" | "r")
         {
             self.form = Some(Form::site_answer(question, text));
             return Ok(());
@@ -360,8 +410,7 @@ impl Ui {
             .await
             .map_err(|_| "项目请求中断。请回到 F6 核对结果。")??;
         if let Update::Finished(ok) = update {
-            self.portfolio = self.session.desk_overview()?;
-            self.sync_selection();
+            self.refresh()?;
             self.message = if ok {
                 "项目验收通过。按 V 可查看现场答复。"
             } else {
@@ -371,16 +420,35 @@ impl Ui {
             return Ok(true);
         }
         // Avoid surfacing a private reply after the user switches context.
-        let current = |t: &Ticket| {
-            self.page == Page::Projects
-                && self.selected == t.id
+        let current = |t: &Ticket, lookup| {
+            let selected = match lookup {
+                Lookup::Project | Lookup::Reply => {
+                    self.page == Page::Projects && self.selected == t.id
+                }
+                Lookup::Preview | Lookup::Answer => self.progress_question() == Some(&t.row),
+            };
+            selected
                 && self.form.is_none()
                 && self.cmd.is_none()
+                && self.find.is_none()
+                && self.help.is_none()
+                && self.controls.is_none()
+                && !self.approvals.active()
+                && !self.ultra.visible()
                 && t.current(self)
         };
         match update {
-            Update::Preview(p) if current(&p.ticket) => self.go(Page::Site(Box::new(p))),
-            Update::Reply(t, text) if current(&t) => {
+            Update::Preview(p, lookup) if current(&p.ticket, lookup) => {
+                let form = match &p.request {
+                    Request::Answer { question, text, .. } if lookup == Lookup::Answer => {
+                        Some(Form::site_answer(question, text))
+                    }
+                    _ => None,
+                };
+                self.go(Page::Site(Box::new(p)));
+                self.form = form;
+            }
+            Update::Reply(t, text) if current(&t, Lookup::Reply) => {
                 self.go(Page::Document("项目答复".into(), text))
             }
             _ => return Err(STALE.into()),

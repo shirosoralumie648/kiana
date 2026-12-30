@@ -20,13 +20,10 @@ impl Ui {
     pub(super) fn draw_screen(&mut self, screen: &mut Screen) {
         let (cols, rows) = screen.size();
         let old = std::mem::replace(&mut self.hits, Hits::new(0, 0));
-        let pending = self.progress.action
-            + self.approvals.cards.len()
-            + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
-        let working = self.pending.is_some()
-            || self.client.busy()
-            || self.local.busy()
-            || self.progress.working > 0;
+        let counts = progress::progress_counts(&self.progress_items());
+        let pending = counts.needs;
+        let working =
+            self.pending.is_some() || self.client.busy() || self.local.busy() || counts.working > 0;
         if working {
             self.busy_since.get_or_insert_with(Instant::now);
         } else {
@@ -93,7 +90,8 @@ impl Ui {
             }
             Page::Owners(_) => "Enter 定位任务步骤   ↑↓ 选择   Esc 返回",
             Page::Ticket(id) => self.ticket_hints(id),
-            Page::Progress => "Enter 详情   R 重试   S 换人   D 完成   L 记录   B 分工   Esc 返回",
+            Page::ProgressPreview(_) => "Enter 详情   ↑↓ 滚动   Esc 返回",
+            Page::Progress => "Enter 详情   空格 预览   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
             Page::Teams => {
                 "P 按交付组队   M 手动分工   Enter 选择   N 新建   D 设计   E 配置   X 删除"
@@ -305,7 +303,12 @@ impl Ui {
             && !self.page.chat()
             && !matches!(
                 self.page,
-                Page::Document(..) | Page::Browser | Page::Site(_) | Page::Run(_) | Page::Ticket(_)
+                Page::Document(..)
+                    | Page::Browser
+                    | Page::Site(_)
+                    | Page::Run(_)
+                    | Page::Ticket(_)
+                    | Page::ProgressPreview(_)
             )
         {
             hints.insert(
@@ -358,6 +361,7 @@ impl Ui {
             .iter()
             .map(|(key, label)| Shortcut::new(key, self.locale.text(label)))
             .collect::<Vec<_>>();
+        self.progress_shortcuts(&mut shortcuts);
         if self.page == Page::Home {
             let label = if mouse_enabled {
                 "native.key.select_text"
@@ -371,9 +375,7 @@ impl Ui {
 
     fn footer_status(&self) -> Vec<StatusItem> {
         let mut status = footer::session_status(self.locale, &self.session);
-        let pending = self.progress.action
-            + self.approvals.cards.len()
-            + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
+        let pending = progress::progress_counts(&self.progress_items()).needs;
         // 进行中页的“需要你”计数已经放在页面标题里，底部不再重复一份。
         if self.page == Page::Home || (pending > 0 && self.page != Page::Progress) {
             status.push(StatusItem::new(

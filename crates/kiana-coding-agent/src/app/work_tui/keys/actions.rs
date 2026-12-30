@@ -41,21 +41,18 @@ impl Ui {
                 self.filter = (self.filter + 1) % 5;
                 self.sync_selection();
             }
-            Page::Progress if open && id.starts_with("approval/") => {
-                self.approvals.open(&id["approval/".len()..])?;
-            }
-            Page::Progress if open && id.starts_with("ticket/") => {
-                self.go(Page::Ticket(id["ticket/".len()..].to_owned()));
-            }
-            Page::Progress
-                if id.starts_with("ticket/")
-                    && matches!(k, "r" | "s" | "d" | "l" | "v" | "a" | "x") =>
-            {
-                let ticket = id["ticket/".len()..].to_owned();
-                self.ticket_action(&ticket, k).await?;
+            Page::Progress => self.progress_action(&id, k).await?,
+            Page::ProgressPreview(key) if open || matches_key(k, "space") => {
+                self.previous();
+                if open {
+                    if self.page != Page::Progress || self.selected != key {
+                        return Err("任务已变化，请重新选择。".into());
+                    }
+                    self.open_progress(&key)?;
+                }
             }
             Page::Ticket(ticket) => self.ticket_action(&ticket, k).await?,
-            Page::Tasks | Page::Progress if open && !id.is_empty() => self.open_team_run(&id)?,
+            Page::Tasks if open && !id.is_empty() => self.open_team_run(&id)?,
             Page::Run(id) if k == "i" => {
                 let source = self
                     .board
