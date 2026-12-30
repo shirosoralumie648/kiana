@@ -9,6 +9,9 @@ impl Ui {
         h: usize,
         hits: &mut Hits<Target>,
     ) -> Vec<String> {
+        if self.conversation_home() {
+            return self.conversation_layout(w, h, hits);
+        }
         let t = self.theme;
         let side = if w >= 88 && h >= 11 {
             (w / 3).clamp(28, 39)
@@ -59,34 +62,7 @@ impl Ui {
             lines.extend(greeting)
         } else {
             hits.wheel(0, 0, main, h, Target::Scroll);
-            let mut reports = vec![];
-            let mut reader = std::mem::take(&mut self.reader);
-            reader.begin();
-            let chat = self.chat_body(main, &mut reports, &mut reader);
-            self.reader = reader;
-            // Anchor the top line while a reply grows below the reader.
-            if let Some((width, total, shown)) = self.chat_size
-                && width == main
-                && self.offset > 0
-                && self.pending.is_some()
-            {
-                self.offset = self
-                    .offset
-                    .saturating_add(chat.len() + shown)
-                    .saturating_sub(total + cap);
-            }
-            if let Some(offset) = self.reader.scroll(cap, chat.len()) {
-                self.offset = offset;
-            }
-            self.chat_size = Some((main, chat.len(), cap));
-            self.measure_scroll(chat.len(), cap);
-            let start = chat.len().saturating_sub(self.offset).saturating_sub(cap);
-            for (i, x, width, target) in reports {
-                if (start..start + cap).contains(&i) {
-                    hits.row(x, lines.len() + i - start, width, target);
-                }
-            }
-            lines.extend(tail(&chat, self.offset, cap).iter().cloned());
+            lines.extend(self.transcript_rows(main, cap, hits, lines.len()));
         }
         lines.resize(h, String::new());
         if side > 0 {
@@ -422,6 +398,41 @@ impl Ui {
         }
     }
 
+    pub(super) fn transcript_rows(
+        &mut self,
+        w: usize,
+        cap: usize,
+        hits: &mut Hits<Target>,
+        top: usize,
+    ) -> Vec<String> {
+        let mut reports = Vec::new();
+        let mut reader = std::mem::take(&mut self.reader);
+        reader.begin();
+        let chat = self.chat_body(w, &mut reports, &mut reader);
+        self.reader = reader;
+        if let Some((width, total, shown)) = self.chat_size
+            && width == w
+            && self.offset > 0
+            && (self.pending.is_some() || self.conversation_home())
+        {
+            self.offset = self
+                .offset
+                .saturating_add(chat.len() + shown)
+                .saturating_sub(total + cap);
+        }
+        if let Some(offset) = self.reader.scroll(cap, chat.len()) {
+            self.offset = offset;
+        }
+        self.chat_size = Some((w, chat.len(), cap));
+        self.measure_scroll(chat.len(), cap);
+        let start = chat.len().saturating_sub(self.offset).saturating_sub(cap);
+        for (i, x, width, target) in reports {
+            if (start..start + cap).contains(&i) {
+                hits.row(x, top + i - start, width, target);
+            }
+        }
+        tail(&chat, self.offset, cap).to_vec()
+    }
     fn chat_body(
         &self,
         w: usize,

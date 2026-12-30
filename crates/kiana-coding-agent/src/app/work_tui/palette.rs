@@ -244,6 +244,7 @@ pub(super) struct Shortcut {
 impl Ui {
     pub(super) fn home_ready(&self) -> bool {
         self.page == Page::Home
+            && !self.conversation_home()
             && self.history.is_empty()
             && self.reports().is_empty()
             && self.waiting.is_empty()

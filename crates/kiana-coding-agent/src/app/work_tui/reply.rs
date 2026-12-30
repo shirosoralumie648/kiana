@@ -67,6 +67,17 @@ pub(super) struct Reply {
 }
 
 impl Reply {
+    #[cfg(test)]
+    pub(super) fn pending_for_test() -> Self {
+        Self {
+            job: tokio::task::spawn_local(std::future::pending()),
+            _listener: Subscription(Box::new(|| {})),
+            preview: Arc::new(Mutex::new(Preview::default())),
+            started: Instant::now(),
+            second: 0,
+        }
+    }
+
     pub(super) fn changed(&mut self) -> bool {
         let second = self.started.elapsed().as_secs();
         let tick = self.second != second;
@@ -344,7 +355,7 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::terminal_ui::composer::{self, Action};
 
@@ -421,7 +432,7 @@ mod tests {
         queue.sent();
         assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("C2"));
     }
-    async fn desk_ui(dir: &std::path::Path) -> Ui {
+    pub(in crate::app::work_tui) async fn desk_ui(dir: &std::path::Path) -> Ui {
         use kiana_config::settings::SettingsManager;
         use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
         use kiana_session::workspace_home::{self, WorkspaceHome};
