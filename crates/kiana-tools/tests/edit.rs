@@ -63,10 +63,7 @@ async fn edit(
 }
 
 fn replace(old: &str, new: &str) -> ReplaceEdit {
-    ReplaceEdit {
-        old_text: old.to_string(),
-        new_text: new.to_string(),
-    }
+    ReplaceEdit::new(old, new)
 }
 
 /// `diff` npm 包 `applyPatch` 的最小等价实现（仅用于统一 diff 格式的测试断言）。

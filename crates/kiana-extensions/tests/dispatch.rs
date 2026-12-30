@@ -2203,38 +2203,7 @@ fn take_collected(errors: &Arc<Mutex<Vec<ExtensionError>>>) -> Vec<ExtensionErro
     )
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn tool_call_handlers_patch_input_in_place() {
-    run_local(async {
-        let e2e = E2e::new();
-        let (runner, errors) = e2e
-            .runner(&[(
-                "patch",
-                r#"
-export default function(kiana) {
-  kiana.on("tool_call", (event) => {
-    event.input.command = "patched";
-  });
-  kiana.on("tool_call", (event) => ({ block: true, reason: event.input.command }));
-}
-"#,
-            )])
-            .await;
-        let mut event = custom_tool_call_event();
-        let result = runner
-            .emit_tool_call(&mut event)
-            .await
-            .expect("tool_call")
-            .expect("result");
-        assert_eq!(result.reason.as_deref(), Some("patched"));
-        let ToolCallEvent::Custom(event) = event else {
-            panic!("expected custom tool call");
-        };
-        assert_eq!(event.input["command"], json!("patched"));
-        assert!(take_collected(&errors).is_empty());
-    })
-    .await;
-}
+mod tool_call;
 
 #[tokio::test(flavor = "current_thread")]
 async fn before_provider_headers_handlers_mutate_headers_in_place() {

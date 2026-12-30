@@ -335,7 +335,7 @@ pub fn prepare_edit_arguments(args: &mut JsonValue) -> Option<JsonValue> {
         Some(JsonValue::Array(items)) => items.clone(),
         _ => Vec::new(),
     };
-    edits.push(edit_to_json(&ReplaceEdit { old_text, new_text }));
+    edits.push(edit_to_json(&ReplaceEdit::new(old_text, new_text)));
 
     let mut folded = serde_json::Map::with_capacity(object.len());
     for (key, value) in object.iter() {

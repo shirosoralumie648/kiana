@@ -319,6 +319,10 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 
 `json` 与 `stream-json` 的终态在模型明确拒答时报告失败，并以可选 `content_blocks` 按顺序提供 `kind`（`text` 或 `refusal`）和 `text`，保留正文与拒答的边界；`text` 是展示文本，可能含拒答前缀；未拒答时维持既有载荷。停止原因仍保留上游原因，旧 JSON 客户端可忽略新增字段；Rust 源码中直接构造 `ResultObject` 的 struct literal 需要补充该字段。当前调用未产生 assistant 时不沿用上一轮的拒答和文本。内建会话从本次完成事件读取消息；旧的自定义宿主若未实现本轮消息接口，只在同一会话的旧消息前缀不变时识别追加消息，若调用中改写或压缩历史，无法确认本次消息时终态返回失败且文本为空。
 
+## Rust 扩展的工具输入（#1167）
+
+`kiana_ext_api::tool_types` 里的内置工具输入和 `ReplaceEdit` 用 `extra` 保留其余参数。它们在 JSON 里仍按原名放在同一层，JS 扩展可以直接读写 `event.input.workdir` 等字段。Rust 代码用完整结构体字面量构造这些输入时，需补 `..Default::default()`，替换文本也可用 `ReplaceEdit::new(old, new)`。旧版能读取原有字段，经过旧版扩展回调时仍可能丢失新增参数。
+
 ## 兼容性责任矩阵
 
 | 数据或接口 | 兼容性所有者 | 升级要求 |
