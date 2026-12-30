@@ -61,7 +61,8 @@ pub(super) fn technical(t: &Value, extra: Option<&Extra>, open: bool) -> Vec<Str
     push_field(&mut lines, "阶段", &receipt["phase"]);
     push_field(&mut lines, "证据条数", &receipt["evidence"]);
     push_field(&mut lines, "检查状态", &progress["checks"]);
-    push_field(&mut lines, "执行状态", &progress["workerStatus"]);
+    push_field(&mut lines, "执行状态", &progress["execution"]["status"]);
+    push_field(&mut lines, "执行者终态", &progress["workerStatus"]);
     push_field(&mut lines, "停止原因", &progress["stopReason"]);
     push_field(&mut lines, "阻塞原因", &progress["blocker"]);
     push_field(&mut lines, "已升级", &progress["escalated"]);
@@ -112,6 +113,9 @@ fn technical_extra(lines: &mut Vec<String>, extra: Option<&Extra>) {
     let Some(extra) = extra else {
         return;
     };
+    if let Some(reason) = &extra.first_protection_failure {
+        lines.push(reason.clone());
+    }
     if !extra.steps.is_empty() {
         lines.push("已保存的工具步骤：".into());
         for (index, step) in extra.steps.iter().enumerate() {
@@ -135,12 +139,15 @@ fn technical_extra(lines: &mut Vec<String>, extra: Option<&Extra>) {
                 .as_ref()
                 .map(|old| format!(" · 原路径 {old}"))
                 .unwrap_or_default();
+            let count = if file.counted {
+                format!("+{} −{}", file.added, file.removed)
+            } else {
+                "增删行数未知".into()
+            };
             lines.push(format!(
-                "  {} · {} · +{} −{}{old}",
+                "  {} · {} · {count}{old}",
                 file.path,
-                file.kind.as_str(),
-                file.added,
-                file.removed
+                file.kind.as_str()
             ));
         }
     }

@@ -131,6 +131,7 @@ fn files_extra() -> Extra {
             old_path: None,
             added: 2,
             removed: 1,
+            counted: true,
             kind: FileKind::Modified,
         }],
         files_known: true,
@@ -219,6 +220,89 @@ fn accepted_ticket_fills_all_five_sections() {
     assert!(!screen.contains("\n\n风险\n"));
     assert!(screen.contains("要你做什么\n"));
     assert!(screen.contains("管家推荐：按 A 收下。"));
+}
+
+#[test]
+fn changed_files_do_not_prove_acceptance() {
+    let mut extra = files_extra();
+    let mut row = accepted();
+    row["state"] = json!("needs_review");
+    assert!(text::conclusion(&row, Some(&extra)).contains("自动检查也通过了"));
+    for status in ["unverified", "failed", ""] {
+        row["receipt"]["progress"]["checkResults"][0]["status"] = json!(status);
+        let line = text::conclusion(&row, Some(&extra));
+        assert!(
+            !line.contains("基本做成") && !line.contains("自动检查也通过了"),
+            "{line}"
+        );
+    }
+    row["receipt"]["progress"]["checkResults"][0]["status"] = json!("passed");
+    row["receipt"]["lifecycle"] = json!("rejected");
+    assert!(text::conclusion(&row, Some(&extra)).contains("项目验收没有通过"));
+    row["receipt"]["progress"]["prohibitions"] = json!([{"outcome":"changed"}]);
+    assert!(text::conclusion(&row, Some(&extra)).contains("受保护文件"));
+    extra.first_protection_failure = Some("不通过：改了 test_inventory.py".into());
+    assert!(text::conclusion(&row, Some(&extra)).contains("不通过：改了 test_inventory.py"));
+}
+
+#[test]
+fn manual_confirmation_and_a_missing_run_have_distinct_explanations() {
+    let confirmed = json!({"state":"accepted_manual"});
+    let line = text::conclusion(&confirmed, None);
+    assert!(line.contains("已人工确认收下") && !line.contains("自动检查通过"));
+    let missing = json!({"state":"failed"});
+    let answer = assistant_text(&missing, Some(&Extra::default()));
+    assert!(answer.contains("没有可核对的执行记录") && !answer.contains("等执行进程退出"));
+}
+
+#[test]
+fn only_explicit_completion_can_distinguish_pending_strict_checks_from_execution_failure() {
+    let mut row = example();
+    let mut extra = files_extra();
+    extra.terminal.as_mut().unwrap().status = "failed".into();
+    let p = &mut row["receipt"]["progress"];
+    p["checks"] = json!("unverified");
+    p["workerStatus"] = json!("failed");
+    p["checkResults"][0]["status"] = json!("unverified");
+    assert!(text::conclusion(&row, Some(&extra)).starts_with("没做成"));
+    row["receipt"]["progress"]["execution"] = json!({"status":"completed"});
+    let output = card(&row, Some(&extra), false);
+    assert!(output.contains("助手已执行完") && !output.contains("检查原因后按 R 重试"));
+    assert!(output.contains("本次没有已保存的工具步骤") && !output.contains("中断前"));
+    let details = card(&row, Some(&extra), true);
+    assert!(details.contains("执行状态：completed") && details.contains("执行者终态：failed"));
+    let stale = Extra {
+        files_error: true,
+        ..Extra::default()
+    };
+    let unavailable = card(&row, Some(&stale), false);
+    assert!(unavailable.contains("暂时无法核对原项目的本次执行记录"));
+    assert!(!unavailable.contains("助手已执行完") && !unavailable.contains("按 L 核对答复"));
+    row["receipt"]["progress"]["stopReason"] = json!("error");
+    assert!(text::conclusion(&row, Some(&extra)).starts_with("没做成"));
+}
+
+#[test]
+fn authoritative_rejection_precedes_the_worker_unverified_notice() {
+    let mut row = example();
+    row["receipt"]["lifecycle"] = json!("rejected");
+    row["receipt"]["progress"]["checks"] = json!("unverified");
+    row["receipt"]["progress"]["checkResults"][0]["status"] = json!("unverified");
+    row["receipt"]["progress"]["reasonCode"] = json!("checks_unverifiable");
+    assert_eq!(
+        text::conclusion(&row, Some(&files_extra())),
+        "没做成：项目验收没有通过。"
+    );
+    let stale = Extra {
+        files_error: true,
+        ..Extra::default()
+    };
+    let previous = text::conclusion(&row, Some(&stale));
+    assert!(previous.contains("工单回执显示项目已拒绝本次交付"));
+    assert!(previous.contains("暂时无法核对原项目的本次执行记录"));
+    let previous = card(&accepted(), Some(&stale), false);
+    assert!(previous.contains("工单回执显示该次交付已通过验收"));
+    assert!(!previous.contains("管家推荐：按 A 收下"));
 }
 
 #[test]

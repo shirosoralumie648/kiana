@@ -498,6 +498,7 @@ test('a read-only answer can be compared with the project source even when the r
     else await assert.rejects(verify(id,result),err=>err.code===1 && err.stdout.includes(number));
     await assert.rejects(verify(id+'x',result),err=>err.code===2 && !err.stdout.includes(number));
     await assert.rejects(verify(id,JSON.stringify({...JSON.parse(result),truncated:true})),{code:2});
+    await assert.rejects(verify(id,JSON.stringify({...JSON.parse(result),accepted:false})),{code:2});
     assert.equal((await tickets()).find(row=>row.id===id).state,'accepted');
     assert.equal(await git(['status','--porcelain','-uall']),'');
     assert.equal(requests.length,count);
@@ -525,8 +526,16 @@ test('a project-owned check rejects a plausible but wrong answer without disclos
     assert.deepEqual(exported,{id:valid?number:number.slice(1)});
     assert.ok(!JSON.stringify(row).includes(number.slice(1)));
     const count = requests.length;
-    if (valid) assert.equal(JSON.parse(await cli('result',id)).text,'Submitted');
-    else await assert.rejects(cli('result',id));
+    const reply = JSON.parse(await cli('result',id));
+    assert.equal(reply.text,'Submitted');
+    assert.equal(reply.runId,row.receipt.runId);
+    if (valid) assert.equal(reply.accepted,undefined);
+    else {
+      assert.equal(reply.accepted,false);
+      assert.equal(reply.state,'needs_review');
+      assert.match(reply.notice,/尚未通过验收/);
+      assert.equal((await tickets())[0].state,'needs_review');
+    }
     await cli('dispatch','gallery','复核相册交付','--accept','file:answer.json exists','--after',id);
     const next = (await tickets()).find(ticket=>ticket.state==='queued');
     assert.deepEqual(next.waitingFor,valid?[]:[id]);

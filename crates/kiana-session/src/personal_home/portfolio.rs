@@ -63,9 +63,9 @@ mod pr_watch;
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
-    HandoffReplyUnavailable, ProjectQuestion, ProjectReply, answer_decision,
-    answer_decision_with_sources, project_handoff_reply, project_reply, reconcile, review,
-    review_decision, take, take_reviewed, take_reviewed_with_sources,
+    HandoffChange, HandoffReplyUnavailable, ProjectQuestion, ProjectReply, TerminalHandoff,
+    answer_decision, answer_decision_with_sources, project_handoff_reply, project_reply, reconcile,
+    review, review_decision, take, take_reviewed, take_reviewed_with_sources, terminal_handoff,
 };
 pub use pr_watch::{PrWatchError, PrWatchNotice, PrWatchRefresh};
 pub(crate) use pr_watch::{

@@ -12,7 +12,7 @@
 | 组建团队、并行分工、返工和验收 | [Work 团队](work-teams.md)从 `F7` 创建团队开始，`F4` 看流程，`F2` 跟进任务，`F3` 复用产物 |
 | 在 Linux 编辑器里对话、审批、逐块审查改动 | [安装 Kiana IDE](kiana-ide.md)，在项目目录运行 `kiana-ide .` |
 | 在浏览器使用同一个本机管家 | 运行 [`kiana work --web`](personal-desk-web.md)。第一次可先查看项目、了解模型配置 |
-| 查看已经验收的委托实际回答了什么 | 在原项目运行 [`kiana work result <派工编号>`](agent-and-work.md#查看执行者答复)，或[从网页按需查看](personal-desk-web.md#查看执行者答复) |
+| 查看工单实际回答了什么及验收状态 | 在原项目运行 [`kiana work result <派工编号>`](agent-and-work.md#查看执行者答复)，或[从网页按需查看](personal-desk-web.md#查看执行者答复) |
 | 处理项目端的审批、执行和对账 | 在项目中运行 [`kiana --app work`](agent-and-work.md#让个人-pm-跟进一项目标) |
 
 [VS Code 扩展](ide.md)也可打开这些终端入口。命令行选项以当前二进制的 `kiana --help=full` 和对应子命令的帮助为准。

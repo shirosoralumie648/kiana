@@ -163,7 +163,7 @@ stdout 逐字节一致。第 14 项为 `work_protocol_fixture`，用于校验 Wo
 
 个人工作台的本机查询可以直接使用 `kiana work portfolio gallery --json`，也可以在工作台首页用 `/work portfolio gallery` 读取文字摘要。可将 `gallery` 换成完整派工编号。选择器必须精确匹配，项目会话不能借此读取个人工作台的回执。见[查看项目交付](agent-and-work.md#按项目查回执)。
 
-从接单项目的原目录运行 `kiana work result <派工编号>`，stdout 返回这一次已验收的[执行者答复](agent-and-work.md#查看执行者答复)。先核对返回的 `id` 与 `runId`，再读取 `text` 和 `truncated`。命令失败时请处理非零退出状态，不要用项目的最近一条回复补全。答复可能含私有数据，不要直接写入共享构建日志。
+从接单项目的原目录运行 `kiana work result <派工编号>`，stdout 返回这一次的[执行者答复](agent-and-work.md#查看执行者答复)。若 `accepted` 是 `false`，答复尚未通过验收。已验收时保持原格式，不含此字段。先核对返回的 `id` 与 `runId`，再读取 `text` 和 `truncated`。命令失败时请处理非零退出状态，不要用项目的最近一条回复补全。答复可能含私有数据，不要直接写入共享构建日志。
 
 启用 `workbench.enabled: true` 后，文本模式的 `/work` 使用只读快照分发。成功时将
 JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读子命令为

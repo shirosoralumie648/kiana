@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -67,6 +67,12 @@ test('the original project can show an accepted reply without passing it into Pe
   const n = requests.length;
   assert.ok(n >= 2);
   await assert.rejects(execute(['work','result',id],other));
+  const desk = join(env.KIANA_CODING_AGENT_DIR,'http-daemon','personal-workspace');
+  await mkdir(desk,{recursive:true,mode:0o700});
+  await assert.rejects(execute(['work','result',id],desk), error => {
+    assert.doesNotMatch(error.stdout + error.stderr,marker);
+    return error.code !== 0;
+  });
   await assert.rejects(cli('result',randomUUID()));
   await assert.rejects(cli('result',id,'--reply-stdin','123'));
   const row = JSON.parse(await cli('result',id));
@@ -84,7 +90,15 @@ test('the original project can show an accepted reply without passing it into Pe
   assert.doesNotMatch(JSON.stringify(requests.slice(n)),marker);
   const failed = await dispatch('file:missing.md exists');
   await assert.rejects(cli('take',failed));
-  await assert.rejects(cli('result',failed));
+  const rejected = JSON.parse(await cli('portfolio','--json')).tickets.find(r=>r.id===failed);
+  assert.ok(['needs_review','failed'].includes(rejected.state));
+  const pending = JSON.parse(await cli('result',failed));
+  assert.deepEqual(pending,{id:failed,project:'gallery',workId:rejected.receipt.workId,
+    workUid:rejected.receipt.workUid,runId:rejected.receipt.runId,revision:rejected.receipt.progress.revision,
+    text:answer,truncated:false,state:rejected.state,accepted:false,
+    notice:rejected.receipt.lifecycle === 'rejected' ? '尚未通过验收，项目已拒绝本次交付。':'尚未通过验收，请核对执行记录。'});
+  await assert.rejects(execute(['work','result',failed],other));
+  assert.doesNotMatch(JSON.stringify(rejected),marker);
   assert.deepEqual(JSON.parse(await cli('result',id)),row);
   const count = requests.length;
   for (const name of ['models.json','settings.json']) await unlink(join(env.KIANA_CODING_AGENT_DIR,name));
