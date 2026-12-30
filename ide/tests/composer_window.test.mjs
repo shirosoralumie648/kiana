@@ -386,6 +386,7 @@ test(
       await input.press('Control+Enter');
       const queued = await lastOutgoing('queue');
       assert.equal(queued.text, '排队这个');
+      assert.equal(queued.mode, 'agent');
       assert.equal(queued.conversationId, 's1');
       assert.equal(queued.queueRevision, 'v1');
       const actions = await page.evaluate(() => window.outgoing.map((m) => m.action));

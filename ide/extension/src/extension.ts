@@ -27,6 +27,7 @@ export async function deactivate() {
 // scope also fences delayed posts from an old selection or a removed root.
 export class Panel implements vscode.WebviewViewProvider {
   view: vscode.WebviewView | undefined;
+  readyView: vscode.WebviewView | undefined;
   readonly activity = new Activity();
   current!: Project;
   selectionRevision = 0;
@@ -198,11 +199,14 @@ export class Panel implements vscode.WebviewViewProvider {
       .replaceAll('$CSP', web.cspSource)
       .replaceAll('$NONCE', nonce)
       .replaceAll('$MEDIA', base);
-    web.onDidReceiveMessage((m) => this.receive(m));
+    web.onDidReceiveMessage((m) => {
+      if (this.view === view) this.receive(m);
+    });
     view.onDidChangeVisibility(() => this.current.visible(view.visible));
     view.onDidDispose(() => {
       if (this.view !== view) return;
       this.view = undefined;
+      this.readyView = undefined;
       this.current.visible(false);
     });
   }

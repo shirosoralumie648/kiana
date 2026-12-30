@@ -561,7 +561,12 @@ async function open(t, options = {}) {
       project.safe(() =>
         project.receive(
           message.action === 'queue'
-            ? { conversationId: state.conversationId, queueRevision: state.queueRevision, ...message }
+            ? {
+                mode: state.mode,
+                conversationId: state.conversationId,
+                queueRevision: state.queueRevision,
+                ...message,
+              }
             : message,
         ),
       ),
@@ -1174,6 +1179,62 @@ test('queueEdit keeps the queued item when the webview is not ready', async (t) 
   assert.equal(state().queue[0].id, id);
   await receive({ action: 'queueEdit', id });
   await waitFor(() => state().queue.length === 0, 'The edited item was not taken out of the queue');
+});
+
+test('late Agent queue drafts never enter Work and remain attached to the original conversation', async (t) => {
+  const { host, state, receive, posted, project } = await open(t);
+  const old = {
+    action: 'queue',
+    mode: 'agent',
+    conversationId: state().conversationId,
+    queueRevision: state().queueRevision,
+  };
+  const first = { id: 'one', kind: 'file', label: 'one.txt', path: 'one.txt' };
+  const second = { id: 'two', kind: 'file', label: 'two.txt', path: 'two.txt' };
+  await receive({ action: 'mode', value: 'work' });
+  const workRevision = state().queueRevision;
+  const start = posted.length;
+  await project.receive({ ...old, text: 'agent-one', tags: [first] });
+  await project.receive({ ...old, text: 'agent-two', tags: [second] });
+  assert.equal(state().mode, 'work');
+  assert.equal(state().unsent, undefined);
+  assert.doesNotMatch(JSON.stringify(posted.slice(start)), /agent-one|agent-two|one\.txt|two\.txt/);
+  assert.equal(host.promptCalls.length, 0);
+  await receive({ action: 'mode', value: 'agent' });
+  assert.notEqual(state().queueRevision, old.queueRevision);
+  assert.equal(state().unsent.text, 'agent-one\n\nagent-two');
+  assert.deepEqual(
+    state().unsent.tags.map((tag) => tag.id),
+    ['one', 'two'],
+  );
+  await project.receive({ ...old, text: 'still-old' });
+  assert.equal(state().unsent.text, 'still-old');
+  assert.equal(state().queue.length, 0);
+  assert.equal(host.promptCalls.length, 0);
+  const next = { ...old, queueRevision: state().queueRevision };
+  project.work.tickets.push({ taskId: 'ticket', objective: 'review', state: 'running' });
+  project.focusWorkTicket('ticket');
+  assert.equal(state().mode, 'work');
+  await project.receive({ ...next, text: 'ticket-late', tags: [first] });
+  assert.equal(state().unsent, undefined);
+  assert.equal(host.promptCalls.length, 0);
+  await receive({ action: 'mode', value: 'agent' });
+  assert.equal(state().unsent.text, 'ticket-late');
+  assert.equal(state().unsent.tags[0].path, 'one.txt');
+  await project.receive({ ...old, mode: 'work', queueRevision: workRevision, text: 'old-work' });
+  assert.equal(state().unsent.text, 'ticket-late');
+  project.panel.view = { ...project.panel.view };
+  await project.receive({ ...old, text: 'before-ready-one' });
+  await project.receive({ ...old, text: 'before-ready-two' });
+  assert.equal(state().unsent.text, 'ticket-late');
+  project.webviewReady();
+  assert.equal(state().unsent.text, 'before-ready-one\n\nbefore-ready-two');
+  await receive({ action: 'queue', text: 'current' });
+  await waitFor(() => host.promptCalls.length > 0, 'fresh Agent queue did not advance');
+  assert.deepEqual(
+    host.promptCalls.map((call) => call.text),
+    ['current'],
+  );
 });
 
 test('Work mode refuses references, images, queueing and steering instead of dropping them', async (t) => {

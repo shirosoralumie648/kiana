@@ -658,6 +658,7 @@ function submitQueue() {
   if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
   if (!current.conversationId || !current.queueRevision) return;
   post('queue', {
+    mode: current.mode,
     text,
     tags,
     conversationId: current.conversationId,

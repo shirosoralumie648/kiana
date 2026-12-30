@@ -306,6 +306,7 @@ async function harness(t, options = {}) {
     panel.current = project;
     projects.push(project);
     await project.safe(() => project.connect());
+    project.webviewReady();
     return { project, state: () => state };
   }
 

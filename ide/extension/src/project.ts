@@ -188,7 +188,6 @@ export class Project {
   private candidateRequest = 0;
   private candidateCancel: vscode.CancellationTokenSource | undefined;
   private pendingSelection: ComposerTag | undefined;
-  private readyView: vscode.WebviewView | undefined;
   private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
@@ -201,6 +200,9 @@ export class Project {
   private toolOutput = '';
   private readonly outputTerminal = new ConversationTerminal();
   private mode: 'agent' | 'work' = 'agent';
+  private modeRevision = 0;
+  private readonly returnedQueues = new Map<string, NonNullable<ConversationState['unsent']>>();
+
   private readonly storeKey: string;
   private store: ConversationStore = emptyStore();
   private states = new Map<string, ConversationState>();
@@ -752,6 +754,7 @@ export class Project {
     const wasActive = this.snapshot?.session_id === id || this.store.active === id;
     removeRecord(this.store, id);
     this.states.delete(id);
+    this.returnedQueues.delete(id);
     this.reviews.delete(id);
     await this.persistStore();
     if (wasActive) {
@@ -854,7 +857,7 @@ export class Project {
 
   /** Webview 重新加载后要求下一次渲染带上完整历史列表。 */
   webviewReady() {
-    this.readyView = this.view;
+    this.panel.readyView = this.view;
     this.postedConversationsKey = '';
     this.render();
     if (this.pendingSelection) {
@@ -865,7 +868,7 @@ export class Project {
   }
 
   private webviewIsReady(): boolean {
-    return !!this.view && this.readyView === this.view;
+    return !!this.view && this.panel.readyView === this.view;
   }
 
   private event(frame: Frame, cursor: Cursor) {
@@ -1415,10 +1418,19 @@ export class Project {
     this.sentHistory.set(sessionId, list);
   }
 
+  private changeMode(mode: 'agent' | 'work') {
+    if (mode !== this.mode) this.modeRevision++;
+    this.mode = mode;
+  }
+
   private queueRevision(): string {
-    return [this.scope, this.panel.selectionRevision, this.sessionGeneration, this.host?.syncVersion].join(
-      '/',
-    );
+    return [
+      this.scope,
+      this.panel.selectionRevision,
+      this.modeRevision,
+      this.sessionGeneration,
+      this.host?.syncVersion,
+    ].join('/');
   }
 
   private queueKey(): string {
@@ -1454,12 +1466,23 @@ export class Project {
     });
   }
 
-  private enqueue(text: string, tags: ComposerTag[]) {
-    if (this.mode !== 'agent') {
-      this.composerNotice = 'Work 模式暂不支持排队，消息已放回输入框。';
-      this.giveBack(text, this.mode, tags);
-      return;
+  private returnAgentQueue(text: string, tags: ComposerTag[], session: string) {
+    const previous = this.returnedQueues.get(session);
+    const draft = {
+      id: ++this.unsentCount,
+      mode: 'agent' as const,
+      text: previous ? previous.text + '\n\n' + text : text,
+      tags: [...(previous?.tags ?? []), ...tags],
+    };
+    this.returnedQueues.set(session, draft);
+    if (session !== this.snapshot?.session_id) {
+      const saved = this.states.get(session);
+      if (saved && saved.unsent?.mode !== 'work') saved.unsent = draft;
     }
+    this.render();
+  }
+
+  private enqueue(text: string, tags: ComposerTag[]) {
     if (!this.snapshot) {
       this.composerNotice = '还没有连上会话，排队没有加入。消息已放回输入框。';
       this.giveBack(text, 'agent', tags);
@@ -1972,7 +1995,7 @@ export class Project {
   focusWorkTicket(taskId: string) {
     const ticket = this.work?.tickets.find((item) => item.taskId === taskId);
     if (!ticket) return;
-    this.mode = 'work';
+    this.changeMode('work');
     this.recordOpen = false;
     this.view?.show?.(true);
     this.work?.show(true);
@@ -2806,7 +2829,7 @@ export class Project {
         return this.reconnect();
       case 'mode':
         if (m.value !== 'agent' && m.value !== 'work') return;
-        this.mode = m.value;
+        this.changeMode(m.value);
         if (this.mode === 'work') this.recordOpen = false;
         this.work?.show(this.mode === 'work');
         this.render();
@@ -2866,7 +2889,20 @@ export class Project {
         return;
       case 'queue':
         if (!isText(m.text)) return;
+        if (m.mode === 'work') {
+          if (
+            !this.selected ||
+            this.mode !== 'work' ||
+            m.queueRevision !== this.queueRevision() ||
+            m.conversationId !== this.snapshot?.session_id
+          )
+            return;
+          this.composerNotice = 'Work 模式暂不支持排队，消息已放回输入框。';
+          this.giveBack(m.text, 'work', parseTags(m.tags));
+          return;
+        }
         if (
+          this.mode !== 'agent' ||
           !this.selected ||
           this.switching ||
           this.sessionUncertain ||
@@ -2875,11 +2911,10 @@ export class Project {
           m.conversationId !== this.snapshot?.session_id ||
           m.queueRevision !== this.queueRevision()
         ) {
-          this.giveBack(
+          this.returnAgentQueue(
             m.text,
-            'agent',
             parseTags(m.tags),
-            isText(m.conversationId) ? m.conversationId : undefined,
+            isText(m.conversationId) ? m.conversationId : this.queueKey(),
           );
           return;
         }
@@ -3148,6 +3183,12 @@ export class Project {
         detail: file.disposition ? '已处理' : '待审查',
       })),
     ]);
+    // Deliver only to the active Agent session, never to the Work composer.
+    const returned = agent && this.webviewIsReady() && this.returnedQueues.get(conversationId);
+    if (returned) {
+      this.unsent = returned;
+      this.returnedQueues.delete(conversationId);
+    }
     void this.view?.webview.postMessage({
       action: 'state',
       mode: this.mode,
