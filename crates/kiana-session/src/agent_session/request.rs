@@ -10,6 +10,7 @@ mod fit;
 mod fixed_context;
 pub(super) use fixed_context::FIXED_CONTEXT_TOO_LARGE;
 use fixed_context::{fixed_context_error, fixed_context_too_large};
+mod projection;
 mod scoped_tools;
 use scoped_tools::declare_scoped_tools;
 
@@ -222,17 +223,7 @@ impl Core {
         current_model: fn(&Self) -> Option<Model>,
     ) -> Option<kiana_agent_core::types::AgentRequestUpdate> {
         lock(&self.last_fast_mode_request).take();
-        // P2：本请求必须先通过作用域门禁；失败时零 provider 请求。
-        self.refresh_work_scope().await;
-        if let Err(error) = self.check_work_scope() {
-            self.set_context_error(error);
-            return None;
-        }
-        // Agent history is append-only between compactions. The PM has a
-        // separate projection and may mask old observations within that view.
-        if self.is_pm() {
-            self.enforce_aggregate_tool_result_budget().await;
-        }
+        let checked = self.checked_request_projection().await?;
         let failed = lock(&self.failed_response).take();
         let (fallback_model, report_strip) = {
             let sequence = self.run_sequence.load(Ordering::SeqCst);
@@ -260,13 +251,11 @@ impl Core {
             }
             (turn.model.clone(), std::mem::take(&mut turn.report_strip))
         };
-        let prepare = |_context: AgentContext,
+        let prepare = |(projection, scoped): projection::RequestProjection,
                        signal: Option<CancellationToken>,
                        failed: Option<AssistantMessage>| {
             let previous = previous_prepare.clone();
             async move {
-                // Apply Work ownership and desk turn selection before routing or extensions.
-                let (projection, scoped) = self.scoped_request_projection();
                 let canonical_context = self.request_copy(&scoped, true);
                 let previous = match &previous {
                     Some(previous) => {
@@ -306,8 +295,9 @@ impl Core {
                 )
             }
         };
+        drop(request.context);
         let (previous, mut context, projection, mut scoped, model, thinking_level, failed) =
-            prepare(request.context, signal.clone(), failed).await;
+            prepare(checked, signal.clone(), failed).await;
         let on_fallback = fallback_model.is_some();
         let fast_retry = lock(&self.fast_mode_retry).take();
         let (model, thinking_level) = match fast_retry {
@@ -433,7 +423,7 @@ impl Core {
             self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =
-                prepare(context.clone(), signal.clone(), None).await;
+                prepare(self.scoped_request_projection(), signal.clone(), None).await;
             context = new_context;
             scoped = new_scoped;
         }
@@ -461,33 +451,22 @@ impl Core {
         &self,
         context: AgentContext,
     ) -> AgentContext {
-        let (projection, scoped) = self.scoped_request_projection();
-        let model = self.current_model();
-        let Some(model) = model else {
-            let mut next = AgentContext {
-                messages: scoped.messages,
-                ..context
-            };
-            self.attach_pending_memory_overlays(&mut next);
-            self.attach_requirement_overlays(&mut next);
-            return next;
-        };
-        if self.agent.is_continuing_text()
-            || is_virtual_model(&model)
-            || !self.exceeds_compaction_threshold(&model, &projection)
+        let (projection, mut scoped, resolved) = self.request_history();
+        // 压缩判断仍按原历史计数；只有交给下一轮的副本才剥离重放内容。
+        if resolved
+            && !self.agent.is_continuing_text()
+            && let Some(model) = self.current_model()
+            && !is_virtual_model(&model)
+            && self.exceeds_compaction_threshold_with_scoped(&model, &projection, &scoped)
         {
-            let mut next = AgentContext {
-                messages: scoped.messages,
-                ..context
-            };
-            self.attach_pending_memory_overlays(&mut next);
-            self.attach_requirement_overlays(&mut next);
-            return next;
+            drop((projection, scoped));
+            self.run_auto_compaction(CompactionReason::Threshold, false)
+                .await;
+            // 压缩后必须重新作用域（F-02）。
+            scoped = self.scoped_request_projection().1;
+        } else {
+            self.strip_replay(&mut scoped);
         }
-        self.run_auto_compaction(CompactionReason::Threshold, false)
-            .await;
-        // 压缩后重新作用域：不能回退到全量 projection（F-02）。
-        let (_, scoped) = self.scoped_request_projection();
         let mut next = AgentContext {
             messages: scoped.messages,
             ..context
