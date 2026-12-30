@@ -32,6 +32,14 @@ pub(super) struct State {
 }
 
 impl State {
+    fn output_limited(&self) -> bool {
+        self.last_turn.as_deref() == Some("failed")
+            && self
+                .last_turn_error
+                .as_deref()
+                .is_some_and(crate::terminal_ui::events::is_output_limit)
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.job.is_some()
             || self.aborted.is_some()
@@ -61,6 +69,13 @@ impl State {
     pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         self.pending().then(|| now + Duration::from_millis(25))
     }
+}
+
+// A paused turn skips the usual evidence check. Settle the same session
+// cost before saving so that /goal resume sees only the remaining budget.
+fn settle_paused_turn(state: &mut SessionGoalState, total_cost: f64) {
+    state.record_spent(total_cost);
+    state.status = GoalStatus::Paused;
 }
 
 impl Ui {
@@ -346,7 +361,7 @@ impl Ui {
         if state.status != GoalStatus::Active {
             return;
         }
-        state.status = GoalStatus::Paused;
+        settle_paused_turn(&mut state, self.session.get_session_stats().cost);
         match self.save_goal_state(state) {
             Ok(_) => self.feed.note(false, message),
             Err(error) => self.feed.note(true, error),
@@ -385,6 +400,14 @@ impl Ui {
         if state.status != GoalStatus::Active {
             self.goal.next_round = None;
             return self.goal.last_turn.take().is_some();
+        }
+        if self.goal.output_limited() {
+            self.goal.next_round = None;
+            self.goal.last_turn = None;
+            self.pause_goal_after_turn(
+                "达到单次输出上限，目标已暂停。按 /goal resume 继续，/goal cancel 取消。",
+            );
+            return true;
         }
         if self.goal.last_turn.as_deref() == Some("interrupted") {
             self.goal.last_turn = None;

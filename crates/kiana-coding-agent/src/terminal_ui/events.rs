@@ -98,6 +98,12 @@ pub(crate) fn content(message: &Value) -> String {
 pub(crate) const OUTPUT_LIMIT_WARNING: &str =
     "The answer reached the output limit. Enter ‘continue’ to resume.";
 
+pub(crate) const OUTPUT_LIMIT_REFUSAL: &str = "模型拒答，输出达到长度上限";
+
+pub(crate) fn is_output_limit(message: &str) -> bool {
+    matches!(message, OUTPUT_LIMIT_WARNING | OUTPUT_LIMIT_REFUSAL)
+}
+
 fn length_failure(message: &Value) -> String {
     if message["diagnostics"]
         .as_array()
@@ -105,7 +111,7 @@ fn length_failure(message: &Value) -> String {
         .flatten()
         .any(|item| item["type"] == kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC)
     {
-        return "模型拒答，输出达到长度上限".to_owned();
+        return OUTPUT_LIMIT_REFUSAL.to_owned();
     }
     OUTPUT_LIMIT_WARNING.to_owned()
 }

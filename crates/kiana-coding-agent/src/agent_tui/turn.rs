@@ -7,6 +7,22 @@ pub(super) struct Retry {
     pub(super) ready: bool,
 }
 
+impl Retry {
+    // A truncated answer ends the turn as failed to pause queued work. There is
+    // nothing to fix in authentication, and empty Enter must not replay the prompt.
+    fn settle(&mut self, turn: &Value, explicit_retry: bool) -> bool {
+        let request_failed = turn["status"] == "failed"
+            && !turn["error"]["message"]
+                .as_str()
+                .is_some_and(crate::terminal_ui::events::is_output_limit);
+        self.ready = self.request.is_some() && (request_failed || explicit_retry);
+        if !self.ready && !explicit_retry {
+            self.request = None;
+        }
+        request_failed
+    }
+}
+
 pub(super) struct SteerDraft {
     pub(super) text: String,
     pub(super) images: Vec<Value>,
@@ -178,9 +194,12 @@ impl Ui {
     }
 
     fn allow_text_continuation(&self, id: &str, text: &str) {
-        if !self.work
+        if self.local_project
+            && !self.work
             && !self.session.is_work_session()
+            && self.session.active_work().is_none()
             && !self.session.on_pm_home()
+            && !self.session.goal_state().is_live()
             && self.session.structured_output_schema().is_none()
             && self
                 .session
@@ -432,16 +451,7 @@ impl Ui {
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
-                    self.finish_turn(&msg["params"]["turn"]["status"]);
-                }
-                if method == "turn/completed"
-                    && msg["params"]["turn"]["status"] == "failed"
-                    && let Some(label) = self.environment_source()
-                {
-                    self.feed.note(
-                        true,
-                        format!("{label}。请检查环境配置，或用 /model 切换渠道。"),
-                    );
+                    self.finish_turn(&msg["params"]["turn"]);
                 }
             }
         }
@@ -451,15 +461,19 @@ impl Ui {
         Ok(())
     }
 
-    fn finish_turn(&mut self, status: &Value) {
-        let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
-        self.retry.ready =
-            self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
+    fn finish_turn(&mut self, turn: &Value) {
+        let request_failed = self
+            .retry
+            .settle(turn, self.after_abort == Some(AfterAbort::Retry));
         if self.retry.ready {
             self.feed
                 .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-        } else if !keep_for_retry {
-            self.retry.request = None;
+        }
+        if request_failed && let Some(label) = self.environment_source() {
+            self.feed.note(
+                true,
+                format!("{label}。请检查环境配置，或用 /model 切换渠道。"),
+            );
         }
     }
 

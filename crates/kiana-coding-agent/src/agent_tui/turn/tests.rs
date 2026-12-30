@@ -187,6 +187,54 @@ async fn accepts_images_requires_a_selected_model_with_image_input() {
 }
 
 #[test]
+fn output_limit_pauses_the_queue_without_offering_auth_or_prompt_replay() {
+    let mut events = Events::default();
+    events.start("session", "turn");
+    let end = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant", "stopReason":"length", "content":"partial"
+    }}));
+    assert_eq!(end.last().unwrap()["params"]["item"]["text"], "partial");
+    let settled = events.event(&json!({"type":"agent_settled"}));
+    let turn = &settled.last().unwrap()["params"]["turn"];
+    assert_eq!(turn["status"], "failed");
+    let mut retry = Retry {
+        request: Some(json!({"type":"prompt"})),
+        ready: false,
+    };
+    assert!(!retry.settle(turn, false));
+    assert!(!retry.ready && retry.request.is_none());
+
+    retry.request = Some(json!({"type":"prompt"}));
+    assert!(retry.settle(
+        &json!({"status":"failed","error":{"message":"connection failed"}}),
+        false
+    ));
+    assert!(retry.ready && retry.request.is_some());
+    assert!(!retry.settle(&json!({"status":"interrupted"}), true));
+    assert!(retry.ready && retry.request.is_some());
+}
+
+#[test]
+fn refusal_at_the_limit_keeps_its_own_explanation_without_a_paid_retry() {
+    let mut events = Events::default();
+    events.start("session", "turn");
+    events.event(&json!({"type":"message_end","message":{
+        "role":"assistant", "stopReason":"length", "content":"refused",
+        "diagnostics":[{"type":"model_refusal"}]
+    }}));
+    let settled = events.event(&json!({"type":"agent_settled"}));
+    let turn = &settled.last().unwrap()["params"]["turn"];
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["error"]["message"], "模型拒答，输出达到长度上限");
+    let mut retry = Retry {
+        request: Some(json!({"type":"prompt"})),
+        ready: false,
+    };
+    assert!(!retry.settle(turn, false));
+    assert!(!retry.ready && retry.request.is_none());
+}
+
+#[test]
 fn image_check_covers_existing_and_expanded_images() {
     assert!(files::check_images(false, 0, 1, false).is_err());
     assert!(files::check_images(false, 1, 0, false).is_err());

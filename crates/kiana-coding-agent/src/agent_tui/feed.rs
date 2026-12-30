@@ -405,6 +405,10 @@ impl Feed {
             FailureKind, diagnose, endpoint_network_hint, hint, safe_detail,
         };
         let raw = message.as_str().unwrap_or("请求失败");
+        if raw == crate::terminal_ui::events::OUTPUT_LIMIT_REFUSAL {
+            self.note(true, raw);
+            return;
+        }
         if raw == crate::terminal_ui::events::OUTPUT_LIMIT_WARNING {
             let body = match self.locale {
                 Locale::Chinese => "回答达到单次输出上限，尚未完成。可输入“继续”接着写。",
