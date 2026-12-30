@@ -41,7 +41,9 @@ function find(element, predicate) {
 }
 
 test('pending cards keep their drafts when other requests change, but not across scopes', () => {
-  const roots = Object.fromEntries(['planning', 'todo', 'planning-dialogs'].map((id) => [id, new Element('div')]));
+  const roots = Object.fromEntries(
+    ['planning', 'todo', 'planning-dialogs'].map((id) => [id, new Element('div')]),
+  );
   const script = readFileSync(new URL('../extension/media/planning.js', import.meta.url), 'utf8');
   const render = runInNewContext(script + '\nrenderPlanning', {
     document: { createElement: (tag) => new Element(tag), getElementById: (id) => roots[id] },
@@ -52,7 +54,13 @@ test('pending cards keep their drafts when other requests change, but not across
     request: { questions: [{ question: 'Which?', options: [{ label: 'A' }] }] },
   };
   const plan = { request_id: 'plan', method: 'plan_approval', strict: true };
-  const state = { ready: true, mode: 'agent', scope: 'one', planning: { mode: 'normal', steps: [] }, dialogs: [question, plan] };
+  const state = {
+    ready: true,
+    mode: 'agent',
+    scope: 'one',
+    planning: { mode: 'normal', steps: [] },
+    dialogs: [question, plan],
+  };
   const outgoing = [];
   const post = (action, values) => outgoing.push({ action, ...values });
   render(state, post);
