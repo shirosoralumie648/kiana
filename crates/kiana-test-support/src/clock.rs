@@ -52,7 +52,9 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         advance(Duration::from_secs(30)).await;
-        handle.await.unwrap();
+        handle
+            .await
+            .expect("虚拟时间推进 30 秒后，休眠任务应正常结束");
     }
 
     #[tokio::test(start_paused = true)]
