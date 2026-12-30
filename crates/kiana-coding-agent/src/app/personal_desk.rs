@@ -364,8 +364,20 @@ pub(super) async fn receive(
     match handoff {
         Handoff::Reconcile { id } => portfolio::reconcile(session, id).await,
         Handoff::Result { id } => {
-            let reply = portfolio::project_reply(session, id).await?;
-            Ok(kiana_json::stringify_native(&serde_json::json!(reply)))
+            let (state, lifecycle, reply) = portfolio::ProjectReply::for_result(session, id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut value = serde_json::json!(reply);
+            if state != kiana_pm_core::State::Accepted {
+                value["state"] = serde_json::json!(state);
+                value["accepted"] = serde_json::json!(false);
+                value["notice"] = serde_json::json!(if lifecycle.as_str() == "rejected" {
+                    "尚未通过验收，项目已拒绝本次交付。"
+                } else {
+                    "尚未通过验收，请核对执行记录。"
+                });
+            }
+            Ok(kiana_json::stringify_native(&value))
         }
         Handoff::Take { id, reviewed } => {
             crate::work_cli::batch::card::check(session, id)?;

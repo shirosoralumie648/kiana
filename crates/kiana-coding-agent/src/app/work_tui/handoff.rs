@@ -1,5 +1,6 @@
 //! 把项目回执和 Work 结果整理成交接卡：先说结论，再列改动、验证、风险、
 //! 下一步和助手原话。UUID、run 编号、修订和原始记录只放进默认收起的“技术细节”。
+mod changes;
 mod details;
 mod opinions;
 mod text;
@@ -8,7 +9,7 @@ pub(super) use details::feedback_target;
 use details::state;
 use kiana_session::personal_home::portfolio;
 use kiana_session::provenance::FileChangeKind;
-use kiana_session::subagent::{WorkId, WorkResult, WorkTerminal};
+use kiana_session::subagent::{WorkResult, WorkTerminal};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default)]
@@ -16,6 +17,9 @@ pub(super) struct Extra {
     pub(super) files: Vec<ChangedFile>,
     pub(super) files_known: bool,
     pub(super) files_error: bool,
+    pub(super) first_protection_failure: Option<String>,
+    pub(super) patches: Vec<String>,
+    pub(super) partial_files: bool,
     pub(super) assistant: Option<String>,
     pub(super) steps: Vec<Step>,
     pub(super) terminal: Option<Terminal>,
@@ -28,6 +32,7 @@ pub(super) struct ChangedFile {
     pub(super) old_path: Option<String>,
     pub(super) added: u32,
     pub(super) removed: u32,
+    pub(super) counted: bool,
     pub(super) kind: FileKind,
 }
 
@@ -110,73 +115,51 @@ fn brief_matches(t: &Value, objective: &str, checks: &[String]) -> bool {
         })
 }
 
-/// 异步读取项目侧 Work 结果和已验收工单的助手答复；读不到就保持未知，不伪造。
+/// The desk snapshot may have changed while reading the project. Validate
+/// both the displayed brief and the receipt before showing any local data.
 pub(super) async fn load(session: &AgentSession, id: &str, t: &Value) -> Extra {
     let mut extra = Extra::default();
-    let mut matching_result = None;
-    let work_id = t["receipt"]["workId"]
-        .as_i64()
-        .or_else(|| t["receipt"]["workId"].as_u64().map(|value| value as i64));
-    if let Some(work_id) = work_id {
-        match session.work_engine().status(WorkId::new(work_id)).await {
-            Ok(header) => {
-                if let Some(run) = header.tip_run()
-                    && let Some(result) = run.terminal_result()
-                {
-                    let matches = header.active_run_id.is_none()
-                        && run.work_id == header.work_id
-                        && result.work_id == header.work_id
-                        && result.run_id.as_ref() == Some(&run.run_id)
-                        && brief_matches(t, &header.objective, &header.acceptance_criteria)
-                        && receipt_matches(
-                            t,
-                            header.work_id.0,
-                            &header.work_uid,
-                            header.revision,
-                            header.state.as_str(),
-                            &run.run_id.0,
-                        );
-                    if matches {
-                        merge_result(&mut extra, result);
-                        if matches!(state(t), "accepted" | "needs_review" | "failed")
-                            && matches!(
-                                header.state.as_str(),
-                                "accepted" | "submitted" | "rejected"
-                            )
-                            && matches!(&result.terminal, WorkTerminal::Success { .. })
-                        {
-                            matching_result = Some(result.clone());
-                        }
-                    } else {
-                        extra.files_error = true;
-                    }
-                }
-            }
-            Err(_) => extra.files_error = true,
-        }
+    if !matches!(
+        state(t),
+        "accepted" | "accepted_manual" | "needs_review" | "failed"
+    ) {
+        return extra;
     }
-    if matches!(state(t), "accepted" | "needs_review" | "failed")
-        && let Ok(reply) = portfolio::project_handoff_reply(session, id).await
-        && !reply.text.trim().is_empty()
+    let Ok(source) = portfolio::terminal_handoff(session, id).await else {
+        extra.files_error = true;
+        return extra;
+    };
+    let result = &source.result;
+    let run = result.run_id.as_ref().map_or("", |id| id.0.as_str());
+    if t["id"] != id
+        || t["project"] != source.project
+        || t["state"] != serde_json::json!(source.state)
+        || !brief_matches(t, &source.objective, &source.checks)
+        || !receipt_matches(
+            t,
+            result.work_id.0,
+            &source.work_uid,
+            source.revision,
+            source.lifecycle.as_str(),
+            run,
+        )
     {
-        if !reply.truncated
-            && reply.work_id == work_id.unwrap_or_default()
-            && t["receipt"]["workUid"].as_str() == Some(reply.work_uid.as_str())
-            && t["receipt"]["runId"].as_str() == Some(reply.run_id.as_str())
-            && t["receipt"]["progress"]["revision"].as_u64() == Some(reply.revision)
-            && let Some(result) = matching_result.as_ref()
-        {
-            let checks = t["checks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+        extra.files_error = true;
+        return extra;
+    }
+    merge_result(&mut extra, result);
+    extra.first_protection_failure = source.first_protection_failure;
+    changes::merge(&mut extra, source.changes);
+    if let Some(reply) = source.reply {
+        if !reply.truncated && matches!(result.terminal, WorkTerminal::Success { .. }) {
             extra.opinions =
-                opinions::resolve(&reply.text, result, &checks, state(t) == "accepted");
+                opinions::resolve(&reply.text, result, &source.checks, state(t) == "accepted");
         }
-        extra.assistant = Some(reply.text);
+        extra.assistant = Some(if reply.truncated {
+            format!("{}\n（原文已截短）", reply.text)
+        } else {
+            reply.text
+        });
     }
     extra
 }
@@ -190,19 +173,14 @@ fn merge_result(extra: &mut Extra, result: &WorkResult) {
                 if !file.kind.is_mutation() {
                     continue;
                 }
-                let added: u32 = file.hunks.iter().map(|hunk| hunk.new_lines).sum();
-                let removed: u32 = file.hunks.iter().map(|hunk| hunk.old_lines).sum();
-                let (added, removed) = match file.kind {
-                    FileChangeKind::Create => (added, 0),
-                    FileChangeKind::Delete => (0, removed),
-                    _ => (added, removed),
-                };
+                // Hunk ranges include context lines. Count only real patch operations.
                 seen.insert(file.path.clone());
                 extra.files.push(ChangedFile {
                     path: file.path.clone(),
                     old_path: file.old_path.clone(),
-                    added,
-                    removed,
+                    added: 0,
+                    removed: 0,
+                    counted: false,
                     kind: FileKind::from_kind(file.kind),
                 });
             }
@@ -213,6 +191,7 @@ fn merge_result(extra: &mut Extra, result: &WorkResult) {
                         old_path: None,
                         added: 0,
                         removed: 0,
+                        counted: false,
                         kind: FileKind::Changed,
                     });
                 }
@@ -232,14 +211,18 @@ fn merge_result(extra: &mut Extra, result: &WorkResult) {
             output_sha256: evidence.output_sha256.clone(),
         });
     }
-    extra.terminal = Some(terminal_from(&result.terminal));
-    if let WorkTerminal::Success { output } = &result.terminal
-        && let Some(output) = output.as_ref().and_then(Value::as_str)
-        && !output.trim().is_empty()
-        && !looks_like_json(output)
+    let mut terminal = terminal_from(&result.terminal);
+    // Older strict hosts used the same failed terminal text for failed
+    // and unverified checks. Prefer the structured result for this Run.
+    if terminal.acceptance_failed
+        && result.execution == Some(kiana_session::subagent::WorkExecutionEvidence::Completed)
+        && result.acceptance.as_ref().is_some_and(|c| {
+            c.report.status == kiana_session::acceptance::AcceptanceStatus::Unverified
+        })
     {
-        extra.assistant = Some(output.to_owned());
+        terminal.acceptance_failed = false;
     }
+    extra.terminal = Some(terminal);
 }
 
 fn terminal_from(terminal: &WorkTerminal) -> Terminal {
@@ -265,11 +248,6 @@ fn terminal_from(terminal: &WorkTerminal) -> Terminal {
         }
     }
     out
-}
-
-fn looks_like_json(text: &str) -> bool {
-    let text = text.trim();
-    (text.starts_with('{') && text.ends_with('}')) || (text.starts_with('[') && text.ends_with(']'))
 }
 
 fn tool_label(tool: &str, host_builtin: Option<bool>) -> &'static str {
@@ -324,7 +302,16 @@ pub(super) fn card(t: &Value, extra: Option<&Extra>, details_open: bool) -> Stri
     if details::feedback_target(t).is_some() {
         sections.push("实际使用遇到问题？按 B 反馈，需在原 Work 所属会话操作。".into());
     }
-    sections.push(format!("助手说\n{}", assistant_text(extra)));
+    sections.push(format!("助手说\n{}", assistant_text(t, extra)));
+    if details_open
+        && let Some(extra) = extra
+        && !extra.patches.is_empty()
+    {
+        sections.push(format!(
+            "本次文件差异（按操作顺序）\n{}",
+            extra.patches.join("\n")
+        ));
+    }
     sections.push(details::technical(t, extra, details_open).join("\n"));
     sections.join("\n\n")
 }
@@ -340,12 +327,36 @@ pub(super) fn record(t: &Value, extra: Option<&Extra>, raw: &str) -> String {
     text
 }
 
-fn assistant_text(extra: Option<&Extra>) -> String {
-    extra
-        .and_then(|extra| extra.assistant.as_deref())
-        .filter(|text| !text.trim().is_empty())
-        .unwrap_or("（没有留下可保存的答复）")
-        .to_owned()
+fn assistant_text(t: &Value, extra: Option<&Extra>) -> String {
+    if let Some(text) = extra
+        .and_then(|e| e.assistant.as_ref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return text.clone();
+    }
+    let terminal = extra.and_then(|e| e.terminal.as_ref());
+    let reason = match state(t) {
+        "running" => "助手还在执行，暂时没有最终答复。",
+        "queued" => "尚未开始执行。",
+        "cancelled" => "工单已取消，没有最终答复。",
+        "failed" if !t["receipt"]["runId"].is_string() => "没有可核对的执行记录，未取得助手答复。",
+        _ if text::completed_pending(t, extra) && terminal.is_some() => {
+            "本次执行已结束，没有保存可核对的最终答复。"
+        }
+        _ if extra.is_none() => "打开详情或记录，核对项目答复。",
+        _ if terminal.is_none() => {
+            "暂时无法核对原项目记录，请检查项目登记或等执行进程退出后再打开。"
+        }
+        _ if terminal.is_some_and(|t| t.status != "success" && !t.acceptance_failed) => {
+            "助手未正常结束，没有保存完整结论。"
+        }
+        _ => "本次执行没有保存可核对的最终答复。",
+    };
+    if let Some(step) = extra.and_then(|e| e.steps.last()) {
+        let result = if step.ok { "成功" } else { "未成功" };
+        return format!("{reason}\n最后记录的一步是{}（{result}）。", step.label);
+    }
+    reason.to_owned()
 }
 
 type Loading = tokio::task::JoinHandle<(String, Value, Extra)>;
@@ -438,16 +449,12 @@ impl Ui {
     }
 
     pub(super) async fn sync_handoff(&mut self) -> bool {
-        let page = self.page.clone();
-        match page {
-            Page::Ticket(id) => self.ensure_handoff(&id),
-            Page::Progress => {
-                if let Some(id) = self.selected.strip_prefix("ticket/") {
-                    let id = id.to_owned();
-                    self.ensure_handoff(&id);
-                }
-            }
-            _ => {}
+        // Only opening a ticket or a record explicitly requests project data.
+        if let Page::Ticket(id) = self.page.clone() {
+            self.ensure_handoff(&id);
+        } else {
+            self.handoff.stop();
+            self.handoff.cache.clear();
         }
         self.poll_handoff().await
     }

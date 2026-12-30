@@ -64,26 +64,17 @@ pub(super) fn foreground_task_outcome(
         .find_map(|message| message.as_assistant())
         .and_then(|message| crate::subagent::runner::assistant_text(Some(message)))
         .unwrap_or_default();
-    let (is_error, terminal_text) = describe_terminal(&outcome.result.terminal);
-    // Do not reuse an intermediate answer when the last message was a tool
-    // call, a cancellation or a truncated response. Only keep visible text.
-    // Assignment::authorize permits final submission only for the Project PM.
-    let reply = (request.final_submission
-        && !is_error
-        && !final_text.trim().is_empty()
-        && outcome
-            .outcome
-            .messages
-            .last()
-            .and_then(|m| m.as_assistant())
-            .is_some_and(|m| {
-                m.stop_reason == kiana_ai::types::StopReason::Stop
-                    && !m
-                        .content
-                        .iter()
-                        .any(|b| matches!(b, kiana_ai::types::AssistantContentBlock::ToolCall(_)))
-            }))
-    .then(|| final_text.clone());
+    let completed =
+        outcome.result.execution == Some(crate::subagent::WorkExecutionEvidence::Completed);
+    let pending = completed
+        && outcome.result.acceptance.as_ref().is_some_and(|check| {
+            check.report.status == crate::acceptance::AcceptanceStatus::Unverified
+        });
+    let (is_error, mut terminal_text) = describe_terminal(&outcome.result.terminal);
+    if is_error && pending {
+        terminal_text = "助手已执行完，仍有检查项待核对，需看独立验收结果。".into();
+    }
+    let reply = final_reply(&request, &outcome, &final_text, !is_error || completed);
     let mut content = if final_text.trim().is_empty() && !terminal_text.is_empty() {
         terminal_text
     } else if final_text.trim().is_empty() {
@@ -118,7 +109,7 @@ pub(super) fn foreground_task_outcome(
             ));
         }
     }
-    if is_error {
+    if is_error && !pending {
         content.push_str("\n\n结果不完整：可以自己接着做，或者缩小范围后重新派一次。");
     }
     let details = json!({
@@ -151,6 +142,35 @@ pub(super) fn foreground_task_outcome(
         },
         reply,
     )
+}
+
+fn final_reply(
+    request: &TaskRequest,
+    outcome: &crate::subagent::WorkRunOutcome,
+    final_text: &str,
+    complete: bool,
+) -> Option<String> {
+    // Do not reuse an intermediate answer when the last message was a tool
+    // call, a cancellation or a truncated response. Only keep visible text.
+    // Assignment::authorize permits final submission only for the Project PM.
+    (request.final_submission
+        // A completed worker can fail host acceptance. This does not turn
+        // its final answer into an interrupted message or a positive verdict.
+        && complete
+        && !final_text.trim().is_empty()
+        && outcome
+            .outcome
+            .messages
+            .last()
+            .and_then(|m| m.as_assistant())
+            .is_some_and(|m| {
+                m.stop_reason == kiana_ai::types::StopReason::Stop
+                    && !m
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, kiana_ai::types::AssistantContentBlock::ToolCall(_)))
+            }))
+    .then(|| final_text.to_owned())
 }
 
 /// 终态 → (是否失败, 前缀文本)。成功终态的前缀为空，由最终助手文本承担内容。

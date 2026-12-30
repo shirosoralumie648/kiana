@@ -43,7 +43,14 @@ impl WorkspaceHome {
         }
         let dir = directory(root, cwd)?;
         crate::personal_home::prepare(root)?;
-        fs::create_dir_all(&dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
         let lease =
             SessionWriterLease::acquire(&dir.join("session.jsonl")).map_err(io::Error::other)?;
         let session_id = load_session_id(&dir)?;
@@ -99,6 +106,9 @@ fn prepare_session_file(dir: &Path, cwd: &str, session_id: &str) -> io::Result<P
     let mut file = File::options().read(true).write(true).open(&path)?;
     repair_journal_tail(&mut file)?;
     if file.metadata()?.len() == 0 {
+        if cfg!(unix) && crate::personal_home::portfolio::writes::retire(dir).is_err() {
+            kiana_core::tracing::warn!(target:"kiana::portfolio","Could not retire old local write history");
+        }
         let seed = SessionManager::in_memory(
             cwd,
             Some(NewSessionOptions {

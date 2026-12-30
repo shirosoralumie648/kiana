@@ -9,11 +9,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::acceptance::{AcceptanceContext, ExecutionRecord, evaluate_acceptance};
-use crate::subagent::WorkResult;
 use crate::subagent::verify::{
     EvidenceVerdict, WorkReceiptExpectation, WorkVerification, verify_persisted_work,
 };
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle, WorkRecord};
+use crate::subagent::{WorkAcceptancePolicy, WorkExecutionEvidence, WorkResult, WorkTerminal};
 use crate::work_d0::ledger::{RunTerminalOutcome, WorkLifecycleV3};
 use crate::work_d0::types::canonical_json_digest;
 use crate::work_engine::WorkEngineRecord;
@@ -268,6 +268,48 @@ pub fn verify_work_header(
     verify_work_header_inner(work, workdir, cwd, agent_dir, require_receipt, None)
 }
 
+// ADR-009 keeps the strict terminal closed. Only the host's completion
+// evidence can distinguish that gate from an actual execution failure.
+fn completed_with_unverified_checks(
+    work: &WorkHeader,
+    run: &WorkRecord,
+    result: &WorkResult,
+) -> bool {
+    use crate::acceptance::AcceptanceStatus;
+    let Some(check) = &result.acceptance else {
+        return false;
+    };
+    matches!(
+        result.terminal,
+        WorkTerminal::Failed {
+            stop_reason: None,
+            ..
+        }
+    ) && result.execution == Some(WorkExecutionEvidence::Completed)
+        && result.work_id == work.work_id
+        && result.run_id.as_ref() == Some(&run.run_id)
+        && run.request.acceptance_policy == WorkAcceptancePolicy::RequirePassed
+        && check.policy == WorkAcceptancePolicy::RequirePassed
+        && run.request.acceptance_criteria == work.acceptance_criteria
+        && result
+            .review_gate
+            .as_ref()
+            .is_none_or(|gate| !gate.blocks())
+        && check.report.status == AcceptanceStatus::Unverified
+        && !check.report.leaves.is_empty()
+        && check
+            .report
+            .leaves
+            .iter()
+            .map(|leaf| leaf.criterion.as_str())
+            .eq(work
+                .acceptance_criteria
+                .iter()
+                .map(|criterion| criterion.trim()))
+        && AcceptanceStatus::combine(check.report.leaves.iter().map(|leaf| leaf.status()))
+            == AcceptanceStatus::Unverified
+}
+
 fn verify_work_header_inner(
     work: &WorkHeader,
     workdir: Option<&Path>,
@@ -308,7 +350,14 @@ fn verify_work_header_inner(
         return report;
     }
     let mut hard_failed = false;
-    if result.terminal.status() != "success" {
+    if completed_with_unverified_checks(work, run, result) {
+        // A later recheck may find a missing file or evidence, but it
+        // cannot turn the original strict terminal into a passing Run.
+        report.failures.push(json!({
+            "code": "acceptance_unverified",
+            "detail": "助手已完成执行，仍有验收条件无法自动核对。",
+        }));
+    } else if result.terminal.status() != "success" {
         hard_failed = true;
         report.failures.push(json!({
             "code": "run_not_succeeded",

@@ -30,7 +30,7 @@
   {app} work [--web] --project-dir <dir>  Review handoffs, answer questions and view project replies
   {app} work run [--preview] <id> <dir> ...  Run reviewed handoffs in dependency order
   {app} work take <id> [--source-dir <dir>]  Check upstream versions before running a handoff
-  {app} work result <id>          Read this accepted handoff’s reply in its project
+  {app} work result <id>          Read this handoff’s reply and flag unaccepted results
   {app} work <command>            Inspect, check, or audit durable work
   {app} worktree                  Manage project worktrees
   {app} flow <command>            Run a project workflow from .kiana/workflows

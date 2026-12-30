@@ -32,8 +32,42 @@ static TEST: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)^(?:修改后|改后|变更后|after changes?[:,]?)?\s*(?:运行|复测|执行|run )?\s*(.+?)\s*(?:并通过|必须通过|应通过|must pass|passes)$",
     )
 });
+static RUN_PYTEST: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"^(?:请)?(?:修完后?|修改后|改后|变更后)?\s*(?:跑一遍|跑一次|运行|执行|跑|run )\s*(pytest(?: -q)?)\s*(?:并通过|并确保通过)?$",
+    )
+});
+
+// Only match an unqualified suite request to one complete suite invocation.
+// A selector, a count, a shell pipeline or another test command is ambiguous.
+fn suite_request(text: &str, checks: &[String]) -> Option<usize> {
+    let mut tests = checks.iter().enumerate().filter_map(|(index, check)| {
+        let (family, target, _) = crate::acceptance::criterion_target(check)?;
+        (family == AcceptanceFamily::TestsPassed).then_some((index, target))
+    });
+    let (index, target) = tests.next()?;
+    if tests.next().is_some() || !matches!(target, "pytest" | "pytest -q") {
+        return None;
+    }
+    if matches!(
+        text,
+        "让测试通过" | "测试通过" | "确保测试通过" | "测试全部通过"
+    ) {
+        return Some(index);
+    }
+    let request = RUN_PYTEST.captures(text)?;
+    (&request[1] == target || &request[1] == "pytest").then_some(index)
+}
+
 static FILE_REF: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"([a-zA-Z0-9_./-]+\.json)(?:$|[^a-zA-Z0-9_.-])"));
+
+pub(super) fn implicit_field(text: &str) -> bool {
+    let clean = text.replace('`', "");
+    FIELD
+        .captures(clean.trim().trim_end_matches('.').trim())
+        .is_some_and(|field| field.get(1).is_none())
+}
 
 pub(super) fn mentioned_json(text: &str) -> Option<&str> {
     let mut names = FILE_REF.captures_iter(text);
@@ -53,6 +87,9 @@ pub(super) fn find(
     let text = clean.trim_end_matches('.').trim();
     if text.is_empty() {
         return None;
+    }
+    if let Some(index) = suite_request(text, checks) {
+        return Some((index, TestsPassed));
     }
     let known = crate::acceptance::criterion_target(text);
     let mut candidates = checks.iter().enumerate().filter_map(|(i, c)| {
