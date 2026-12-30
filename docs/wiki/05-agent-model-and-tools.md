@@ -225,6 +225,8 @@ IDE 设置保存默认模型时，Host 让仍无实际模型的已打开会话�
 
 工具调用在执行前会经过会话的 `before_tool_call` 链路，主要实现位于 `crates/kiana-session/src/agent_session/tool_policy.rs`。执行顺序包括角色/会话限制、安全地板、PreToolUse hook、扩展回调、权限判断、工作区约束复核，以及变更工具执行前的 provenance/checkpoint 记录。扩展或 hook 改写参数时，相关安全检查会对最终参数重新进行。
 
+扩展在 `tool_call` 里能看到全部工具参数，包括新增字段。只有扩展实际修改、添加或删除的参数才写回。扩展拦截时工具不执行。审批和 shell 执行都使用最终参数中的 `workdir`，其他参数如 `background`、`read` 的 `pages`、`byteStart`、`byteEnd`、`previewVersion` 不因监听事件而丢失。
+
 `kiana-policy` 返回规则允许、拒绝或需要询问等决策。`Ask` 是否展示给用户由会话审批层处理。[会话审批](../../crates/kiana-session/src/agent_session/approval.rs)和[审批代理](../../crates/kiana-session/src/approval_broker.rs) 管理待批准操作、决定及 Work 状态关联。审批存储失败时必须保持 fail-closed，不能静默继续执行。
 
 任务读过工作区外/敏感文件、个人或项目记忆、邮件/聊天 MCP 后，联网或写外部服务的工具请求会被再确认一次，不能授予长期范围；子代理继承父会话的标记。实现见 [`private_content.rs`](../../crates/kiana-session/src/agent_session/private_content.rs)，规则和边界见[安全与协议边界](07-safety-and-protocol.md#私人内容保护)。

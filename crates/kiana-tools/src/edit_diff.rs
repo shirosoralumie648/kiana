@@ -645,16 +645,15 @@ pub fn apply_edits_to_normalized_content(
     edits: &[Edit],
     path: &str,
 ) -> Result<AppliedEditsResult, EditError> {
-    // 阶段 1：把 edit 文本也归一化成 LF。调用方可能传带 CRLF 的 oldText/newText，
-    // 而匹配基底是 LF 的；不先统一，带 `\r\n` 的 oldText 无法精确命中，只能退化为
-    // 模糊匹配（`fuzzy_find_text` 的第二阶段会经 `normalize_for_fuzzy_match` 归一化
-    // 并命中，但会触发全局模糊基底）。这里只拒绝空串：纯空白 oldText 仍会进入查找
-    // （它在模糊空间里可能归一化成空）。
+    // 阶段 1：匹配基底使用 LF，oldText/newText 也统一为 LF，避免 CRLF 导致
+    // 精确匹配失败并触发全局模糊匹配。这里只拒绝空串，纯空白仍会进入查找。
     let normalized_edits: Vec<Edit> = edits
         .iter()
-        .map(|edit| Edit {
-            old_text: normalize_to_lf(&edit.old_text),
-            new_text: normalize_to_lf(&edit.new_text),
+        .map(|edit| {
+            Edit::new(
+                normalize_to_lf(&edit.old_text),
+                normalize_to_lf(&edit.new_text),
+            )
         })
         .collect();
 
@@ -1676,22 +1675,18 @@ mod tests {
     /// 空白 oldText 归一化后为空串：JS `split("").length - 1` 是 code unit 数 - 1。
     #[test]
     fn empty_normalized_needle_uses_split_semantics() {
-        let edit = |old: &str, new: &str| Edit {
-            old_text: old.to_string(),
-            new_text: new.to_string(),
-        };
-        let applied = apply_edits_to_normalized_content("a", &[edit(" ", "X")], "f")
+        let applied = apply_edits_to_normalized_content("a", &[Edit::new(" ", "X")], "f")
             .expect("one code unit means zero occurrences");
         assert_eq!(applied.new_content, "Xa");
 
-        let error = apply_edits_to_normalized_content("a b", &[edit(" ", "X")], "f")
+        let error = apply_edits_to_normalized_content("a b", &[Edit::new(" ", "X")], "f")
             .expect_err("two code units");
         assert_eq!(
             error.message,
             "Found 2 occurrences of the text in f. The text must be unique. Please provide more context to make it unique."
         );
 
-        let error = apply_edits_to_normalized_content("😀😀", &[edit(" ", "X")], "f")
+        let error = apply_edits_to_normalized_content("😀😀", &[Edit::new(" ", "X")], "f")
             .expect_err("four UTF-16 code units");
         assert!(
             error
