@@ -9,6 +9,66 @@ use super::{
 };
 
 impl SubagentRuntime {
+    pub(super) fn finish_tool_receipt(
+        &self,
+        id: &str,
+        output: &JsonValue,
+        status: ReceiptStatus,
+        signing: Option<(&ReceiptSigner, &ReceiptContext)>,
+        args: &JsonValue,
+    ) {
+        let mut receipts = self.receipts.lock().unwrap_or_else(|p| p.into_inner());
+        receipts.finish_tool(id, output, status, None, signing);
+        if !self.options.pm_assignment || status != ReceiptStatus::Succeeded {
+            return;
+        }
+        let Some(notes) = self.follow_up().and_then(|inbox| inbox.writes.as_ref()) else {
+            return;
+        };
+        let Some((signer, context)) = signing else {
+            return;
+        };
+        let Some(original) = receipts
+            .receipts()
+            .last()
+            .filter(|item| item.tool == "write" && item.host_builtin == Some(true))
+        else {
+            return;
+        };
+        let Some(lease) = kiana_agent_core::agent_loop::ToolHookLease::current() else {
+            return;
+        };
+        let Some(effect) = lease.effect::<kiana_tools::write_evidence::WriteEvidence>() else {
+            return;
+        };
+        if original.tool_call_id != id
+            || original.args_sha256 != crate::subagent::result::sha256_json(args)
+            || original.output_sha256 != crate::subagent::result::sha256_json(output)
+        {
+            return;
+        }
+        let Some(path) = args["path"].as_str() else {
+            return;
+        };
+        let cwd = std::path::Path::new(&context.workdir);
+        let Some(relative) = crate::subagent::write_proof::local_path(cwd, path) else {
+            return;
+        };
+        let target = cwd.join(relative);
+        if !target.is_file() || target.canonicalize().as_ref().ok() != Some(&target) {
+            return;
+        }
+        if let Some(note) =
+            crate::subagent::write_proof::WriteProof::capture(signer, context, original, effect)
+        {
+            let mut items = notes.lock().unwrap_or_else(|p| p.into_inner());
+            if items.len() == crate::subagent::write_proof::LIMIT {
+                items.remove(0);
+            }
+            items.push(note);
+        }
+    }
+
     /// 已累积的 receipts。
     pub fn receipts(&self) -> Vec<crate::subagent::result::ToolReceipt> {
         self.receipts

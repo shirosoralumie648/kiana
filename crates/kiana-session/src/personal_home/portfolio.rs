@@ -12,6 +12,7 @@ pub mod approvals;
 mod cards;
 mod opinions;
 mod receipt;
+pub(crate) mod writes;
 use receipt::{Progress, Receipt};
 mod receipt_history;
 use receipt_history::HistoricalReceipt;

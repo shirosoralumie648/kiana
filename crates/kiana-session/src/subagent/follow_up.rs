@@ -19,6 +19,9 @@ pub struct FollowUpInbox {
     queued: AtomicUsize,
     delivered: AtomicUsize,
     ack: Option<AckCallback>,
+    // Private return channel for the same foreground PM assignment.
+    // These attestations never share the model-facing queue.
+    pub(crate) writes: Option<Mutex<Vec<super::write_proof::WriteProof>>>,
 }
 
 impl fmt::Debug for FollowUpInbox {
@@ -44,6 +47,7 @@ impl FollowUpInbox {
             queued: AtomicUsize::new(0),
             delivered: AtomicUsize::new(0),
             ack: None,
+            writes: None,
         }
     }
 

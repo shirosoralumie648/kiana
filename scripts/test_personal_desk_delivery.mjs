@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {writeFileSync} from 'node:fs';
-import {readFile, writeFile} from 'node:fs/promises';
+import {readFile, readdir, stat, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import test from 'node:test';
 import {fixture, textContent} from './personal_desk_fixture.mjs';
@@ -348,6 +348,23 @@ test('desk to Project PM to a real Worker write, checks, report and invalidated 
   assert.doesNotMatch(textContent(workers[0]),/For each authorized tests_passed/);
   assert.deepEqual(JSON.parse(await readFile(join(cwd,path),'utf8')),{id:marker});
   await assert.rejects(readFile(join(env.KIANA_CODING_AGENT_DIR,'http-daemon','personal-workspace',path)),{code:'ENOENT'});
+  const home = join(env.KIANA_CODING_AGENT_DIR,'http-daemon');
+  const histories = (await readdir(home,{recursive:true})).filter(file => file.endsWith('handoff-writes.v1.json'));
+  if (process.platform === 'win32') {
+    assert.deepEqual(histories,[]);
+  } else {
+    assert.equal(histories.length,1);
+    const local = join(home,histories[0]);
+    assert.equal((await stat(local)).mode & 0o077,0);
+    const raw = await readFile(local,'utf8');
+    assert.doesNotMatch(raw,/TEST_WORKER_VALUE|intake\.json/);
+    const history = JSON.parse(raw);
+    assert.equal(history.version,1);
+    assert.equal(history.proofs.length,1);
+    assert.equal(history.proofs[0].created,true);
+    assert.ok(!JSON.stringify(await tickets()).includes(history.proofs[0].receipt.signature_hex));
+    assert.ok(!JSON.stringify(requests).includes(history.proofs[0].receipt.signature_hex));
+  }
   const [finished] = await tickets();
   assert.equal(finished.state,'accepted');
   const {progress} = finished.receipt;

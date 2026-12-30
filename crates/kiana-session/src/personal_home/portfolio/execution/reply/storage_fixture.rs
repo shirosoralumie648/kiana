@@ -156,6 +156,9 @@ async fn real_work_reply_survives_reopen_and_rejects_wrong_receipt() {
         assert_eq!(work.state, WorkLifecycle::Submitted);
         check_signed_changes(&session,&base,&project,&work);
         let summary = receipt(&session, &work, &claimed, None);
+        check_migrated_run(&session,&work,&summary);
+        #[cfg(unix)]
+        check_write_history(&session,&base,&project,&work);
         record(&base, &claimed, State::NeedsReview, Some(summary)).unwrap();
         save(&session, &claimed, &work, &raw);
         drop(store);
@@ -293,4 +296,153 @@ fn check_signed_changes(session: &AgentSession, base: &Path, project: &Path, wor
         }
         assert!(changes(&altered).is_empty(), "{field}");
     }
+}
+
+fn check_migrated_run(session: &AgentSession, work: &WorkHeader, receipt: &Receipt) {
+    use crate::work_d0::ledger::{
+        RunTerminalOutcome, RunTerminalProjection, WorkLedgerV3, WorkLifecycleV3,
+    };
+    use crate::work_d0::types::{ConversationId, JournalSeq, WorkRevision, WorkUid};
+    let owner = session.session_id();
+    let uid = WorkUid(work.work_uid.clone());
+    let current = WorkLedgerV3 {
+        work_uid: uid.clone(),
+        owner: ConversationId(owner.clone()),
+        detached: false,
+        revision: WorkRevision(work.revision),
+        lifecycle: WorkLifecycleV3::Submitted,
+        active_run: None,
+        run_terminal: Some(RunTerminalProjection {
+            run_id: work.tip_run().unwrap().run_id.clone(),
+            outcome: RunTerminalOutcome::Success,
+        }),
+        journal_cursor: JournalSeq(1),
+        control: work.control.clone(),
+    };
+    let mut record = WorkEngineRecord {
+        uid,
+        current: Some(current),
+        legacy: Some(work.clone()),
+    };
+    assert!(projected(&record, &owner, receipt).is_some());
+    record
+        .current
+        .as_mut()
+        .unwrap()
+        .run_terminal
+        .as_mut()
+        .unwrap()
+        .run_id = RunId::new("newer-run");
+    assert!(record.projected_header().is_some());
+    assert!(projected(&record, &owner, receipt).is_none());
+    record.current.as_mut().unwrap().run_terminal = None;
+    assert!(projected(&record, &owner, receipt).is_none());
+}
+
+#[cfg(unix)]
+fn check_write_history(session: &AgentSession, base: &Path, project: &Path, work: &WorkHeader) {
+    use crate::subagent::{
+        ReceiptAccumulator, ReceiptStatus, WorkEvidence, write_proof::WriteProof,
+    };
+    use kiana_tools::write_evidence::WriteEvidence;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let signer =
+        crate::receipt::ReceiptSigner::load_or_create(&session.settings_manager().agent_dir())
+            .unwrap();
+    let run = work.tip_run().unwrap();
+    let mut context =
+        crate::receipt::ReceiptContext::for_session(&session.session_id(), "worker", project);
+    context.bind_work(&work.work_uid, work.work_id.0, &run.run_id.0);
+    let mut accumulator = ReceiptAccumulator::new();
+    for (tool, path, output) in [
+        (
+            "read",
+            "inventory.py",
+            json!({"content":[{"type":"text","text":"1\tbefore"}],"details":null}),
+        ),
+        (
+            "read",
+            "inventory.py",
+            json!({"content":[{"type":"text","text":kiana_tools::read::FILE_UNCHANGED_STUB}],"details":null}),
+        ),
+        ("write", "inventory.py", json!({"details":null})),
+        ("write", "new.py", json!({"details":null})),
+    ] {
+        let call = format!("{tool}-{path}-{}", accumulator.receipts().len());
+        let mut args = json!({"path":path});
+        if tool == "write" {
+            args["content"] = json!("after\n");
+        }
+        accumulator.observe_tool_started_with_origin(call.clone(), tool.into(), &args, true);
+        accumulator.finish_tool(
+            &call,
+            &output,
+            ReceiptStatus::Succeeded,
+            None,
+            Some((&signer, &context)),
+        );
+    }
+    let mut result = run.terminal_result().unwrap().clone();
+    result.evidence = accumulator
+        .receipts()
+        .iter()
+        .map(WorkEvidence::from)
+        .collect();
+    result.receipt_scopes = accumulator.scopes.clone();
+    let changes = |result: &WorkResult| changes::collect(session, base, project, work, run, result);
+    assert!(changes(&result).iter().all(|item| item.lines.is_none()));
+    let proofs = accumulator
+        .receipts()
+        .iter()
+        .filter(|item| item.tool == "write")
+        .enumerate()
+        .map(|(index, original)| {
+            let effect = WriteEvidence {
+                before_sha: (index == 0).then(|| sha256_hex(b"before\n")),
+                after_sha: sha256_hex(b"after\n"),
+            };
+            WriteProof::capture(&signer, &context, original, &effect).unwrap()
+        })
+        .collect();
+    session
+        .with_session_manager_mut(|manager| writes::append(base, manager, proofs))
+        .unwrap();
+    let rows = changes(&result);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].lines, Some((1, 1)));
+    assert!(rows[0].patch.as_ref().unwrap().contains("-before\n+after"));
+    assert_eq!(rows[1].lines, Some((1, 0)));
+    let mut altered = result.clone();
+    altered.evidence.remove(0);
+    assert!(changes(&altered)[0].lines.is_none());
+    let mut path_mismatch = result.clone();
+    path_mismatch.evidence[0].arguments = Some(json!({"path":"other.py"}));
+    assert!(changes(&path_mismatch)[0].patch.is_none());
+    let local = crate::workspace_home::directory(base, project)
+        .unwrap()
+        .join("handoff-writes.v1.json");
+    let bytes = std::fs::read_to_string(&local).unwrap();
+    assert!(
+        !bytes.contains("inventory.py") && !bytes.contains("before") && !bytes.contains("after")
+    );
+    let original: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    for key in ["version", "signature", "create", "session"] {
+        let mut value = original.clone();
+        match key {
+            "version" => value["version"] = json!(2),
+            "signature" => value["proofs"][0]["receipt"]["signature_hex"] = json!("00".repeat(64)),
+            "create" => value["proofs"][0]["created"] = json!(true),
+            "session" => value["session"] = json!("another"),
+            _ => unreachable!(),
+        }
+        std::fs::write(&local, kiana_json::stringify_native(&value)).unwrap();
+        assert!(changes(&result)[0].patch.is_none(), "{key}");
+    }
+    std::fs::write(&local, bytes).unwrap();
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(changes(&result)[0].lines.is_none());
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600)).unwrap();
+    writes::retire(local.parent().unwrap()).unwrap();
+    assert!(!local.exists());
 }
