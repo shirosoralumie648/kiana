@@ -47,6 +47,7 @@
   {app} memory <command>          Show, edit, and rebuild persistent memory
   {app} sessions <command>        List, diagnose, repair, or purge sessions
   {app} stats                     Show session activity and usage statistics
+  {app} protocol assistants       List external assistant and adapter candidates without launching them
   {app} protocol migrate          Migrate or roll back host event logs
   {app} ide install jetbrains     Configure the JetBrains IDE ACP entry
   {app} ide uninstall jetbrains   Remove the JetBrains IDE ACP entry
