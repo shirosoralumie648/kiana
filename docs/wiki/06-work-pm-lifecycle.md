@@ -143,6 +143,8 @@ stateDiagram-v2
 
 `Open`、`Submitted` 和 `Rejected` 可以开始新 Run。`Running` 与 `AwaitingApproval` 要求存在活动 Run。`Accepted`、`UserAcceptedUnverified`、`NeedsManualReconciliation`、`Closed` 和 `Archived` 不会由普通完成事件自动推进。需要人工对账的状态不能自动重放。
 
+严格验收仍会拦住未核实的结果（#1138）。当宿主记录了执行完成，逐项记录与工单条件一致，且只有通过项和待核对项时，独立核验会保留待核对状态（`Submitted`）。即使事后补齐文件，也不会自动通过或开放人工收下。复核发现明确不通过的条件或证据摘要不符时，仍按失败处理。旧记录缺少执行完成证据时，不凭错误文字推断助手已经做完。
+
 ### 如何追踪一次未通过的验收
 
 1. 从 [Worker 会话预留](../../crates/kiana-session/src/agent_session/work_lifecycle/receipt_identity.rs) 取得执行者身份。普通新运行使用已有或新分配的会话 ID，多阶段运行按阶段分配，续跑沿用已记录的身份。界面上的 Work 短编号不能替代这些标识。
