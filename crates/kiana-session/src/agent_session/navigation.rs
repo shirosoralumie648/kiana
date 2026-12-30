@@ -5,6 +5,9 @@ mod html_export;
 
 use super::*;
 use helpers::ai_thinking_level;
+use kiana_agent_core::session_telemetry::runtime_metrics::{
+    OwnTimeMedians, RuntimeMetricsSnapshot,
+};
 use kiana_ai::types::Usage;
 use kiana_ext_api::events::{SessionTreeEvent, SessionTreeEventType};
 use kiana_session_core::compaction::branch_summarization::{
@@ -310,10 +313,13 @@ impl AgentSession {
     }
 
     /// 当前会话的运行时性能快照，供 `/status` 和性能测试读取。
-    pub fn runtime_metrics(
-        &self,
-    ) -> kiana_agent_core::session_telemetry::runtime_metrics::RuntimeMetricsSnapshot {
+    pub fn runtime_metrics(&self) -> RuntimeMetricsSnapshot {
         self.core.telemetry.runtime_metrics()
+    }
+
+    /// 同时读取运行时快照和前后各 20 步的自身耗时中位数。
+    pub fn runtime_metrics_with_medians(&self) -> (RuntimeMetricsSnapshot, Option<OwnTimeMedians>) {
+        self.core.telemetry.runtime_metrics_with_medians()
     }
 
     /// 记录 TUI 空闲窗口实测的单核 CPU 百分比。

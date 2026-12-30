@@ -34,6 +34,20 @@ pub struct RuntimeMetricsSnapshot {
     pub idle_cpu_percent: Option<f64>,
 }
 
+const WINDOW: usize = 20;
+
+/// 两个互不重叠的自身耗时窗口，各取 20 步。
+#[derive(Debug, Clone, Copy)]
+pub struct OwnTimeMedians {
+    pub first_ms: f64,
+    pub last_ms: f64,
+}
+
+fn median(mut samples: [f64; WINDOW]) -> f64 {
+    samples.sort_unstable_by(f64::total_cmp);
+    samples[WINDOW / 2 - 1].midpoint(samples[WINDOW / 2])
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeMetricsState {
     pending_start: Option<Instant>,
@@ -41,6 +55,8 @@ pub(crate) struct RuntimeMetricsState {
     tool_active_since: Option<Instant>,
     tool_active: Duration,
     own_time_samples: u64,
+    first_window: [f64; WINDOW],
+    last_window: [f64; WINDOW],
     first_ms: Option<f64>,
     latest_ms: Option<f64>,
     max_ms: Option<f64>,
@@ -109,6 +125,12 @@ impl RuntimeMetricsState {
             }
             let elapsed = now.saturating_duration_since(start);
             let own_ms = elapsed.saturating_sub(active).as_secs_f64() * 1000.0;
+            let slot = (self.own_time_samples % WINDOW as u64) as usize;
+            if self.own_time_samples < WINDOW as u64 {
+                self.first_window[slot] = own_ms;
+            } else {
+                self.last_window[slot] = own_ms;
+            }
             self.own_time_samples += 1;
             if self.first_ms.is_none() {
                 self.first_ms = Some(own_ms);
@@ -117,6 +139,13 @@ impl RuntimeMetricsState {
             self.max_ms = Some(self.max_ms.map_or(own_ms, |max| max.max(own_ms)));
         }
         self.reset_tools();
+    }
+
+    fn medians(&self) -> Option<OwnTimeMedians> {
+        (self.own_time_samples >= (2 * WINDOW) as u64).then(|| OwnTimeMedians {
+            first_ms: median(self.first_window),
+            last_ms: median(self.last_window),
+        })
     }
 
     fn snapshot(&self) -> RuntimeMetricsSnapshot {
@@ -167,6 +196,15 @@ impl SessionTelemetry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .snapshot()
+    }
+
+    /// 同一时刻的运行时快照与中位数。仅在读取时对窗口副本排序。
+    pub fn runtime_metrics_with_medians(&self) -> (RuntimeMetricsSnapshot, Option<OwnTimeMedians>) {
+        let state = self
+            .runtime_metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.snapshot(), state.medians())
     }
 
     /// 用增量缓存计算 wire digest；结果与 [`wire_digest_uncached`] 逐字节一致。
@@ -403,6 +441,32 @@ mod tests {
         assert!((snap.first_ms.unwrap() - 60.0).abs() < 0.01, "{snap:?}");
         assert_eq!(snap.latest_ms, snap.first_ms);
         assert_eq!(snap.max_ms, snap.first_ms);
+    }
+
+    #[test]
+    fn own_time_medians_require_disjoint_windows_and_follow_the_last_twenty() {
+        let mut state = RuntimeMetricsState::default();
+        let mut base = Instant::now();
+        for step in 1..=161 {
+            state.observe_event_at(
+                &AgentEvent::MessageEnd {
+                    message: assistant(),
+                },
+                base,
+            );
+            state.observe_event_at(&tool_start("read"), base);
+            base += Duration::from_millis(step);
+            state.observe_event_at(&tool_end("read"), base);
+            base += Duration::from_millis(step);
+            state.request_sent_at(base);
+            if step < 40 {
+                assert!(state.medians().is_none());
+            } else {
+                let medians = state.medians().unwrap();
+                assert!((medians.first_ms - 10.5).abs() < 0.001);
+                assert!((medians.last_ms - (step as f64 - 9.5)).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
