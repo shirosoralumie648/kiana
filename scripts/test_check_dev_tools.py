@@ -238,6 +238,69 @@ class Hooks(Repo):
         blocked = self.run_git("push", "origin", f"{tip}:refs/heads/task/test", ok=False)
         self.assertIn("快档没通过", blocked.stderr)
 
+    def test_staging_removal_of_a_hook_script_is_blocked_even_when_it_exists_on_disk(self):
+        self.run_git("rm", "--cached", "scripts/precheck.py")
+        stopped = self.run_git("commit", "-qm", GOOD, ok=False)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("scripts/precheck.py", stopped.stderr)
+        self.assertTrue((self.root / "scripts/precheck.py").exists())
+
+    def test_missing_scripts_stop_modern_commits_and_mixed_push_but_allow_deletion(self):
+        self.run_git("push", "-q", "origin", "HEAD:refs/heads/obsolete")
+        (self.root / "scripts/commit_record.py").unlink()
+        stopped = self.run_git("commit", "--allow-empty", "-qm", GOOD, ok=False)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("scripts/commit_record.py", stopped.stderr)
+        self.assertIn("恢复", stopped.stderr)
+        (self.root / "scripts/precheck.py").unlink()
+        stopped = self.run_git("push", "origin", ":obsolete", "HEAD:refs/heads/task/new", ok=False)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("scripts/precheck.py", stopped.stderr)
+        self.assertIn("恢复", stopped.stderr)
+        self.run_git("push", "-q", "origin", ":obsolete")
+        self.assertEqual(self.run_git("ls-remote", "--heads", "origin").stdout, "")
+
+    def test_legacy_worktree_can_commit_and_push_only_its_legacy_tip_without_scripts(self):
+        modern = self.run_git("rev-parse", "HEAD").stdout.strip()
+        hooks = f"core.hooksPath={self.root / '.githooks'}"
+        legacy = self.top / "legacy"
+        self.run_git("worktree", "add", "-q", "--detach", str(legacy))
+        self.run_git("switch", "--orphan", "legacy", cwd=legacy)
+        (legacy / "old").write_text("old", encoding="utf-8")
+        self.run_git("add", "old", cwd=legacy)
+        self.run_git("-c", hooks, "commit", "-qm", "old", cwd=legacy)
+        self.run_git("-c", hooks, "commit", "--allow-empty", "-qm", "old two", cwd=legacy)
+        self.run_git("-c", hooks, "push", "origin", "HEAD:refs/heads/legacy", cwd=legacy)
+        blocked = self.run_git("-c", hooks, "push", "origin", "HEAD:refs/heads/master", cwd=legacy, ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("scripts/precheck.py", blocked.stderr)
+        stopped = self.run_git("-c", hooks, "push", "origin", f"{modern}:refs/heads/task/x", cwd=legacy, ok=False)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("scripts/precheck.py", stopped.stderr)
+
+    def test_complete_checkout_rejects_incomplete_tip_even_when_it_is_on_another_branch(self):
+        self.run_git("rm", "--cached", "scripts/commit_record.py")
+        tree = self.run_git("write-tree").stdout.strip()
+        tip = self.run_git("commit-tree", tree, "-p", "HEAD", "-m", GOOD).stdout.strip()
+        self.run_git("add", "scripts/commit_record.py")
+        self.run_git("update-ref", "refs/remotes/origin/already", tip)
+        blocked = self.run_git("push", "origin", f"{tip}:refs/heads/task/partial", ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("scripts/commit_record.py", blocked.stderr)
+        self.assertIn(tip[:8], blocked.stderr)
+        self.assertEqual(self.run_git("ls-remote", "--heads", "origin").stdout, "")
+
+    def test_modern_checkout_can_push_legacy_tip_and_checks_the_other_branch(self):
+        old_tree = subprocess.check_output(["git", "mktree"], cwd=self.root, env=self.env, input=b"").decode().strip()
+        legacy = self.run_git("commit-tree", old_tree, "-m", "old").stdout.strip()
+        self.run_git("push", "origin", f"{legacy}:refs/heads/task/old")
+        self.write("a.txt", "错字")
+        self.commit()
+        blocked = self.run_git("push", "origin", f"{legacy}:refs/heads/task/older", "HEAD:refs/heads/task/new", ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("快档没通过", blocked.stderr)
+        self.assertNotIn("task/older", self.run_git("ls-remote", "--heads", "origin").stdout)
+
     def test_hooks_require_python(self):
         git = shutil.which("git")
         for hook, args in (("commit-msg", ["commit", "--allow-empty", "-qm", GOOD]),

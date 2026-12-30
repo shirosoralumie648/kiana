@@ -1,6 +1,18 @@
 #!/bin/sh
 # 检查提交说明。安装：python3 scripts/precheck.py --install-hooks
 root=$(git rev-parse --show-toplevel) || exit 1
-[ -f "$root/scripts/commit_record.py" ] || exit 0
+# 共享钩子也可能在尚未引入开发规则的旧工作树里被调用。
+staged=$(git ls-files -- scripts/commit_record.py scripts/precheck.py .githooks/commit-msg .githooks/pre-push) || exit 1
+if [ -z "$staged" ]; then
+    if ! git rev-parse --verify --quiet HEAD >/dev/null; then exit 0; fi
+    previous=$(git ls-tree HEAD -- scripts/commit_record.py scripts/precheck.py .githooks/commit-msg .githooks/pre-push) || exit 1
+    [ -n "$previous" ] || exit 0
+fi
+for script in scripts/commit_record.py scripts/precheck.py; do
+    if ! git ls-files --error-unmatch -- "$script" >/dev/null 2>&1 || [ ! -f "$root/$script" ]; then
+        echo "缺少 $script，已停止提交。请从已知正常的版本恢复该脚本并暂存后重试。" >&2
+        exit 1
+    fi
+done
 python=$(command -v python3 || command -v python) || { echo "没有找到 Python，提交说明没有检查。请安装 Python 3 并将 python3 或 python 加入 PATH 后重试。" >&2; exit 1; }
 exec "$python" -B "$root/scripts/commit_record.py" "$1"

@@ -1,9 +1,46 @@
 #!/bin/sh
 # 推送前自查。安装：python3 scripts/precheck.py --install-hooks
 root=$(git rev-parse --show-toplevel) || exit 1
-[ -f "$root/scripts/precheck.py" ] || exit 0
 # 在 worktree 里推送时，Git 会带上 GIT_DIR。不清掉的话，检查里的 git 命令会改到这个仓库，而不是它自己的临时目录。
 unset $(git rev-parse --local-env-vars)
 cd "$root" || exit 1
-python=$(command -v python3 || command -v python) || { echo "没有找到 Python，推送前自查没有跑。请安装 Python 3 并将 python3 或 python 加入 PATH 后重试。" >&2; exit 1; }
-exec "$python" -B "$root/scripts/precheck.py" --hook "$1"
+
+# 先查每条分支的目标树，包括已推到其他分支、不再有新增提交的情况。
+scripts="scripts/precheck.py scripts/commit_record.py scripts/devloop.py scripts/gate_status.py"
+required="$scripts scripts/precheck.json .githooks/commit-msg .githooks/pre-push"
+updates=
+while read -r local_ref tip target old; do
+    case "$tip" in *[!0]*) ;; *) continue ;; esac
+    case "$target" in refs/heads/*) ;; *) continue ;; esac
+    entries=$(git ls-tree -r "$tip" -- $required) || exit 1
+    if [ -z "$entries" ]; then
+        # 真正的旧版本没有这些文件，仍可推到任务分支。
+        case "$target" in
+            refs/heads/dev|refs/heads/master|refs/heads/release/*) ;;
+            *) continue ;;
+        esac
+    fi
+    files=
+    while read -r mode kind oid path; do
+        case "$mode" in 100644|100755) files="$files $path" ;; esac
+    done <<EOF
+$entries
+EOF
+    for file in $required; do
+        case "$files " in *" $file "*) continue ;; esac
+        echo "$target 的提交 $tip 缺少 $file。请恢复该文件并提交后重试。" >&2
+        exit 1
+    done
+    updates="$updates$local_ref $tip $target $old
+"
+done
+[ -n "$updates" ] || exit 0
+
+for script in $scripts; do
+    if [ ! -f "$root/$script" ]; then
+        echo "缺少 $script，已停止推送。请恢复该脚本，或在含完整开发脚本的工作树中重试。" >&2
+        exit 1
+    fi
+done
+python=$(command -v python3 || command -v python) || { echo "没有找到 Python，已停止推送。请安装 Python 3 并将 python3 或 python 加入 PATH 后重试。" >&2; exit 1; }
+printf '%s' "$updates" | "$python" -B "$root/scripts/precheck.py" --hook "$1"
