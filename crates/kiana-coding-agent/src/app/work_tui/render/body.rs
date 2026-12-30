@@ -116,6 +116,15 @@ impl Ui {
         )];
         let guide = wrap(&f.help, w);
         let cap = (h / 3).clamp(1, 5);
+        let field_row = rows.len() + usize::from(h > 6) + guide.len() + usize::from(h > 5);
+        if !f.agenda_fits(
+            guide.len() <= cap
+                && field_row < h
+                && w >= 24
+                && guide.iter().all(|line| visible_width(line) <= w),
+        ) {
+            return vec![t.ink(Hint, &clip("请放大窗口核对完整安排", w))];
+        }
         if h > 6 {
             rows.push(String::new())
         }
