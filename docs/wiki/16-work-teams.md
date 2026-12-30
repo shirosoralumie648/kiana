@@ -41,6 +41,8 @@
 
 ## 管理技能与分工
 
+私人主页的日常聊天只附九项内置技能的名称和适用场景。目录和提示共占不到 1 KB，提示要求管家直接处理简单问答和小修改，不向用户复述目录。私人话题聚焦页和普通 Agent 不附目录。日常聊天按需选读正文和真实模型对照尚未完成（#285）。
+
 管理层的数量不随交付物数量增加。主 PM 把一个结果交给一位主责人。确有独立成果时，贡献者并行，汇总人也承担其中一份交付。Sub-PM 只协调指定工作包，新增协作者直接返回原负责人。用户可以保留决策权，项目验收仍由现场处理。[操作示例](user/work-teams.md#按交付物组队)涵盖单人、多人和工作包扩展。
 
 这套设计借鉴 PMI 对[团队职责、阻塞和变更管理的说明](https://www.pmi.org/-/media/pmi/documents/public/pdf/certifications/new-pmp-examination-content-outline-2026.pdf)和[工作分解结构](https://www.pmi.org/standards/work-breakdown-structures-third-edition)。按交付物分解工作，把协作关系和管理层级分开。人数、接口、权限与确认节点是 Kiana 的产品选择。
