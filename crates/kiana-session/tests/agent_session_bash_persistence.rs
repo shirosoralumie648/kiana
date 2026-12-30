@@ -524,28 +524,50 @@ async fn persists_user_assistant_tool_result_and_custom_messages_in_order() {
             .prompt("start".to_string(), Default::default())
             .await
             .unwrap();
+        use kiana_session_core::session_manager::SessionEntry;
+        let entries = harness.session_entries();
+        let history = entries
+            .iter()
+            .map(|entry| match entry {
+                SessionEntry::Custom(entry) => ("custom", entry.custom_type.as_str()),
+                SessionEntry::CustomMessage(entry) => {
+                    ("custom_message", entry.custom_type.as_str())
+                }
+                SessionEntry::Message(entry) => ("message", entry.message.role()),
+                other => (other.kind(), ""),
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            entry_types(&harness),
-            vec![
-                "custom_message",
-                "custom",
-                "custom",
-                "custom", // frozen prompt snapshot
-                "message",
-                "message",
-                "message",
-                "custom",
-                "message",
-                "message"
+            history,
+            [
+                ("custom_message", "note"),
+                ("custom", "kiana.requirement"),
+                ("custom", "kiana.prompt.snapshot"),
+                ("custom", "kiana.prompt.snapshot"),
+                ("custom", "kiana.requirement"),
+                ("message", "system"),
+                ("message", "user"),
+                ("message", "assistant"),
+                ("custom", "kiana.tool-dispatch"),
+                ("message", "toolResult"),
+                ("message", "assistant"),
             ]
         );
-        assert!(harness.session_entries().iter().any(|entry| {
-            matches!(
-                entry,
-                kiana_session_core::session_manager::SessionEntry::Custom(custom)
-                    if custom.custom_type == "kiana.tool-dispatch"
-            )
-        }));
+        let data = |index: usize| {
+            let SessionEntry::Custom(entry) = &entries[index] else {
+                panic!("expected custom entry at {index}");
+            };
+            entry.data.as_ref().expect("custom entry payload")
+        };
+        assert_eq!(data(1)["source"], "system");
+        assert_eq!(data(1)["text"], "hello");
+        assert_eq!(data(2)["schemaVersion"], 2);
+        assert_eq!(data(3)["schemaVersion"], 1);
+        assert_eq!(data(2)["revision"].as_u64(), Some(1));
+        assert_eq!(data(3)["revision"], data(2)["revision"]);
+        assert_eq!(data(4)["source"], "user");
+        assert_eq!(data(4)["text"], "start");
+        assert_eq!(data(8)["toolCallId"], "call-1");
         let roles: Vec<String> = harness
             .session
             .messages()
