@@ -87,3 +87,6 @@ name = "background_limits"
 
 [[test]]
 name = "background_concurrency"
+
+[lints]
+workspace = true

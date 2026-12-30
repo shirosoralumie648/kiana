@@ -59,3 +59,6 @@ name = "suite"
 
 [[test]]
 name = "footer_data_provider"
+
+[lints]
+workspace = true
