@@ -23,7 +23,7 @@ impl<S: CronStore> CronScheduler<S> {
             report.skipped.push(job.id.clone());
             return Ok(());
         };
-        let execution_id = self.execution_id(&job.id, slot, now);
+        let execution_id = Self::execution_id();
         let mut execution =
             CronExecution::claimed(execution_id, &reserved, slot, self.owner.clone(), now);
         execution.status = ExecutionStatus::Missed;

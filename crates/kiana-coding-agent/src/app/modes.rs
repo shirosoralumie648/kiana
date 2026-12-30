@@ -10,8 +10,8 @@ use application::dispatch_mode;
 use initial::prepare_initial_message;
 
 use super::background::{
-    collect_startup_doctor_checks, connect_startup_ide, refresh_rpc_catalog, run_daemon_mode,
-    start_session_jobs,
+    collect_startup_doctor_checks, connect_startup_ide, finish_session_jobs, refresh_rpc_catalog,
+    run_daemon_mode, start_session_jobs,
 };
 use super::session_runtime::IdeRuntimes;
 use super::stdin::{PipedStdin, read_piped_stdin};
@@ -144,11 +144,7 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
     }
     refresh_rpc_catalog(app_mode, offline_mode || parsed.ephemeral, &model_runtime);
     let managed = parsed.pm_desk || parsed.pm_handoff.is_some();
-    let _cron_shutdown = if managed {
-        None
-    } else {
-        start_session_jobs(app_mode, &session, &services, &parsed, &output).await
-    };
+    let cron = start_session_jobs(app_mode, &session, &services, &parsed, &output).await;
     let ide_cancel = CancellationToken::new();
     let _cancel_ide_on_exit = ide_cancel.clone().drop_guard();
     let ide_connection = connect_startup_ide(
@@ -165,7 +161,9 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         let _ = connection.await;
     }
     if parsed.serve {
-        return run_startup_daemon(runtime, session, &parsed, output).await;
+        let result = run_startup_daemon(runtime, session, &parsed, output).await;
+        finish_session_jobs(cron).await;
+        return result;
     }
 
     let _product = if no_config || parsed.ephemeral || offline_mode {
@@ -189,7 +187,9 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         agent_dir,
         session_cwd,
     }));
-    Box::pin(crate::backup::during(backup_allowed, running)).await
+    let result = Box::pin(crate::backup::during(backup_allowed, running)).await;
+    finish_session_jobs(cron).await;
+    result
 }
 
 fn startup_model_check(
