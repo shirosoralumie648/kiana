@@ -292,6 +292,35 @@ async fn queued_task_does_not_start_after_closeout() {
     }
 }
 
+fn assert_mixed_queue(running: BackgroundTaskRecord) {
+    assert_eq!(running.status, BackgroundTaskStatus::Running);
+    let mut queued = running.clone();
+    queued.task_id = "queued".to_owned();
+    queued.status = BackgroundTaskStatus::Queued;
+    let summary = super::build_closeout_summary(
+        &CloseoutScope::Session {
+            parent_session_id: running.parent_session_id.clone(),
+        },
+        &[running.clone(), queued.clone()],
+        &[
+            (queued.task_id.clone(), ChargeSource::LocalOnly),
+            (running.task_id.clone(), ChargeSource::MeteredChannel),
+        ]
+        .into(),
+        None,
+        &Default::default(),
+        now_millis(),
+    );
+    assert!(
+        summary
+            .notice
+            .contains("仍在运行：1 个任务，其中 0 个已确认只在本地运行。排队中：1 个任务。")
+    );
+    assert_eq!(summary.stop_entry.task_ids.len(), 2);
+    assert!(summary.stop_entry.task_ids.contains(&running.task_id));
+    assert!(summary.stop_entry.task_ids.contains(&queued.task_id));
+}
+
 #[tokio::test]
 async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -317,6 +346,7 @@ async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
         .expect("first batch starts before closeout");
     first_started.await.expect("first actually started");
     let first_id = first.task_id.clone();
+    assert_mixed_queue(manager.task(&first_id).await.unwrap().unwrap());
 
     // 主轮结束前：第一批已在运行，计入「已开始的调用在收尾」。
     let before = manager
@@ -343,7 +373,11 @@ async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
     assert!(!awaiting.can_start_new_paid_calls);
     assert_eq!(awaiting.wrapping_up.len(), 1);
     assert_eq!(awaiting.stop_entry.task_ids, vec![first_id.clone()]);
-    assert!(awaiting.notice.contains("仍在运行"));
+    assert!(
+        awaiting
+            .notice
+            .contains("仍在运行：1 个任务，其中 0 个已确认只在本地运行")
+    );
     assert!(awaiting.notice.contains("已开始的调用在收尾"));
     assert!(
         awaiting
