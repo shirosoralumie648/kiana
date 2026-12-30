@@ -1,5 +1,83 @@
 use super::*;
+use kiana_ai::auth::credential_store::InMemoryCredentialStore;
 use kiana_ai::types::{UserContent, UserMessage, UserRole};
+use kiana_config::models::runtime::ModelsPathOption;
+use kiana_config::settings::env::EffectiveEnv;
+use kiana_resources::loader::ResourceLoader;
+use kiana_session::agent_session_services::{
+    AgentSessionServices, CreateAgentSessionFromServicesOptions, SessionRuntimeExtensions,
+    create_agent_session_from_services_with_extensions,
+};
+
+// Replay only the stored transcript. No provider is selected or asked to answer.
+async fn replay_session(root: &std::path::Path) -> AgentSession {
+    let cwd = root.join("workspace");
+    let agent_dir = root.join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let settings = SettingsManager::in_memory_isolated(cwd.clone(), agent_dir.clone()).unwrap();
+    settings.set_ui_locale("zh");
+    let cwd = cwd.to_str().unwrap().to_owned();
+    let agent_dir = agent_dir.to_str().unwrap().to_owned();
+    let loader: Box<dyn ResourceLoader> =
+        Box::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+            cwd: cwd.clone(),
+            agent_dir: agent_dir.clone(),
+            settings_manager: Some(settings.clone()),
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_themes: true,
+            no_context_files: true,
+            ..Default::default()
+        }));
+    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(InMemoryCredentialStore::new())),
+        models_path: ModelsPathOption::Disabled,
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        // A private catalog skips the saved cloud origin. No refresh runs.
+        catalog_base_url: Some("https://127.0.0.1".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let options = CreateAgentSessionFromServicesOptions {
+        session_manager: SessionManager::in_memory(&cwd, None, None).unwrap(),
+        services: AgentSessionServices {
+            cwd,
+            agent_dir,
+            model_runtime: runtime,
+            settings_manager: settings,
+            effective_env: Some(Arc::new(EffectiveEnv::default())),
+            resource_loader: Arc::from(loader),
+            diagnostics: Vec::new(),
+        },
+        session_start_event: None,
+        model: None,
+        thinking_level: None,
+        scoped_models: Vec::new(),
+        tools: None,
+        exclude_tools: None,
+        no_tools: Some(NoTools::All),
+        custom_tools: Vec::new(),
+        loop_guard: None,
+        budget_config: None,
+        budget_overrides: None,
+        loop_guard_overrides: None,
+    };
+    let extensions = SessionRuntimeExtensions {
+        skip_default_model_discovery: true,
+        memory_enabled_override: Some(false),
+        ..Default::default()
+    };
+    let session = create_agent_session_from_services_with_extensions(options, extensions)
+        .await
+        .unwrap()
+        .session;
+    assert!(session.model().is_none());
+    session
+}
 
 fn user() -> AgentMessage {
     AgentMessage::Standard(Message::User(UserMessage {
@@ -72,7 +150,7 @@ async fn reopened_turns_count_only_recorded_calls_and_distinct_successful_change
     let dir = tempfile::tempdir().unwrap();
     LocalSet::new()
         .run_until(async {
-            let session = history_session(dir.path()).await;
+            let session = replay_session(dir.path()).await;
             let leaf = session.with_session_manager_mut(|m| {
                 m.append_message(user()).unwrap();
                 m.append_message(answer(&[("a", "x"), ("b", "x"), ("c", "y")]))
@@ -129,7 +207,7 @@ async fn partial_or_ambiguous_history_has_no_summary() {
     let dir = tempfile::tempdir().unwrap();
     LocalSet::new()
         .run_until(async {
-            let session = history_session(dir.path()).await;
+            let session = replay_session(dir.path()).await;
             let call = session.with_session_manager_mut(|m| {
                 m.append_message(user()).unwrap();
                 m.append_message(answer(&[("a", "x")])).unwrap()
@@ -171,7 +249,7 @@ async fn continued_text_stays_one_answer_without_inventing_a_summary() {
     let dir = tempfile::tempdir().unwrap();
     LocalSet::new()
         .run_until(async {
-            let session = history_session(dir.path()).await;
+            let session = replay_session(dir.path()).await;
             let AgentMessage::Standard(Message::Assistant(mut first)) = answer(&[]) else {
                 unreachable!()
             };
