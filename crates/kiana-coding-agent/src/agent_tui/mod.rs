@@ -414,7 +414,7 @@ impl Ui {
     async fn poll_updates(&mut self, rpc: &mut Rpc) -> io::Result<bool> {
         let mut dirty = self.expire_key();
         for _ in 0..128 {
-            let Ok(packet) = rpc.output.try_recv() else {
+            let Some(packet) = rpc.output.try_recv()? else {
                 break;
             };
             self.receive(rpc, packet).await?;

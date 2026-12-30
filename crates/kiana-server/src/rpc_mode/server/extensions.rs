@@ -133,13 +133,23 @@ impl RpcServer {
         // 否则事件会来自已被替换的会话（print 模式同样在订阅前重新读取当前会话）。
         let unsubscribe = session.subscribe(listener);
         *lock(&self.unsubscribe) = Some(unsubscribe);
+        self.subscribe_backpressure(session.as_ref());
+    }
 
+    fn subscribe_backpressure(&self, session: &dyn AgentSessionFacade) {
         // TS 无条件订阅 `session.agent`：每个 agent 事件后等 stdout 写链清空。
         if let Some(agent) = session.agent() {
             let io = Arc::clone(&self.io);
-            let listener: kiana_agent_core::AgentListener = Arc::new(move |_event, _signal| {
+            let listener: kiana_agent_core::AgentListener = Arc::new(move |_event, signal| {
                 let io = Arc::clone(&io);
-                Box::pin(async move { io.wait_for_backpressure().await })
+                Box::pin(async move {
+                    // The terminal may be joining this turn on interrupt.
+                    tokio::select! {
+                        biased;
+                        () = signal.cancelled() => {}
+                        () = io.wait_for_backpressure() => {}
+                    }
+                })
             });
             let subscription = agent.subscribe(listener);
             *lock(&self.unsubscribe_backpressure) =
