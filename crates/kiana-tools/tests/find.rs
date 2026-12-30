@@ -50,6 +50,7 @@ mode="${FAKE_FD_MODE:-files}"
 case "$mode" in
   error) echo "fake fd failure" >&2; exit 2 ;;
   partial) echo "alpha.txt"; echo "fake fd failure" >&2; exit 2 ;;
+  signalled) echo "alpha.txt"; kill -KILL "$$" ;;
   partial-sensitive) printf '%s\000%s\000' "$last/secrets/hidden.txt" "$last/public.txt"; echo "fake fd failure at $last/secrets/private.txt" >&2; exit 2 ;;
   filtered)
     printf '%s\000' "$last/secrets/hidden
@@ -71,7 +72,7 @@ fragment.txt" "$last/public.txt"
       printf '%s-%d.txt\n' "$(printf 'z%.0s' $(seq 1 6000))" "$i"
       i=$((i+1))
     done
-    exit 0 ;;
+    exit "${FAKE_FD_EXIT:-0}" ;;
 esac
 if [ -n "$FAKE_FD_OUTPUT" ]; then
   count=0
@@ -948,6 +949,70 @@ async fn details_key_order_matches_ts_when_limit_and_truncation_both_hit() {
         ["resultLimitReached", "truncation"]
     );
     assert_eq!(details["resultLimitReached"], json!(9));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_fd_keeps_byte_truncation_and_appends_the_partial_notice() {
+    let temp = TempDir::new().unwrap();
+    let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[
+            ("FAKE_FD_MODE", "big-lines".to_string()),
+            ("FAKE_FD_EXIT", "2".to_string()),
+        ],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt", "limit": 9 }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("keep truncated matches")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    let truncation = &result.details["truncation"];
+    assert_eq!(truncation["truncated"], json!(true));
+    assert_eq!(truncation["maxBytes"], json!(51200));
+    assert_eq!(truncation["outputLines"], json!(8));
+    assert!(output.starts_with(truncation["content"].as_str().unwrap()));
+    assert!(output.contains("50.0KB limit reached"));
+    assert!(output.ends_with("[Search failed after finding results; results may be incomplete]"));
+    assert_eq!(result.details["resultLimitReached"], json!(9));
+    assert_eq!(result.details["isPartial"], json!(true));
+    assert_eq!(result.structured_content, Some(result.details.clone()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_killed_by_signal_after_output_is_partial_without_user_cancellation() {
+    let temp = TempDir::new().unwrap();
+    let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_MODE", "signalled".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("signal without cancellation keeps visible matches")
+        },
+    )
+    .await;
+    assert_eq!(
+        text_output(&result),
+        "alpha.txt\n\n[Search failed after finding results; results may be incomplete]"
+    );
+    assert_eq!(result.details, json!({ "isPartial": true }));
+    assert_eq!(result.structured_content, Some(result.details.clone()));
 }
 
 /// 自定义操作还 pending 时中止必须立即 reject（TS 在 execute 开头就注册 onAbort）。
