@@ -115,12 +115,29 @@ test('unread receipt-less failures outrank ten newer results; explicit read retu
 });
 
 test('ticket focus remains bound to the original project across delayed view focus', async () => {
-  const original = { scope: 'alpha', focused: [], focusWorkTicket(id) { this.focused.push(id); } };
-  const selected = { scope: 'beta', focused: [], focusWorkTicket(id) { this.focused.push(id); } };
+  const original = {
+    scope: 'alpha',
+    focused: [],
+    focusWorkTicket(id) {
+      this.focused.push(id);
+    },
+  };
+  const selected = {
+    scope: 'beta',
+    focused: [],
+    focusWorkTicket(id) {
+      this.focused.push(id);
+    },
+  };
   let current = original;
   let resume;
   const delayed = new Promise((resolve) => (resume = resolve));
-  const pending = focusWorkTicket(original, () => current, 'failure-1', () => delayed);
+  const pending = focusWorkTicket(
+    original,
+    () => current,
+    'failure-1',
+    () => delayed,
+  );
   current = selected;
   resume();
   assert.equal(await pending, false);
