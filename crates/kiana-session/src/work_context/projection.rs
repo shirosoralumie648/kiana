@@ -359,6 +359,9 @@ fn scope_projection_for_focus(
         }
     }
     let home = active == Some(FocusIdentity::Home);
+    if home {
+        remove_home_project_sections(&mut messages);
+    }
     ScopedProjection {
         messages,
         included_entry_ids,
@@ -373,5 +376,34 @@ fn scope_projection_for_focus(
         work_uid: active.filter(|_| !home).and(work_uid).map(str::to_owned),
         degraded_reason: None,
         marker_found,
+    }
+}
+
+// Old Home transcripts can carry execution facts even after a newer snapshot
+// omits them. Only edit the scoped copy, including during checkpoint replay.
+pub(crate) fn remove_home_project_sections(messages: &mut [AgentMessage]) {
+    for message in messages {
+        if let AgentMessage::Standard(kiana_ai::types::Message::System(system)) = message
+            && let Some(sections) = &mut system.sections
+        {
+            if let Some(Some(cwd)) = sections.get("cwd")
+                && !matches!(
+                    cwd.as_str(),
+                    "<cwd>\nProject PM Home\n</cwd>" | "<cwd>\nPersonal PM Home\n</cwd>"
+                )
+            {
+                sections.shift_remove("cwd");
+            }
+            for key in [
+                "environment",
+                "project_environment",
+                "project_context",
+                "git_status",
+                "memory",
+                "skills",
+            ] {
+                sections.shift_remove(key);
+            }
+        }
     }
 }
