@@ -99,9 +99,8 @@ fn a_full_desk_preserves_live_tickets_and_the_latest_result() {
             let request=serde_json::from_value(json!({"id":format!("job{i}"),"action":{
                 "type":"message","text":"a".repeat(4096),"acceptanceCriteria":vec!["b".repeat(512);8]
             }})).unwrap();
-            let (state, _) = apply(&store, &pool, request, i).await.unwrap();
-            let id = state.tickets.last().unwrap().task_id.clone();
-            confirm_no_time_and_choose(&store, &pool, &id, &format!("confirm{i}"), i).await;
+            let (_, frames) = apply(&store, &pool, request, i).await.unwrap();
+            assert_eq!(frames.len(), 1);
         }
         let task = store.load().await.unwrap().tickets[0].task_id.clone();
         let frame = Frame::TaskResult {
@@ -256,7 +255,18 @@ fn explicit_choice_that_is_no_longer_usable_is_treated_as_no_planner() {
         let (applied, out) = apply_advised_with_model(&store, &pool, prompt, 2, None, None)
             .await
             .unwrap();
-        assert!(out.is_empty());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].device, "laptop");
+        match &out[0].frame {
+            Frame::TaskDispatch(dispatch) => assert_eq!(dispatch.task_id, "pm-task-0"),
+            other => panic!("unexpected frame {other:?}"),
+        }
+        let fallback = applied.ticket("pm-task-0").unwrap();
+        assert_eq!(fallback.access, Access::Read);
+        assert_eq!(
+            fallback.acceptance_criteria,
+            vec![kiana_protocol::mesh_sync::relay::work::RUN_ANSWERED_CRITERION]
+        );
         assert!(
             applied
                 .conversation
