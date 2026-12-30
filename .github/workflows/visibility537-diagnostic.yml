@@ -1,0 +1,237 @@
+name: temporary-visibility537-diagnostic
+on:
+  push:
+    branches: [diag/d30-visibility537-a6822934b-20261231]
+permissions:
+  contents: read
+jobs:
+  visibility:
+    if: github.repository == 'shirosoralumie648/kiana' && github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT: a6822934b511dd927873861130b0434de1133a79
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify and isolate the unmodified parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT"
+          test "$(git diff --no-renames --name-status "$PRODUCT" HEAD)" = $'A\t.github/workflows/visibility537-diagnostic.yml'
+          git switch --detach "$PRODUCT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+      - name: Collect unreachable public declarations without changing lint policy
+        id: inspect
+        shell: bash
+        run: |
+          python3 -IB - <<'PY'
+          import collections, functools, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, time
+
+          Path = pathlib.Path
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "scripts"))
+          import report_unused
+
+          def capture(*cmd):
+              return subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+          def tracked_path(name):
+              path = Path(name).resolve().relative_to(root).as_posix()
+              require(path in tracked and re.fullmatch(r"crates/[A-Za-z0-9_./-]+\.rs", path))
+              return path
+
+          def key(row):
+              t = row["target"]
+              return (row["package_id"], tuple(t["kind"]), t["name"], t["src_path"])
+
+          def candidates():
+              data = json.loads(Path("scripts/unused_allowlist.json").read_text(),
+                                object_pairs_hook=report_unused._unique_object)
+              report = report_unused.scan(root)
+              require(len(data["entries"]) == 164 and not report_unused.check_allowlist(report, data))
+              anchors = collections.defaultdict(list)
+              for index, entry in enumerate(data["entries"], 1):
+                  path = entry["path"]
+                  item, = [x for x in report["candidates"] if x["path"] == path
+                           and x["name"] == entry["name"]
+                           and ("owner" not in entry or x["owner"] == entry["owner"])]
+                  source = report_unused.RustFile(root, path)
+                  match, = [m for m in report_unused.PUBLIC.finditer(source.code)
+                            if m[1] == item["name"] and source.line_number(m.start()) == item["line"]]
+                  require(source.source.encode() == Path(path).read_bytes())
+                  start = len(source.source[:match.start()].encode())
+                  end = len(source.source[:match.end()].encode())
+                  anchors[path].append((start, end, index))
+              return anchors
+
+          # Never intercept rustc output. A marker identifies only the hashed source root.
+          wrapper_code = """#!/usr/bin/env python3
+          import hashlib, os, sys
+          from pathlib import Path
+          compiler, *args = sys.argv[1:]
+          if '--crate-name' in args:
+              for arg in args:
+                  if arg.endswith('.rs') and Path(arg).is_file():
+                      digest = hashlib.sha256(os.fsencode(Path(arg).resolve())).hexdigest()
+                      (Path(__file__).parent / digest).touch()
+          os.execvp(compiler, [compiler, '-Wunreachable-pub', *args])
+          """
+
+          @functools.lru_cache(maxsize=16)
+          def size(path):
+              return Path(path).stat().st_size
+
+          def primary(span):
+              path = tracked_path(span["file_name"])
+              coords = tuple(span[k] for k in ("line_start", "column_start", "line_end", "column_end",
+                                                "byte_start", "byte_end"))
+              require(all(type(x) is int for x in coords) and min(coords[:4]) > 0)
+              require(coords[:2] <= coords[2:4] and 0 <= coords[4] < coords[5] <= size(path))
+              return (path, *coords)
+
+          def run(tmp):
+              global tracked
+              tracked = set(capture("git", "ls-files", "-z").decode().split("\0"))
+              anchors = candidates()
+              meta = json.loads(capture("cargo", "metadata", "--locked", "--no-deps", "--format-version=1"))
+              members = set(meta["workspace_members"])
+              packages = {p["id"]: p for p in meta["packages"] if p["id"] in members}
+              require(members == packages.keys() and len(members) == 30)
+              targets, ids = [], {}
+              for package in sorted(packages.values(), key=lambda x: x["name"]):
+                  for t in package["targets"]:
+                      row = {"target": t, "package_id": package["id"]}
+                      require(key(row) not in ids)
+                      tag = [package["name"], "+".join(t["kind"]), t["name"]]
+                      require(all(re.fullmatch(r"[a-zA-Z0-9_+.-]{1,128}", s) for s in tag))
+                      ids[key(row)] = len(targets)
+                      targets.append([*tag, tracked_path(t["src_path"])])
+
+              require(not os.getenv("RUSTC_WORKSPACE_WRAPPER"))
+              wrapper = tmp / "workspace.py"
+              wrapper.write_text(wrapper_code)
+              wrapper.chmod(0o700)
+              cmd = ["cargo", "check", "--locked", "--workspace", "--all-targets", "--keep-going",
+                     "--message-format=json"]
+              env = dict(os.environ, RUSTC_WORKSPACE_WRAPPER=str(wrapper), CARGO_TARGET_DIR=str(tmp / "target"))
+              counts, issues, sites, artifacts = (collections.Counter() for _ in range(4))
+              finished, matches = [], set()
+              started = time.monotonic()
+              with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                  for line in proc.stdout:
+                      try:
+                          row = json.loads(line)
+                          reason = row["reason"]
+                          if reason == "build-finished":
+                              finished.append(row["success"])
+                              continue
+                          if reason not in ("compiler-artifact", "compiler-message"):
+                              continue
+                          pid = row["package_id"]
+                          if pid not in members:
+                              counts["dependency_" + reason] += 1
+                              if reason == "compiler-message" and (row["message"].get("code") or {}).get("code") == "unreachable_pub":
+                                  counts["dependency_unreachable_pub"] += 1
+                              continue
+                          require(packages[pid]["manifest_path"] == row["manifest_path"])
+                          target = ids[key(row)]
+                          if reason == "compiler-artifact":
+                              test = row["profile"]["test"]
+                              require(type(test) is bool)
+                              artifacts[(target, test)] += 1
+                              continue
+                          msg = row["message"]
+                          if (msg.get("code") or {}).get("code") != "unreachable_pub":
+                              counts["member_other_messages"] += 1
+                              continue
+                          counts["member_unreachable_pub"] += 1
+                          spans = [s for s in msg["spans"] if s["is_primary"]]
+                          if not spans:
+                              issues["no_primary"] += 1
+                          for span in spans:
+                              try:
+                                  pos = primary(span)
+                              except Exception:
+                                  issues["untracked_or_invalid_primary"] += 1
+                                  continue
+                              macro = bool(span.get("expansion"))
+                              level = msg["level"]
+                              require(level in ("warning", "error"))
+                              sites[(target, level, pos, macro)] += 1
+                              if not macro:
+                                  for start, end, index in anchors.get(pos[0], ()):
+                                      if start <= pos[-2] < end:
+                                          matches.add((target, pos, index))
+                      except Exception:
+                          issues["invalid_cargo_record"] += 1
+                  rc = proc.wait()
+              elapsed = round(time.monotonic() - started, 3)
+              observed = {t for t, _ in artifacts}
+              missing = sorted(set(range(len(targets))) - observed)
+              unwrapped = []
+              for i, (_, _, _, src) in enumerate(targets):
+                  digest = hashlib.sha256(os.fsencode((root / src).resolve())).hexdigest()
+                  if not (tmp / digest).is_file():
+                      unwrapped.append(i)
+              if rc or finished != [True]:
+                  issues["build_failed_or_incomplete"] += 1
+              if missing or unwrapped:
+                  issues["missing_artifact_or_wrapper"] += 1
+              if capture("git", "status", "--porcelain", "--untracked-files=all"):
+                  issues["checkout_changed"] += 1
+              counts["distinct_primary_sites"] = len({pos for _, _, pos, _ in sites})
+              counts["distinct_candidate_hits"] = len({index for _, _, index in matches})
+              result = dict(product=os.environ["PRODUCT"], cargo_exit=rc, seconds=elapsed,
+                            complete=not issues, issues=issues, counts=counts, members=len(members),
+                            targets=targets, missing_artifacts=missing, missing_wrapper=unwrapped,
+                            artifacts=[[i, test, n] for (i, test), n in sorted(artifacts.items())],
+                            primary=[[i, level, pos, macro, n] for (i, level, pos, macro), n in sorted(sites.items())],
+                            candidate_hits=sorted(matches), reviewed_entries=164,
+                            fields=dict(targets="package kind name source", artifacts="target profile_test count",
+                                        primary="target level position macro count", message_profile="unknown",
+                                        position="file line_start column_start line_end column_end byte_start byte_end",
+                                        candidate_hits="target position one_based_allowlist_index"))
+              print(json.dumps(dict(cargo_exit=rc, seconds=elapsed, counts=counts, issues=issues)))
+              payload = json.dumps(result, separators=(",", ":")).encode()
+              require(len(payload) < 16 * 1024 * 1024)
+              folder = root / "visibility537"
+              folder.mkdir()
+              with (folder / "positions.json").open("xb") as out:
+                  out.write(payload)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("validated=true", file=out)
+              return rc or (2 if issues else 0)
+
+          try:
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+                  sys.exit(run(Path(folder)))
+          except Exception:
+              sys.exit("Diagnostic could not be validated")
+          PY
+      - name: Save only validated position and target metadata
+        if: ${{ !cancelled() && steps.inspect.outputs.validated == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visibility537
+          path: visibility537/positions.json
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: false
