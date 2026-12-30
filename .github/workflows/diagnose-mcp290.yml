@@ -1,0 +1,575 @@
+name: Temporary isolated MCP approval checks
+on:
+  push:
+    branches: [diag/mcp290-62dee5f1-d6032d401e6476a8]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  isolated:
+    if: >-
+      github.repository == 'shirosoralumie648/kiana' &&
+      github.event_name == 'push' && github.event.created == true &&
+      github.event.deleted == false && github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/diag/mcp290-62dee5f1-d6032d401e6476a8'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Require one diagnostic addition on the approved source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/diag/mcp290-62dee5f1-d6032d401e6476a8
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test "$(git rev-parse HEAD^:)" = a5fea307641a3800dd354514b0e2df6d83d34009
+          test "$(git diff --no-renames --name-only HEAD^ HEAD)" = .github/workflows/diagnose-mcp290.yml
+          test "$(git diff --no-renames --diff-filter=A --name-only HEAD^ HEAD)" = .github/workflows/diagnose-mcp290.yml
+          test "$(git ls-tree HEAD .github/workflows/diagnose-mcp290.yml | cut -d' ' -f1)" = 100644
+          git switch -q --detach 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test "$(git rev-parse HEAD)" = 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test -z "$(git status --porcelain)"
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/mcp290"
+          echo SOURCE_OK
+      - name: Authenticate the exact successful build and verify the archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/mcp290"
+          /usr/bin/python3 -IB - 2>/dev/null <<'PY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+
+          def require(value):
+              if not value:
+                  raise SystemExit(1)
+
+
+          repo = "shirosoralumie648/kiana"
+          source = "62dee5f192eaba5a6c32bd8194bfe56438742264"
+          short = "62dee5f1"
+          branch = "diag/cli-next-62dee5f1-ebe88f420e6b7bec"
+          head = "3cfb73d23b603dab88b2602281708be0abc2bee5"
+          run_id = int("52802692241")
+          artifact_id = int("18263926850")
+          size = int("90114109")
+          zip_sha = "977f52dedd8fdc6f2da71ea8b8841379e592550e7d17c34f98b89a297e6fedc5"
+          elf_sha = "bb1389402cf2c5a66d1185716708a5a9aa39bb25f8751c239c1de5df6a10281c"
+          workflow = ".github/workflows/diagnose-cli-build.yml"
+          require(source[:8] == short and head != source)
+          require(0 < size <= 512 * 1024 * 1024)
+          token = os.environ.pop("GH_TOKEN")
+
+
+          def request(endpoint, output=subprocess.PIPE):
+              return subprocess.run(
+                  ["gh", "api", "--hostname", "github.com", f"repos/{repo}/{endpoint}"],
+                  env={"GH_TOKEN": token, "PATH": os.environ["PATH"], "HOME": os.getcwd()},
+                  stdout=output,
+                  stderr=subprocess.DEVNULL,
+                  check=True,
+                  timeout=180,
+              ).stdout
+
+
+          def get(endpoint):
+              return json.loads(request(endpoint))
+
+
+          run_path = f"actions/runs/{run_id}"
+          run = get(run_path)
+          require(run["id"] == run_id and run["run_attempt"] == 1)
+          require(run["repository"]["full_name"] == repo == run["head_repository"]["full_name"])
+          require(run["path"] == workflow and run["event"] == "push")
+          require(run["head_sha"] == head and run["head_branch"] == branch)
+          require(run["status"] == "completed" and run["conclusion"] == "success")
+          commit = get(f"commits/{head}")
+          require(commit["sha"] == head and [p["sha"] for p in commit["parents"]] == [source])
+          require(
+              [(f["filename"], f["status"]) for f in commit["files"]] == [(workflow, "added")]
+          )
+          require(commit["files"][0]["sha"] == "2e12b997e647a561e2305d0cbc34d087fc77cc57")
+          jobs = get(run_path + "/attempts/1/jobs")
+          require(jobs["total_count"] == len(jobs["jobs"]) == 1)
+          job = jobs["jobs"][0]
+          require(job["name"] == "build" and job["head_sha"] == head and job["run_id"] == run_id)
+          require(job["status"] == "completed" and job["conclusion"] == "success")
+          require(all(s["conclusion"] == "success" for s in job["steps"]))
+          for label in (
+              "Check exact source and build CLI",
+              "Stage only executable and provenance",
+          ):
+              require(sum(s["name"] == label for s in job["steps"]) == 1)
+          print("BUILD_OK", flush=True)
+          listing = get(run_path + "/artifacts")
+          require(listing["total_count"] == len(listing["artifacts"]) == 1)
+          art = listing["artifacts"][0]
+          require(art["id"] == artifact_id and art["expired"] is False)
+          require(art["name"] == f"kiana-cli-{short}-linux-x86_64")
+          require(art["size_in_bytes"] == size and art["digest"] == f"sha256:{zip_sha}")
+          owner = art["workflow_run"]
+          require(
+              owner["id"] == run_id
+              and owner["head_sha"] == head
+              and owner["head_branch"] == branch
+          )
+          require(
+              owner["repository_id"] == owner["head_repository_id"] == run["repository"]["id"]
+          )
+          archive = Path("archive.zip")
+          with archive.open("xb") as out:
+              request(f"actions/artifacts/{artifact_id}/zip", out)
+          require(archive.stat().st_size == size)
+          with archive.open("rb") as inp:
+              digest = hashlib.sha256()
+              for part in iter(lambda: inp.read(1048576), b""):
+                  digest.update(part)
+          require(digest.hexdigest() == zip_sha)
+          print("ARCHIVE_OK", flush=True)
+          source_bytes = (source + "\n").encode()
+          manifest = f"{elf_sha}  kiana\n{hashlib.sha256(source_bytes).hexdigest()}  SOURCE_COMMIT\n".encode()
+          caps = {
+              "SOURCE_COMMIT": len(source_bytes),
+              "SHA256SUMS": len(manifest),
+              "kiana": 512 * 1024 * 1024,
+          }
+          with zipfile.ZipFile(archive) as z:
+              require(sorted(z.namelist()) == sorted(caps))
+              for item in z.infolist():
+                  require(item.orig_filename == item.filename and not item.is_dir())
+                  require(stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG))
+                  require(not item.flag_bits & 1 and 0 < item.file_size <= caps[item.filename])
+              require(
+                  z.read("SOURCE_COMMIT") == source_bytes and z.read("SHA256SUMS") == manifest
+              )
+              with z.open("kiana") as inp, Path("kiana").open("xb") as out:
+                  length = 0
+                  for part in iter(lambda: inp.read(1048576), b""):
+                      length += len(part)
+                      require(length <= caps["kiana"])
+                      out.write(part)
+                  require(length == z.getinfo("kiana").file_size)
+          archive.unlink()
+          exe = Path("kiana")
+          require(exe.is_file() and not exe.is_symlink() and exe.stat().st_nlink == 1)
+          payload = exe.read_bytes()
+          require(hashlib.sha256(payload).hexdigest() == elf_sha)
+          require(payload.startswith(b"\x7fELF\x02\x01\x01") and payload[18:20] == b"\x3e\x00")
+          require((source + "-linux-x86_64").encode() in payload)
+          exe.chmod(0o700)
+          print("ELF_OK", flush=True)
+          PY
+      - name: Prepare isolated Linux namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=2 update >/dev/null 2>&1
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends bubblewrap >/dev/null 2>&1
+          test -x /usr/bin/bwrap
+          echo ISOLATION_READY
+      - name: Exercise the three offline project approvals
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = 62dee5f192eaba5a6c32bd8194bfe56438742264
+          test -z "$(git status --porcelain)"
+          work="$RUNNER_TEMP/mcp290"
+          test "$(sha256sum "$work/kiana" | cut -d' ' -f1)" = bb1389402cf2c5a66d1185716708a5a9aa39bb25f8751c239c1de5df6a10281c
+          cat > "$work/probe.py" <<'PY'
+          """Linux GitHub sdk-real-binary only. Supply KIANA_TEST_BIN and run from the checkout."""
+
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import time
+          import unittest
+          from http.server import ThreadingHTTPServer
+          from pathlib import Path
+
+
+          class IsolatedProjectMcp(unittest.TestCase):
+              def test_offline_project_review(self):
+                  self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+                  binary = Path(os.environ["KIANA_TEST_BIN"]).resolve(strict=True)
+                  scripts = Path("scripts").resolve(strict=True)
+                  with tempfile.TemporaryDirectory() as folder:
+                      managed = Path(folder) / "managed-settings.json"
+                      managed.write_text(
+                          json.dumps({"deniedMcpServers": [{"serverName": "blocked"}]})
+                      )
+                      subprocess.run(
+                          [
+                              "/usr/bin/bwrap",
+                              "--unshare-all",
+                              "--die-with-parent",
+                              "--ro-bind",
+                              "/usr",
+                              "/usr",
+                              "--ro-bind",
+                              "/lib",
+                              "/lib",
+                              "--ro-bind",
+                              "/lib64",
+                              "/lib64",
+                              "--symlink",
+                              "usr/bin",
+                              "/bin",
+                              "--dev",
+                              "/dev",
+                              "--proc",
+                              "/proc",
+                              "--tmpfs",
+                              "/tmp",
+                              "--ro-bind",
+                              str(managed),
+                              "/etc/kiana/managed-settings.json",
+                              "--ro-bind",
+                              str(binary),
+                              "/kiana",
+                              "--ro-bind",
+                              str(scripts),
+                              "/scripts",
+                              "--ro-bind",
+                              str(Path(__file__).resolve()),
+                              "/probe.py",
+                              "--chdir",
+                              "/tmp",
+                              "/usr/bin/python3",
+                              "-IB",
+                              "/probe.py",
+                              "--inner",
+                              os.readlink("/proc/self/ns/net"),
+                          ],
+                          env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                          check=True,
+                          timeout=150,
+                      )
+
+
+          def isolated_suite():
+              if (
+                  Path(__file__) != Path("/probe.py")
+                  or os.readlink("/proc/self/ns/net") == sys.argv[2]
+              ):
+                  raise RuntimeError("Private namespace required")
+              sys.path.insert(0, "/scripts")
+              import test_resource_panels_tui as panels
+
+              def classify(case, error):
+                  import select
+
+                  child = getattr(case, "proc", None)
+                  status = child.poll() if child is not None else None
+                  state = "absent" if child is None else "alive"
+                  if status is not None:
+                      state = {0:"clean",1:"general",2:"usage",101:"panic",126:"denied",
+                               127:"loader",-6:"abort",-11:"segv",-9:"killed"}.get(status, "other")
+                  data = getattr(case, "output", b"")
+                  # The normal expect loop can miss a final frame if the child has exited.
+                  # Inspect buffered output only after failure, never return text or filenames.
+                  if child is not None and status is not None:
+                      try:
+                          if select.select([case.master], [], [], 0)[0]:
+                              data += os.read(case.master, 65536)
+                      except (OSError, ValueError):
+                          pass
+                  marker = "empty" if not data else "unclassified"
+                  text = data[-65536:].decode(errors="replace").lower()
+                  hints = (
+                      ("linker", ("error while loading shared libraries", "glibc_", "cannot open shared object")),
+                      ("device", ("no such device", "inappropriate ioctl", "not a tty", "enotty", "enxio", "enodev")),
+                      ("permission", ("permission denied", "operation not permitted", "eacces", "eperm")),
+                      ("readonly", ("read-only file system", "erofs")),
+                      ("sysdir", ("/etc/", "/dev/", "/proc/", "/usr/lib/", "/sys/")),
+                      ("missing", ("no such file or directory", "enoent", "not a directory")),
+                      ("runtime", ("cannot initialize extension runtime", "failed to build tokio runtime")),
+                      ("panic", ("panicked at", "fatal runtime error", "stack overflow")),
+                      ("args", ("unrecognized option", "unknown option", "unknown argument", "unexpected argument")),
+                      ("terminal", ("交互终端启动失败", "kiana session ended", "kiana rpc failed")),
+                      ("modelconfig", ("fix models.json", "error loading models")),
+                      ("model", ("no models available", "no model selected", "no api key")),
+                      ("trust", ("项目未信任", "trust this project")),
+                      ("review", ("项目 mcp · 核对后决定",)),
+                      ("policy", ("管理员规定禁止",)),
+                      ("login", ("等待浏览器授权", "需要登录")),
+                      ("agent", ("kiana agent",)),
+                      ("work", ("kiana work",)),
+                  )
+                  for code, patterns in hints:
+                      if any(pattern in text for pattern in patterns):
+                          marker = code
+                          break
+                  kind = {
+                      AssertionError:"assertion", AttributeError:"attribute", TypeError:"type",
+                      KeyError:"key", ValueError:"value", RuntimeError:"runtime", IndexError:"index",
+                      FileNotFoundError:"missing", PermissionError:"permission", TimeoutError:"timeout",
+                      ModuleNotFoundError:"module", ImportError:"import", subprocess.TimeoutExpired:"timeout",
+                  }.get(type(error), "other")
+                  if isinstance(error, OSError):
+                      kind = {1:"permission",2:"missing",5:"io",6:"device",8:"exec",13:"permission",
+                              19:"device",25:"device",30:"readonly",98:"address",99:"address",
+                              101:"network",111:"refused"}.get(error.errno, "os")
+                  return kind, state, marker
+
+              class Result(unittest.TestResult):
+                  diagnosis = ("none", "none", "none")
+
+                  def record(self, case, err):
+                      if self.diagnosis[0] == "none":
+                          self.diagnosis = classify(case, err[1])
+
+                  def addError(self, case, err):
+                      self.record(case, err)
+                      super().addError(case, err)
+
+                  def addFailure(self, case, err):
+                      self.record(case, err)
+                      super().addFailure(case, err)
+
+              class Review(panels.mouse.Mouse):
+                  args = ("--app", "agent", "--approve")
+                  width, height = 140, 40
+
+                  stage = "setup"
+
+                  def expect_startup(self):
+                      self.stage = "startup"
+                      super().expect_startup()
+                      self.stage = "started"
+
+                  def expect(self, needle, timeout=12):
+                      stages = {
+                          "lab · 来源":"first_prompt", "later · 来源":"second_prompt",
+                          "login-test · 来源":"oauth_prompt", "lab · 操作完成":"first_allow",
+                          "later · 操作完成":"second_allow", "管理员规定禁止":"policy_list",
+                          "管理员策略禁止连接":"policy_detail", "等待浏览器授权":"oauth_start",
+                          "已连接":"oauth_connected", "whoami":"oauth_tool",
+                          "撤销批准":"tool_detail", "MCP 服务器":"server_list",
+                      }
+                      self.stage = stages.get(needle, self.stage)
+                      return super().expect(needle, timeout)
+
+                  def setUp(self):
+                      # Use only PTY helpers. Never start the default model fixture.
+                      tmp = tempfile.TemporaryDirectory()
+                      self.addCleanup(tmp.cleanup)
+                      self.root = Path(tmp.name)
+                      self.project = self.root / "project"
+                      self.file = self.project / ".kiana" / "mcp.json"
+                      self.file.parent.mkdir(parents=True)
+                      profile = self.root / "agent"
+                      profile.mkdir(mode=0o700)
+                      self.cli = ["/kiana", "--offline"]
+                      self.env = {
+                          "HOME": str(self.root),
+                          "USERPROFILE": str(self.root),
+                          "PATH": "/usr/bin:/bin",
+                          "LANG": "C.UTF-8",
+                          "TERM": "xterm-256color",
+                          "KIANA_CODING_AGENT_DIR": str(profile),
+                          "KIANA_OFFLINE": "1",
+                          "KIANA_CONTINUITY_DIR": str(self.root / "state"),
+                          "KIANA_CODEX_BIN": str(self.root / "absent"),
+                          "KIANA_KEEP_ALIVE": "0",
+                          "KIANA_TELEMETRY": "0",
+                          "OTEL_SDK_DISABLED": "true",
+                      }
+
+                  def launch(self):
+                      self.original = self.file.read_bytes()
+                      self.started = time.monotonic()
+                      self.stage = "pty"
+                      self.launch_agent()
+
+                  def review(self, name):
+                      self.stage = "review"
+                      marker = f"{name} · 来源"
+                      if marker not in "".join(self.rows().values()):
+                          self.expect(marker)
+                      self.stage = "review_actions"
+                      self.assertIn("批准当前显示的连接", "".join(self.rows().values()))
+
+                  def stdio(self, *names):
+                      self.stage = "stdio"
+                      peer = self.root / "stdio.py"
+                      peer.write_text(
+                          "import sys, pathlib\n(pathlib.Path(sys.argv[1]) / 'started').touch()\n"
+                          + panels.SERVER
+                      )
+                      servers = {}
+                      for name in names:
+                          path = self.root / name
+                          path.mkdir()
+                          servers[name] = {
+                              "command": sys.executable,
+                              "args": [str(peer), str(path)],
+                              "exposure": "direct",
+                          }
+                      self.file.write_text(json.dumps({"mcpServers": servers}))
+                      self.launch()
+
+                  def finish(self):
+                      self.key(panels.ESC, "Ctrl+P 命令")
+                      self.stage = "quit"
+                      self.quit()
+                      self.stage = "final"
+                      self.assertNotIn(b"pending approval", self.output)
+                      self.assertEqual(self.file.read_bytes(), self.original)
+
+                  def test_two_connections(self):
+                      self.stdio("lab", "later")
+                      remaining = {"lab", "later"}
+                      for name in ("lab", "later"):
+                          self.review(name)
+                          self.stage = "not_started"
+                          for pending in remaining:
+                              self.assertFalse((self.root / pending / "started").exists())
+                              self.assertFalse((self.root / pending / "handshakes").exists())
+                          self.key(panels.DOWN + "\r", f"{name} · 操作完成")
+                          self.stage = "spawn"
+                          self.assertTrue((self.root / name / "started").exists())
+                          remaining.remove(name)
+                      self.send("/mcp", "MCP 服务器")
+                      for name in ("lab", "later"):
+                          self.stage = "handshakes"
+                          self.assertEqual(
+                              (self.root / name / "handshakes").read_text().splitlines(),
+                              ["initialize"],
+                          )
+                          self.stage = "select_tool"
+                          self.point(name, "撤销批准")
+                          self.assertTrue(
+                              any(name in row and "已连接" in row for row in self.rows().values())
+                          )
+                          screen = "".join(self.rows().values())
+                          for label in ("已连接", "1 个工具", "echo"):
+                              self.assertIn(label, screen)
+                          self.key(panels.ESC, "MCP 服务器")
+                      elapsed = time.monotonic() - self.started
+                      self.visible_ms = int(elapsed * 1000)
+                      self.stage = "deadline"
+                      self.assertLess(elapsed, 60)
+                      self.finish()
+
+                  def test_managed_policy(self):
+                      self.stdio("blocked")
+                      self.send("/mcp", "管理员规定禁止")
+                      self.stage = "select_blocked"
+                      self.point("blocked", "管理员策略禁止连接")
+                      screen = "".join(self.rows().values())
+                      self.assertIn("匹配拒绝规则", screen)
+                      for label in ("核对并批准", "撤销批准", "重连", "批准当前显示的连接"):
+                          self.assertNotIn(label, screen)
+                      self.key(panels.ESC, "MCP 服务器")
+                      self.finish()
+                      self.stage = "policy_end"
+                      self.assertNotIn("批准当前显示的连接".encode(), self.output)
+                      self.assertNotIn("blocked · 来源".encode(), self.output)
+                      self.assertFalse((self.root / "blocked" / "started").exists())
+                      self.assertFalse((self.root / "blocked" / "handshakes").exists())
+
+                  def test_approval_starts_oauth(self):
+                      events = []
+
+                      class Recorded(panels.OAuthPeer):
+                          def answer(self, body=None, status=200, **headers):
+                              events.append((self.path.split("?")[0], status))
+                              super().answer(body, status, **headers)
+
+                      self.stage = "loopback"
+                      self.server = ThreadingHTTPServer(("127.0.0.1", 0), Recorded)
+                      self.addCleanup(self.server.server_close)
+                      self.stage = "oauth_fixture"
+                      panels.OAuth.setup_resources(self)
+                      self.server.RequestHandlerClass = Recorded
+                      threading.Thread(target=self.server.serve_forever, daemon=True).start()
+                      self.addCleanup(self.server.shutdown)
+                      self.launch()
+                      self.review("login-test")
+                      self.stage = "oauth_idle"
+                      self.assertEqual(events, [])
+                      # No explicit login, browser shortcut or server selection after Allow.
+                      self.key(panels.DOWN + "\r", "等待浏览器授权")
+                      self.stage = "oauth_return"
+                      if "Ctrl+P 命令" not in "".join(self.rows().values()):
+                          self.expect("Ctrl+P 命令")
+                      self.stage = "oauth_401"
+                      self.assertIn(("/mcp", 401), events)
+                      self.stage = "oauth_exchange"
+                      self.assertIn(("/token", 200), events)
+                      self.stage = "oauth_retry"
+                      self.assertIn(("/mcp", 200), events[events.index(("/token", 200)) + 1 :])
+                      self.send("/mcp", "已连接")
+                      self.stage = "select_login"
+                      self.point("login-test", "whoami")
+                      self.key(panels.ESC, "MCP 服务器")
+                      self.finish()
+                      self.assertNotIn(b"local-panel-token", self.output)
+
+              suite = unittest.defaultTestLoader.loadTestsFromTestCase(Review)
+              success = suite.countTestCases() == 3
+              for case in suite:
+                  started = time.monotonic()
+                  result = Result()
+                  case.run(result)
+                  elapsed = int((time.monotonic() - started) * 1000)
+                  label = case._testMethodName.removeprefix("test_")
+                  ok = result.wasSuccessful() and result.testsRun == 1 and not result.skipped and not result.expectedFailures
+                  outcome = "PASS" if ok else "FAIL"
+                  elapsed = getattr(case, "visible_ms", elapsed)
+                  kind, child, marker = result.diagnosis
+                  stage = "done" if ok else case.stage
+                  print(f"case={label} result={outcome} elapsed_ms={elapsed} "
+                        f"stage={stage} kind={kind} child={child} marker={marker}", flush=True)
+                  success = success and ok
+              if not success:
+                  raise SystemExit(1)
+
+
+          if __name__ == "__main__":
+              if sys.argv[1:2] == ["--inner"]:
+                  isolated_suite()
+              else:
+                  unittest.main()
+          PY
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" TMPDIR="$work" \
+            GITHUB_ACTIONS=true KIANA_TEST_BIN="$work/kiana" \
+            /usr/bin/python3 -IB "$work/probe.py" 2>/dev/null | \
+            env -i PATH=/usr/bin:/bin /usr/bin/python3 -IB -c '
+          import re, sys
+          expected = {"two_connections", "managed_policy", "approval_starts_oauth"}
+          passed = set()
+          for line in sys.stdin:
+              event = re.fullmatch(r"case=([a-z_]+) result=(PASS|FAIL) elapsed_ms=([0-9]{1,6}) stage=(?:done|setup|pty|startup|started|first_prompt|second_prompt|oauth_prompt|first_allow|second_allow|policy_list|policy_detail|oauth_start|oauth_connected|oauth_tool|tool_detail|server_list|review|review_actions|stdio|quit|final|not_started|spawn|select_tool|deadline|select_blocked|policy_end|loopback|oauth_fixture|oauth_idle|oauth_return|oauth_401|oauth_exchange|oauth_retry|select_login|handshakes) kind=(?:none|assertion|attribute|type|key|value|runtime|index|missing|permission|timeout|module|import|other|io|device|exec|readonly|address|network|refused|os) child=(?:none|absent|alive|clean|general|usage|panic|denied|loader|abort|segv|killed|other) marker=(?:none|empty|unclassified|linker|device|permission|readonly|sysdir|missing|runtime|panic|args|terminal|modelconfig|model|trust|review|policy|login|agent|work)\n", line)
+              if not event or event[1] not in expected:
+                  raise SystemExit(1)
+              expected.remove(event[1])
+              if event[2] == "PASS":
+                  passed.add(event[1])
+              print(line.strip(), flush=True)
+          print(f"passed={len(passed)} total=3", flush=True)
+          if expected or len(passed) != 3:
+              raise SystemExit(1)
+          ' 2>/dev/null
