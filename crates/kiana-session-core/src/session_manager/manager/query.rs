@@ -155,7 +155,28 @@ impl SessionManager {
             .active_branch_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::sync::Arc::clone(cache.get_or_insert_with(|| self.get_branch(None).into()))
+        let branch = &mut cache.get_or_insert_default().entries;
+        std::sync::Arc::clone(branch.get_or_insert_with(|| self.get_branch(None).into()))
+    }
+
+    /// Borrow the custom entries in `get_branch(None)` order, without copying the transcript.
+    /// The first reader after a branch change indexes their IDs. Subsequent readers visit
+    /// only custom entries, even when a long sequence of tool messages follows them.
+    pub fn current_branch_custom_entries(&self) -> impl DoubleEndedIterator<Item = &SessionEntry> {
+        let ids = {
+            let mut cache = self
+                .active_branch_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let custom_ids = &mut cache.get_or_insert_default().custom_ids;
+            std::sync::Arc::clone(custom_ids.get_or_insert_with(|| {
+                self.walk_branch(None)
+                    .filter(|entry| matches!(entry, SessionEntry::Custom(_)))
+                    .map(|entry| entry.id().to_owned())
+                    .collect()
+            }))
+        };
+        (0..ids.len()).rev().map(move |i| &self.by_id[&ids[i]])
     }
 
     fn walk_branch<'a>(
