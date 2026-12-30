@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Record the user turns that actually reach isolated Agent and Work requests."""
+
 import json
 import os
 import time
@@ -44,7 +45,7 @@ class SummaryStub(agent.Model):
         self.server.requests.append(request)
         if chinese.summary_request(request):
             text = self.server.summary
-            time.sleep(.3)
+            time.sleep(0.3)
         else:
             self.server.normal += 1
             # Neutral filler makes the cut fall inside the last assistant reply. Number the
@@ -67,6 +68,36 @@ class AgentProjection(agent.Terminal):
         path.write_text(json.dumps(config))
         super().launch_agent()
 
+    def cancel_retention_trace(self, history, sent):
+        # Use fixture labels only. Never dump provider bodies or real session IDs.
+        files = list((self.root / "agent" / "sessions").rglob("*.jsonl"))
+        if len(files) != 1:
+            return f"session files={len(files)}, sent={sent}"
+        records = [json.loads(line) for line in files[0].read_text().splitlines()]
+        cuts = [r for r in records if r.get("type") == "compaction"]
+        if len(cuts) != 1:
+            return f"compactions={len(cuts)}, sent={sent}"
+        cut = cuts[0]
+        labels = {t["text"]: t["id"] for t in history}
+        stored = {}
+        start = cut.get("firstKeptEntryId")
+        suffix = []
+        in_suffix = False
+        for entry in records:
+            if entry is cut:
+                break
+            in_suffix = in_suffix or (start is not None and entry.get("id") == start)
+            if entry.get("type") != "message" or entry["message"]["role"] != "user":
+                continue
+            (text,) = users({"messages": [entry["message"]]})
+            stored[entry["id"]] = labels.get(text, f"other({len(text)} chars)")
+            if in_suffix:
+                suffix.append(stored[entry["id"]])
+        ids = (cut.get("details") or {}).get("keptUserEntryIds", [])
+        kept = [stored.get(key, "unknown") for key in reversed(ids)]
+        # A kept user can also come from the ordinary suffix, independently of these IDs.
+        return f"stored={list(stored.values())}, kept={kept}, suffix={suffix}, sent={sent}"
+
     def capture(self, case_id):
         case = CASES[case_id]
         history = case["history"]
@@ -85,8 +116,9 @@ class AgentProjection(agent.Terminal):
             summaries = [m for m in self.requests if chinese.summary_request(m)]
             self.assertTrue(summaries)
             raw = json.dumps(summaries[-1]["messages"], ensure_ascii=False)
-            stages.append({"input": [t["id"] for t in history if t["text"] in raw],
-                           "prior_summary": "SNAPSHOT_0" in raw})
+            stages.append(
+                {"input": [t["id"] for t in history if t["text"] in raw], "prior_summary": "SNAPSHOT_0" in raw}
+            )
             if index + 1 == len(history):
                 self.send("请建议下一步，不执行。", f"TURN_{self.server.normal + 1}_END")
         normal = [r for r in self.requests if not chinese.summary_request(r)]
@@ -96,12 +128,20 @@ class AgentProjection(agent.Terminal):
             stage["retained"] = [t["id"] for t in history if t["text"] in users(request)]
             if double and i == 0:
                 stage["retained"] = [key for key in stage["retained"] if key != history[2]["id"]]
-        if "cancel_id" in case:
-            self.assertEqual(case["cancel_id"] in stages[-1]["retained"],
-                             case["user_rank_from_end"] == 3)
-        if double:
-            self.assertTrue(stages[-1]["prior_summary"])
-        snapshot(case, stages)
+        try:
+            if "cancel_id" in case:
+                self.assertEqual(case["cancel_id"] in stages[-1]["retained"], case["user_rank_from_end"] == 3)
+            if double:
+                self.assertTrue(stages[-1]["prior_summary"])
+            snapshot(case, stages)
+        except AssertionError as error:
+            if "cancel_id" not in case:
+                raise
+            try:
+                trace = self.cancel_retention_trace(history, stages[-1]["retained"])
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+                trace = f"retention trace unavailable ({type(exc).__name__})"
+            raise AssertionError(f"{error}\n{trace}") from error
         self.quit()
 
     def test_cancel_third(self):
