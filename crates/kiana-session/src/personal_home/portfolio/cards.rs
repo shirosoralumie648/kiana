@@ -118,10 +118,11 @@ impl DispatchCard {
                 .origin
                 .iter()
                 .all(|quote| quote.valid() && quote.excerpt.is_none())
-            && self
-                .delivery
-                .as_ref()
-                .is_some_and(|plan| plan.valid() && plan.out_of_scope.is_empty())
+            && self.delivery.as_ref().is_some_and(|delivery| {
+                delivery.valid()
+                    && delivery.sources_match(&self.origin, plan::SCOPE_VERSION)
+                    && delivery.frozen().is_empty()
+            })
             && self.charter.as_ref().is_none_or(|c| c.must_not.is_empty())
             && self.opinions.is_empty()
             && !self.checks.is_empty()
