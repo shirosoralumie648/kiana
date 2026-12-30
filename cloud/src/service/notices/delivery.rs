@@ -14,6 +14,7 @@ struct Job {
     address_id: Option<String>,
     attempts: u64,
     closed_at: u64,
+    due_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -21,6 +22,8 @@ struct Quiet {
     start_minute: Option<i64>,
     end_minute: Option<i64>,
     offset_minute: i64,
+    timezone: Option<String>,
+    revision: u64,
 }
 
 pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
@@ -107,7 +110,7 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
           AND NOT EXISTS(SELECT 1 FROM account_deletions a
               WHERE a.account_id=candidate.account_id AND a.started_at IS NOT NULL)
           ORDER BY due_at,id LIMIT 12
-        ) RETURNING id,account_id,category,channel,address_id,attempts,closed_at",
+        ) RETURNING id,account_id,category,channel,address_id,attempts,closed_at,due_at",
         &[ms(at), ms(at + LEASE_MS)],
     )?
     .all()
@@ -138,15 +141,17 @@ async fn process(env: &Env, db: &D1Database, job: &Job, at: u64) -> Api<()> {
     }
     let quiet = one::<Quiet>(
         db,
-        "SELECT start_minute,end_minute,offset_minute FROM notice_quiet WHERE account_id=?",
+        "SELECT start_minute,end_minute,offset_minute,timezone,revision FROM notice_quiet WHERE account_id=?",
         &[job.account_id.as_str().into()],
     )
     .await?;
-    if let Some(until) = quiet.and_then(|rule| quiet_until(at, &rule)) {
-        postpone(db, job, at, until).await?;
+    if hold_delivery(db, job, at, quiet.as_ref()).await? {
         return Ok(());
     }
     if job.channel == "push" {
+        if stop_before_send(db, job, at, quiet.as_ref()).await? {
+            return Ok(());
+        }
         use super::super::push::{NoticeWake, notice_wake};
         let outcome = match notice_wake(env, &job.account_id, &job.id, at).await? {
             NoticeWake::Sent => ResultKind::Accepted,
@@ -175,10 +180,77 @@ async fn process(env: &Env, db: &D1Database, job: &Job, at: u64) -> Api<()> {
     let recipient_id = address["id"].as_str().ok_or(INVALID)?;
     let language = mail::language(db, &job.account_id).await?;
     let link = format!("{}/notices", origin.trim_end_matches('/'));
+    if stop_before_send(db, job, at, quiet.as_ref()).await? {
+        return Ok(());
+    }
     let result = client
         .send(to, &job.id, language, &job.category, &link, recipient_id)
         .await;
     finish_transport(db, job, at, result).await
+}
+
+async fn hold_delivery(db: &D1Database, job: &Job, at: u64, quiet: Option<&Quiet>) -> Api<bool> {
+    let checked = now();
+    if checked >= at + LEASE_MS {
+        return Ok(true);
+    }
+    if checked.saturating_sub(job.closed_at) >= MAX_DELIVERY_AGE_MS {
+        finish(db, job, at, "cancelled", "expired", checked).await?;
+        return Ok(true);
+    }
+    if let Some(rule) = quiet {
+        // Keep an unresolvable zone quiet and avoid blocking the head of
+        // the queue. A settings change can release this delay immediately.
+        let until = quiet_until(checked, rule).unwrap_or(Some(checked + 900_000));
+        if let Some(until) = until {
+            // Saving settings increments revision and restores the old deadline.
+            // A worker holding an old rule may not postpone over that change.
+            db.batch(vec![
+                stmt(db, "UPDATE notice_delivery SET due_at=?3,quiet_original_due=coalesce(quiet_original_due,?4),lease_until=0
+                    WHERE id=?1 AND lease_until=?2 AND EXISTS
+                    (SELECT 1 FROM notice_quiet WHERE account_id=?5 AND revision=?6)",
+                    &[job.id.as_str().into(),ms(at+LEASE_MS),ms(until),ms(job.due_at),job.account_id.as_str().into(),ms(rule.revision)])?,
+                stmt(db, "UPDATE notice_delivery SET lease_until=0 WHERE id=?1 AND lease_until=?2
+                    AND NOT EXISTS(SELECT 1 FROM notice_quiet WHERE account_id=?3 AND revision=?4)",
+                    &[job.id.as_str().into(),ms(at+LEASE_MS),job.account_id.as_str().into(),ms(rule.revision)])?,
+            ]).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Revision checks stop work whose quiet decision predates a completed save.
+// Once transport has started, its external effect cannot be recalled here.
+async fn stop_before_send(db: &D1Database, job: &Job, at: u64, quiet: Option<&Quiet>) -> Api<bool> {
+    let checked = now();
+    let revision = quiet.map_or(0, |rule| rule.revision);
+    let current = one::<Value>(
+        db,
+        "UPDATE notice_delivery SET lease_until=lease_until
+         WHERE id=?1 AND lease_until=?2 AND account_id=?3 AND state='pending' AND lease_until>?5 AND closed_at>?6
+         AND NOT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=?3 AND started_at IS NOT NULL)
+         AND coalesce((SELECT revision FROM notice_quiet WHERE account_id=?3),0)=?4 RETURNING id",
+        &[
+            job.id.as_str().into(),
+            ms(at + LEASE_MS),
+            job.account_id.as_str().into(),
+            ms(revision),
+            ms(checked),
+            ms(checked.saturating_sub(MAX_DELIVERY_AGE_MS)),
+        ],
+    )
+    .await?;
+    if current.is_none() {
+        run(
+            db,
+            "UPDATE notice_delivery SET lease_until=0 WHERE id=?1 AND lease_until=?2",
+            &[job.id.as_str().into(), ms(at + LEASE_MS)],
+        )
+        .await?;
+        return Ok(true);
+    }
+    hold_delivery(db, job, at, quiet).await
 }
 
 async fn finish_transport(db: &D1Database, job: &Job, at: u64, result: ResultKind) -> Api<()> {
@@ -231,7 +303,7 @@ async fn finish(
     run(
         db,
         "UPDATE notice_delivery SET state=?3,last_result=?4,attempts=attempts+1,
-        updated_at=?5,due_at=?6,lease_until=0 WHERE id=?1 AND lease_until=?2",
+        updated_at=?5,due_at=?6,lease_until=0,quiet_original_due=NULL WHERE id=?1 AND lease_until=?2",
         &[
             job.id.as_str().into(),
             ms(at + LEASE_MS),
@@ -248,7 +320,7 @@ async fn finish(
 async fn postpone(db: &D1Database, job: &Job, at: u64, until: u64) -> Api<()> {
     run(
         db,
-        "UPDATE notice_delivery SET due_at=?3,lease_until=0 WHERE id=?1 AND lease_until=?2",
+        "UPDATE notice_delivery SET due_at=?3,lease_until=0,quiet_original_due=NULL WHERE id=?1 AND lease_until=?2",
         &[job.id.as_str().into(), ms(at + LEASE_MS), ms(until)],
     )
     .await?;
@@ -266,15 +338,28 @@ fn safe_origin(raw: &str) -> bool {
     })
 }
 
-fn quiet_until(at: u64, quiet: &Quiet) -> Option<u64> {
-    let start = quiet.start_minute?;
-    let end = quiet.end_minute?;
+fn quiet_until(at: u64, quiet: &Quiet) -> Option<Option<u64>> {
+    let (Some(start), Some(end)) = (quiet.start_minute, quiet.end_minute) else {
+        return Some(None);
+    };
+    if let Some(zone) = &quiet.timezone {
+        let zone = zone.parse().ok()?;
+        return crate::notice_quiet::intervals(
+            at,
+            zone,
+            u32::try_from(start).ok()?,
+            u32::try_from(end).ok()?,
+        )
+        .map(|x| x.0);
+    }
     let minute = ((at / 60_000) as i64 + quiet.offset_minute).rem_euclid(1440);
     if (start < end && (start..end).contains(&minute))
         || (start > end && (minute >= start || minute < end))
     {
-        Some(at - at % 60_000 + (end - minute).rem_euclid(1440) as u64 * 60_000)
+        Some(Some(
+            at - at % 60_000 + (end - minute).rem_euclid(1440) as u64 * 60_000,
+        ))
     } else {
-        None
+        Some(None)
     }
 }

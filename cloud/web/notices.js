@@ -207,6 +207,21 @@ async function settings() {
   }));
   quietForm.elements.start.value=formatMinute(data.quiet?.start);
   quietForm.elements.end.value=formatMinute(data.quiet?.end);
+  quietForm.elements.mode.value=data.quiet?.timezone ? 'local' : 'fixed';
+  quietForm.elements.offset.value=data.quiet?.offset ?? -new Date().getTimezoneOffset();
+  quietForm.elements.timezone.value=data.quiet?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+  const quietDate = stamp => {
+    const zone=data.quiet?.timezone;
+    const offset=data.quiet?.offset ?? 0;
+    const shifted=zone ? stamp : stamp+offset*60_000;
+    return new Date(shifted).toLocaleString('zh-CN',{timeZone:zone || 'UTC'})+
+      (zone ? '（'+zone+'）' : '（UTC '+(offset>=0?'+':'')+offset+' 分钟）');
+  };
+  try {
+    get('notice-quiet-next').textContent=data.quiet?.timeError ? '无法计算所选地区的时间，请检查设置。' :
+      data.quiet?.nextStart ? '下次开始：'+quietDate(data.quiet.nextStart)+'；下次结束：'+quietDate(data.quiet.nextEnd) : '';
+  } catch { get('notice-quiet-next').textContent='此浏览器无法显示所选地区时间，请检查设置。'; }
+
   get('notice-emails').replaceChildren(...data.emails.map(row=>{
     const state=row.blockedReason==='complaint'?'投诉后已停发，请更换邮箱':
       row.blockedReason==='bounce'?'退信后已停发，请更换邮箱':
@@ -229,8 +244,17 @@ async function settings() {
     category[row.category]+' · '+channel[row.channel]+' · '+(resultText[row.result]??'处理完成')+' · '+date(row.at))));
 }
 quietForm.onsubmit=safely(async()=>{
-  await api('/settings','PUT',{start:minute(quietForm.elements.start.value),end:minute(quietForm.elements.end.value),
-    offset:-new Date().getTimezoneOffset()});
+  const mode=quietForm.elements.mode.value;
+  const timezone=quietForm.elements.timezone.value.trim();
+  if (mode==='local') {
+    try { if (!timezone) throw Error(); new Intl.DateTimeFormat('zh-CN',{timeZone:timezone}); }
+    catch { throw Error('无法识别所选地区，请填写有效的 IANA 地区名称。'); }
+  }
+  try {
+    await api('/settings','PUT',{start:minute(quietForm.elements.start.value),end:minute(quietForm.elements.end.value),
+      offset:Number(quietForm.elements.offset.value),mode,...(mode==='local'?{timezone}:{})});
+  } catch { throw Error('免打扰设置未保存，请检查时间、偏移和地区后重试。'); }
+  await settings();
   status.textContent='免打扰设置已保存。';
 });
 get('notice-add-email').onsubmit=safely(async()=>{

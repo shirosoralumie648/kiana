@@ -158,6 +158,8 @@ enum Settings {
         start: Option<i32>,
         end: Option<i32>,
         offset: i32,
+        mode: Option<String>,
+        timezone: Option<String>,
     },
 }
 
@@ -179,13 +181,44 @@ async fn settings(db: &D1Database, env: &Env, account: &str) -> Api {
     .all()
     .await?
     .results::<Value>()?;
-    let quiet = one::<Value>(
+    let mut quiet = one::<Value>(
         db,
-        "SELECT start_minute AS start,end_minute AS end,offset_minute AS offset
+        "SELECT start_minute AS start,end_minute AS end,offset_minute AS offset,timezone
         FROM notice_quiet WHERE account_id=?",
         &[account.into()],
     )
     .await?;
+    if let Some(q) = quiet.as_mut() {
+        let at = now();
+        if let (Some(start), Some(end)) = (q["start"].as_u64(), q["end"].as_u64()) {
+            let next = if let Some(zone) = q["timezone"].as_str() {
+                zone.parse()
+                    .ok()
+                    .and_then(|zone| {
+                        crate::notice_quiet::intervals(at, zone, start as u32, end as u32)
+                    })
+                    .map(|(_, a, b)| (a, b))
+            } else {
+                q["offset"].as_i64().map(|offset| {
+                    let minute = ((at / 60_000) as i64 + offset).rem_euclid(1440);
+                    let next = |target: u64| {
+                        let mut delta = (target as i64 - minute).rem_euclid(1440) as u64;
+                        if delta == 0 {
+                            delta = 1440;
+                        }
+                        at - at % 60_000 + delta * 60_000
+                    };
+                    (next(start), next(end))
+                })
+            };
+            if let Some((start, end)) = next {
+                q["nextStart"] = json!(start);
+                q["nextEnd"] = json!(end);
+            } else {
+                q["timeError"] = json!(true);
+            }
+        }
+    }
     let delivery = stmt(
         db,
         "SELECT category,channel,state,last_result AS result,updated_at AS at
@@ -219,7 +252,22 @@ async fn save_settings(req: &mut Request, db: &D1Database, account: &str) -> Api
                 ON CONFLICT(account_id,category) DO UPDATE SET inbox=excluded.inbox,email=excluded.email,push=excluded.push",
                 &[account.into(),category.into(),ms(u64::from(inbox)),ms(u64::from(email)),ms(u64::from(push))]).await?;
         }
-        Settings::Quiet { start, end, offset } => {
+        Settings::Quiet {
+            start,
+            end,
+            offset,
+            mode,
+            timezone,
+        } => {
+            if !matches!(mode.as_deref(), None | Some("fixed") | Some("local"))
+                || (mode.as_deref() == Some("local")
+                    && !timezone
+                        .as_deref()
+                        .is_some_and(|z| z.parse::<chrono_tz::Tz>().is_ok()))
+                || (mode.as_deref() != Some("local") && timezone.is_some())
+            {
+                return Err(INVALID);
+            }
             if !(-840..=840).contains(&offset)
                 || !match (start, end) {
                     (None, None) => true,
@@ -232,19 +280,30 @@ async fn save_settings(req: &mut Request, db: &D1Database, account: &str) -> Api
                 return Err(INVALID);
             }
             use wasm_bindgen::JsValue;
-            run(
-                db,
-                "INSERT INTO notice_quiet VALUES(?1,?2,?3,?4)
-                ON CONFLICT(account_id) DO UPDATE SET start_minute=excluded.start_minute,
-                end_minute=excluded.end_minute,offset_minute=excluded.offset_minute",
-                &[
-                    account.into(),
-                    start.map_or(JsValue::NULL, Into::into),
-                    end.map_or(JsValue::NULL, Into::into),
-                    offset.into(),
-                ],
-            )
-            .await?;
+            let at = now();
+            // A change and the restoration of quiet-delayed deadlines must be
+            // one transaction. Active leases are retained; a stale postpone
+            // checks the revision before it can write a new deadline.
+            let saved = db.batch(vec![
+                stmt(db, "INSERT INTO notice_quiet(account_id,start_minute,end_minute,offset_minute,timezone,revision)
+                    VALUES(?1,?2,?3,?4,?5,1)
+                    ON CONFLICT(account_id) DO UPDATE SET start_minute=excluded.start_minute,
+                    end_minute=excluded.end_minute,offset_minute=excluded.offset_minute,
+                    timezone=CASE WHEN ?6=0 THEN notice_quiet.timezone ELSE excluded.timezone END,
+                    revision=notice_quiet.revision+1
+                    WHERE ?6<>0 OR notice_quiet.timezone IS NULL RETURNING revision",
+                    &[account.into(), start.map_or(JsValue::NULL, Into::into), end.map_or(JsValue::NULL, Into::into),
+                      offset.into(), timezone.as_deref().map_or(JsValue::NULL, Into::into),
+                      i32::from(mode.is_some()).into()])?,
+                stmt(db, "UPDATE notice_delivery SET due_at=max(quiet_original_due,?2),quiet_original_due=NULL
+                    WHERE account_id=?1 AND state='pending' AND quiet_original_due IS NOT NULL
+                      AND closed_at>?3 AND (?4<>0 OR NOT EXISTS
+                        (SELECT 1 FROM notice_quiet WHERE account_id=?1 AND timezone IS NOT NULL))",
+                    &[account.into(),ms(at),ms(at.saturating_sub(2*86_400_000)),i32::from(mode.is_some()).into()])?,
+            ]).await?;
+            if saved.first().ok_or(INVALID)?.results::<Value>()?.is_empty() {
+                return Err(Fault(409, "quiet_settings_client_outdated"));
+            }
         }
     }
     Ok(Response::empty()?.with_status(204))
