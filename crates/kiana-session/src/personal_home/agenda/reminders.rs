@@ -26,7 +26,7 @@ pub struct AgendaReminderNotice {
 pub(super) struct Reminder {
     revision: u32,
     local_time: String,
-    at: i64,
+    pub(super) at: i64,
     status: AgendaReminderStatus,
 }
 

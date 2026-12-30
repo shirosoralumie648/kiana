@@ -36,7 +36,9 @@ impl HookStderrGate {
                     .filter(|line| !line.starts_with("用 /tasks closeout"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                errors.write_line(&format!("{summary}\n非交互进程退出后不能在此进程选择收尾策略；外部命令可能继续产生费用。"));
+                errors.write_line(&format!(
+                    "{summary}\n非交互进程退出后不能在此进程选择收尾策略。"
+                ));
             }
             AgentSessionEvent::HookNotification {
                 message,

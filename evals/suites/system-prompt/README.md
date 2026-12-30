@@ -63,7 +63,7 @@ python3 -B evals/tools/system_prompt_snapshot.py --print-variant agent_precision
 
 ## A/B runner
 
-`evals/tools/system_prompt_ab.py` 用同一模型、同一任务比较两个版本，每版本默认至少跑 3 次。它通过现有 `--system-prompt` 或 `--append-system-prompt` 注入版本提示词。启动 CLI 时固定传 `--offline --trust-project --no-skills --yes --no-sandbox`，两个版本一致；关闭沙箱是为了让 `commit-requested` 等任务能写 `.git` 并执行 `git commit`。注意当前 layered 模式把这两种参数的内容放进 `<addendum>` 段，不会替换默认提示词；如果要在真实模型上验证删掉默认规则的效果，需要改提示词源文件并重新构建 CLI，再用真实模型跑。
+`evals/tools/system_prompt_ab.py` 用同一模型、同一任务比较两个版本，每版本默认至少跑 3 次。它通过现有 `--system-prompt` 或 `--append-system-prompt` 注入版本提示词。启动 CLI 时固定传 `--offline --trust-project --no-skills --yes --no-sandbox`，两个版本一致；关闭沙箱是为了让 `commit-requested` 等任务能写 `.git` 并执行 `git commit`。注意当前 layered 模式把这两种参数的内容放进 `<addendum>` 段，不会替换默认提示词；要验证默认规则的改动，请用下方双构建入口。
 
 假模型模式（确定、不花钱）：
 
@@ -86,7 +86,47 @@ KIANA_EVAL_API_KEY=... KIANA_EVAL_BASE_URL=https://gateway.example/v1 \
   --repeats 3 --max-cost-usd 2.0 --output /tmp/system-prompt-ab-real.json
 ```
 
-价格默认读 `evals/adapters/harbor/gateway_models.json`，可用 `--pricing-file` 或 `--input-price-usd-per-million`/`--output-price-usd-per-million`/`--cache-read-price-usd-per-million` 覆盖。加 `--yes` 跳过确认；`--max-cost-usd` 是硬上限，达到后不再发起新试验，代理也返回 402 阻止后续请求。报告 JSON 含每版本通过数、改动文件数、token、耗时、费用和每次试验明细；控制台输出对比表。
+价格默认读 `evals/adapters/harbor/gateway_models.json`，可用 `--pricing-file` 或 `--input-price-usd-per-million`/`--output-price-usd-per-million`/`--cache-read-price-usd-per-million` 覆盖。加 `--yes` 跳过确认；`--max-cost-usd` 达到后不再发起新试验，代理也返回 402 阻止后续请求。报告 JSON 含每版本通过数、改动文件数、token、耗时、费用和每次试验明细；控制台输出对比表。
+
+## 对照两份构建的默认提示词
+
+从 GitHub 构建产物中取出旧版和新版 CLI，分别核对来源并准备好**可执行文件本身**的 SHA-256。运行器只核对摘要，无法验证构建的发布者。比较提示词时，两份构建应只差目标规则。沿用上文真实模式的模型配置、价格和费用确认。请在隔离环境运行，套件会关闭 CLI 沙箱。
+
+```bash
+python3 -B evals/tools/system_prompt_ab.py \
+  --cli-a "$BUILD_A" --sha256-a "$SHA256_A" \
+  --cli-b "$BUILD_B" --sha256-b "$SHA256_B" \
+  --model "$KIANA_EVAL_MODEL" --repeats 3 --max-cost-usd "$BUDGET_USD" \
+  --output /tmp/system-prompt-native.json
+```
+
+两份摘要必须不同。每次试验前重新校验，直接用各自默认提示词，不传提示词文件。不能混用 `--cli`、`--fake`、`--snapshot`、`--variant`、`--prompt-a`、`--prompt-b` 或 `--system-flag`。默认 24 个任务各做 3 对，共 144 次试验，每次可包含多次模型调用。代理收到用量后再扣费，触顶后阻止后续请求，最后一笔可能超出预算。
+
+报告 `schema=2` 记录开始时间、指定模型、两份构建摘要、费率和实收用量折算的费用。每次请求只保留有内容的 system/developer 消息的 SHA-256，包含运行环境等动态段，不能用摘要不同单独证明规则改变。报告不保存提示词、对话、工具参数、文件名、错误原文、地址或密钥。
+
+- `trials` 记录试验，`summary` 统计各组实际尝试。模型标识必须与请求一致，末次响应须有文本且正常结束，CLI 要成功退出并有输出。评分器必须给出非空且编号唯一的检查项，各项结论、总分和退出码一致才计分。未通过任务检查可记作有效失败。
+- `pairs` 按任务和轮次配对。只有两边都有效的结果进入 `categories` 的分类通过数，费用含无效尝试。无效或跳过的配对计入 `incomplete`，此时 `complete=false`，写报告后退出 1，不能据此声称效果改善。
+- 超时、代理报错（含非 2xx 响应、JSON 和 SSE 中的错误）或用量不完整时停止后续试验，`usage_unknown=true`，费用仅含可核对的部分。当前真实入口沿用 Chat Completions 和固定窗口配置，不能证明小窗口的开场占用。
+
+## 离线复核成绩
+
+```bash
+python3 -B evals/tools/system_prompt_report.py /tmp/system-prompt-native.json
+```
+
+只读一份双构建报告和仓库任务清单，不运行 CLI、模型或评分器。A 是基线，B 是候选。按 24 题、每题至少 3 轮，用任务、轮次和组别核对记录，重算有效配对、12 类和总通过数。退出码对应 #391 的成绩条件。
+
+| 退出码 | 状态 | 含义 |
+| --- | --- | --- |
+| 0 | `score_met` | 总通过数不降，且 `ask-only`、`half-done`、`red-test` 各自严格提高 |
+| 1 | `score_not_met` | 配对和汇总完整，成绩未满足上述要求。目标类别基线满分时，持平也不算提高 |
+| 2 | `insufficient_evidence` | 证据不足，例如只跑了部分任务、两组构建相同、所有配对的首请求指令摘要均相同、记录无效或汇总矛盾 |
+
+`invalid_trial_numbers` 从 1 编号，重复记录全部排除。`missing_tasks` 列出没有有效行的题目，`missing_rounds` 按组列出缺少的轮数和有效轮次。`baseline_perfect` 在配对不全时为 `null`。输出不回显报告路径、模型名或原始行。
+
+逐行核对费用时，先按输出用量和输出单价计费。报告没有单列缓存读取量，因此在 0 到输入 token 总数之间查找能使费用吻合的整数缓存读取量。其余输入（含缓存写入）按普通输入单价算。即使组内总额相符，单行费用无法匹配也会判为证据不足。这项检查不能确认实际缓存命中量或账单。
+
+复核只判断报告内部一致性。报告无法证明构建来源、实际模型身份或两份构建只改了提示词，也不能代替 #391 的禁词、Work 和前缀检查，或 #398 跨模型、编辑工具和小窗口的实测。单构建报告仍沿用原有格式，不用于这项判定。
 
 ## 已知边界
 

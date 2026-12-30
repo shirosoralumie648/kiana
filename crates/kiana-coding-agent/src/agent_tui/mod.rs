@@ -3,6 +3,7 @@
 mod account;
 mod attachments;
 mod authorization;
+mod background;
 mod bash;
 mod commands;
 mod context_review;
@@ -143,6 +144,7 @@ struct Ui {
     /// 本轮因用户直接拒绝（没写理由）而停下，等 `turn/completed` 时暂停队列并提示。
     stopped_by_reject: bool,
     feed: Feed,
+    background: background::State,
     bash: bash::State,
     // Computing a projection can traverse the entire session branch.
     context_percent: std::cell::OnceCell<Option<(String, bool)>>,
@@ -256,6 +258,7 @@ impl Ui {
             history: feed.history(),
             context_percent: Default::default(),
             feed,
+            background: Default::default(),
             bash,
             dialogs: VecDeque::new(),
             last_typed: None,
@@ -396,6 +399,7 @@ impl Ui {
         if self.bash.running.is_some() {
             let _ = rpc.send(&json!({"type":"abort_bash"})).await;
         }
+        self.stop_background_review().await;
         self.stop_compaction();
         self.finish_approval().await;
         self.finish_flow().await;
@@ -414,6 +418,7 @@ impl Ui {
             self.receive(rpc, packet).await?;
             dirty = true;
         }
+        dirty |= self.poll_background().await;
         dirty |= self.poll_compaction(rpc).await?;
         dirty |= self.poll_goal(rpc).await?;
         dirty |= self.poll_approval().await;
@@ -544,7 +549,8 @@ pub(crate) async fn open(
         if benchmark || screen.eof() || rpc.output.is_closed() {
             break;
         }
-        ui.pause_auto_resume(!keys.is_empty());
+        let interacted = !keys.is_empty();
+        ui.pause_auto_resume(interacted);
         stall_monitor.beat("agent_input");
         let submission = screen.protect_submission(&keys);
         dirty = ui
@@ -568,6 +574,9 @@ pub(crate) async fn open(
         stall_monitor.beat("agent_dispatch");
         dirty |= ui.resume_after_paint(rpc).await;
         dirty |= ui.dispatch(rpc).await;
+        if !interacted {
+            dirty |= ui.dispatch_background(rpc);
+        }
         // Input runs after the current hit map is painted. Redraw edits
         // immediately, keeping the normal poll interval on idle frames.
         stall_monitor.beat("agent_idle");
@@ -578,7 +587,7 @@ pub(crate) async fn open(
             if idle.is_none() && ui.idle_for_metrics() {
                 idle = Some(IdleCpuSampler::start());
             }
-            wakes.wait_until(deadline).await;
+            ui.wait_for_update(&mut wakes, deadline).await;
         }
     }
     Ok(ui.finish_open(rpc, &mut screen, benchmark, &mut idle).await)

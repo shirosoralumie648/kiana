@@ -10,7 +10,7 @@ use crate::cli::setup::Output;
 use crate::cron::cron_turn_channel;
 use crate::cron::run_cron_loop;
 use crate::cron::run_cron_worker;
-use crate::cron::runner::{build_cron_scheduler_async, restrict_sandbox_layers};
+use crate::cron::runner::{SchedulerHost, build_cron_scheduler_async, restrict_sandbox_layers};
 use crate::cron::{CronSessionHost, SessionJobDispatcher};
 use kiana_ai::models::ModelsRefreshOptions;
 use kiana_config::models::runtime::ModelRuntime;
@@ -77,7 +77,10 @@ pub(super) async fn start_session_jobs(
     services: &AgentSessionServices,
     args: &Args,
     output: &Output,
-) -> Option<tokio::sync::watch::Sender<bool>> {
+) -> Option<SchedulerHost> {
+    if args.pm_desk || args.pm_handoff.is_some() {
+        return None;
+    }
     if matches!(app_mode, AppMode::Print | AppMode::Json)
         && session.interrupted_task().is_some()
         && args.recover.is_none()
@@ -88,15 +91,18 @@ pub(super) async fn start_session_jobs(
         return None;
     }
     let (root, interval) = cron_startup_config(&services.settings_manager)?;
-    match start_cron_background(services, args, root.clone(), interval, output.clone()).await {
-        Ok(shutdown) => {
-            output.write_line_stderr(&format!("Cron scheduler started ({}).", root.display()));
-            Some(shutdown)
-        }
+    match start_cron_background(services, args, root, interval, output.clone()).await {
+        Ok(host) => Some(host),
         Err(error) => {
             output.write_line_stderr(&format!("Warning: failed to start cron scheduler: {error}"));
             None
         }
+    }
+}
+
+pub(super) async fn finish_session_jobs(host: Option<SchedulerHost>) {
+    if let Some(host) = host {
+        host.finish().await;
     }
 }
 
@@ -221,14 +227,14 @@ fn cron_startup_from_layers(
     Some((root, interval))
 }
 
-/// 启动 cron loop + LocalSet worker；返回 shutdown sender（drop 即停止）。
+/// 同一账本的调度循环和 LocalSet worker 共用宿主和锁。
 async fn start_cron_background(
     services: &AgentSessionServices,
     args: &Args,
     root: PathBuf,
     interval: Duration,
     output: Output,
-) -> Result<tokio::sync::watch::Sender<bool>, String> {
+) -> Result<SchedulerHost, String> {
     let mut layers = trusted_cron_layers(&services.settings_manager);
     if let Some(overlay) = args.sandbox_cli_overlay() {
         layers.push(ConfigLayer::new(ConfigLayerSource::CliFlag, overlay));
@@ -258,19 +264,27 @@ async fn start_cron_background(
             .with_default_workdir(PathBuf::from(&services.cwd))
             .with_state_root(state_root),
     );
-    let scheduler = build_cron_scheduler_async(root, dispatcher)
+    let scheduler = build_cron_scheduler_async(root.clone(), dispatcher)
         .await
         .map_err(|error| error.to_string())?;
-    let scheduler = Arc::new(scheduler);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    tokio::task::spawn_local(run_cron_worker(host, receiver));
-    tokio::task::spawn_local(run_cron_loop(
-        scheduler,
+    let waiting = output.clone();
+    let failed = output.clone();
+    Ok(SchedulerHost::start(
+        root.clone(),
         interval,
-        shutdown_rx,
-        move |report| report_cron_tick(report, &output),
-    ));
-    Ok(shutdown_tx)
+        move || waiting.write_line_stderr("另一个会话正在调度这个目录的定时任务，本会话等待接手。"),
+        move |error| failed.write_line_stderr(&format!("无法取得定时任务调度锁：{error}")),
+        move |shutdown, takeover| async move {
+            let scheduler = Arc::new(scheduler.with_takeover(takeover));
+            output.write_line_stderr(&format!("Cron scheduler started ({}).", root.display()));
+            tokio::join!(
+                run_cron_worker(host, receiver),
+                run_cron_loop(scheduler, interval, shutdown, move |report| {
+                    report_cron_tick(report, &output)
+                }),
+            );
+        },
+    ))
 }
 
 fn report_cron_tick(

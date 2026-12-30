@@ -1,4 +1,4 @@
-//! Display projections for scheduler-originated stop information.
+//! Display projections for tool results and scheduler-originated stop information.
 use super::*;
 
 pub(crate) fn loop_stop_summary(message: &Value) -> String {
@@ -27,6 +27,12 @@ pub(crate) fn loop_stop_summary(message: &Value) -> String {
 }
 
 pub(super) fn summarize_tool(item: &mut Value, result: &Value, declined: bool) {
+    if item["type"] == "commandExecution"
+        && result["details"]["taskId"].is_string()
+        && result["details"]["chargeSource"].is_string()
+    {
+        item["backgroundLaunch"] = json!(true);
+    }
     if declined && let Some(denial) = result["details"]["kianaUserDenial"].as_object() {
         let step = denial.get("step").and_then(Value::as_u64).unwrap_or(0);
         let reason = denial.get("reason").and_then(Value::as_str).unwrap_or("");

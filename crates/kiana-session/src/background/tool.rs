@@ -137,6 +137,33 @@ struct BashBackgroundExecute {
     turn_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
+fn expects_result(command: &str) -> bool {
+    let words: Vec<_> = command.split_whitespace().collect();
+    if command.contains([';', '|', '&', '(', ')', '`', '\n', '\r', '<', '>', '$'])
+        || words
+            .iter()
+            .any(|s| s.starts_with("--watch") || matches!(*s, "-w" | "watch" | "--continuous"))
+    {
+        return false;
+    }
+    matches!(
+        words.as_slice(),
+        ["cargo", "test" | "build" | "check" | "clippy", ..]
+            | ["cargo", "nextest", "run", ..]
+            | ["npm" | "pnpm" | "bun" | "yarn", "test" | "build", ..]
+            | ["npm" | "pnpm" | "bun" | "yarn", "run", "test" | "build", ..]
+            | ["python" | "python3", "-m", "pytest" | "unittest", ..]
+            | ["pytest", ..]
+            | [
+                "make" | "ninja" | "mvn",
+                "test" | "build" | "check" | "all",
+                ..
+            ]
+            | ["cmake", "--build", ..]
+            | ["dotnet" | "go" | "gradle", "test" | "build", ..]
+    )
+}
+
 impl AgentToolExecute for BashBackgroundExecute {
     fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
         if params.get("background").and_then(JsonValue::as_bool) == Some(true) {
@@ -168,9 +195,10 @@ impl AgentToolExecute for BashBackgroundExecute {
                     .unwrap_or_default(),
             );
             let spec = self.task_spec(tool_call_id, &params, charge_source);
-            return Box::pin(run_foreground_or_promote(
+            let finite = params["command"].as_str().is_some_and(expects_result);
+            let run = run_foreground_or_promote(
                 Arc::clone(&self.inner),
-                manager,
+                manager.clone(),
                 self.parent_session_id.clone(),
                 self.timeout_policy,
                 tool_call_id.to_string(),
@@ -179,7 +207,17 @@ impl AgentToolExecute for BashBackgroundExecute {
                 spec,
                 signal.cloned(),
                 on_update,
-            ));
+            );
+            return Box::pin(async move {
+                let result = run.await?;
+                if finite
+                    && result.details["promotedFromTimeout"] == true
+                    && let Some(id) = result.details["taskId"].as_str()
+                {
+                    manager.mark_test_or_build(id);
+                }
+                Ok(result)
+            });
         }
         Box::pin(async move {
             let Some(manager) = self.manager.clone() else {
@@ -198,6 +236,7 @@ impl AgentToolExecute for BashBackgroundExecute {
                 .get("command")
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default();
+            let finite = expects_result(command);
             let charge_source = closeout::classify_command(command);
             // 收尾策略在受管入口先拦一次，失败时不创建任务、不写输出文件。
             if let Err(error) = manager.admit_launch(
@@ -233,6 +272,9 @@ impl AgentToolExecute for BashBackgroundExecute {
                 })
                 .await
                 .map_err(super::worker::launch_error)?;
+            if finite {
+                manager.mark_test_or_build(&handle.task_id);
+            }
             super::worker::track(worker, manager, &handle).await;
             let output_path = handle.output_path.to_string_lossy().into_owned();
             Ok(started_result(handle.task_id, output_path, charge_source))

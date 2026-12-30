@@ -1,6 +1,7 @@
 //! Build one revision-aware action at the end of an edit. Arrow keys
 //! choose option values, text fields support ordinary Chinese input.
 use super::*;
+mod agenda;
 mod build;
 mod dispatch_edit;
 mod usage_feedback;
@@ -80,10 +81,12 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
+    RunningReply(Box<projects::Ticket>),
     Dispatch,
     Reissue(String),
     DeskConfirmation(Box<kiana_session::personal_home::portfolio::DeskConfirmation>),
     Confirm(Box<Action>),
+    Agenda(Box<agenda::Confirmation>),
     SourceText(String, String, String),
     UsageFeedback {
         ticket: String,
@@ -192,6 +195,7 @@ impl Form {
             Edit::DeskConfirmation(_) => Err("请先核对禁止事项。".into()),
             Edit::UsageFeedback { .. } => Err("请先核对反馈。".into()),
             Edit::Flat => self.flat_command(),
+            Edit::Agenda(_) => Err("个人安排只能在本机确认。".into()),
             Edit::Confirm(cmd) => Ok(*cmd.clone()),
             Edit::Team(id) => {
                 let mut team = team.unwrap_or(Team {
@@ -479,11 +483,17 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
+        if let Edit::Agenda(confirmation) = &self.edit {
+            return confirmation.submit(ui, self.get(0) == "yes");
+        }
         if matches!(self.edit, Edit::Dispatch) {
             return self.submit_dispatch_edit(ui);
         }
         if let Edit::Reissue(id) = &self.edit {
             return ui.open_card(Some(id), Some(&self.get(0)));
+        }
+        if let Edit::RunningReply(ticket) = &self.edit {
+            return ticket.review_running_reply(ui, &self.get(0));
         }
         if matches!(self.edit, Edit::SiteAnswer) {
             return ui.edit_answer(self.get(0));

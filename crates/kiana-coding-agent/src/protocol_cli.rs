@@ -1,4 +1,6 @@
-//! 解析协议日志的迁移、预演与回滚选项，将文件操作委托给 `kiana-server`。
+//! 列出外部助手候选，将协议日志迁移、预演与回滚委托给 `kiana-server`。
+
+mod assistants;
 
 use std::path::Path;
 
@@ -7,7 +9,7 @@ use kiana_server::protocol_migration::{migrate_logs, rollback_logs};
 
 use crate::cli::setup::Output;
 
-const USAGE: &str = "Usage: kiana protocol migrate [--dir <agentDir>] [--dry-run] [--rollback]";
+const USAGE: &str = "Usage: kiana protocol migrate [--dir <agentDir>] [--dry-run] [--rollback]\n       kiana protocol assistants  查看外部助手候选（只读，不启动）";
 
 pub(crate) fn run(args: &[String], agent_dir: &Path, output: &Output) -> i32 {
     if args
@@ -16,6 +18,13 @@ pub(crate) fn run(args: &[String], agent_dir: &Path, output: &Output) -> i32 {
     {
         output.write_line_stdout(USAGE);
         return 0;
+    }
+    if args.first().is_some_and(|arg| arg == "assistants") {
+        if args.len() != 1 {
+            output.write_line_stderr(USAGE);
+            return 1;
+        }
+        return assistants::list(output);
     }
     let result = (|| {
         let mut args = args.iter().map(String::as_str);

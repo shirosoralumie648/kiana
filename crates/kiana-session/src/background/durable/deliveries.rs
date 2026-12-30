@@ -86,6 +86,23 @@ impl DurableTaskJournal {
         taken
     }
 
+    /// The interactive Agent can display a receipt without taking it from the model queue.
+    pub(crate) fn pending_agent_commands(&self, sid: &str) -> Vec<(String, u64)> {
+        self.notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|n| {
+                n.parent_session_id == sid
+                    && n.tool == "bash"
+                    && n.work_id.is_none()
+                    && n.run_id.is_none()
+                    && notification_matches_scope(n, None, None)
+            })
+            .map(|n| (n.task_id.clone(), n.terminal_seq))
+            .collect()
+    }
+
     /// 当前待投递通知数量。
     pub fn pending_notifications(&self) -> usize {
         self.notifications

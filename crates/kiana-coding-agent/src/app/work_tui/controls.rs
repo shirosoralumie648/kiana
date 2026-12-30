@@ -48,9 +48,7 @@ impl Ui {
         let Some(link) = self.nav.link.clone() else {
             return draw;
         };
-        let pending = self.progress.action
-            + self.approvals.cards.len()
-            + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
+        let pending = progress::progress_counts(&self.progress_items()).needs;
         draw |= self
             .nav
             .update(

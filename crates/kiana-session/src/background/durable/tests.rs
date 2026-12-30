@@ -407,6 +407,17 @@ fn take_notifications_for_scope_isolates_works_and_unfocused_mode() {
     journal.enqueue_notification(work_b);
     journal.enqueue_notification(unscoped);
 
+    assert_eq!(
+        journal.pending_agent_commands("session-1"),
+        vec![("task_agents".to_string(), 1)]
+    );
+    assert!(journal.pending_agent_commands("other").is_empty());
+    assert_eq!(
+        journal.pending_notifications(),
+        3,
+        "viewing a receipt cannot drain it"
+    );
+
     // Focused on Work B: drains only task_b; task_a and task_agents stay queued.
     let taken_b = journal.take_notifications_for_scope("session-1", Some(2), Some("uid-2"));
     assert_eq!(taken_b.len(), 1);
@@ -417,6 +428,7 @@ fn take_notifications_for_scope_isolates_works_and_unfocused_mode() {
     let taken_agents = journal.take_notifications_for_scope("session-1", None, None);
     assert_eq!(taken_agents.len(), 1);
     assert_eq!(taken_agents[0].task_id, "task_agents");
+    assert!(journal.pending_agent_commands("session-1").is_empty());
     assert_eq!(journal.pending_notifications(), 1);
 
     // Focused on Work A: drains task_a.

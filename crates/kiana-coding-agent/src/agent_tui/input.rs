@@ -91,7 +91,11 @@ impl Ui {
         } else if ctrl_c {
             if self.draft.text.is_empty() && self.images.is_empty() {
                 if previous.is_some_and(|press| press.matches(Confirmation::Quit)) {
-                    self.exit = Some(Exit::Quit);
+                    if self.exit_unfinished() {
+                        self.exit = Some(Exit::Quit);
+                    } else {
+                        self.request_exit();
+                    }
                 } else {
                     self.confirm_key(Confirmation::Quit);
                 }
@@ -185,15 +189,26 @@ impl Ui {
             }
         };
         if let Some(answer) = answer {
-            let declined_without_reason = dialog.is_approval()
-                && answer["result"]["decision"] == "decline"
-                && answer["result"]["reason"]
-                    .as_str()
-                    .is_none_or(|reason| reason.trim().is_empty());
-            self.dialogs.pop_front();
-            if declined_without_reason && !self.session.continue_after_reject() {
-                self.stopped_by_reject = true;
+            let cancelled = answer["error"]["message"] == "cancelled";
+            let declined = answer["result"]["decision"] == "decline";
+            if dialog.is_approval() && (cancelled || declined) {
+                self.background.disable();
+                if cancelled
+                    && self.events.active()
+                    && self.background.owns_turn(self.events.turn_id())
+                {
+                    self.session.request_abort();
+                }
+                if declined
+                    && answer["result"]["reason"]
+                        .as_str()
+                        .is_none_or(|reason| reason.trim().is_empty())
+                    && !self.session.continue_after_reject()
+                {
+                    self.stopped_by_reject = true;
+                }
             }
+            self.dialogs.pop_front();
             if let Some(reply) = self.events.answer(&answer) {
                 rpc.send(&reply).await.map_err(|e| e.to_string())?;
             }

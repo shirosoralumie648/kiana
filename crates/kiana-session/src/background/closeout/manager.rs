@@ -1,6 +1,6 @@
 //! `BackgroundTaskManager` 的收尾策略入口：策略保存、启动拦截、摘要与停止。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use kiana_ai::http::{DispatchReceipt, HttpError, ModelDispatch};
@@ -19,6 +19,7 @@ pub(crate) struct CloseoutRegistry {
     sessions: HashMap<String, (u64, SessionCloseout)>,
     tasks: HashMap<String, TaskGrant>,
     next_generation: u64,
+    tests_and_builds: HashSet<String>,
     attempts: Arc<Mutex<ModelAttempts>>,
 }
 
@@ -92,11 +93,55 @@ pub(crate) async fn with_task_grant<F: std::future::Future>(
 }
 
 impl BackgroundTaskManager {
+    pub(crate) fn mark_test_or_build(&self, id: &str) {
+        self.inner
+            .closeout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tests_and_builds
+            .insert(id.to_owned());
+    }
+
+    /// Recorded only by the executing shell tool, never inferred from a persisted preview.
+    pub fn is_test_or_build(&self, id: &str) -> bool {
+        self.inner
+            .closeout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tests_and_builds
+            .contains(id)
+    }
+
     pub(crate) fn continue_task(
         &self,
         session_id: &str,
         task_id: &str,
         expires_at_ms: u64,
+    ) -> Result<(), BackgroundTaskError> {
+        self.set_task_choice(
+            session_id,
+            task_id,
+            CloseoutChoice::new(CloseoutPolicy::Continue).with_expires_at_ms(expires_at_ms),
+        )
+    }
+
+    pub(crate) fn finish_task_calls(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<(), BackgroundTaskError> {
+        self.set_task_choice(
+            session_id,
+            task_id,
+            CloseoutChoice::new(CloseoutPolicy::FinishStarted),
+        )
+    }
+
+    fn set_task_choice(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        choice: CloseoutChoice,
     ) -> Result<(), BackgroundTaskError> {
         let _control = self
             .inner
@@ -127,10 +172,7 @@ impl BackgroundTaskManager {
             })?;
         *task_state = Some((
             generation,
-            SessionCloseout::from_choice(
-                CloseoutChoice::new(CloseoutPolicy::Continue).with_expires_at_ms(expires_at_ms),
-                now_millis(),
-            ),
+            SessionCloseout::from_choice(choice, now_millis()),
         ));
         Ok(())
     }

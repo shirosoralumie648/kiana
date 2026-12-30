@@ -1,6 +1,28 @@
 use super::*;
 
 impl Ui {
+    pub(super) fn progress_shortcuts(&self, shortcuts: &mut Vec<Shortcut<'static>>) {
+        if self.page == Page::Progress
+            && !self.selected.is_empty()
+            && self.selected != "progress/completed-toggle"
+        {
+            let english = self.locale == crate::terminal_ui::locale::Locale::English;
+            shortcuts.insert(
+                1,
+                Shortcut::new(
+                    if english { "Space" } else { "空格" },
+                    if english { "Preview" } else { "预览" }.into(),
+                ),
+            );
+            if self.progress_question().is_some() || self.progress_running().is_some() {
+                shortcuts.insert(
+                    1,
+                    Shortcut::new("R", if english { "Reply" } else { "答复" }.into()),
+                );
+            }
+        }
+    }
+
     pub(super) fn page_body(&mut self, w: usize, h: usize, hits: &mut Hits<Target>) -> Vec<String> {
         let t = self.theme;
         let mut lines = vec![];
@@ -49,17 +71,38 @@ impl Ui {
                 self.measure_scroll(body.len(), cap);
                 lines.extend(viewport(&body, self.offset, cap).iter().cloned())
             }
-            Page::Document(..) | Page::Site(_) | Page::Dispatch | Page::Ticket(_) => {
+            Page::Document(..)
+            | Page::Site(_)
+            | Page::Dispatch
+            | Page::Ticket(_)
+            | Page::ProgressPreview(_) => {
                 let body = match &self.page {
                     Page::Document(_, text) => wrap(text, w),
+                    Page::ProgressPreview(key) => self
+                        .progress_visible_items()
+                        .iter()
+                        .find(|item| item.key == *key)
+                        .map(|item| self.preview(item, w))
+                        .unwrap_or_else(|| wrap("任务已变化，请返回列表。", w)),
                     Page::Dispatch => {
                         // A title or a clipped action alone is not a review.
                         // Make room for the project and first policy/warning.
                         self.card_painted = cap >= 4 && w >= visible_width("Enter 开始   Esc 放弃");
-                        if self.card_painted {
-                            dispatch::card_lines(t, self.card.as_ref(), w)
-                        } else {
+                        if !self.card_painted {
                             wrap("请放大终端核对派工卡。Esc 放弃。", w)
+                        } else if let Some(crate::app::work_tui::dispatch::Review::Running(
+                            review,
+                        )) = &self.card
+                        {
+                            let body = dispatch::running_lines(t, review, w);
+                            self.card_painted = !body.is_empty() && body.len() <= cap;
+                            if self.card_painted {
+                                body
+                            } else {
+                                wrap("请放大终端核对完整留言。Esc 放弃。", w)
+                            }
+                        } else {
+                            dispatch::card_lines(t, self.card.as_ref(), w)
                         }
                     }
                     Page::Ticket(id) => self
@@ -116,6 +159,15 @@ impl Ui {
         )];
         let guide = wrap(&f.help, w);
         let cap = (h / 3).clamp(1, 5);
+        let field_row = rows.len() + usize::from(h > 6) + guide.len() + usize::from(h > 5);
+        if !f.agenda_fits(
+            guide.len() <= cap
+                && field_row < h
+                && w >= 24
+                && guide.iter().all(|line| visible_width(line) <= w),
+        ) {
+            return vec![t.ink(Hint, &clip("请放大窗口核对完整安排", w))];
+        }
         if h > 6 {
             rows.push(String::new())
         }
@@ -350,7 +402,17 @@ impl Ui {
                 if active { Strong } else { Text },
                 &clip(&item.title, available),
             );
-            let tone = if item.tag.contains("需要你")
+            let tone = if self.page == Page::Progress {
+                use progress::ListStatus::*;
+                match item.progress {
+                    Some(Waiting) => Peach,
+                    Some(Review) => Blue,
+                    Some(Working) => Mint,
+                    Some(Failed) => Red,
+                    Some(Done) => Text,
+                    Some(Blocked | Paused | Unknown) | None => Hint,
+                }
+            } else if item.tag.contains("需要你")
                 || item.tag.contains("需处理")
                 || item.tag.contains("待你")
                 || item.tag.contains("验收")

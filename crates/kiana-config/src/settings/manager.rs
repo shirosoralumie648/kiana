@@ -43,6 +43,13 @@ impl std::fmt::Debug for SettingsManager {
     }
 }
 
+#[derive(Default)]
+struct ManagerContext {
+    audit_actor: Option<&'static str>,
+    watch_source: Option<SettingsWatchSource>,
+    isolated_cwd: Option<PathBuf>,
+}
+
 impl SettingsManager {
     // -- 构造 ---------------------------------------------------------------
 
@@ -108,9 +115,11 @@ impl SettingsManager {
             paths,
             policy,
             resolved_agent_dir.into(),
-            Some(ACTOR_CLI),
-            Some(watch_source),
-            None,
+            ManagerContext {
+                audit_actor: Some(ACTOR_CLI),
+                watch_source: Some(watch_source),
+                isolated_cwd: None,
+            },
         )
     }
 
@@ -191,9 +200,11 @@ impl SettingsManager {
             settings_paths,
             policy,
             resolved_agent_dir.into(),
-            Some(ACTOR_CLI),
-            Some(watch_source),
-            None,
+            ManagerContext {
+                audit_actor: Some(ACTOR_CLI),
+                watch_source: Some(watch_source),
+                isolated_cwd: None,
+            },
         )
     }
 
@@ -216,9 +227,7 @@ impl SettingsManager {
             SettingsPaths::default(),
             SettingsLoadPolicy::default(),
             kiana_core::config::get_agent_dir(),
-            None,
-            None,
-            None,
+            ManagerContext::default(),
         )
     }
 
@@ -229,10 +238,13 @@ impl SettingsManager {
         settings_paths: SettingsPaths,
         policy: SettingsLoadPolicy,
         agent_dir: PathBuf,
-        audit_actor: Option<&'static str>,
-        watch_source: Option<SettingsWatchSource>,
-        isolated_cwd: Option<PathBuf>,
+        context: ManagerContext,
     ) -> Self {
+        let ManagerContext {
+            audit_actor,
+            watch_source,
+            isolated_cwd,
+        } = context;
         let project_trusted = options.project_trusted.unwrap_or(false);
         let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
         let project = ProjectLayersLoad::read(
@@ -336,9 +348,10 @@ impl SettingsManager {
             SettingsPaths::default(),
             SettingsLoadPolicy::default(),
             agent_dir,
-            None,
-            None,
-            Some(cwd),
+            ManagerContext {
+                isolated_cwd: Some(cwd),
+                ..ManagerContext::default()
+            },
         ))
     }
 

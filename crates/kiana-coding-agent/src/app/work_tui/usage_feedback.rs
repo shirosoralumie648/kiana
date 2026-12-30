@@ -100,6 +100,9 @@ impl Ui {
         changed
     }
     pub(super) fn usage_review_check_size(&mut self, size: (usize, usize)) {
+        if let Some(form) = self.form.as_mut() {
+            form.check_agenda_size(size);
+        }
         if self.form.as_ref().is_some_and(Form::usage_reviewing) {
             self.handoff.usage_review_gate.check_size(size);
         }
@@ -126,6 +129,9 @@ impl Ui {
         }
     }
     pub(super) fn finish_usage_review_paint(&mut self, size: (usize, usize), active: bool) {
+        if let Some(form) = self.form.as_mut() {
+            form.finish_agenda_paint(size, active);
+        }
         let gate = &mut self.handoff.usage_review_gate;
         if gate.rendered && active {
             gate.painted(size);

@@ -192,6 +192,12 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   d.on('response',response=>{
     if(response.url()===pmUrl&&response.request().method()==='GET')desktopReads.push(response.status());
   });
+  // Claiming a wake clears the queued event. Observe the service worker's
+  // actual delivery without issuing a second claim or racing its ACK.
+  const wakes=[];
+  phone.on('response',response=>{
+    if(response.request().serviceWorker()&&response.url()===pmUrl+'/push?wake=2&partial=1')wakes.push(response);
+  });
   await p.getByRole('button',{name:'确认允许一次'}).tap();
   try{
     await d.locator('#decision').waitFor({state:'hidden',timeout:2000});
@@ -212,7 +218,9 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   assert.deepEqual([...new Set(signals)],['refresh']);
   assert.equal(readFileSync(join(site.cwd,'reviewed.md'),'utf8'),'approved');
   await waitFor(async()=> (await notifications()).some(n=>n.tab==='history'));
-  const delivery=await p.evaluate(async()=> (await fetch('/api/pm/push')).json());
+  assert.equal(wakes.length,1);
+  const delivery=await wakes[0].json();
+  assert.equal(delivery.wakeClaimed,true);
   assert.equal(delivery.event,'accepted');
   assert.equal(delivery.urgent,null,'resolved approvals no longer redirect deliveries to the review tab');
   assert.ok(!JSON.stringify(await notifications()).includes(objective));

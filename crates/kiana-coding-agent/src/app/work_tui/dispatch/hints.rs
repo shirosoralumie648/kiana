@@ -39,6 +39,9 @@ fn actions(view: &Value) -> Vec<Hint> {
         };
         return vec![("Y", confirm), discard];
     }
+    if view["runningFollowUp"].is_string() {
+        return vec![("Enter", "native.dispatch.send"), discard];
+    }
     let ticket = card["ticket"].is_string();
     let mut keys = Vec::new();
     if card["linked"] == true {
@@ -99,7 +102,7 @@ mod tests {
     use kiana_tui::text::visible_width;
 
     fn checklist() -> Value {
-        serde_json::json!({"policy": {}, "card": {
+        serde_json::json!({"comparisonAllowed": true, "policy": {}, "card": {
             "linked": true, "checkItems": [{"title": "README"}], "sources": [], "after": []
         }})
     }
@@ -111,6 +114,18 @@ mod tests {
         let row = draw_hints(actions(view), locale, Theme::Plain, (width, 0), &mut hits);
         assert!(visible_width(&row) <= width);
         (row, hits)
+    }
+
+    #[test]
+    fn host_must_allow_comparison_for_both_hints_and_keyboard() {
+        let mut view = checklist();
+        assert!(compare::eligible(&view));
+        for allowed in [Value::Bool(false), Value::Null] {
+            view["comparisonAllowed"] = allowed;
+            assert!(!compare::eligible(&view));
+            assert!(!actions(&view).iter().any(|(key, _)| *key == "U"));
+            assert!(actions(&view).iter().any(|(key, _)| *key == "Enter"));
+        }
     }
 
     #[test]

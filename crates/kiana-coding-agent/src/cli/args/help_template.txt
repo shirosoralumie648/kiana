@@ -52,6 +52,7 @@
 {bold_open}诊断{bold_close}
   {app} doctor [--json]          检查配置、凭据、沙箱和运行环境
   {app} doctor --bundle-preview  预览脱敏诊断包
+  {app} protocol assistants      查看外部助手和适配器的候选文件（不启动）
   {app} sessions doctor          只读检查会话文件
   {app} auth check --provider <名称>   检查渠道状态
   {app} stats                    查看会话统计

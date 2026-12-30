@@ -209,7 +209,7 @@ impl Ui {
         command: &str,
     ) -> Result<(), String> {
         match action {
-            Action::Quit if args.is_empty() => self.exit = Some(Exit::Quit),
+            Action::Quit if args.is_empty() => self.request_exit(),
             Action::Help => self.show_help(),
             Action::Init if args.is_empty() => return self.init_project(),
             Action::SetupGithub if args.is_empty() => return self.setup_github(),
@@ -373,6 +373,10 @@ impl Ui {
         name: &str,
         args: &str,
     ) -> Result<(), String> {
+        if name == "/tasks" && args.starts_with("closeout ") {
+            self.ensure_writable()?;
+            self.background.disable();
+        }
         let text = match name {
             "/status" | "/session" if args.is_empty() => self.session_summary(),
             "/context" if args == "history" || args.starts_with("history ") => {

@@ -42,7 +42,12 @@ pub async fn format_tasks(session: &AgentSession) -> Result<String, String> {
     if session.session_id() != session_id {
         return Ok("会话已切换，后台状态未知；请重新打开 /tasks。".to_owned());
     }
-    let base = format!("{fleet}\n\n{}", format_task_records(&records));
+    let mut base = format!("{fleet}\n\n{}", format_task_records(&records));
+    if !records.is_empty() {
+        base.push_str(
+            "\n/tasks closeout cancel <任务ID> 停止单项 · /tasks closeout 查看许可与回执",
+        );
+    }
     Ok(match section {
         Some(section) => format!("{base}\n\n{section}"),
         None => base,

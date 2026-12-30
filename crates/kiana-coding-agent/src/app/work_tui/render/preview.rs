@@ -247,10 +247,26 @@ impl Ui {
                     }
                 }
             }
-            Page::Progress if id.starts_with("approval/") || id.starts_with("ticket/") => {
+            Page::Progress | Page::ProgressPreview(_)
+                if id.starts_with("approval/") || id.starts_with("ticket/") =>
+            {
                 self.progress_preview(id, &mut pane)
             }
-            Page::Tasks | Page::Progress if let Ok(r) = self.board.run(id) => pane.run(r),
+            Page::Tasks | Page::Progress | Page::ProgressPreview(_)
+                if let Ok(r) = self.board.run(id) =>
+            {
+                if matches!(self.page, Page::ProgressPreview(_))
+                    && let Some(delivery) = r
+                        .stages
+                        .iter()
+                        .filter_map(|s| s.output())
+                        .max_by_key(|d| d.at)
+                {
+                    pane.heading(&format!("最近交付 · {}", delivery.author));
+                    pane.text(delivery.content());
+                }
+                pane.run(r);
+            }
             Page::Run(run) if let Ok((r, i)) = self.run_step(run) => pane.stage(r, i),
             Page::Owners(_)
                 if let Some((run, step)) = id.split_once('/')

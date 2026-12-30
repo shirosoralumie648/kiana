@@ -33,6 +33,8 @@ pub(crate) struct Editor {
     pub(crate) rejected: bool,
     // 整体清空（Ctrl+C）和手动删空要分开：前者取消原位编辑并恢复原文，后者按删除处理。
     cleared: bool,
+    // 预填、粘贴和历史内容即使经过编辑，也不能当作直接键入的本机操作。
+    directly_typed: bool,
 }
 
 impl Default for Editor {
@@ -45,6 +47,7 @@ impl Default for Editor {
             folds: Default::default(),
             rejected: false,
             cleared: true,
+            directly_typed: true,
         }
     }
 }
@@ -102,8 +105,13 @@ impl Editor {
             folds: Default::default(),
             rejected: text.len() > Self::LIMIT,
             cleared: false,
+            directly_typed: false,
             text,
         }
+    }
+
+    pub(crate) fn directly_typed(&self) -> bool {
+        self.directly_typed && !self.text.chars().any(char::is_control)
     }
 
     pub(crate) fn was_cleared(&self) -> bool {

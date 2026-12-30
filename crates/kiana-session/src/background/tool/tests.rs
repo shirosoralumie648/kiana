@@ -454,3 +454,69 @@ async fn cancelled_background_bash_keeps_bytes_received_before_cancel() {
         );
     }
 }
+
+#[test]
+fn tests_and_builds_are_finite_but_services_are_not_inferred_to_need_review() {
+    for cmd in [
+        "cargo test -p ui",
+        "cmake --build build",
+        "python -m pytest",
+        "npm run build",
+    ] {
+        assert!(expects_result(cmd));
+    }
+    for cmd in [
+        "sleep 40",
+        "npm run dev",
+        "npm test --watch",
+        "make serve",
+        "cargo build && npm run dev",
+        "cargo test; sleep 40",
+        "cargo test\nsleep 40",
+        "echo cargo test",
+        "codex exec",
+    ] {
+        assert!(!expects_result(cmd));
+    }
+}
+
+#[tokio::test]
+async fn command_classification_uses_full_execution_input_not_the_identical_first_lines() {
+    use crate::background::{BackgroundTaskOptions, MemoryTaskJournal, RecordingNotifier};
+    let root = tempfile::tempdir().unwrap();
+    let manager = BackgroundTaskManager::new(BackgroundTaskOptions::new(
+        root.path(),
+        Arc::new(MemoryTaskJournal::new()),
+        Arc::new(RecordingNotifier::new()),
+    ));
+    let tool = AgentTool {
+        name: "bash".to_owned(),
+        label: "bash".to_owned(),
+        description: "fixture".to_owned(),
+        parameters: serde_json::json!({"type":"object","properties":{}}),
+        constrained_sampling: None,
+        output_schema: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        replay: None,
+        execute: Arc::new(SharedExecutor),
+    };
+    let wrapped = wrap_bash_background(tool, Some(manager.clone()), "session".to_owned());
+    for (command, eligible) in [("cargo test", true), ("cargo test\nnpm run dev", false)] {
+        let result = wrapped
+            .execute
+            .execute(
+                "call",
+                serde_json::json!({"command":command,"background":true}),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let id = result.details["taskId"].as_str().unwrap();
+        let record = manager.task(id).await.unwrap().unwrap();
+        assert_eq!(record.description.as_deref(), Some("cargo test"));
+        assert_eq!(manager.is_test_or_build(id), eligible);
+        manager.cancel(id).await.unwrap();
+    }
+}

@@ -293,6 +293,9 @@ impl Ui {
         if editing {
             return self.save_queued_edit(&key, &input);
         }
+        if self.submit_typed_agenda(&input, None)? {
+            return Ok(());
+        }
         if self.route_team(&input)? {
             self.finish_send_draft(&key, editing);
             self.offset = 0;

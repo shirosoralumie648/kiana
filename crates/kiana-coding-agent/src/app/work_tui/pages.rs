@@ -1,5 +1,22 @@
 use super::*;
 
+impl Item {
+    pub(super) fn new(
+        key: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        tag: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            detail: detail.into(),
+            tag: tag.into(),
+            progress: None,
+        }
+    }
+}
+
 pub(super) fn phase(s: Phase) -> &'static str {
     match s {
         Phase::Queued => "待执行",
@@ -187,7 +204,7 @@ impl Ui {
     fn activity_items(&self) -> Vec<Item> {
         let mut items = vec![];
         match &self.page {
-            Page::Progress => return self.progress_items(),
+            Page::Progress => return self.progress_visible_items(),
             Page::Tasks => {
                 for r in self.board.runs.iter().rev() {
                     let state = r.status();
@@ -284,6 +301,7 @@ impl Ui {
     pub(super) fn page_title(&self) -> String {
         match &self.page {
             Page::Progress => progress::progress_title(self.locale, &self.progress_items()),
+            Page::ProgressPreview(_) => "任务预览".into(),
             Page::Dispatch => "派工卡   /   尚未启动".into(),
             Page::Ticket(_) => "工单详情   /   交接卡".into(),
             Page::Tasks => format!(

@@ -50,7 +50,7 @@ fn shell_tail(output: &str, count: usize) -> Vec<&str> {
 
 pub(super) fn append(item: &Value, t: Theme, width: usize, lines: &mut Vec<String>) {
     let width = width.saturating_sub(3);
-    if width == 0 {
+    if width == 0 || item["backgroundLaunch"] == true {
         return;
     }
     let mut push = |s: &str| lines.push(format!("   {}", t.ink(Hint, &clip(s, width))));
