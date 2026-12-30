@@ -34,6 +34,23 @@ pub(crate) async fn public(
     }
     let mut quota_notice = None;
     let response = match (req.method(), path.as_str()) {
+        (Method::Get | Method::Post, "/api/pm/handoff") => {
+            crate::service::console_data::authorize(req, user, origin)?;
+            if req.headers().get("X-Kiana-Account")?.as_deref() != Some(user.account_id.as_str()) {
+                return Err(DENIED);
+            }
+            let sid = crate::domain::digest(
+                &cookie(req, crate::service::auth::COOKIE)?.ok_or(UNAUTHORIZED)?,
+            );
+            let mut value = if req.method() == Method::Get {
+                json!({"op":"list"})
+            } else {
+                body::<serde_json::Value>(req, 20 * 1024).await?
+            };
+            let object = value.as_object_mut().ok_or(INVALID)?;
+            object.insert("session".into(), sid.into());
+            internal(env, user, "/pm/handoff", Some(stringify_native(&value))).await
+        }
         (Method::Get, "/api/pm/history" | "/api/pm/history/export") => {
             let url = req.url()?;
             let path = &url[url::Position::BeforePath..];
@@ -79,11 +96,21 @@ pub(crate) async fn public(
             // Complete model inference outside the account write lock.
             // Recheck the revision before applying any model suggestion.
             let proposal = if matches!(action.action, core::Action::Message { .. }) {
+                let session = if user.device_id.is_none() {
+                    Some(crate::domain::digest(
+                        &cookie(req, crate::service::auth::COOKIE)?.ok_or(UNAUTHORIZED)?,
+                    ))
+                } else {
+                    None
+                };
+                let transfer = req.headers().get("X-Kiana-Draft-Handoff")?;
                 let mut reply = internal(
                     env,
                     user,
                     "/pm/plan",
-                    Some(stringify_native(&json!(action))),
+                    Some(stringify_native(
+                        &json!({"action":action,"session":session,"handoff":transfer}),
+                    )),
                 )
                 .await?;
                 if reply.status_code() != 200 {
@@ -491,13 +518,39 @@ impl Account {
         snapshot
     }
     pub(super) async fn pm_plan(&self, mut req: Request, account: &str) -> Api {
-        let command = serde_json::from_str::<core::Request>(&req.text().await?)?;
+        #[derive(Deserialize)]
+        struct PlanInput {
+            action: core::Request,
+            session: Option<String>,
+            handoff: Option<String>,
+        }
+        let input: PlanInput = serde_json::from_value(
+            kiana_json::parse_native(&req.text().await?).map_err(|_| INVALID)?,
+        )?;
+        let command = input.action;
         let _guard = self.pm_lock.lock().await;
+        if !super::pm_history::operation_id(&command.id) {
+            return Err(INVALID);
+        }
+        if input.session.is_none() && input.handoff.is_some() {
+            return Err(DENIED);
+        }
+        // A retry after a lost receipt can outlive the transfer. A completed
+        // request only returns the existing result, never another plan.
         let desk = self.load().await?;
         if desk.duplicate(&command.id)
             || self.plan_status(&command.id).await?.as_deref() == Some("completed")
         {
+            // Recover if the original result was committed but updating the
+            // transfer receipt failed before the caller got a response.
+            let _ = crate::service::db::run(&self.env.d1("DB")?,
+                "UPDATE pm_draft_handoffs SET state='sent',text='' WHERE account_id=?1 AND request_id=?2 AND state='sending'",
+                &[account.into(), command.id.as_str().into()]).await;
             return json(json!({"duplicate":true}));
+        }
+        if let Some(session) = input.session.as_deref() {
+            self.handoff_before_plan(account, session, input.handoff.as_deref(), &command.id)
+                .await?;
         }
         self.plan_begin(&command.id).await?;
         let Some(model) = self.planner_model(&desk).await else {
@@ -649,6 +702,10 @@ impl Account {
         }
         if let Some(operation) = planned_operation {
             let _ = self.plan_finish(&operation).await;
+            // Failure leaves the handoff in the conservative sending state.
+            let _ = crate::service::db::run(&self.env.d1("DB")?,
+                "UPDATE pm_draft_handoffs SET state='sent',text='' WHERE account_id=?1 AND request_id=?2 AND state='sending'",
+                &[account.into(), operation.as_str().into()]).await;
         }
         if desk
             .tickets

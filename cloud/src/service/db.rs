@@ -63,6 +63,13 @@ pub async fn prune(db: &D1Database) -> Api<()> {
             std::slice::from_ref(&expiry),
         )?);
     }
+    queries.push(stmt(
+        db,
+        "UPDATE pm_draft_handoffs SET text='' WHERE expires_at<=? AND text<>''",
+        std::slice::from_ref(&expiry),
+    )?);
+    queries.push(stmt(db, "DELETE FROM pm_draft_handoffs WHERE expires_at<=? AND state IN ('offered','claimed','revoked')", std::slice::from_ref(&expiry))?);
+    queries.push(stmt(db, "DELETE FROM pm_draft_session_submissions WHERE NOT EXISTS(SELECT 1 FROM browser_sessions b WHERE b.digest=pm_draft_session_submissions.session AND b.account_id=pm_draft_session_submissions.account_id AND b.expires_at>?)", std::slice::from_ref(&expiry))?);
     db.batch(queries).await?;
     Ok(())
 }

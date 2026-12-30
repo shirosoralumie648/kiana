@@ -114,6 +114,7 @@ pub(super) fn authorized_path(path: &str) -> bool {
             | "/api/devices"
             | "/api/mesh/relay"
             | "/api/pm"
+            | "/api/pm/handoff"
             | "/api/pm/watch"
             | "/api/pm/reminders"
             | "/api/pm/push"
