@@ -56,6 +56,26 @@ impl Events {
             output.push(unavailable(id));
             return;
         };
+        if let Dialog::Approval(tool_id, _, _) = &dialog
+            && let Some(tool) = self.tools.get_mut(tool_id)
+            && let Some(original) = tool.pending_edit.take()
+        {
+            // approval() matched either canonical builtin arguments or the raw extension input.
+            if event["builtin"] == false {
+                let mut item = dynamic_tool(tool_id, &tool.name, &original);
+                if let Some(step) = tool.item["scriptStep"].as_u64() {
+                    item["scriptStep"] = json!(step);
+                }
+                tool.args = original;
+                tool.item = item;
+            } else if event["cwd"] == self.cwd
+                && let Some(changes) = file_changes(&tool.name, &tool.args, &self.cwd)
+            {
+                tool.item["changes"] = changes;
+            }
+            let item = tool.item.clone();
+            output.push(self.item(&item, false));
+        }
         self.pending.insert(id.to_owned(), dialog);
         packet["id"] = json!(id);
         output.push(packet);
@@ -70,9 +90,15 @@ impl Events {
             let id = event["id"].as_str()?;
             return Some((self.command_approval(event, id)?, Dialog::WorkerCommand));
         }
+        let builtin = event["builtin"] != false;
         let (id, tool) = self.tools.iter().find(|(id, tool)| {
+            let expected = if builtin {
+                &tool.args
+            } else {
+                tool.pending_edit.as_ref().unwrap_or(&tool.args)
+            };
             tool.name.eq_ignore_ascii_case(name)
-                && tool.args == *args
+                && expected == args
                 && !self
                     .pending
                     .values()
@@ -82,8 +108,12 @@ impl Events {
         let reason = &event["decisionReason"];
         // Older hosts omit provenance; only an explicit `false` marks an
         // extension/host override with a different argument schema.
-        let builtin = event["builtin"] != false;
-        let mut request = match tool.item["type"].as_str()? {
+        let kind = if !builtin && tool.pending_edit.is_some() {
+            "dynamicToolCall"
+        } else {
+            tool.item["type"].as_str()?
+        };
+        let mut request = match kind {
             "commandExecution" => self.command_approval(event, id)?,
             // Only offer a decision for this exact live network call. A
             // translated select title cannot stand in for its arguments.

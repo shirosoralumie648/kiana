@@ -19,28 +19,25 @@ impl Core {
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
+        self.refusal_for_target(engine, request, hook_allowed, tool_call, signal, true)
+            .await
+    }
+
+    pub(super) async fn refusal_for_target(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        hook_allowed: bool,
+        tool_call: Option<(&str, &ToolArguments)>,
+        signal: Option<&CancellationToken>,
+        session_tool: bool,
+    ) -> Option<String> {
         let decision = self.tool_permission_decision(engine, request);
         // 用户明确拒绝过的稳定效果：这次只按当前目标、动作和参数重新问一次，
         // 不沿用 --yes、PermissionRequest hook 或会话允许的自动放行。
         let denied_effect = self.denied_effect_match(request);
         let force_once = denied_effect.is_some();
-        let decision = match (denied_effect.clone(), decision) {
-            (Some(matched), PermissionDecision::Allow { .. }) => {
-                let text = matched.describe();
-                PermissionDecision::Ask {
-                    prompt: text.clone(),
-                    reason: text,
-                }
-            }
-            (Some(matched), PermissionDecision::Ask { prompt, reason }) => {
-                let text = matched.describe();
-                PermissionDecision::Ask {
-                    prompt: format!("{prompt}\n{text}"),
-                    reason: format!("{reason}\n{text}"),
-                }
-            }
-            (_, decision) => decision,
-        };
+        let decision = decision_after_denial(denied_effect.as_ref(), decision);
         let requires_approval = decision.is_ask();
         let space_once = self.is_high_risk_space_approval(request);
         if requires_approval {
@@ -84,6 +81,10 @@ impl Core {
                     }
                 }
             }
+            // 失败属于工具反馈，不记录用户拒绝。扩展自己构造的独立工具不共享会话读记录。
+            if session_tool && let Some(reason) = self.edit_block(request, signal).await {
+                return Some(reason);
+            }
             // 会话内建 `memory` 工具对每条写入意图有独立的门状态机（autoApproveSources、
             // requireApproval、Session 级 AllowAlways、无 UI 拒绝文案），因此通用入口保留
             // 安全地板、显式 `Deny` 与 hook，把 `Ask` 交给 `MemoryToolExecute` 精细审批。
@@ -120,6 +121,9 @@ impl Core {
                 .await;
         }
         if let Some(matched) = final_match.filter(|_| newly_denied) {
+            if session_tool && let Some(reason) = self.edit_block(final_request, signal).await {
+                return Some(reason);
+            }
             let text = matched.describe();
             let decision = PermissionDecision::Ask {
                 prompt: text.clone(),
@@ -130,6 +134,27 @@ impl Core {
                 .await;
         }
         None
+    }
+
+    async fn edit_block(
+        &self,
+        request: &PermissionRequest,
+        signal: Option<&CancellationToken>,
+    ) -> Option<String> {
+        if !request.builtin || request.remote || request.tool_name != "edit" {
+            return None;
+        }
+        kiana_tools::edit::preflight::check(
+            self.execution_policy(),
+            &self.read_state,
+            &self.session_id(),
+            &request.args,
+            self.read_path_filter(false),
+            signal,
+        )
+        .await
+        .err()
+        .map(|reason| reason.to_string())
     }
 
     pub(super) async fn apply_approved_input(
@@ -184,6 +209,29 @@ impl Core {
             args.set(input);
         }
         None
+    }
+}
+
+fn decision_after_denial(
+    denied_effect: Option<&crate::denied_effects::DeniedEffectMatch>,
+    decision: PermissionDecision,
+) -> PermissionDecision {
+    match (denied_effect, decision) {
+        (Some(matched), PermissionDecision::Allow { .. }) => {
+            let text = matched.describe();
+            PermissionDecision::Ask {
+                prompt: text.clone(),
+                reason: text,
+            }
+        }
+        (Some(matched), PermissionDecision::Ask { prompt, reason }) => {
+            let text = matched.describe();
+            PermissionDecision::Ask {
+                prompt: format!("{prompt}\n{text}"),
+                reason: format!("{reason}\n{text}"),
+            }
+        }
+        (_, decision) => decision,
     }
 }
 

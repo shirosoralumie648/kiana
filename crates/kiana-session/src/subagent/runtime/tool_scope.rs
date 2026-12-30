@@ -64,3 +64,42 @@ impl SubagentRuntime {
             .await
     }
 }
+
+impl From<&SubagentRuntime> for SubagentToolApproval {
+    fn from(runtime: &SubagentRuntime) -> Self {
+        Self {
+            broker: runtime.options.approval_broker.clone(),
+            binding: runtime.options.approval_binding.clone(),
+            edit_check: runtime.edit_check.clone(),
+        }
+    }
+}
+
+impl SubagentToolApproval {
+    pub(super) async fn check_edit(
+        &self,
+        request: &PermissionRequest,
+        signal: Option<&CancellationToken>,
+    ) -> Result<(), SubagentError> {
+        if request.builtin
+            && !request.remote
+            && request.tool_name == "edit"
+            && let Some(check) = &self.edit_check
+        {
+            kiana_tools::edit::preflight::check(
+                check.policy.clone(),
+                &check.registry,
+                &check.scope_id,
+                &request.args,
+                check.allow_read.clone(),
+                signal,
+            )
+            .await
+            .map_err(|block| SubagentError::ToolFailed {
+                tool: request.tool_name.clone(),
+                message: block.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+}

@@ -52,6 +52,15 @@ struct Tool {
     args: Value,
     output: String,
     declined: bool,
+    // Until provenance is known, keep the original input for same-name custom tools.
+    pending_edit: Option<Value>,
+}
+
+fn dynamic_tool(id: &str, name: &str, args: &Value) -> Value {
+    json!({
+        "type":"dynamicToolCall","id":id,"namespace":"kiana","tool":name,
+        "status":"inProgress","arguments":args,"contentItems":null,"success":null,"durationMs":null
+    })
 }
 
 enum Dialog {
@@ -289,6 +298,9 @@ impl Events {
             false
         });
         for (_, mut tool) in std::mem::take(&mut self.tools) {
+            if tool.pending_edit.is_some() {
+                output.push(self.item(&tool.item, false));
+            }
             tool.item["status"] = json!("failed");
             output.push(self.item(&tool.item, true));
         }
@@ -450,16 +462,15 @@ impl Events {
             self.memory_context = true;
         }
         self.announced.remove(id);
-        // The scheduler emits raw input before the tool normalizes provider
-        // aliases. Match the same canonical arguments used by the policy hook.
-        let mut args = event["args"].clone();
-        let prepared = match name {
-            "edit" => kiana_tools::edit::prepare_edit_arguments(&mut args),
-            "apply_patch" => kiana_tools::prepare_apply_patch_arguments(&mut args),
-            _ => None,
-        };
-        let args = prepared.unwrap_or(args);
-        let mut item = if let Some(command) = shell_command(name, &args) {
+        let live_edit = name.eq_ignore_ascii_case("edit") && !self.cwd.is_empty();
+        let (args, pending_edit) = preview::prepare_input(name, &event["args"], live_edit);
+        let mut item = if pending_edit.is_some() {
+            json!({"type":"fileChange","id":id,"status":"inProgress","changes":[{
+                "path":args["path"],"kind":{"type":"update","move_path":null},"diff":null
+            }]})
+        } else if live_edit {
+            dynamic_tool(id, name, &args)
+        } else if let Some(command) = shell_command(name, &args) {
             json!({
                 "type":"commandExecution","id":id,"command":command,"cwd":self.cwd,
                 "source":"agent","status":"inProgress","pluginId":null,"scriptPath":null,
@@ -469,15 +480,14 @@ impl Events {
         } else if let Some(changes) = file_changes(name, &args, &self.cwd) {
             json!({"type":"fileChange","id":id,"changes":changes,"status":"inProgress"})
         } else {
-            json!({
-                "type":"dynamicToolCall","id":id,"namespace":"kiana","tool":name,
-                "status":"inProgress","arguments":args,"contentItems":null,"success":null,"durationMs":null
-            })
+            dynamic_tool(id, name, &args)
         };
         if let Some(step) = script_step {
             item["scriptStep"] = json!(step);
         }
-        output.push(self.item(&item, false));
+        if pending_edit.is_none() {
+            output.push(self.item(&item, false));
+        }
         self.tools.insert(
             id.to_owned(),
             Tool {
@@ -486,6 +496,7 @@ impl Events {
                 args,
                 output: String::new(),
                 declined: false,
+                pending_edit,
             },
         );
     }
@@ -521,6 +532,11 @@ impl Events {
         let Some(mut tool) = self.tools.remove(id) else {
             return;
         };
+        if tool.pending_edit.is_some() {
+            // No prompt (preflight failure or automatic approval). Use only the
+            // actual result below. Never reconstruct a proposed patch from disk.
+            output.push(self.item(&tool.item, false));
+        }
         let result = &event["result"];
         let text = content(result);
         if let Some(archive) = result["details"]

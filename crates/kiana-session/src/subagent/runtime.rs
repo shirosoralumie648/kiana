@@ -452,6 +452,7 @@ pub struct SubagentRuntime {
     tool_pool: ToolPool,
     permissions: SubagentPermissionContext,
     tool_hooks: Option<SubagentToolHooks>,
+    edit_check: Option<sandbox::WorkerEditCheck>,
     transcript: Mutex<SubagentTranscript>,
     terminal: TerminalCell,
     usage: Mutex<UsageAccumulator>,
@@ -714,16 +715,15 @@ impl SubagentRuntime {
             parent.parent_permission_engine.as_deref(),
             transcript.child_session_id(),
         );
-        let effective_mode = permissions.mode();
-        let tool_pool = if let Some(snapshot) = &parent.sandbox_snapshot
-            && (remapped
-                || effective_mode == PermissionMode::ReadOnly
-                || effective_mode != parent.permission_mode)
-        {
-            snapshot.rebuild_tools(&parent, tool_pool, &permissions, confinement, remapped)
-        } else {
-            tool_pool
-        };
+        let scope_id = format!("subagent:{}", transcript.child_session_id());
+        let (tool_pool, edit_check) = sandbox::bind_tools(
+            &parent,
+            tool_pool,
+            &permissions,
+            confinement,
+            remapped,
+            &scope_id,
+        );
         let tool_pool = archive::bind(&mut parent, tool_pool, &transcript);
         let tool_hooks = parent.run_hook.clone().map(|run| {
             let agent_id = transcript.child_session_id();
@@ -745,10 +745,7 @@ impl SubagentRuntime {
         let prompt_cache_sharing =
             options.fork && options.share_prompt_cache && parent.provider_capabilities.prompt_cache;
         let budget = TokenBudget::new(options.token_budget);
-        let worker_tools = crate::background::worker::WorkerTools::new(format!(
-            "subagent:{}",
-            transcript.child_session_id()
-        ));
+        let worker_tools = crate::background::worker::WorkerTools::new(scope_id);
         let receipt_signer = receipt_signer.map(|signer| {
             let context = crate::receipt::ReceiptContext::for_session(
                 &parent.parent_session_id,
@@ -767,6 +764,7 @@ impl SubagentRuntime {
             tool_pool,
             permissions,
             tool_hooks,
+            edit_check,
             transcript: Mutex::new(transcript),
             terminal: TerminalCell::new(),
             usage: Mutex::new(UsageAccumulator::new()),
@@ -1200,7 +1198,7 @@ impl SubagentRuntime {
             None,
         );
         let result = self
-            .execute_in_worker_scope(SubagentToolApproval::from(&self.options), execution)
+            .execute_in_worker_scope(SubagentToolApproval::from(self), execution)
             .await;
         self.scope_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1313,7 +1311,7 @@ impl SubagentRuntime {
         .unwrap_or_else(|| self.parent.cwd.clone());
         let request =
             PermissionRequest::from_tool_call_with(tool_name, &permission_args, &cwd, builtin);
-        let approval = SubagentToolApproval::from(&self.options);
+        let approval = SubagentToolApproval::from(self);
         let policy_approval = hook_ask.is_none();
         let approval_reason = match self.permissions.evaluate(&request) {
             SubagentPermissionDecision::Allow { .. } => {
@@ -1606,6 +1604,7 @@ impl SubagentToolCall<'_> {
         (prompt, reason, policy_approval): (String, String, bool),
         on_failure: impl Fn(String),
     ) -> Result<ApprovedToolExecution, SubagentError> {
+        approval.check_edit(request, self.signal).await?;
         let broker = approval.broker.as_ref().ok_or_else(|| {
             self.permission_denied(format!(
                 "requires approval, but the approval broker is not available: {reason}"
@@ -1702,15 +1701,7 @@ impl SubagentToolCall<'_> {
 pub(super) struct SubagentToolApproval {
     broker: Option<ApprovalBrokerHandle>,
     binding: Option<ApprovalBinding>,
-}
-
-impl From<&SubagentRuntimeOptions> for SubagentToolApproval {
-    fn from(options: &SubagentRuntimeOptions) -> Self {
-        Self {
-            broker: options.approval_broker.clone(),
-            binding: options.approval_binding.clone(),
-        }
-    }
+    edit_check: Option<sandbox::WorkerEditCheck>,
 }
 
 pub(super) struct ApprovedToolExecution {

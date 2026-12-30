@@ -306,13 +306,20 @@ fn file_dialog(files: &[(&str, &str)], tool: &str, args: Value) -> (tempfile::Te
         "type":"tool_execution_start","toolCallId":"call-1","toolName":tool,"args":args.clone()
     }));
     let mut feed = Feed::default();
-    feed.update("item/started", &start[0]["params"]);
+    for packet in start {
+        feed.update("item/started", &packet["params"]);
+    }
     let event = json!({
         "type":"extension_ui_request","method":"permission_card","id":"approve",
         "toolName":tool,"args":args,"cwd":cwd,"decisionReason":"Ask"
     });
     let request = client.event(&event);
-    let dialog = Dialog::new(&request[0], &event, &feed, cwd, Locale::default()).unwrap();
+    let (approval, items) = request.split_last().unwrap();
+    for item in items {
+        assert_eq!(item["method"], "item/started");
+        feed.update("item/started", &item["params"]);
+    }
+    let dialog = Dialog::new(approval, &event, &feed, cwd, Locale::default()).unwrap();
     (dir, dialog)
 }
 
