@@ -181,7 +181,7 @@ impl Core {
             let reminder = plan_prompt::reminder(
                 &settings,
                 &plan,
-                &declared,
+                declared,
                 relevance == plan_reminder::Relevance::Active,
                 self.is_unattended(),
             );
@@ -189,7 +189,7 @@ impl Core {
             let extra = notes.reminder.observe_request(
                 &settings,
                 &plan,
-                &declared,
+                declared,
                 user_messages,
                 relevance,
             );

@@ -115,7 +115,7 @@ fn read_batch_response(
     output.read_exact(&mut bytes)?;
     let mut terminator = [0];
     output.read_exact(&mut terminator)?;
-    if terminator != [b'\n'] {
+    if terminator != *b"\n" {
         return Err(CheckpointError::Metadata("invalid batch terminator".into()));
     }
     Ok(bytes)

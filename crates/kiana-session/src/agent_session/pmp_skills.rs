@@ -13,7 +13,7 @@ mod evidence;
 mod store;
 mod trial;
 
-use board::{Board, Entry, PairResult, Proof, RetentionPlan, Score, Status, Version};
+use board::{Board, Entry, Proof, RetentionPlan, Score, Status, Version};
 use dependencies::Binding;
 use store::Repository;
 

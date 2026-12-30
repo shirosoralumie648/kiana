@@ -88,10 +88,12 @@ impl WorkspaceProvenanceTracker {
         fallback_context: ProvenanceContext,
     ) -> Vec<FileProvenanceRecord> {
         self.finish_with_history(
-            tool_name,
+            ToolEvidence {
+                tool_name,
+                args,
+                result_details,
+            },
             tool_call_id,
-            args,
-            result_details,
             is_error,
             fallback_context,
             None,
@@ -100,14 +102,13 @@ impl WorkspaceProvenanceTracker {
 
     pub(super) fn finish_with_history(
         &self,
-        tool_name: &str,
+        evidence: ToolEvidence<'_>,
         tool_call_id: &str,
-        args: &JsonValue,
-        result_details: &JsonValue,
         is_error: bool,
         fallback_context: ProvenanceContext,
         history: Option<&mut Option<Vec<ToolFileChange>>>,
     ) -> Vec<FileProvenanceRecord> {
+        let tool_name = evidence.tool_name;
         let key = capture_key(tool_call_id, &fallback_context);
         let pending = lock(&self.pending_calls).remove(&key);
         if pending.is_none() && !tool_name.eq_ignore_ascii_case("read") {
@@ -124,7 +125,11 @@ impl WorkspaceProvenanceTracker {
             if is_error {
                 return Vec::new();
             }
-            for target in extract_structured_tool_targets(tool_name, args, Some(result_details)) {
+            for target in extract_structured_tool_targets(
+                tool_name,
+                evidence.args,
+                Some(evidence.result_details),
+            ) {
                 let Ok(relative) =
                     normalize_workspace_relative(&self.workdir, Path::new(&target.path))
                 else {
@@ -155,15 +160,7 @@ impl WorkspaceProvenanceTracker {
                 self.release_mutator(&key);
                 return Vec::new();
             }
-            return self.record_structured(
-                tool_name,
-                args,
-                result_details,
-                pending,
-                &key,
-                context,
-                history,
-            );
+            return self.record_structured(evidence, pending, &key, context, history);
         }
 
         if pending.as_ref().is_some_and(|capture| capture.is_black_box)
@@ -220,9 +217,11 @@ impl WorkspaceProvenanceTracker {
 
     fn record_structured(
         &self,
-        tool_name: &str,
-        args: &JsonValue,
-        result_details: &JsonValue,
+        ToolEvidence {
+            tool_name,
+            args,
+            result_details,
+        }: ToolEvidence<'_>,
         pending: Option<PendingToolCapture>,
         key: &str,
         context: ProvenanceContext,

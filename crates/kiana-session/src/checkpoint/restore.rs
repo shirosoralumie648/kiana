@@ -360,13 +360,13 @@ fn restore_one_with_sync(
     entry: Option<&TreeEntry>,
     batch: &mut Option<BatchReader>,
     relative: &str,
-    contents: Option<Option<Vec<u8>>>,
-    retain_in: Option<&Path>,
+    plan: &mut RestorePlan,
     report: &mut RestoreReport,
     sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
 ) -> Result<(), CheckpointError> {
     let workdir = git.workdir;
-    let bytes = match contents {
+    let retain_in = plan.retain_in.get(relative).map(PathBuf::as_path);
+    let bytes = match plan.history_contents.remove(relative) {
         Some(bytes) => bytes,
         None => match entry {
             Some(entry) => {

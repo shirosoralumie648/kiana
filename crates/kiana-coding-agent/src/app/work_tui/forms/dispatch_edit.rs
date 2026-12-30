@@ -40,7 +40,7 @@ impl Form {
                 Field::text("修改内容或批注", ""),
                 Field::choices("移动到此条之前", "", destinations),
             ],
-            Edit::DispatchEdit,
+            Edit::Dispatch,
             None,
         )
     }

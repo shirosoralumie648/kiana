@@ -30,7 +30,7 @@ pub(super) fn ensure_live(root: &Path, data: &Waits, id: u32) -> Result<(), Stri
 fn read_history(root: &Path, id: u32, profile: &str) -> Result<ReplyWait, String> {
     let bytes = private_bytes(&path(root, id), BYTES).map_err(|_| "无法读取这条归档记录。")?;
     let data: Waits = serde_json::from_slice(&bytes).map_err(|_| "归档记录损坏。")?;
-    if !matches!(data.schema_version, 2 | 3 | 4)
+    if !matches!(data.schema_version, 2..=4)
         || data.profile != profile
         || data.waits.len() != 1
         || data.waits[0].id != id

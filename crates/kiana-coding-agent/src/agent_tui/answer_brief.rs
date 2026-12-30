@@ -132,8 +132,7 @@ fn limitation_excerpt(text: &str, marker: &str) -> String {
 fn sentence_start_before(text: &str, before: usize) -> usize {
     text[..before]
         .char_indices()
-        .filter(|(index, ch)| is_sentence_punctuation(text, *index, *ch))
-        .last()
+        .rfind(|(index, ch)| is_sentence_punctuation(text, *index, *ch))
         .map_or(0, |(index, ch)| index + ch.len_utf8())
 }
 

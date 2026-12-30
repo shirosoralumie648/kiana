@@ -5,6 +5,12 @@ use serde_json::Value;
 use super::BatchError;
 use super::store::{BatchItemStatus, BatchManualSettlement, BatchStore, confirm_received, now_ms};
 
+pub(crate) struct VerifiedBill<'a> {
+    pub cost_usd: f64,
+    pub tokens: u64,
+    pub source: &'a str,
+}
+
 impl BatchStore {
     /// Records a user's verified final bill without starting another attempt.
     pub fn settle_accounting(
@@ -13,9 +19,11 @@ impl BatchStore {
         index: usize,
         attempt: u32,
         agent_id: &str,
-        cost_usd: f64,
-        tokens: u64,
-        source: &str,
+        VerifiedBill {
+            cost_usd,
+            tokens,
+            source,
+        }: VerifiedBill<'_>,
     ) -> Result<(), BatchError> {
         let _claim = self
             .claim(batch_id)

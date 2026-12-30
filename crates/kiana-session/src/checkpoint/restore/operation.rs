@@ -2,6 +2,8 @@
 
 use super::*;
 
+type PreparedRestore = (CheckpointMetadata, Vec<String>, BTreeMap<String, TreeEntry>);
+
 enum RestoreEvidence<'a> {
     Latest(&'a AgentWriteLedger),
     Branch(&'a history::RestoreHistory),
@@ -182,8 +184,7 @@ impl CheckpointManager {
         &self,
         git: &GitRunner<'_>,
         commit: Option<&str>,
-    ) -> Result<(CheckpointMetadata, Vec<String>, BTreeMap<String, TreeEntry>), CheckpointError>
-    {
+    ) -> Result<PreparedRestore, CheckpointError> {
         let index_guard = self
             .operation_lock
             .lock()
@@ -270,15 +271,13 @@ fn apply_plan(
         }
         report.transaction.backups.push(backup);
     }
-    let to_restore = plan.to_restore;
-    for relative in to_restore {
+    for relative in std::mem::take(&mut plan.to_restore) {
         if let Err(error) = restore_one_with_sync(
             git,
             snapshot.get(&relative),
             &mut batch,
             &relative,
-            plan.history_contents.remove(&relative),
-            plan.retain_in.get(&relative).map(PathBuf::as_path),
+            &mut plan,
             &mut report,
             |file| sync_file(file),
         ) {
