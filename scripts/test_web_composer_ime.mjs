@@ -7,6 +7,7 @@ import vm from 'node:vm';
 const root = join(import.meta.dirname, '..');
 const paths = {
   cloud: 'cloud/web/pm.js',
+  conversation: 'cloud/web/pm-conversation.js',
   desk: 'crates/kiana-server/src/daemon/desk/desk.js',
   team: 'crates/kiana-server/src/daemon/desk/team.js',
   ide: 'ide/extension/media/panel.js',
@@ -73,7 +74,7 @@ function event(fields = {}) {
 }
 
 function cloudHarness({access = 'read', mobile = false} = {}) {
-  const calls = {submits: 0, sends: [], reviews: 0, formPrevented: 0};
+  const calls = {submits: 0, sends: [], reviews: 0, formPrevented: 0, warnings: []};
   let submit;
   const composer = {requestSubmit() {
     calls.submits++;
@@ -86,10 +87,15 @@ function cloudHarness({access = 'read', mobile = false} = {}) {
     send: action => calls.sends.push(action),
     review: () => { calls.reviews++; },
     pmText: text => text, contract: action => action,
-    saveDraft() {}, controls() {}, updateProjectControls() {},
+    document: {getElementById: () => ({addEventListener() {}})},
+    warn: message => calls.warnings.push(message),
+    controls() {}, updateProjectControls() {},
     TextEncoder,
   });
+  // Share the page's draft initialization with the extracted submit handler.
+  vm.runInContext(read('conversation'), sandbox);
   const source = read('cloud');
+  namedFunction(source, 'function selectedTime(', sandbox);
   submit = arrow(source, "$('#composer').onsubmit=e=>", sandbox);
   const keydown = arrow(source, 'input.onkeydown=e=>', sandbox);
   return {calls, input: sandbox.input, sandbox, keydown};
@@ -179,6 +185,18 @@ test('cloud handler submits once for Enter and preserves composition/shift guard
     assert.equal(harness.calls.sends.length, submits, label);
     assert.equal(harness.calls.reviews, 0, label);
   }
+});
+
+test('cloud Enter preserves an unconfirmed draft until the user chooses how to proceed', () => {
+  const harness = cloudHarness();
+  vm.runInContext('markDraftPending(true)', harness.sandbox);
+  harness.keydown(event());
+  assert.equal(harness.calls.submits, 1);
+  assert.equal(harness.calls.formPrevented, 1);
+  assert.match(harness.calls.warnings[0], /上次提交未确认/);
+  assert.equal(harness.calls.sends.length, 0);
+  assert.equal(harness.calls.reviews, 0);
+  assert.equal(harness.input.value, '目标');
 });
 
 test('cloud write access asks for confirmation instead of sending directly', () => {
