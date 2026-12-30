@@ -6,7 +6,7 @@ use super::{
     ChargeReceipt, ChargeReceiptBook, ChargeSource, CloseoutScope, CloseoutSummary, CloseoutTask,
     PermissionWindow, SessionCloseout, StopEntry,
 };
-use crate::background::journal::BackgroundTaskRecord;
+use crate::background::journal::{BackgroundTaskRecord, BackgroundTaskStatus};
 
 pub(crate) fn build_closeout_summary(
     scope: &CloseoutScope,
@@ -117,13 +117,22 @@ fn render_notice(
     ));
     match policy {
         Some(policy) => notice.push_str(&format!("当前策略：{}\n", policy.label())),
-        None => {
-            notice.push_str("当前策略：等待你选择（继续 / 做完已开始的，别再开新请求 / 停止）\n")
-        }
+        None if permission == PermissionWindow::AwaitingChoice => notice.push_str(
+            "当前策略：等待你选择（继续 / 做完已开始的，别再开新请求 / 停止）。不选时已开始的调用在收尾，新的受管付费调用暂停。\n",
+        ),
+        None => notice.push_str("当前策略：尚未进入收尾\n"),
     }
+    let running = |tasks: &[CloseoutTask]| {
+        tasks
+            .iter()
+            .filter(|task| task.status == BackgroundTaskStatus::Running)
+            .count()
+    };
+    let local = running(still_running);
+    let total = local + running(wrapping_up);
+    let queued = still_running.len() + wrapping_up.len() - total;
     notice.push_str(&format!(
-        "仍在运行：{} 个本地/不产生模型费用的任务\n",
-        still_running.len()
+        "仍在运行：{total} 个任务，其中 {local} 个已确认只在本地运行。排队中：{queued} 个任务。\n"
     ));
     for task in still_running {
         notice.push_str(&format!("  - {}\n", task.describe()));
