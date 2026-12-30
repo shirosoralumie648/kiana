@@ -251,5 +251,36 @@ test(
     assert.deepEqual(await outgoing(), [{ action: 'forkConversation', entry: 'a1', scope: 'one' }]);
     await page.locator('article.user .message-action').click();
     assert.deepEqual(await outgoing(), [{ action: 'forkConversation', entry: 'u1', scope: 'one' }]);
+
+    // 首屏相同，只有第 101 条已归档。搜索后切换归档范围，保留当前行和滚动位置。
+    const recent = Array.from({ length: 100 }, (_, i) =>
+      conversation('s' + (i + 1), { updatedAt: 2000 - i }),
+    );
+    await show({
+      conversationId: 's1',
+      activeConversation: 's1',
+      ...history([...recent, conversation('older', { archived: true })]),
+    });
+    await page.locator('#history').click();
+    await page.locator('#historySearch').fill('对话');
+    const more = page.locator('#historyMore');
+    const archived = page.locator('#historyArchived');
+    const panel = page.locator('#conversations');
+    assert.equal(await page.locator('.history-item').count(), 100);
+    assert.equal(await more.isVisible(), false);
+    const active = await page.locator('.history-item.active[data-id="s1"]').elementHandle();
+    await panel.evaluate((box) => (box.scrollTop = 12));
+    await archived.check();
+    assert.equal(await more.isVisible(), true);
+    assert.equal(await more.innerText(), '显示更多（还有 1 个）');
+    await archived.uncheck();
+    assert.equal(await more.isVisible(), false);
+    assert.equal(await active.evaluate((row) => row.isConnected && row.matches('.active')), true);
+    assert.equal(await panel.evaluate((box) => box.scrollTop), 12);
+    await archived.check();
+    await more.click();
+    assert.equal(await page.locator('.history-item').count(), 101);
+    assert.equal(await page.locator('.history-item.archived[data-id="older"]').count(), 1);
+    assert.equal(await more.isVisible(), false);
   },
 );
