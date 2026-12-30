@@ -1566,14 +1566,14 @@ export class Project {
     if (!this.busy && !this.submitting) void this.advanceQueue();
   }
 
-  private currentQueue(m: Record<string, unknown>) {
+  private currentQueue(m: Record<string, unknown>): boolean {
     return (
       this.webviewIsReady() &&
       this.mode === 'agent' &&
       m.mode === 'agent' &&
       !this.switching &&
       !this.sessionUncertain &&
-      this.host?.ready &&
+      this.host?.ready === true &&
       !!this.snapshot &&
       m.conversationId === this.snapshot.session_id &&
       m.queueRevision === this.queueRevision()
