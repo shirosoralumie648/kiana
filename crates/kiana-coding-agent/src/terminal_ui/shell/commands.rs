@@ -79,6 +79,38 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("help", "快捷键与使用说明"),
     ("quit", "退出终端"),
 ];
+// Agent-only spellings and minimum argument counts. The longer spellings
+// stay out of the cross-view routing table, which operates on the first word.
+pub(crate) const AGENT_SUBCOMMANDS: &[(&str, usize)] = &[
+    ("model add", 0),
+    ("model all", 0),
+    ("model vision", 0),
+    ("plan status", 0),
+    ("permissions report", 0),
+    ("skills check", 1),
+    ("skills compare", 2),
+    ("skills copies", 0),
+    ("context check", 0),
+    ("context history", 2),
+    ("context peek", 0),
+    ("context undo", 0),
+    ("theme light", 0),
+    ("theme dark", 0),
+    ("theme system", 0),
+    ("memory status", 0),
+    ("memory check", 0),
+    ("memory list", 0),
+    ("memory show", 1),
+    ("ide status", 0),
+    ("ide connect", 0),
+    ("diff staged", 0),
+    ("tasks closeout", 0),
+    ("tasks closeout finish", 0),
+    ("tasks closeout continue", 1),
+    ("tasks closeout stop", 0),
+    ("tasks closeout cancel", 1),
+];
+
 pub(crate) const WORK: &[(&str, &str)] = &[
     ("next", "跳到等你处理的第一件事 · F9"),
     ("answer brief", "摘录最近完成的长答"),
