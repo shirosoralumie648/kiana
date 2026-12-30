@@ -15,7 +15,9 @@ use common::{TempProject, user_message};
 use kiana_session_core::compaction_support::{
     CommitTransaction, CompactionCommitError, HistorySnapshot, append_compaction_transactional,
 };
-use kiana_session_core::session_manager::{CURRENT_SESSION_VERSION, SessionEntry, SessionManager};
+use kiana_session_core::session_manager::{
+    CURRENT_SESSION_VERSION, SessionEntry, SessionManager, SessionManagerError,
+};
 use kiana_session_core::session_writer_lease::{
     DEFAULT_TAKEOVER_TIMEOUT, SessionLeaseOwner, SessionWriterLease, is_busy_with_owner,
     read_owner, takeover_requested,
@@ -244,7 +246,7 @@ fn child_writer_attempt() {
                 .append_message(user_message("takeover", 9))
                 .expect("child append");
             println!("CHILD_TOOK_OVER");
-            std::process::exit(0);
+            return; // 正常退出，让 SessionManager 释放写租约。
         }
         _ => {}
     }
@@ -595,6 +597,7 @@ fn takeover_waits_for_old_writer_to_downgrade_without_losing_entries() {
     assert!(old.is_read_only());
 
     let output = child.wait_with_output().unwrap();
+    let exited = Instant::now();
     assert!(
         output.status.success(),
         "child takeover failed: {}",
@@ -615,6 +618,18 @@ fn takeover_waits_for_old_writer_to_downgrade_without_losing_entries() {
         .filter(|entry| matches!(entry, SessionEntry::Message(_)))
         .count();
     assert_eq!(messages, 2, "原消息与接手后写入的消息都必须在，且不重复");
+    let last = reopened.get_leaf_id().unwrap().to_owned();
+    drop(reopened);
+
+    // 新窗口正常退出后，原窗口可以直接接回，并接在子进程的消息后继续写入。
+    old.upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT).unwrap();
+    assert!(exited.elapsed() < Duration::from_secs(5));
+    let id = old.append_message(user_message("resumed", 11)).unwrap();
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    let entries = reopened.get_entries();
+    assert_eq!(entries.len(), before + 2);
+    assert_eq!(entries.last().unwrap().id(), id);
+    assert_eq!(entries.last().unwrap().parent_id(), Some(last.as_str()));
 }
 
 #[test]
@@ -678,10 +693,16 @@ fn twenty_takeovers_keep_every_entry_once() {
         std::mem::swap(&mut writer, &mut reader);
         assert!(!writer.is_read_only());
         assert!(reader.is_read_only());
+        assert!(matches!(
+            reader.append_message(user_message("blocked", 100)),
+            Err(SessionManagerError::ReadOnly { .. })
+        ));
     }
     let reopened = SessionManager::open(&path, None, None).unwrap();
     let entries = reopened.get_entries();
     assert_eq!(entries.len(), expected.len());
+    let actual: Vec<_> = entries.iter().map(SessionEntry::id).collect();
+    assert_eq!(actual, expected);
     let unique: HashSet<_> = entries.iter().map(|entry| entry.id().to_owned()).collect();
     assert_eq!(unique.len(), expected.len());
     for pair in entries.windows(2) {

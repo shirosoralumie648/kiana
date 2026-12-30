@@ -136,3 +136,6 @@ impl Ui {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
