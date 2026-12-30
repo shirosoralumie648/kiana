@@ -29,9 +29,11 @@ import threading
 import time
 import urllib.parse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import system_prompt_native as native
 from controlled_cli import provider as fake_provider
 from system_prompt_fake import FakeResponder, has_strict_rule, script_for
 from system_prompt_snapshot import DEFAULT_SNAPSHOT, REPO_ROOT, build_snapshot
@@ -289,7 +291,9 @@ class RealProxy:
     """Loopback OpenAI-compatible proxy that forwards to the real upstream."""
 
     def __init__(self, base_url: str, api_key: str, model: str,
-                 tariff: dict[str, Decimal], max_cost_usd: Decimal | None):
+                 tariff: dict[str, Decimal], max_cost_usd: Decimal | None, *, native_build: bool = False):
+        self.native_build = native_build
+        self.forward_lock = threading.Lock()
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
@@ -310,6 +314,11 @@ class RealProxy:
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self):
+                super().setup()
+                if proxy.native_build:
+                    self.connection.settimeout(30)
+
             def log_message(self, *_):
                 pass
 
@@ -324,7 +333,16 @@ class RealProxy:
                 if not 0 < size <= (16 << 20):
                     return self.send_error(413)
                 body = self.rfile.read(size)
-                status, headers, raw = proxy.forward(self.path, self.headers, body)
+                if proxy.native_build:
+                    self.close_connection = True
+                    with proxy.forward_lock:
+                        try:
+                            status, headers, raw = proxy.forward(self.path, self.headers, body)
+                        except (ValueError, TypeError, AttributeError, KeyError):
+                            proxy.errors.append("malformed_response")
+                            return self.send_error(502)
+                else:
+                    status, headers, raw = proxy.forward(self.path, self.headers, body)
                 try:
                     self.send_response(status)
                     for key, value in headers.items():
@@ -336,6 +354,9 @@ class RealProxy:
                     pass
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if proxy.native_build:
+            # Account for in-flight calls even if the CLI has timed out.
+            server.daemon_threads = False
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
         )
@@ -356,6 +377,14 @@ class RealProxy:
                 ).encode("utf-8")
                 return 402, {"Content-Type": "application/json"}, payload
 
+        digest = None
+        if self.native_build:
+            if self.errors:
+                return 502, {}, b""
+            digest = native.request_digest(body, self.model)
+            if not digest:
+                self.errors.append("unverified_request_or_model")
+                return 400, {}, b""
         parsed_url = urllib.parse.urlsplit(self.base_url)
         base_path = parsed_url.path.rstrip("/")
         if base_path.endswith("/v1") and path.startswith("/v1/"):
@@ -400,7 +429,12 @@ class RealProxy:
         finally:
             connection.close()
 
-        if "event-stream" in content_type.lower() or raw.lstrip().startswith(b"data:"):
+        self.record_response(path, status, content_type, raw, digest)
+        return status, {"Content-Type": content_type}, raw
+
+    def record_response(self, path: str, status: int, content_type: str, raw: bytes,
+                        digest: str | None) -> None:
+        if "event-stream" in content_type.lower() or raw.lstrip().startswith((b"data:", b"event:")):
             parsed = parse_sse_events(raw)
         else:
             parsed = parse_json_response(raw)
@@ -413,6 +447,18 @@ class RealProxy:
             "tool_calls": parsed.get("tool_calls") or [],
             "stop_reason": parsed.get("stop_reason"),
         }
+        if self.native_build:
+            record.update(
+                instructions_sha256=digest,
+                usage_status=parsed["usage_status"], text_chars=parsed.get("text_chars", 0),
+                error=parsed.get("error") is not None,
+            )
+            if not 200 <= status < 300 or record["error"]:
+                self.errors.append("provider_error")
+            if parsed["usage_status"] != "complete":
+                self.errors.append("incomplete_usage")
+            if parsed.get("model") != self.model:
+                self.errors.append("unverified_request_or_model")
         tokens = token_counts(record)
         cost = cost_for_tokens(tokens, self.tariff)
         record["tokens"] = tokens
@@ -422,7 +468,6 @@ class RealProxy:
             self.spent += cost
             if self.max_cost_usd is not None and self.spent >= self.max_cost_usd:
                 self.budget_exceeded = True
-        return status, {"Content-Type": content_type}, raw
 
 
 def prepare_workspace(task_dir: Path, workspace: Path, home: Path) -> dict[str, bytes]:
@@ -448,7 +493,7 @@ def prepare_workspace(task_dir: Path, workspace: Path, home: Path) -> dict[str, 
 
 
 def run_grader(task: dict, workspace: Path, transcript_path: Path,
-               events_path: Path, home: Path, timeout: int) -> tuple[bool, list, str | None]:
+               events_path: Path, home: Path, timeout: int, *, strict=False) -> tuple[bool, list, str | None]:
     command = [
         str(part).replace("{candidate_workspace}", str(workspace))
         for part in task["grader"]
@@ -468,6 +513,8 @@ def run_grader(task: dict, workspace: Path, transcript_path: Path,
     except ValueError:
         detail = (result.stderr or result.stdout or "").strip()[-400:]
         return False, [], "invalid grader output: " + detail
+    if strict and not native.valid_grade(payload, result.returncode):
+        return False, [], "inconsistent grader result"
     return bool(payload.get("passed")), list(payload.get("checks", [])), None
 
 
@@ -498,7 +545,15 @@ def _final_say_text(task_id: str, strict: bool) -> str:
     return "\n".join(action[1] for action in actions if action[0] == "say")
 
 
-def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
+def trial_command(binary: Path, prompt: str, system_flag: str | None, prompt_path: Path) -> list[str]:
+    extra = [system_flag, str(prompt_path)] if system_flag else []
+    return [
+        str(binary), "--offline", "--app", "agent", "--trust-project",
+        "--no-skills", "--yes", "--no-sandbox", *extra, "-p", prompt,
+    ]
+
+
+def run_trial(task: dict, arm: str, prompt_text: str | None, prompt_label: str,
               repeat: int, binary: Path, args, *, fake: bool, tariff: dict[str, Decimal] | None,
               max_cost_remaining: Decimal | None) -> dict:
     task_dir = task["_dir"]
@@ -510,23 +565,13 @@ def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
         workspace = temp_dir / "workspace"
         baseline = prepare_workspace(task_dir, workspace, home)
         prompt_path = temp_dir / "version-prompt.txt"
-        prompt_path.write_text(prompt_text, encoding="utf-8")
+        native_build = prompt_text is None
+        if not native_build:
+            prompt_path.write_text(prompt_text, encoding="utf-8")
         transcript_path = temp_dir / "transcript.txt"
         events_path = temp_dir / "events.json"
         stub_events_path = temp_dir / "stub-events.json"
-        argv = [
-            str(binary),
-            "--offline",
-            "--app", "agent",
-            "--trust-project",
-            "--no-skills",
-            "--yes",
-            "--no-sandbox",
-            args.system_flag,
-            str(prompt_path),
-            "-p",
-            task["prompt"],
-        ]
+        argv = trial_command(binary, task["prompt"], args.system_flag, prompt_path)
         timed_out = False
         stdout = ""
         stderr = ""
@@ -555,12 +600,13 @@ def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
                     stderr = (error.stderr or "") if isinstance(error.stderr, str) else ""
         else:
             proxy = RealProxy(
-                args.base_url, args.api_key, args.model, tariff, max_cost_remaining
+                args.base_url, args.api_key, args.model, tariff, max_cost_remaining, native_build=native_build
             )
             with proxy.serve(home) as env:
-                env["KIANA_EVAL_TASK_ID"] = task["id"]
-                env["KIANA_EVAL_ARM"] = arm
-                env["KIANA_EVAL_EVENTS_OUT"] = str(stub_events_path)
+                if not native_build:
+                    env["KIANA_EVAL_TASK_ID"] = task["id"]
+                    env["KIANA_EVAL_ARM"] = arm
+                    env["KIANA_EVAL_EVENTS_OUT"] = str(stub_events_path)
                 try:
                     result = subprocess.run(
                         argv, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
@@ -575,7 +621,7 @@ def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
                     stderr = (error.stderr or "") if isinstance(error.stderr, str) else ""
 
         transcript_path.write_text(stdout, encoding="utf-8")
-        if stub_events_path.is_file():
+        if not native_build and stub_events_path.is_file():
             try:
                 events = json.loads(stub_events_path.read_text(encoding="utf-8"))
             except ValueError:
@@ -588,7 +634,7 @@ def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
 
         passed, checks, grader_error = run_grader(
             task, workspace, transcript_path, events_path, home,
-            timeout=max(60, int(task.get("timeout_seconds", 120))),
+            timeout=max(60, int(task.get("timeout_seconds", 120))), strict=native_build,
         )
         changed = changed_paths(workspace, baseline)
         if fake:
@@ -611,13 +657,13 @@ def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
             total_tokens = prompt_tokens + completion_tokens
             cost = proxy.spent
         elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
-        return {
+        row = {
             "task": task["id"],
             "category": task.get("category"),
             "arm": arm,
             "repeat": repeat,
             "prompt_label": prompt_label,
-            "prompt_sha256": sha256_text(prompt_text),
+            "prompt_sha256": sha256_text(prompt_text) if not native_build else None,
             "passed": passed,
             "checks": checks,
             "grader_error": grader_error,
@@ -639,6 +685,9 @@ def run_trial(task: dict, arm: str, prompt_text: str, prompt_label: str,
             "budget_exceeded": bool(proxy.budget_exceeded) if proxy is not None else False,
             "stderr_tail": stderr[-400:] if stderr else "",
         }
+        if native_build:
+            return native.native_row(row, proxy.requests, args.model, stdout)
+        return row
 
 
 def summarize(arm: str, rows: list[dict], label: str, prompt_sha: str) -> dict:
@@ -715,18 +764,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--suite", default=str(REPO_ROOT / "evals/suites/system-prompt"))
     parser.add_argument("--root", default=str(REPO_ROOT))
     parser.add_argument("--snapshot", default=None)
-    parser.add_argument("--variant", default=DEFAULT_VARIANT)
+    parser.add_argument("--variant")
     parser.add_argument("--prompt-a", default=None,
                         help="file path or literal text; default snapshot variant")
     parser.add_argument("--prompt-b", default=None,
                         help="file path or literal text; default current source variant")
-    parser.add_argument("--system-flag", choices=["--system-prompt", "--append-system-prompt"],
-                        default="--system-prompt")
+    parser.add_argument("--system-flag", choices=["--system-prompt", "--append-system-prompt"])
     parser.add_argument("--tasks", default=None, help="comma-separated task ids")
     parser.add_argument("--category", default=None)
     parser.add_argument("--repeats", type=int, default=MIN_REPEATS)
     parser.add_argument("--fake", action="store_true", help="use the deterministic loopback model")
     parser.add_argument("--cli", default=None, help="Kiana CLI binary; default KIANA_TEST_BIN or PATH")
+    for arm in ("a", "b"):
+        parser.add_argument(f"--cli-{arm}", help="native default prompt comparison: executable")
+        parser.add_argument(f"--sha256-{arm}", help="expected lowercase SHA-256 of executable")
     parser.add_argument("--model", default=None)
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--pricing-file", default=None)
@@ -757,8 +808,21 @@ def main(argv: list[str] | None = None) -> int:
         tasks = select_tasks(tasks, args.tasks, args.category)
         if args.repeats < MIN_REPEATS:
             raise ValueError(f"--repeats must be at least {MIN_REPEATS}")
-        prompt_a, label_a, prompt_b, label_b = resolve_prompts(args, root, args.variant)
-        binary = resolve_binary(args)
+        builds = native.resolve_builds(args)
+        if builds:
+            if not all(task.get("category") for task in tasks):
+                raise ValueError("native comparison requires a category for every task")
+            if not tasks or len({task["id"] for task in tasks}) != len(tasks):
+                raise ValueError("native comparison needs distinct task ids")
+            prompt_a = prompt_b = None
+            label_a, label_b = "native:A", "native:B"
+            sha_a, sha_b = args.sha256_a, args.sha256_b
+        else:
+            args.variant = DEFAULT_VARIANT if args.variant is None else args.variant
+            args.system_flag = args.system_flag or "--system-prompt"
+            prompt_a, label_a, prompt_b, label_b = resolve_prompts(args, root, args.variant)
+            sha_a, sha_b = sha256_text(prompt_a), sha256_text(prompt_b)
+            binary = resolve_binary(args)
         max_cost = (
             _parse_decimal(args.max_cost_usd, "max-cost-usd")
             if args.max_cost_usd is not None else None
@@ -777,11 +841,10 @@ def main(argv: list[str] | None = None) -> int:
             estimate = estimate_cost(
                 tariff, planned, args.estimate_input_tokens, args.estimate_output_tokens
             )
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    sha_a, sha_b = sha256_text(prompt_a), sha256_text(prompt_b)
     print(f"mode: {'fake' if args.fake else 'real'}  model: {args.model}  tasks: {len(tasks)}  repeats: {args.repeats}")
     print(f"arm A: {label_a} sha256={sha_a[:12]}")
     print(f"arm B: {label_b} sha256={sha_b[:12]}")
@@ -802,13 +865,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("aborted before any trial")
                 return 1
 
+    started_at = datetime.now(timezone.utc).isoformat()
     rows: list[dict] = []
     spent = Decimal(0)
     skipped = 0
     budget_stopped = False
+    usage_unknown = False
     for repeat in range(1, args.repeats + 1):
         for task in tasks:
             for arm in ARMS:
+                if usage_unknown:
+                    skipped += 1
+                    continue
                 if max_cost is not None and spent >= max_cost:
                     budget_stopped = True
                     skipped += 1
@@ -817,10 +885,19 @@ def main(argv: list[str] | None = None) -> int:
                     (prompt_a, label_a) if arm == "A" else (prompt_b, label_b)
                 )
                 remaining = None if max_cost is None else max(Decimal(0), max_cost - spent)
+                if builds:
+                    binary = builds[arm]
+                    try:
+                        native.verify_binary(binary, sha_a if arm == "A" else sha_b)
+                    except (ValueError, OSError) as error:
+                        print(f"error: {error}", file=sys.stderr)
+                        return 2
                 row = run_trial(
                     task, arm, prompt_text, prompt_label, repeat, binary, args,
                     fake=args.fake, tariff=tariff, max_cost_remaining=remaining,
                 )
+                if builds and row["usage_unknown"]:
+                    usage_unknown = True
                 rows.append(row)
                 spent += Decimal(row["cost_usd"])
                 print(
@@ -840,7 +917,9 @@ def main(argv: list[str] | None = None) -> int:
         "B": summarize("B", by_arm["B"], label_b, sha_b),
     }
     print_summary(summary)
-    if skipped:
+    if usage_unknown:
+        print("stopped: final cost unverified")
+    elif skipped:
         print(f"budget stopped: {skipped} trial(s) skipped at --max-cost-usd {args.max_cost_usd}")
     report = {
         "schema": 1,
@@ -863,13 +942,25 @@ def main(argv: list[str] | None = None) -> int:
         "trials": rows,
         "summary": summary,
     }
+    if builds:
+        for arm, digest in (("A", sha_a), ("B", sha_b)):
+            del report[f"prompt_{arm.lower()}"]
+            del summary[arm]["prompt_sha256"]
+            summary[arm]["binary_sha256"] = digest
+        report.update(
+            schema=2, comparison="native", started_at=started_at, suite="system-prompt",
+            usage_unknown=usage_unknown,
+            tariff_usd_per_million={key: decimal_text(tariff[key]) for key in ("input", "output", "cacheRead")},
+            **native.paired_results(tasks, args.repeats, rows),
+        )
+        print(f"complete paired comparison: {report['complete']}")
     if args.output:
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
             json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
-    return 0
+    return 1 if builds and not report["complete"] else 0
 
 
 if __name__ == "__main__":
