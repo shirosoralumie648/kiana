@@ -740,6 +740,8 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 2026-12-30，#390 增加[双构建对照](../../evals/suites/system-prompt/README.md#对照两份构建的默认提示词)。指定两份可执行文件及各自的 SHA-256，直接用各自默认提示词。报告按任务和轮次配对，记录实际指令摘要、费用和分类成绩。超时、异常退出、预算中断或没有有效回复的试验不计通过，缺失或无效的配对单列。评分检查项为空或结论矛盾时拒绝计分，流式或普通响应出现错误后停止转发。真实模型基准和删规则对照仍待实测。
 
+[离线复核 #391 的成绩条件](../../evals/suites/system-prompt/README.md#离线复核成绩)可用 `python3 -B evals/tools/system_prompt_report.py 报告路径`。它用仓库任务清单逐题逐轮配对，按输出用量和可能的缓存读取量逐行核对费用，区分证据不足和成绩未达标。只判该报告的通过数，不验证提示词内容、Work 行为、缓存或其他模型。
+
 ```bash
 python3 -B evals/tools/system_prompt_snapshot.py --check
 python3 -B evals/tools/system_prompt_ab.py --list
