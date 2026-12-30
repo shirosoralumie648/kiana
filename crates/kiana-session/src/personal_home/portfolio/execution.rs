@@ -463,6 +463,7 @@ async fn execute_claimed(
         summary.progress.as_ref().is_some_and(|p| p.escalated),
         outcome.is_err() && summary.run_id.is_none(),
     );
+    let notice = summary.token_stop_prefix();
     let persisted = record_after_run(root, ticket, status, Some(summary), delivered);
     if let Some(display) = display {
         display.finish().await;
@@ -476,7 +477,7 @@ async fn execute_claimed(
         reply::save(session, ticket, &latest, &text);
     }
     let message = format!(
-        "Handoff {id} · Work {} · {}",
+        "{notice}Handoff {id} · Work {} · {}",
         work.work_id.0,
         latest.state.as_str()
     );

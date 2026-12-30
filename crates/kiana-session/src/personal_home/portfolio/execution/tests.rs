@@ -278,6 +278,31 @@ fn an_undelivered_follow_up_sends_the_handoff_back_to_the_queue() {
 }
 
 #[test]
+fn take_reports_only_token_counters_bound_to_the_stopped_run() {
+    let mut receipt = fallback_receipt();
+    assert!(receipt.token_stop_prefix().is_empty());
+    receipt.progress = Some(
+        serde_json::from_value(serde_json::json!({
+            "revision": 4, "escalated": false, "workerStatus": "failed",
+            "stopReason": "token_capped", "checks": "unverified", "toolCalls": 9,
+            "execution": {"status":"token_budget", "limit":14081, "used":16857, "step":4}
+        }))
+        .unwrap(),
+    );
+    assert!(receipt.valid(1, EXECUTION_EVIDENCE_VERSION));
+    assert!(!receipt.valid(1, EXECUTION_EVIDENCE_VERSION - 1));
+    assert!(receipt.token_stop_prefix().contains("第 4 步"));
+    receipt.progress.as_mut().unwrap().execution = None;
+    assert_eq!(
+        receipt.token_stop_prefix(),
+        "用到了 token 上限，助手已停止。 "
+    );
+    receipt.progress.as_mut().unwrap().stop_reason =
+        Some(crate::subagent::SubagentStopReason::CostCapped);
+    assert!(receipt.token_stop_prefix().is_empty());
+}
+
+#[test]
 fn a_delivered_follow_up_keeps_the_outcome() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

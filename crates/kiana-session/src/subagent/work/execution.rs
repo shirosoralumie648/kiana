@@ -54,6 +54,18 @@ pub enum WorkExecutionEvidence {
 }
 
 impl WorkExecutionEvidence {
+    /// 只展示同一执行预算下的计数。旧记录没有模型轮次时不推算步数。
+    pub fn token_stop_notice(self) -> Option<String> {
+        match self {
+            Self::TokenBudget { limit, used, step } if limit > 0 && used >= limit && step > 0 => {
+                Some(format!(
+                    "用到了 token 上限，停在第 {step} 步。助手本次已用 {used} token，独立上限 {limit} token。"
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn valid_for(
         self,
         status: Option<&str>,
