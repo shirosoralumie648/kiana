@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::subagent::result::sha256_hex;
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle, WorkRecord};
 
+mod receipt_identity;
 mod verification;
 
 pub(crate) use verification::verify_record_with_artifacts;
@@ -322,7 +323,7 @@ pub(crate) fn sanitize_run_receipt(value: &mut Value) {
     scrub_receipt_values(value);
     let terms = identity_terms();
     if !terms.is_empty() {
-        scrub_identity(value, &terms);
+        receipt_identity::scrub(value, &terms);
     }
 }
 
@@ -396,19 +397,6 @@ fn push_identity_term(terms: &mut Vec<String>, value: &str) {
     let value = value.trim();
     if value.chars().count() >= 2 {
         terms.push(value.to_owned());
-    }
-}
-
-fn scrub_identity(value: &mut Value, terms: &[String]) {
-    match value {
-        Value::String(text) => *text = replace_identity_terms(text, terms),
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| scrub_identity(item, terms)),
-        Value::Object(values) => values
-            .values_mut()
-            .for_each(|item| scrub_identity(item, terms)),
-        _ => {}
     }
 }
 

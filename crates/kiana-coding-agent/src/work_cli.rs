@@ -78,6 +78,7 @@ const HELP: &str = "Usage: kiana work [command]
   check <id-or-uid> [--session <path-or-id>] [--workdir <path>] [--json | --ci]
   audit <id-or-uid> [--session <path-or-id>] [--stdout | --out <path>] [--force] [--json]
   export <runId> [--out <path>]  Export a redacted canonical work run receipt
+  export <runId> --state-dir <dir> [--out <new-path>]  Export an isolated work auto receipt
   export --verify <path>         Verify a work run receipt's digest, structure and totals";
 
 type CliError = (i32, String);

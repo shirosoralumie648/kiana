@@ -1,6 +1,8 @@
 //! Dispatch loop: reconcile a running handoff, send a failed one back with
 //! its reason, and take the next ready handoff until the goal or a limit.
 
+pub(in crate::work_cli) mod receipt;
+
 use super::*;
 use crate::work_cli::batch;
 use std::time::{Duration, Instant};
@@ -66,6 +68,8 @@ pub(super) async fn run(
         sync_for_reconciliation(state, &views);
         state.cost_usd = state::scan_cost(&profile.sessions);
         state::save(state_dir, state)?;
+
+        receipt::checkpoint(state_dir, state, &views, false)?;
 
         if state
             .tickets
@@ -142,6 +146,9 @@ struct View {
     stop_reason: String,
     reason_code: String,
     checks: Vec<CheckView>,
+    worker_tokens: Option<u64>,
+    tool_calls: Option<u64>,
+    returned_run: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -205,6 +212,9 @@ fn view_of(ticket: &serde_json::Value) -> View {
             .and_then(|value| value.as_str())
             .unwrap_or_default()
             .to_owned(),
+        worker_tokens: progress.and_then(|p| p.get("workerTokens")?.as_u64()),
+        tool_calls: progress.and_then(|p| p.get("toolCalls")?.as_u64()),
+        returned_run: receipt::returned_run(ticket),
         checks,
     }
 }
@@ -423,6 +433,7 @@ async fn take(
     });
     state.tickets[index].attempts += 1;
     state::save(state_dir, state)?;
+    receipt::start(state_dir, state, index)?;
     let attempt = state.tickets[index].attempts;
     let log = state_dir
         .join("logs")

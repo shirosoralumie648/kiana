@@ -8,8 +8,10 @@ pub(super) fn print(
     options: &args::Options,
     state: &state::AutoState,
     output: &Output,
+    run_id: &str,
 ) -> Result<(), String> {
-    let value = serde_json::to_value(state).map_err(|error| format!("report: {error}"))?;
+    let mut value = serde_json::to_value(state).map_err(|error| format!("report: {error}"))?;
+    value["runId"] = run_id.into();
     let text = kiana_json::js_object::stringify_pretty(&value, 2);
     write_atomic(
         &Path::new(&state.state_dir).join("report.json"),
@@ -21,13 +23,15 @@ pub(super) fn print(
         output.write_line_stdout(&text);
         return Ok(());
     }
+    output.write_line_stdout(&format!("运行编号：{run_id}"));
     for line in render(state) {
         output.write_line_stdout(&line);
     }
     Ok(())
 }
 
-pub(super) fn print_plan(state: &state::AutoState, output: &Output) {
+pub(super) fn print_plan(state: &state::AutoState, output: &Output, run_id: &str) {
+    output.write_line_stdout(&format!("运行编号：{run_id}"));
     output.write_line_stdout(&format!(
         "已拆成 {} 张派工单（还没有派工）：",
         state.tickets.len()
