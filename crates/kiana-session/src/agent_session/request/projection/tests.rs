@@ -6,8 +6,21 @@ use kiana_agent_core::types::{AgentRequestUpdate, PrepareRequestContext, Prepare
 use kiana_ai::auth::credential_store::InMemoryCredentialStore;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BudgetBoundary {
+    Start,
+    End,
+}
+
 thread_local! {
     static SCOPE_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUDGET_BOUNDARIES: std::cell::RefCell<Vec<(BudgetBoundary, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Snapshot the real resolver count without resetting it at an async boundary.
+pub(super) fn record_budget_boundary(boundary: BudgetBoundary) {
+    BUDGET_BOUNDARIES.with_borrow_mut(|events| events.push((boundary, SCOPE_RESOLUTIONS.get())));
 }
 
 impl Core {
@@ -34,10 +47,14 @@ fn focus(core: &Core, work: i64, text: &str) -> AgentMessage {
     message
 }
 
-async fn verify_request(core: &Core, visible: AgentMessage, hidden: AgentMessage) {
+async fn verify_request(core: &Core, visible: AgentMessage, hidden: Option<AgentMessage>) {
+    let pm = core.is_pm();
+    let offset = BUDGET_BOUNDARIES.with_borrow(Vec::len);
     let previous: PrepareRequestFn = Arc::new(move |request, _| {
         assert!(request.context.messages.contains(&visible));
-        assert!(!request.context.messages.contains(&hidden));
+        if let Some(hidden) = &hidden {
+            assert!(!request.context.messages.contains(hidden));
+        }
         Box::pin(async { Some(AgentRequestUpdate::default()) })
     });
     let before = SCOPE_RESOLUTIONS.get();
@@ -53,7 +70,20 @@ async fn verify_request(core: &Core, visible: AgentMessage, hidden: AgentMessage
     )
     .await
     .expect("previous prepare update");
-    assert_eq!(SCOPE_RESOLUTIONS.get() - before, 1);
+    BUDGET_BOUNDARIES.with_borrow(|events| {
+        let boundaries = &events[offset..];
+        if pm {
+            let [(BudgetBoundary::Start, start), (BudgetBoundary::End, end)] = boundaries else {
+                panic!("expected one complete PM budget check, got {boundaries:?}");
+            };
+            assert_eq!(*start - before, 1, "request gate");
+            assert_eq!(*end - *start, 1, "budget history");
+            assert_eq!(SCOPE_RESOLUTIONS.get() - *end, 1, "post-budget refresh");
+        } else {
+            assert!(boundaries.is_empty());
+            assert_eq!(SCOPE_RESOLUTIONS.get() - before, 1);
+        }
+    });
 }
 
 #[tokio::test]
@@ -96,7 +126,24 @@ async fn resolve_once_per_phase_and_refresh_after_switching_work() {
             let model = core.current_model().unwrap();
             assert!(!is_virtual_model(&model));
             assert_eq!(model.context_window, Some(200_000));
+            let ordinary = AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text("ordinary".into()),
+                timestamp: 0,
+            }));
+            core.with_session_mut(|manager| manager.append_message(ordinary.clone()))
+                .unwrap();
+            assert!(!core.is_pm());
+            let before = SCOPE_RESOLUTIONS.get();
+            let next = core
+                .compact_before_next_assistant_response(AgentContext::default())
+                .await;
+            assert_eq!(SCOPE_RESOLUTIONS.get() - before, 1);
+            assert!(next.messages.contains(&ordinary));
+            verify_request(core, ordinary, None).await;
+
             let first = focus(core, 1, "first");
+            assert!(core.is_pm());
             let signed = AgentMessage::Standard(Message::Assistant(AssistantMessage {
                 content: vec![AssistantContentBlock::Text(TextContent {
                     text: "answer".into(),
@@ -126,10 +173,11 @@ async fn resolve_once_per_phase_and_refresh_after_switching_work() {
             assert_eq!(core.projection().messages.last(), Some(&signed));
 
             let second = focus(core, 2, "second");
+            assert!(core.is_pm());
             let expected = core.resolve_scope_sync(&core.projection()).unwrap();
             assert_eq!(expected.work_id, Some(WorkId(2)));
             assert_eq!(core.checked_request_projection().await.unwrap().1, expected);
-            verify_request(core, second, first).await;
+            verify_request(core, second, Some(first)).await;
 
             // The between-turn fallback cannot authorize dispatch.
             lock(&core.work_scope).ledger_error = Some("unreadable".into());
