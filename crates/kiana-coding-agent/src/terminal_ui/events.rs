@@ -94,24 +94,19 @@ pub(crate) fn content(message: &Value) -> String {
         .collect()
 }
 
-fn assistant_failure(message: &Value) -> Option<String> {
-    // An automatic retry may recover from a provider error.
-    let failure = (message["stopReason"] == "error").then(|| {
-        message["errorMessage"]
-            .as_str()
-            .unwrap_or("Model request failed")
-            .to_owned()
-    });
-    if message["stopReason"] == "length"
-        && message["diagnostics"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|item| item["type"] == kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC)
+pub(crate) const OUTPUT_LIMIT_WARNING: &str =
+    "The answer reached the output limit. Enter ‘continue’ to resume.";
+
+fn length_failure(message: &Value) -> String {
+    if message["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| item["type"] == kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC)
     {
-        return Some("模型拒答，输出达到长度上限".to_owned());
+        return "模型拒答，输出达到长度上限".to_owned();
     }
-    failure
+    OUTPUT_LIMIT_WARNING.to_owned()
 }
 
 fn cancelled(id: &str) -> Value {

@@ -401,6 +401,14 @@ impl Feed {
             FailureKind, diagnose, endpoint_network_hint, hint, safe_detail,
         };
         let raw = message.as_str().unwrap_or("请求失败");
+        if raw == crate::terminal_ui::events::OUTPUT_LIMIT_WARNING {
+            let body = match self.locale {
+                Locale::Chinese => "回答达到单次输出上限，尚未完成。可输入“继续”接着写。",
+                Locale::English => raw,
+            };
+            self.note(true, body);
+            return;
+        }
         if kiana_core::content_retry::is_no_answer_failure(raw) {
             let body = if raw.contains("/model") {
                 raw.to_owned()

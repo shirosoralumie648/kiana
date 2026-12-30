@@ -139,6 +139,9 @@ pub use guidance::{
     MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
     models_config_error_for_runtime, terminal_prompt_error, terminal_prompt_error_for_runtime,
 };
+const OUTPUT_LIMIT_WARNING: &str =
+    "Response was truncated: the model reached its output token limit.";
+
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrintOutputMode {
@@ -1412,12 +1415,20 @@ impl PrintRun {
 
     fn text_exit(&self) -> Result<i32, String> {
         let session = self.session();
-        text_exit_code(
-            &session.messages(),
-            budget_stop_reason(&session),
-            &self.io,
-            &self.errors,
-        )
+        let budget = budget_stop_reason(&session);
+        // 阈值压缩可能已替换投影中的末条消息，只读取本次调用实际收到的截断回答。
+        if budget.is_none()
+            && !session.permission_interrupted()
+            && let Some(assistant) = session.invocation_assistant()
+            && assistant.stop_reason == StopReason::Length
+        {
+            return Ok(standard_assistant_exit_code(
+                &assistant,
+                &self.io,
+                &self.errors,
+            ));
+        }
+        text_exit_code(&session.messages(), budget, &self.io, &self.errors)
     }
 
     async fn try_doctor(&self, session: &dyn PrintSession, args: &str) -> Result<i32, String> {
@@ -1568,6 +1579,11 @@ impl PrintRun {
             let result = baseline.result(&*session, terminal, subtype, context);
             if self.mode != PrintOutputMode::Text {
                 self.io.write_raw(&result.to_json_line());
+                if self.mode == PrintOutputMode::JsonResult
+                    && result.stop_reason == Some(ProtocolStopReason::Length)
+                {
+                    self.errors.write_line(OUTPUT_LIMIT_WARNING);
+                }
             }
             if !result.is_error()
                 && let Some(writer) = last_message
@@ -1745,7 +1761,7 @@ fn custom_assistant_exit_code(
     }
 
     if stop_reason == Some("length") {
-        errors.write_line("Response was truncated: the model reached its output token limit.");
+        errors.write_line(OUTPUT_LIMIT_WARNING);
         return Ok(1);
     }
     Ok(0)

@@ -64,7 +64,7 @@ impl Events {
                 .to_owned()
         });
         if message["stopReason"] == "length" {
-            self.failure = super::assistant_failure(message);
+            self.failure = Some(super::length_failure(message));
             return;
         }
         self.failure = (message["stopReason"] == "error").then(|| {

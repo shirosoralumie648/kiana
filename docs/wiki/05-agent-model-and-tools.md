@@ -68,6 +68,14 @@ Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型
 
 失败的命令工具结果若以 `Command aborted`、`Command timed out after … seconds`、`Command terminated without an exit code` 或 `Operation aborted` 结束，请求变换会追加固定说明，区分用户停止、超时与程序未提供退出码退出；成功输出、普通失败输出和带退出码的退出不加说明。
 
+### 回答达到单次输出上限
+
+模型以 `length` 结束时，Kiana 保留已收到的回答。输出量低于模型标称上限本身不能证明窗口已满。只有输出量为零且输入和缓存命中合计达到窗口的 99% 时，才根据 `length` 触发溢出恢复。上下文占用达到常规阈值时仍可压缩。
+
+终端 Agent 在本轮结束时提示“达到单次输出上限”，可输入“继续”接着写。工具参数被截断时不会执行该调用，模型会收到缩短参数、分次写入再追加的提示。后续回答成功时不再显示截断警告。
+
+`-p` 和 `-p --output-format json` 都保留本次回答的文字。若最终仍为 `length`，两种模式都向标准错误写入截断提示并以非零状态退出。JSON 结果在 `result` 中返回部分回答，`stop_reason` 为 `length`。自动续写尚未实现（#416）。
+
 ### 模型限流后的等待
 
 Chat Completions、Responses、Anthropic Messages 和 Gemini 的 HTTP 429 支持 `Retry-After` 秒数与 HTTP 日期。模型接口层先按自己的设置串行重试。会话接到最终 429 后，以本地退避和服务端剩余等待时间中较长的值为准。等待超出配置上限或已配置的 Agent 剩余墙钟时间时，当前请求停止并显示还需等待多久。两个层次的等待都可取消。等待提示无效或缺失时使用本地退避。

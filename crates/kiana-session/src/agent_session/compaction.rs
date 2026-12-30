@@ -124,8 +124,8 @@ impl Core {
     /// 判定顺序（与 TS 的 case 结构一致）：
     /// 1. 设置关闭 / abort 消息（且 `skip_aborted_check`）→ 不压缩；
     /// 2. 消息早于最近一次压缩边界 → 不压缩（旧消息不反复触发）；
-    /// 3. 上下文溢出（显式 `StopReason::Error` + overflow，或 usage 匹配投影的隐式溢出）
-    ///    与可恢复截断（`Length`）：compact-and-retry 只尝试一次
+    /// 3. 上下文溢出（显式错误，或 usage 匹配投影的隐式溢出）才走溢出恢复。
+    ///    单凭 `Length` 和输出量无法判定窗口已满。compact-and-retry 只尝试一次
     ///    （`overflow_recovery_attempted`），重试前用 `omit_recovery_attempt` 把失败消息
     ///    从上下文中省略；
     /// 4. 否则走阈值判定：有 context_edit 时用投影估算，usage 缺失/错误时回退到消息
@@ -237,12 +237,7 @@ impl Core {
             && ((explicit_overflow && assistant_retained_for_explicit_recovery)
                 || (assistant_usage_matches_projection
                     && is_context_overflow(assistant_message, Some(context_window))));
-        let recoverable_length = same_model
-            && assistant_is_projected
-            && message_model.as_ref().is_some_and(|model| {
-                is_recoverable_length(assistant_message, model.max_tokens.unwrap_or(0) as i64)
-            });
-        if context_overflow || recoverable_length {
+        if context_overflow {
             let will_retry = assistant_message.stop_reason != StopReason::Stop;
             if !will_retry {
                 return Ok(self
@@ -250,12 +245,7 @@ impl Core {
                     .await);
             }
             if self.overflow_recovery_attempted.load(Ordering::SeqCst) {
-                let error_message = if context_overflow {
-                    "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.".to_string()
-                } else {
-                    "Truncated response recovery failed after one compact-and-retry attempt."
-                        .to_string()
-                };
+                let error_message = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.".to_string();
                 self.emit(AgentSessionEvent::CompactionEnd {
                     reason: CompactionReason::Overflow,
                     result: None,

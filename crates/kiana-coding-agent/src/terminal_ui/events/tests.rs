@@ -50,6 +50,33 @@ fn one_turn_spans_multiple_assistant_messages_and_tools() {
 }
 
 #[test]
+fn length_keeps_the_partial_answer_and_warns_only_if_unresolved() {
+    let length = json!({"type":"message_end","message":{"role":"assistant",
+        "stopReason":"length","content":[{"type":"text","text":"partial"}]}});
+    let mut events = running();
+    let ended = events.event(&length);
+    assert_eq!(ended.last().unwrap()["params"]["item"]["text"], "partial");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    let turn = &settled.last().unwrap()["params"]["turn"];
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["error"]["message"], OUTPUT_LIMIT_WARNING);
+
+    let mut events = running();
+    events.event(&length);
+    events.event(&json!({"type":"message_end","message":{"role":"assistant",
+        "stopReason":"stop","content":[{"type":"text","text":"done"}]}}));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["params"]["turn"]["status"], "completed");
+
+    let mut events = running();
+    events.event(&length);
+    let settled = events.event(&json!({"type":"agent_settled","aborted":true}));
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["params"]["turn"]["status"], "interrupted");
+}
+
+#[test]
 fn disconnected_partial_answer_reuses_one_item_when_retried() {
     let mut events = running();
     let started = events.event(
