@@ -750,7 +750,7 @@ test('a new stream reads the same session model without waiting for the old stre
     hostState.modelGetGate = null;
     hostState.currentModel = hostState.s2Model;
     const reads = hostState.modelGetCalls;
-    project.host.resync();
+    assert.equal(await project.host.resync((id) => id === hostState.sessionId), true);
     await waitFor(
       () => state().ready && state().sessionModelId === hostState.currentModel.id,
       'new stream did not read the current model',
