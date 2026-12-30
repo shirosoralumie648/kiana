@@ -29,7 +29,7 @@ fn live_receipts_disambiguate_a_new_ticket_but_missing_or_cleared_history_cannot
                 receive(&store, &device.id, &frame, now + 1).await.unwrap();
             }
         }
-        let request = |id| say(id, "@gallery 测试 README.md 是否存在");
+        let request = |id: &str| say(id, "@gallery 测试 README.md 是否存在");
         let (desk, frames) = apply(&store, &choices, request("chosen"), 30)
             .await
             .unwrap();
