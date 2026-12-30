@@ -175,6 +175,8 @@ class RewindFlowModel(agent.Model):
         try:
             if prompt == "CHECK_LS" and not results:
                 self.tool("bash", {"command": "ls"})
+            elif prompt == "READ_CONVERSATION":
+                self.chunk({"content": "读取会话操作完成"}, "stop")
             elif prompt.startswith("WRITE_") and not results:
                 self.tool("read", {"path": "price.py"}, call_id="read-" + step)
             elif prompt.startswith("WRITE_") and len(results) == 1:
@@ -249,10 +251,18 @@ class RewindFlow(Mouse):
         self.assertEqual(self.price.read_text(), "total = 0\n")
         self.quit()
         self.reopen()
-        self.send("READ_CONVERSATION", "操作完成")
-        messages = json.dumps(self.requests[-1]["messages"])
-        self.assertIn("CHECK_LS", messages)
-        self.assertNotIn("WRITE_1", messages)
+        # A repaint of CHECK_LS already contains the generic completion text.
+        before = len(self.requests)
+        self.send("READ_CONVERSATION", "读取会话操作完成")
+        self.assertEqual(len(self.requests), before + 1)
+        messages = self.requests[before]["messages"]
+        prompt, results = agent.current_turn(messages)
+        self.assertTrue(prompt == "READ_CONVERSATION", "未收到重开会话后的提问")
+        self.assertEqual(len(results), 0)
+        history = json.dumps(messages)
+        self.assertTrue("CHECK_LS" in history, "缺少撤销前保留的只读轮次")
+        for marker in ("WRITE_1", "read-1", "edit-1"):
+            self.assertFalse(marker in history, f"撤销后仍有 {marker}")
         self.quit()
 
     def test_undo_reuses_snapshot_after_git_reset_in_a_new_session(self):
