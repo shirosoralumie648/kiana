@@ -86,7 +86,7 @@ use crate::definition::{is_missing_tool_context, wrap_tool_definition};
 use crate::encoding::DetectedEncoding;
 use crate::find::PathFilter;
 use crate::path_utils::resolve_read_path_async;
-use crate::pdf::{PdfReadSettings, read_pdf_pages_detailed};
+use crate::pdf::{PdfReadSettings, PdfRenderOptions, read_pdf_pages_detailed};
 #[cfg(feature = "tui")]
 use crate::renderers::read::read_renderers;
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncatedBy, truncate_head_with_partial_first_line};
@@ -755,7 +755,7 @@ pub trait ReadOperations: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalReadOperations;
 
-const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
 #[async_trait]
 impl ReadOperations for LocalReadOperations {
@@ -1123,15 +1123,38 @@ pub fn to_read_output(content: &[UserContentBlock]) -> ReadToolOutput {
 
 /// `getNonVisionImageNote(model)`：模型不支持图片时返回逐字提示。
 fn get_non_vision_image_note(model: Option<&Model>) -> Option<&'static str> {
-    let model = model?;
-    if model
-        .input
-        .iter()
-        .any(|modality| matches!(modality, kiana_ai::types::ModelInputModality::Image))
-    {
-        return None;
+    non_vision_note(model?.input.as_slice())
+}
+
+fn non_vision_note(input: &[kiana_ai::types::ModelInputModality]) -> Option<&'static str> {
+    (!input.contains(&kiana_ai::types::ModelInputModality::Image)).then_some(NON_VISION_IMAGE_NOTE)
+}
+
+fn pdf_vision_note(
+    force_image: bool,
+    input: Option<&[kiana_ai::types::ModelInputModality]>,
+) -> Result<Option<&'static str>, ToolOperationError> {
+    let note = input.and_then(non_vision_note);
+    if force_image && note.is_some() {
+        return Err(ToolOperationError::with_code(
+            "pdf_image_unsupported",
+            "Current model does not support images. Use a vision model to inspect the PDF page, or omit pdfImage to read text.",
+        ));
     }
-    Some(NON_VISION_IMAGE_NOTE)
+    Ok(note)
+}
+
+#[test]
+fn pdf_image_requires_vision_when_capabilities_are_known() {
+    use kiana_ai::types::ModelInputModality::{Image, Text};
+    let error = pdf_vision_note(true, Some(&[Text])).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("pdf_image_unsupported"));
+    assert_eq!(
+        pdf_vision_note(false, Some(&[Text])).unwrap(),
+        Some(NON_VISION_IMAGE_NOTE)
+    );
+    assert_eq!(pdf_vision_note(true, Some(&[Text, Image])).unwrap(), None);
+    assert_eq!(pdf_vision_note(true, None).unwrap(), None);
 }
 
 // ===========================================================================
@@ -1153,7 +1176,8 @@ pub fn read_parameters_schema() -> JsonValue {
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
             "byteStart": { "type": "number", "description": "Start byte offset within the selected line (0-based, inclusive). Requires offset, limit=1, and byteEnd." },
             "byteEnd": { "type": "number", "description": "End byte offset within the selected line (0-based, exclusive). Requires offset, limit=1, and byteStart." },
-            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
+            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." },
+            "pdfImage": { "type": "boolean", "description": "Render the explicitly selected PDF pages as images to inspect charts, colors, or layout." }
         }
     })
 }
@@ -1318,6 +1342,7 @@ impl ToolDefinitionExecute for ReadExecute {
                                     | "byteStart"
                                     | "byteEnd"
                                     | "pages"
+                                    | "pdfImage"
                             )
                         })
                         .collect()
@@ -1335,7 +1360,7 @@ impl ToolDefinitionExecute for ReadExecute {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(invalid_input_error(format!(
-                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages"
+                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages, pdfImage"
                 )));
             }
             let input = match serde_json::from_value::<ReadToolInput>(params) {
@@ -1753,11 +1778,33 @@ async fn attach_pdf_record(
 }
 
 impl ReadExecute {
+    fn pdf_render_options(&self, model: Option<&Model>, force_image: bool) -> PdfRenderOptions {
+        let limits = model.and_then(|model| model.input_limits.as_ref());
+        let images = limits.and_then(|limits| limits.images.as_ref());
+        PdfRenderOptions {
+            force_image,
+            resize: images
+                .and_then(|images| images.resize.as_ref())
+                .or(self.resize_options.as_ref())
+                .map(image_resize_options_from_model)
+                .unwrap_or_default(),
+            max_images: images.and_then(|images| {
+                images
+                    .max_per_message
+                    .into_iter()
+                    .chain(images.max_per_request)
+                    .min()
+            }),
+            max_bytes: limits.and_then(|limits| limits.max_request_bytes),
+        }
+    }
+
     async fn read_pdf_file(
         &self,
         ctx: &Arc<dyn ExtensionToolContextApi>,
         absolute_path: &Path,
         pages: Option<&str>,
+        force_image: bool,
         signal: Option<&CancellationToken>,
         remote: bool,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
@@ -1767,9 +1814,18 @@ impl ReadExecute {
                 "PDF page rendering is unavailable for remote workspace files.",
             )));
         }
+        let model = ctx.model();
+        let vision_note = match pdf_vision_note(
+            force_image,
+            model.as_ref().map(|model| model.input.as_slice()),
+        ) {
+            Ok(note) => note,
+            Err(error) => return Ok(read_failure(error)),
+        };
+        let options = self.pdf_render_options(model.as_ref(), force_image);
         if !self.operations.allow_direct_pdf_read() {
             return self
-                .read_restricted_pdf_file(absolute_path, pages, signal)
+                .read_restricted_pdf_file(absolute_path, pages, options, signal, vision_note)
                 .await;
         }
         let read_state = self.read_state.for_context(ctx.as_ref());
@@ -1779,7 +1835,9 @@ impl ReadExecute {
         let settings = pdf_records::PdfRecordSettings::from(self.pdf);
         let prepared = prepare_pdf_record(&file, absolute_path, session_file.as_deref()).await;
         let outcome =
-            match read_pdf_pages_detailed(absolute_path, pages, &self.pdf, signal, None).await {
+            match read_pdf_pages_detailed(absolute_path, pages, options, &self.pdf, signal, None)
+                .await
+            {
                 Ok(outcome) => outcome,
                 Err(failure) => {
                     record_pdf_failure(
@@ -1808,21 +1866,8 @@ impl ReadExecute {
             }
             None => None,
         };
-        let digest = version
-            .as_ref()
-            .and_then(|version| u64::from_str_radix(&version.hash, 16).ok());
-        if let Some(hash) = digest {
-            read_state.store_digest(absolute_path, hash, 0, Vec::new(), false, None);
-        } else {
-            let digest_path = absolute_path.to_path_buf();
-            if let Some(digest) = pdf_record_result(
-                "digest",
-                tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await,
-            ) {
-                read_state.store_digest(absolute_path, digest.hash, 0, Vec::new(), false, None);
-            }
-        }
-        let (content, details) = attach_pdf_record(
+        store_pdf_digest(&read_state, absolute_path, version.as_ref()).await;
+        let (mut content, details) = attach_pdf_record(
             outcome,
             session_file.as_deref(),
             &session_id,
@@ -1832,7 +1877,37 @@ impl ReadExecute {
             settings,
         )
         .await;
+        append_pdf_vision_note(&mut content, vision_note);
         Ok(read_success(content, details))
+    }
+}
+
+async fn store_pdf_digest(
+    read_state: &ReadScope,
+    absolute_path: &Path,
+    version: Option<&pdf_records::PdfVersion>,
+) {
+    let digest = version.and_then(|version| u64::from_str_radix(&version.hash, 16).ok());
+    if let Some(hash) = digest {
+        read_state.store_digest(absolute_path, hash, 0, Vec::new(), false, None);
+    } else {
+        let digest_path = absolute_path.to_path_buf();
+        if let Some(digest) = pdf_record_result(
+            "digest",
+            tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await,
+        ) {
+            read_state.store_digest(absolute_path, digest.hash, 0, Vec::new(), false, None);
+        }
+    }
+}
+
+fn append_pdf_vision_note(content: &mut Vec<UserContentBlock>, note: Option<&str>) {
+    if let Some(note) = note.filter(|_| {
+        content
+            .iter()
+            .any(|block| matches!(block, UserContentBlock::Image(_)))
+    }) {
+        content.push(crate::pdf::text_block(note.to_string()));
     }
 }
 
@@ -1909,6 +1984,12 @@ impl ReadExecute {
                 .map(|metadata| metadata.is_dir())
                 .unwrap_or(false)
         {
+            if raw_params.get("pdfImage").is_some() {
+                return Ok(read_failure(ToolOperationError::with_code(
+                    "invalid_pdf_image",
+                    "pdfImage requires a PDF file, not a directory",
+                )));
+            }
             return Ok(self.read_directory(&absolute_path).await);
         }
         let ext = absolute_path.extension();
@@ -1940,6 +2021,16 @@ impl ReadExecute {
                 }
             },
         };
+        let force_image = match raw_params.get("pdfImage") {
+            None => false,
+            Some(JsonValue::Bool(value)) if pdf && pages.is_some() => *value,
+            Some(_) => {
+                return Ok(read_failure(ToolOperationError::with_code(
+                    "invalid_pdf_image",
+                    "pdfImage requires a PDF, explicit pages, and a boolean value",
+                )));
+            }
+        };
         // 阶段 2：可读性预检。默认实现是 access(2)（R_OK）；目录已在上面直接列出。
         if let Err(error) = self.operations.access(&absolute_path).await {
             if remote.is_none()
@@ -1970,7 +2061,14 @@ impl ReadExecute {
 
         if pdf {
             return self
-                .read_pdf_file(ctx, &absolute_path, pages, signal, remote.is_some())
+                .read_pdf_file(
+                    ctx,
+                    &absolute_path,
+                    pages,
+                    force_image,
+                    signal,
+                    remote.is_some(),
+                )
                 .await;
         }
 

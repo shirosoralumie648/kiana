@@ -660,15 +660,15 @@ async fn unknown_read_parameters_fail_without_returning_file_content() {
     let cases = [
         (
             json!({ "path": "table.txt", "offset": 21, "lines": 20 }),
-            "Unknown parameter \"lines\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages",
+            "Unknown parameter \"lines\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages, pdfImage",
         ),
         (
             json!({ "path": "table.txt", "startLine": 21, "limit": 20 }),
-            "Unknown parameter \"startLine\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages",
+            "Unknown parameter \"startLine\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages, pdfImage",
         ),
         (
             json!({ "path": "table.txt", "startLine": 21, "lineCount": 20 }),
-            "Unknown parameters \"startLine\", \"lineCount\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages",
+            "Unknown parameters \"startLine\", \"lineCount\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages, pdfImage",
         ),
     ];
     for (params, expected_error) in cases {

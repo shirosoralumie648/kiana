@@ -84,12 +84,10 @@ fn fake_renderer(dir: &Path) {
         &format!(
             r#"set -eu
 [ "$#" -eq 9 ]
-[ "$1 $2 $3 $4 $6" = "-png -r 150 -f -l" ]
-page=$5
-while [ "$page" -le "$7" ]; do
-    printf '{png}' > "$9-$page.png"
-    page=$((page + 1))
-done"#
+[ "$1 $2 $3 $4 $6 $8" = "-png -scale-to 2000 -f -l -singlefile" ]
+[ "$5" -eq "$7" ]
+[ -f "$9" ]
+printf '{png}'"#
         ),
     );
 }
@@ -510,7 +508,7 @@ async fn scanned_and_mixed_pdf_render_only_non_text_pages() {
     );
     let page2_png = temp.path().join("direct-page2");
     let out = std::process::Command::new(real_tool_on_path("pdftoppm"))
-        .args(["-png", "-r", "150", "-f", "2", "-l", "2"])
+        .args(["-png", "-scale-to", "2000", "-f", "2", "-l", "2"])
         .arg(&mixed)
         .arg(&page2_png)
         .output()
@@ -700,7 +698,7 @@ async fn mixed_pdf_page_number_only_page_renders_matching_png() {
 
     let direct_dir = tempdir().unwrap();
     let out = std::process::Command::new(&real_pdftoppm)
-        .args(["-png", "-r", "150", "-f", "2", "-l", "2"])
+        .args(["-png", "-scale-to", "2000", "-f", "2", "-l", "2"])
         .arg(&pdf)
         .arg(direct_dir.path().join("page"))
         .output()
@@ -761,6 +759,11 @@ async fn text_budget_exhaustion_reports_actual_pages_and_truncation() {
     assert_eq!(images, 0);
     assert_eq!(texts.len(), 1);
     let t = &texts[0];
+    assert!(
+        t.chars().count() <= 120_000,
+        "text PDF exceeds budget: {}",
+        t.chars().count()
+    );
     assert!(
         t.contains("已截断，请用 pages 参数分段读取"),
         "missing truncation note: {}",
@@ -892,13 +895,199 @@ async fn restricted_pdf_renderer_uses_backend_bytes() {
             ..ReadToolOptions::default()
         }),
     );
+    for params in [
+        json!({"path":"source.pdf"}),
+        json!({"path":"source.pdf", "pages":"1", "pdfImage":true}),
+    ] {
+        let result = execute(&tool, params, &TestContext::new(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_output(&result).contains("not a valid PDF"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_pdf_image_reads_only_selected_chart_page() {
+    use base64::Engine as _;
+    let temp = tempdir().unwrap();
+    let pdf = temp.path().join("charts.pdf");
+    let title = "BT /F1 12 Tf 72 720 Td (Quarterly revenue by region) Tj ET";
+    let red_high = "1 0 0 rg 72 100 50 300 re f 0 0 1 rg 150 100 50 120 re f";
+    let blue_high = "1 0 0 rg 72 100 50 120 re f 0 0 1 rg 150 100 50 300 re f";
+    write_stream_pdf(
+        &pdf,
+        &[
+            format!("{title} {red_high}"),
+            format!("{title} {blue_high}"),
+            title.to_owned(),
+            red_high.to_owned(),
+            format!("{title} q 100 0 0 100 72 100 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID abc EI Q"),
+        ],
+    );
+    let tool = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    for page in ["1", "2", "3", "5"] {
+        let default = execute(&tool, json!({"path":"charts.pdf", "pages":page}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(texts_and_images(&default.content).1, 0);
+        assert!(text_output(&default).contains("Quarterly revenue by region"));
+        assert!(text_output(&default).contains("may omit charts"));
+    }
+    let scan = execute(&tool, json!({"path":"charts.pdf", "pages":"4"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(texts_and_images(&scan.content).1, 1);
+    let mut rendered = Vec::new();
+    for page in 1..=2 {
+        let result = execute(
+            &tool,
+            json!({"path":"charts.pdf", "pages":page.to_string(), "pdfImage":true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert!(text_output(&result).contains(&format!("pages {page}-{page} of 5")));
+        let images: Vec<_> = result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                UserContentBlock::Image(image) => Some(&image.data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1);
+        let prefix = temp.path().join(format!("expected{page}"));
+        let status = std::process::Command::new(real_tool_on_path("pdftoppm"))
+            .args([
+                "-png",
+                "-scale-to",
+                "2000",
+                "-f",
+                &page.to_string(),
+                "-l",
+                &page.to_string(),
+            ])
+            .arg(&pdf)
+            .arg(&prefix)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = fs::read(temp.path().join(format!("expected{page}-{page}.png"))).unwrap();
+        assert_eq!(
+            *images[0],
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        rendered.push(String::clone(images[0]));
+    }
+    assert_ne!(rendered[0], rendered[1]);
+    let embedded = execute(
+        &tool,
+        json!({"path":"charts.pdf", "pages":"5", "pdfImage":true}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts_and_images(&embedded.content).1, 1);
+    let excessive = execute(
+        &tool,
+        json!({"path":"charts.pdf", "pages":"1-21", "pdfImage":true}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(excessive.is_error, Some(true));
+    assert!(text_output(&excessive).contains("maximum of 20 pages"));
+    let missing_pages = execute(&tool, json!({"path":"charts.pdf", "pdfImage":true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(missing_pages.is_error, Some(true));
+    let outside = execute(
+        &tool,
+        json!({"path":"charts.pdf", "pages":"6", "pdfImage":true}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outside.is_error, Some(true));
+    assert!(text_output(&outside).contains("5-page PDF"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_pdf_image_respects_configured_payload_limit() {
+    use kiana_tools::read::ReadToolOptions;
+    let temp = tempdir().unwrap();
+    write_font_pdf(
+        &temp.path().join("limited.pdf"),
+        &["A sufficiently long first page title."],
+    );
+    let tool = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            resize_options: Some(kiana_ai::types::ModelImageResizeOptions {
+                max_bytes: Some(8),
+                ..Default::default()
+            }),
+            ..ReadToolOptions::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
     let result = execute(
         &tool,
-        json!({"path":"source.pdf"}),
-        &TestContext::new(dir.path()),
+        json!({"path":"limited.pdf","pages":"1","pdfImage":true}),
+        &ctx,
     )
     .await
     .unwrap();
     assert_eq!(result.is_error, Some(true));
-    assert!(text_output(&result).contains("not a valid PDF"));
+    assert!(text_output(&result).contains("PDF page PNG exceeds 6 bytes"));
+    assert_eq!(texts_and_images(&result.content).1, 0);
+    let default = execute(&tool, json!({"path":"limited.pdf","pages":"1"}), &ctx)
+        .await
+        .unwrap();
+    assert!(text_output(&default).contains("first page title"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_interrupts_page_png_stream() {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    let temp = tempdir().unwrap();
+    let pdf = temp.path().join("stream.pdf");
+    write_pdf(&pdf, 1);
+    write_command(temp.path(), "pdfinfo", "printf 'Pages: 1\n'");
+    write_command(
+        temp.path(),
+        "pdftoppm",
+        r#": > "$9.started"
+exec /bin/sleep 60"#,
+    );
+    let token = CancellationToken::new();
+    let settings = PdfReadSettings::default();
+    let cancel = async {
+        while !temp.path().join("stream.pdf.started").exists() {
+            tokio::task::yield_now().await;
+        }
+        token.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            render_pdf(
+                &pdf,
+                Some("1"),
+                &settings,
+                Some(&token),
+                Some(temp.path().as_os_str())
+            ),
+            cancel
+        )
+    })
+    .await
+    .expect("PDF image stream must respond to cancellation");
+    assert_eq!(result.unwrap_err(), "PDF read cancelled");
 }
