@@ -27,7 +27,8 @@ impl AgentSession {
         if let Some(schema) = &config.structured_output_schema {
             validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self::new_with_env(config, None, false, None, false, (true, true))
+        let init = Self::new_with_env(config, None, false, None, false, (true, true));
+        Box::pin(init)
             .now_or_never()
             .expect("synchronous session initialization")
             .unwrap_or_else(|error| panic!("{error}"))
@@ -47,16 +48,14 @@ impl AgentSession {
         {
             excluded.extend(TASK_TOOL_FAMILY[1..].iter().map(ToString::to_string));
         }
-        let core = Arc::new(
-            Core::new(
-                config,
-                effective_env,
-                warn_prebuilt_runtime,
-                remote_tools,
-                background_probe,
-            )
-            .await?,
-        );
+        let core = Box::pin(Core::create_shared(
+            config,
+            effective_env,
+            warn_prebuilt_runtime,
+            remote_tools,
+            background_probe,
+        ))
+        .await?;
         let resource_loader_id = wiring::configure_core(&core, takeover_overrides);
         core.install_structured_output_finish_turn();
         core.install_agent_hooks();

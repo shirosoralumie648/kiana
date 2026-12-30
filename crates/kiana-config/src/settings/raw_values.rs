@@ -1,5 +1,6 @@
 //! 宽松配置解析的原始值回落，以及 getter 使用的 JavaScript 转换规则。
 
+use indexmap::IndexMap;
 use kiana_core::http_dispatcher::parse_http_idle_timeout_ms;
 use serde_json::Value;
 
@@ -7,6 +8,24 @@ use super::diagnostics::{DiagnosticKind, SettingsDiagnostic};
 use super::manager::invalid_setting_error;
 use super::manager_types::SettingsValueError;
 use super::schema::{PackageSource, Settings, TimeoutSetting};
+
+/// 逐字段取出和解析，让中间值在下一字段开始前退栈。直接展开到 `from_map`
+/// 会让调试构建在同一栈帧里为每个字段保留一套临时值。
+pub(super) fn parse_field<T: serde::de::DeserializeOwned>(
+    raw: &mut IndexMap<String, Value>,
+    key: &str,
+    field: &mut Option<T>,
+    extra: &mut IndexMap<String, Value>,
+) {
+    let Some(value) = raw.shift_remove(key) else {
+        return;
+    };
+    if value.is_null() {
+        extra.insert(key.to_owned(), value);
+    } else {
+        *field = super::merge::deserialize_merged(value, key, extra);
+    }
+}
 
 /// `String(number)`（ECMAScript `Number::toString`；`NaN`/`Infinity` 有专门拼写）。
 pub(crate) fn js_string_number(value: f64) -> String {
