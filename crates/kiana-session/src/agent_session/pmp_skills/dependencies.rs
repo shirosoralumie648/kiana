@@ -1,5 +1,6 @@
 //! Review uses past accepted runs, never a generation from the new endpoint.
 use super::*;
+use crate::agent_session::pm_tools;
 use crate::work_d2::{ContextStrategy, EffectiveThinking};
 use std::collections::BTreeMap;
 
@@ -36,15 +37,17 @@ fn effective_thinking(level: ModelThinkingLevel) -> EffectiveThinking {
 /// the first turn. The active loadout remains authoritative for regular
 /// tools such as task, including their absence and any schema changes.
 fn tool_catalog(core: &Core) -> BTreeMap<String, String> {
-    let pm_tool = super::super::pm_tools::is_pm_tool;
     let registered = lock(&core.tool_registry)
         .values()
-        .filter(|t| pm_tool(&t.name))
+        .filter(|t| pm_tools::is_pm_tool(&t.name))
         .cloned()
         .collect::<Vec<_>>();
     registered
         .into_iter()
         .chain(core.agent.tools())
+        // This desk-only reference cannot affect a project rule. Keep the
+        // pre-guide binding stable for both registered and active tools.
+        .filter(|t| t.name != pm_tools::GUIDE)
         .filter(|t| core.trusted_pm_tool(&t.name) && core.is_allowed_tool(&t.name))
         .map(|mut t| {
             // The request applies this schema dynamically, including before the
@@ -252,6 +255,7 @@ fn upgrade_hint(tool: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    mod desk;
     use super::*;
     use std::path::Path;
 

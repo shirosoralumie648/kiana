@@ -32,6 +32,25 @@ impl Core {
         if name == "propose_context_edit" && !self.context_edits_available() {
             return false;
         }
+        if name == pm_tools::GUIDE {
+            return self.at_personal_desk()
+                && self.remote_tools.is_none()
+                && self.base_tools_override.is_none()
+                && self
+                    .with_session(crate::personal_home::portfolio::desk_root)
+                    .is_some()
+                && self.trusted_pm_tool(name)
+                && !lock(&self.permissions)
+                    .as_ref()
+                    .is_some_and(|engine| engine.mode() == kiana_policy::PermissionMode::ReadOnly)
+                && self.is_allowed_tool(name)
+                && self.is_allowed_tool("dispatch_project")
+                && self.trusted_pm_tool("dispatch_project")
+                && self.is_declarable("dispatch_project")
+                && self
+                    .desk_view()
+                    .is_none_or(|view| !view.read_only() && view.topic.is_none());
+        }
         if self.is_reserved_tool(name) {
             return true;
         }

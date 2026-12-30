@@ -45,6 +45,9 @@ impl Editor {
         if self.rejected || range.is_empty() && value.is_empty() {
             return;
         }
+        if !typing && !value.is_empty() {
+            self.directly_typed = false;
+        }
         let start = range.start;
         let folds = self.folds.adjust(range.clone(), value.len());
         let log = &mut self.edits;

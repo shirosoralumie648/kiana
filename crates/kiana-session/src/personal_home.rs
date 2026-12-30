@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 mod account;
 pub use account::AccountDesk;
 pub(crate) mod agenda;
+pub use agenda::direct::{AgendaInputError, AgendaPreview, AgendaSubmission};
 pub use agenda::{AgendaEdit, AgendaReminderNotice, AgendaReminderStatus};
 pub(crate) mod memory;
 pub mod portfolio;

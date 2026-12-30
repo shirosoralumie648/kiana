@@ -62,6 +62,20 @@ impl Skill {
         }
     }
 
+    fn desk_hint(self) -> &'static str {
+        match self {
+            TeamCharter => "组队定分工",
+            WorkPackages => "拆分交付和边界",
+            FlowControl => "查进度或卡点",
+            ChangeControl => "需求变化或验收",
+            TaskShape => "决定串行或并行",
+            RiskRegister => "重要或难撤销的操作",
+            StakeholderComms => "汇报或求决策",
+            EstimateBudget => "派工前估算用量",
+            Retro => "交付后总结",
+        }
+    }
+
     // The bundled files use single-line, unquoted frontmatter. This is
     // deliberately not a loader for arbitrary YAML or user-provided paths.
     fn field(self, prefix: &str) -> &'static str {
@@ -99,6 +113,14 @@ impl Skill {
     }
 }
 
+/// The desk gets applicability hints without activating project PM rules.
+pub(super) fn desk_directory() -> String {
+    ALL.iter()
+        .map(|s| format!("{} {}", s.title(), s.desk_hint()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Keep the project PM's recurring prompt small enough to leave room for
 /// scoped tool declarations and history. Focused planners get the full text.
 pub(super) fn role_rules() -> String {
@@ -124,6 +146,43 @@ mod tests {
     use crate::system_prompt::{
         PromptMode, build_layered_system_prompt, build_personal_desk_system_prompt,
     };
+
+    #[test]
+    fn only_the_personal_home_gets_the_short_directory() {
+        let home = build_personal_desk_system_prompt(&Default::default(), false).unwrap();
+        let focus = build_personal_desk_system_prompt(&Default::default(), true).unwrap();
+        let agent =
+            build_layered_system_prompt(PromptMode::AgentPrecision, &Default::default()).unwrap();
+        let base = super::super::clarification::select(super::super::templates::PERSONAL_DESK);
+        let extra = home.sections["mode_contract"]
+            .strip_prefix("<mode_contract>\n")
+            .and_then(|body| body.strip_prefix(base))
+            .and_then(|suffix| suffix.strip_suffix("\n</mode_contract>"))
+            .unwrap();
+        assert!(
+            extra.len() <= 1024,
+            "desk directory added {} bytes",
+            extra.len()
+        );
+        assert!(extra.contains("问答和小修改直接处理"));
+        assert_eq!(ALL.len(), 9);
+        for skill in ALL {
+            let entry = format!("{} {}", skill.title(), skill.desk_hint());
+            assert_eq!(
+                extra.lines().filter(|line| *line == entry.as_str()).count(),
+                1
+            );
+            assert_eq!(home.content.matches(skill.desk_hint()).count(), 1);
+            assert!(!home.content.contains(skill.description()));
+            assert!(!home.content.contains(skill.body()));
+            for other in [&focus, &agent] {
+                assert!(!other.content.contains(skill.description()));
+                assert!(!other.content.contains(skill.desk_hint()));
+                assert!(!other.content.contains(skill.body()));
+            }
+        }
+    }
+
     #[test]
     fn only_management_contracts_get_their_bounded_skills() {
         let compile = |mode| {

@@ -13,6 +13,8 @@ use crate::work_d0::WorkUid;
 mod brief;
 pub(super) use brief::Draft;
 mod client;
+mod guide;
+pub(super) use guide::guide_definition;
 mod history;
 mod topics;
 
@@ -173,6 +175,7 @@ pub(super) struct Recall {
     query: Option<Arc<str>>,
     steering: Vec<String>,
     attachment: Option<String>,
+    guide: Option<kiana_resources::system_prompt::pmp::Skill>,
     proposal: Option<brief::Proposal>,
     device: Option<pm_sync::DeviceTarget>,
 }
@@ -228,6 +231,7 @@ impl Core {
                 query: None,
                 steering: Vec::new(),
                 attachment: None,
+                guide: None,
                 proposal: None,
                 device: None,
             });
@@ -250,6 +254,7 @@ impl Core {
                 query: Some(Arc::from(query)),
                 steering: Vec::new(),
                 attachment: None,
+                guide: None,
                 proposal: None,
                 device,
             });
@@ -291,6 +296,7 @@ impl Core {
             session: self.session_id(),
             run: self.run_sequence.load(Ordering::SeqCst),
             attachment,
+            guide: None,
             proposal: None,
             device: None,
         });
@@ -307,27 +313,6 @@ impl Core {
                 recall.session == session && recall.run == self.run_sequence.load(Ordering::SeqCst)
             })
             .map(|recall| recall.view.clone())
-    }
-
-    pub(super) fn attach_personal_recall(&self, context: &mut AgentContext, model: &Model) {
-        let session = self.session_id();
-        let attachment = lock(&self.pm_recall)
-            .as_ref()
-            .filter(|fact| {
-                fact.session == session && fact.run == self.run_sequence.load(Ordering::SeqCst)
-            })
-            .and_then(|fact| fact.attachment.clone());
-        let Some(text) = attachment else { return };
-        context
-            .messages
-            .push(AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Text(text),
-                timestamp: now_ms(),
-            })));
-        if precheck_input_with_defaults(&transcript_for_context(context), model).is_err() {
-            context.messages.pop();
-        }
     }
 }
 
