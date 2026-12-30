@@ -24,12 +24,19 @@ const ENVELOPE: &str = concat!(
 );
 
 fn from_json<T: DeserializeOwned>(wire: &str) -> T {
-    serde_json::from_value(kiana_json::parse(wire).unwrap()).unwrap()
+    serde_json::from_value(
+        kiana_json::parse(wire).unwrap_or_else(|_| panic!("mesh fixture must be valid JSON")),
+    )
+    .unwrap_or_else(|_| panic!("mesh fixture must decode to the expected wire type"))
 }
 
 fn check_contract<T: DeserializeOwned + Serialize>(fixture: Value) {
     let decoded: T = from_json(&stringify(&fixture));
-    assert_eq!(serde_json::to_value(decoded).unwrap(), fixture);
+    assert_eq!(
+        serde_json::to_value(decoded)
+            .unwrap_or_else(|_| panic!("decoded mesh value must serialize to JSON")),
+        fixture
+    );
 }
 
 #[test]

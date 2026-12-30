@@ -24,7 +24,7 @@ const RESULT_KEYS: &[&str] = &[
 fn keys(value: &Value) -> Vec<&str> {
     value
         .as_object()
-        .unwrap()
+        .unwrap_or_else(|| panic!("result key check requires a JSON object"))
         .keys()
         .map(String::as_str)
         .collect()
@@ -64,7 +64,7 @@ fn assert_golden(result: &ResultObject, golden: &str, expected_keys: &[&str]) ->
     assert!(line.ends_with('\n'));
     assert_eq!(line.bytes().filter(|&byte| byte == b'\n').count(), 1);
 
-    let value = parse(&line).unwrap();
+    let value = parse(&line).unwrap_or_else(|_| panic!("golden result line must be valid JSON"));
     assert_eq!(keys(&value), expected_keys);
     assert_eq!(keys(&result.to_json_value()), expected_keys);
     assert_eq!(
@@ -78,7 +78,8 @@ fn assert_golden(result: &ResultObject, golden: &str, expected_keys: &[&str]) ->
             "cost"
         ]
     );
-    let decoded = ResultObject::from_json_value(&value).unwrap();
+    let decoded = ResultObject::from_json_value(&value)
+        .unwrap_or_else(|_| panic!("golden result must decode to ResultObject"));
     assert_eq!(&decoded, result);
     assert_eq!(decoded.to_json_line(), golden);
     value
