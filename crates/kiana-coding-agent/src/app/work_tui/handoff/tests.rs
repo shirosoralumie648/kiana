@@ -562,3 +562,26 @@ fn completed_checks_with_manual_exclusions_are_not_an_acceptance_verdict() {
     t["receipt"]["lifecycle"] = json!("rejected");
     assert!(!text::conclusion(&t, None).contains("自动检查都过了"));
 }
+
+#[test]
+fn waiting_reasons_fit_narrow_cards_without_revealing_hidden_ids() {
+    use crate::terminal_ui::style::wrap;
+    use kiana_tui::text::visible_width;
+    let id = "01a2a67c-1111-2222-3333-444455556667";
+    for reason in [
+        "前置 1 · 项目尚未验收",
+        "Prerequisite 1 · Project acceptance pending",
+    ] {
+        let mut ticket = json!({"state":"queued", "outdated":false, "waitingFor":[id],
+            "waitingDetails": format!("{reason}\n/work portfolio")});
+        let closed = card(&ticket, None, false);
+        assert!(closed.contains(reason) && !closed.contains(id));
+        let open = card(&ticket, None, true);
+        let lines = wrap(&open, 24);
+        assert!(lines.iter().all(|line| visible_width(line) <= 24));
+        assert!(lines.concat().contains(id));
+        assert!(open.contains("/work portfolio") && !details::ticket_ready(&ticket));
+        ticket["waitingFor"] = json!([]);
+        assert!(!card(&ticket, None, false).contains(reason));
+    }
+}

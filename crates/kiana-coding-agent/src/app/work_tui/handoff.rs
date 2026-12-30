@@ -266,6 +266,13 @@ pub(super) fn card(t: &Value, extra: Option<&Extra>, details_open: bool) -> Stri
         format!("改了什么\n{}", text::changed_text(t, extra).join("\n")),
         format!("怎么验证的\n{}", text::verified_lines(t).join("\n")),
     ];
+    if state(t) == "queued"
+        && !details::outdated(t)
+        && !details::waiting(t).is_empty()
+        && let Some(details) = t["waitingDetails"].as_str()
+    {
+        sections.insert(1, details.to_owned());
+    }
     let risks = text::risks(t, extra);
     if !risks.is_empty() {
         let lines = risks
