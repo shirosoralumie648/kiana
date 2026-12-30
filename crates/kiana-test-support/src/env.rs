@@ -283,15 +283,25 @@ impl Drop for EnvGuard {
 mod tests {
     use super::*;
 
+    #[track_caller]
+    fn assert_test_value(key: &str, expected: &str) {
+        // 失败时只报告测试设置的预期值，不输出进程里的实际值。
+        match std::env::var(key) {
+            Ok(value) => assert!(value == expected, "{key} 应为测试值 {expected}"),
+            Err(std::env::VarError::NotPresent) => panic!("测试变量 {key} 未设置"),
+            Err(std::env::VarError::NotUnicode(_)) => panic!("测试变量 {key} 不是有效的 Unicode"),
+        }
+    }
+
     #[test]
     fn set_restores_previous_value() {
         let _lock = lock();
         set_var_raw("KIANA_TEST_SUPPORT_SET", OsStr::new("before"));
         {
             let _guard = EnvGuard::set("KIANA_TEST_SUPPORT_SET", "after");
-            assert_eq!(std::env::var("KIANA_TEST_SUPPORT_SET").unwrap(), "after");
+            assert_test_value("KIANA_TEST_SUPPORT_SET", "after");
         }
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_SET").unwrap(), "before");
+        assert_test_value("KIANA_TEST_SUPPORT_SET", "before");
         remove_var_raw("KIANA_TEST_SUPPORT_SET");
     }
 
@@ -302,9 +312,9 @@ mod tests {
         set_var_raw("KIANA_TEST_SUPPORT_INHERITED", OsStr::new("0"));
         let mut guard = EnvGuard::new();
         guard.set_value("KIANA_TEST_SUPPORT_INHERITED", "1");
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_INHERITED").unwrap(), "1");
+        assert_test_value("KIANA_TEST_SUPPORT_INHERITED", "1");
         drop(guard);
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_INHERITED").unwrap(), "0");
+        assert_test_value("KIANA_TEST_SUPPORT_INHERITED", "0");
         remove_var_raw("KIANA_TEST_SUPPORT_INHERITED");
     }
 
@@ -319,8 +329,8 @@ mod tests {
             assert!(std::env::var_os("KIANA_TEST_SUPPORT_CLEAR_A").is_none());
             assert!(std::env::var_os("KIANA_TEST_SUPPORT_CLEAR_B").is_none());
         }
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_CLEAR_A").unwrap(), "a");
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_CLEAR_B").unwrap(), "b");
+        assert_test_value("KIANA_TEST_SUPPORT_CLEAR_A", "a");
+        assert_test_value("KIANA_TEST_SUPPORT_CLEAR_B", "b");
         remove_var_raw("KIANA_TEST_SUPPORT_CLEAR_A");
         remove_var_raw("KIANA_TEST_SUPPORT_CLEAR_B");
     }
@@ -343,11 +353,11 @@ mod tests {
             outer.set_value("KIANA_TEST_SUPPORT_NESTED", "1");
             let mut inner = EnvGuard::new();
             inner.set_value("KIANA_TEST_SUPPORT_NESTED", "2");
-            assert_eq!(std::env::var("KIANA_TEST_SUPPORT_NESTED").unwrap(), "2");
+            assert_test_value("KIANA_TEST_SUPPORT_NESTED", "2");
             drop(inner);
-            assert_eq!(std::env::var("KIANA_TEST_SUPPORT_NESTED").unwrap(), "1");
+            assert_test_value("KIANA_TEST_SUPPORT_NESTED", "1");
         }
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_NESTED").unwrap(), "0");
+        assert_test_value("KIANA_TEST_SUPPORT_NESTED", "0");
         remove_var_raw("KIANA_TEST_SUPPORT_NESTED");
     }
 
@@ -357,11 +367,18 @@ mod tests {
         let old = std::env::var_os("PATH").unwrap_or_default();
         let mut guard = EnvGuard::new();
         guard.prepend_path(Path::new("/kiana/test/bin"));
-        let paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
-        assert_eq!(paths.first().unwrap(), Path::new("/kiana/test/bin"));
+        let path = std::env::var_os("PATH").expect("prepend_path 应设置 PATH");
+        let paths: Vec<_> = std::env::split_paths(&path).collect();
+        assert!(
+            paths.first().map(PathBuf::as_path) == Some(Path::new("/kiana/test/bin")),
+            "测试目录应位于 PATH 首位"
+        );
         assert_eq!(paths.len(), std::env::split_paths(&old).count() + 1);
         drop(guard);
-        assert_eq!(std::env::var_os("PATH").unwrap_or_default(), old);
+        assert!(
+            std::env::var_os("PATH").unwrap_or_default() == old,
+            "守卫释放后应恢复原 PATH"
+        );
     }
 
     #[tokio::test]
@@ -369,8 +386,11 @@ mod tests {
         let previous = std::env::var_os("KIANA_TEST_SUPPORT_ASYNC");
         let mut guard = EnvGuard::new_async().await;
         guard.set_value("KIANA_TEST_SUPPORT_ASYNC", "on");
-        assert_eq!(std::env::var("KIANA_TEST_SUPPORT_ASYNC").unwrap(), "on");
+        assert_test_value("KIANA_TEST_SUPPORT_ASYNC", "on");
         drop(guard);
-        assert_eq!(std::env::var_os("KIANA_TEST_SUPPORT_ASYNC"), previous);
+        assert!(
+            std::env::var_os("KIANA_TEST_SUPPORT_ASYNC") == previous,
+            "异步守卫释放后应恢复原环境变量"
+        );
     }
 }
