@@ -316,6 +316,15 @@ pub(super) fn card(t: &Value, extra: Option<&Extra>, details_open: bool) -> Stri
     sections.join("\n\n")
 }
 
+pub(super) fn offers_confirmation(t: &Value) -> bool {
+    t["canReviewDelivery"] == true
+        && text::manual_pending(t, None)
+        && !t["assignment"].is_object()
+        && t["coverage"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(|row| row["omittedCount"].is_null()))
+}
+
 pub(super) fn record(t: &Value, extra: Option<&Extra>, raw: &str) -> String {
     let mut text = card(t, extra, true);
     text.push_str("\n\n原始 JSON\n");

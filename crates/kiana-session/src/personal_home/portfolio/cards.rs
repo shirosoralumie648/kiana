@@ -118,10 +118,11 @@ impl DispatchCard {
                 .origin
                 .iter()
                 .all(|quote| quote.valid() && quote.excerpt.is_none())
-            && self
-                .delivery
-                .as_ref()
-                .is_some_and(|plan| plan.valid() && plan.out_of_scope.is_empty())
+            && self.delivery.as_ref().is_some_and(|delivery| {
+                delivery.valid()
+                    && delivery.sources_match(&self.origin, plan::SCOPE_VERSION)
+                    && delivery.frozen().is_empty()
+            })
             && self.charter.as_ref().is_none_or(|c| c.must_not.is_empty())
             && self.opinions.is_empty()
             && !self.checks.is_empty()
@@ -307,6 +308,12 @@ impl DispatchCard {
             let task = task_text(&t.objective, &t.acceptance_criteria);
             let quote = origin::capture(timestamp(), "follow-up", note, &task)
                 .ok_or("请填写有效的追加要求。")?;
+            if let Some(delivery) = &mut card.delivery {
+                delivery.add_exclusions(&quote)?;
+                if t.state == State::Running && t.delivery.as_ref() != Some(delivery) {
+                    return Err("开工后不能追加禁止事项，请核对当前执行并重新派工。".into());
+                }
+            }
             match t.state {
                 State::Accepted | State::NeedsReview | State::Failed => {
                     card.parent = Some(id.to_owned());
@@ -540,6 +547,9 @@ fn apply_follow_up(state: &mut Portfolio, index: usize, quote: Quote) -> Result<
             {
                 let ticket = &mut state.tickets[index];
                 if !has_follow_up(&ticket.origin, &quote) {
+                    if let Some(delivery) = &mut ticket.delivery {
+                        delivery.add_exclusions(&quote)?;
+                    }
                     ticket.origin.push(quote);
                     ticket.updated_at_ms = timestamp();
                 }

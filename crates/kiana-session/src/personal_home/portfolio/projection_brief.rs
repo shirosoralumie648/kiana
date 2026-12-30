@@ -36,7 +36,7 @@ pub(crate) fn local_brief(
         }
     }
     for ticket in tickets {
-        let status = ticket.delivery();
+        let status = ticket.delivery(&state);
         let objective: String = ticket
             .objective
             .split_whitespace()

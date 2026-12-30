@@ -193,6 +193,56 @@ fn comparison_requires_complete_sources_and_no_work_only_obligations() {
 }
 
 #[test]
+fn comparison_distinguishes_user_exclusions_from_manager_guidance() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "gallery").unwrap();
+    let view = DeskView {
+        scope: projection::desk_scope(root, "gallery"),
+        facts: false,
+        topic: None,
+        review: false,
+    };
+    let draft = |user: &str, exclusions: &[&str]| {
+        let mut proposal = plan::Proposal::parse(
+            json!({
+                "project":"gallery", "objective":"核对说明", "deliverable":"报告",
+                "out_of_scope":exclusions, "acceptanceCriteria":["file:README.md exists"]
+            }),
+            user,
+        )
+        .unwrap();
+        proposal
+            .attach_quote(origin::capture(1, "message", user, "核对说明").unwrap())
+            .unwrap();
+        proposal
+    };
+    let eligible = |p: &plan::Proposal| {
+        DispatchCard::proposal(root, p, "draft", &view)
+            .unwrap()
+            .allows_comparison()
+    };
+    let plain = "请交给 gallery 核对说明";
+    assert!(eligible(&draft(plain, &[])));
+    let mut guidance = draft(plain, &["不要提交代码"]);
+    assert!(eligible(&guidance));
+    guidance.delivery.user_exclusions = None;
+    assert!(!eligible(&guidance));
+    for rule in ["protect-file:README.md", "protect-tests:v1"] {
+        assert!(!eligible(&draft(plain, &[rule])));
+    }
+    for user in ["核对说明，别加无关功能", "核对说明，不要改测试文件"] {
+        let mut protected = draft(user, &[]);
+        assert!(!eligible(&protected));
+        // Even a superficially empty contract cannot drop a quoted restriction.
+        protected.delivery.user_exclusions = Some(Vec::new());
+        assert!(!eligible(&protected));
+    }
+    assert!(projection::snapshot(root).unwrap().tickets.is_empty());
+}
+
+#[test]
 fn desk_recheck_preserves_only_the_same_drafts_item_identities() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

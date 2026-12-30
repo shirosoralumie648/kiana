@@ -7,6 +7,10 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn locked(&self) -> bool {
+        self._lock.is_some()
+    }
+
     pub(crate) fn store(&self) -> DurableWorkStore {
         DurableWorkStore::new(self.copy.path())
     }

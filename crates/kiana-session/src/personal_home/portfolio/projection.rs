@@ -141,7 +141,7 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "id": t.id,
                 "project": t.project,
                 "state": t.state,
-                "delivery": t.delivery(),
+                "delivery": t.delivery(&state),
                 "takeHint": take_hint(&state, t),
                 "charter": t.charter,
                 "outdated": t.outdated,
@@ -391,7 +391,7 @@ pub(crate) fn desk_attachment(
             "id": ticket.id,
             "project": ticket.project,
             "state": ticket.state,
-            "delivery": ticket.delivery(),
+            "delivery": ticket.delivery(&state),
             "outdated":ticket.outdated,
             "charterRevision":ticket.charter.as_ref().map(|v| v.revision),
             "waitingFor": dependencies::waiting_for(&state, ticket),
@@ -479,7 +479,7 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
         .map(|ticket| {
             let mut row = json!({
             "id": ticket.id, "project": ticket.project, "state": ticket.state,
-            "delivery": ticket.delivery(),
+            "delivery": ticket.delivery(&state),
             "takeHint": take_hint(&state, ticket),
             "objective": ticket.objective, "receipt": ticket.receipt,
             "charterRevision": ticket.charter.as_ref().map(|c| c.revision), "outdated": ticket.outdated,
@@ -490,6 +490,7 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
             "coverage":coverage::for_ticket(&state,ticket),
+            "canReviewDelivery":activity::can_review(&state,ticket),
             "opinions":ticket.opinions,
             });
             if !ticket.origin.is_empty() {

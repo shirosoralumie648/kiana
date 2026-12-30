@@ -1,6 +1,28 @@
 use super::*;
 
+use kiana_session::personal_home::portfolio::DeskConfirmation;
+
 impl Form {
+    pub(in crate::app::work_tui) fn desk_confirmation(review: DeskConfirmation) -> Self {
+        Self::new(
+            "核对并收下",
+            "仅在个人工作台确认",
+            vec![Field::choices(
+                "确认",
+                "no",
+                vec![("no".into(), "核对中".into())],
+            )],
+            Edit::DeskConfirmation(Box::new(review)),
+            None,
+        )
+    }
+
+    pub(in crate::app::work_tui) fn desk_review(&self) -> Option<&DeskConfirmation> {
+        match &self.edit {
+            Edit::DeskConfirmation(review) => Some(review),
+            _ => None,
+        }
+    }
     pub(in crate::app::work_tui) fn usage_feedback(
         ticket: &str,
         uid: &str,
@@ -57,7 +79,9 @@ impl Form {
         matches!(self.edit, Edit::UsageFeedback { .. })
     }
     pub(in crate::app::work_tui) fn usage_hints(&self) -> Option<&'static str> {
-        if self.usage_reviewing() {
+        if self.desk_review().is_some() {
+            Some("↑↓ 查看全文   Enter 确认收下   Esc 取消")
+        } else if self.usage_reviewing() {
             Some("↑↓ 查看全文   Enter 确认   Esc 修改")
         } else if self.is_usage_feedback() {
             Some("Enter 下一项   Ctrl+S 核对   Esc 保留草稿   ←→ 选择")
@@ -66,7 +90,10 @@ impl Form {
         }
     }
     pub(in crate::app::work_tui) fn usage_reviewing(&self) -> bool {
-        matches!(self.edit, Edit::UsageFeedback { review: true, .. })
+        matches!(
+            self.edit,
+            Edit::UsageFeedback { review: true, .. } | Edit::DeskConfirmation(_)
+        )
     }
     pub(in crate::app::work_tui) fn usage_identity(
         &self,
@@ -148,6 +175,9 @@ impl Form {
         }
     }
     pub(in crate::app::work_tui) fn usage_review_text(&self) -> String {
+        if let Some(review) = self.desk_review() {
+            return review.text().to_owned();
+        }
         let clean = |s: &str| {
             let text: String = kiana_core::artifact_store::redact_secrets(s)
                 .0

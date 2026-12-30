@@ -16,8 +16,8 @@ pub use decision::{
 };
 use record::{begin_run, record, record_after_run};
 pub use reply::{
-    HandoffChange, HandoffReplyUnavailable, ProjectReply, TerminalHandoff, project_handoff_reply,
-    project_reply, terminal_handoff,
+    DeskConfirmation, HandoffChange, HandoffReplyUnavailable, ProjectReply, TerminalHandoff,
+    project_handoff_reply, project_reply, terminal_handoff,
 };
 
 fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {
@@ -266,7 +266,7 @@ fn receipt(
     }
 }
 
-fn ticket_contract(
+pub(super) fn ticket_contract(
     ticket: &Ticket,
     policy: Option<&charter::Charter>,
 ) -> (Vec<String>, Vec<String>) {
@@ -275,7 +275,7 @@ fn ticket_contract(
     if let Some(plan) = &ticket.delivery {
         constraints.push(format!("交付物：{}", plan.deliverable));
         constraints.push(plan.summary().to_owned());
-        must_not.extend(plan.out_of_scope.iter().cloned());
+        must_not.extend(plan.frozen().into_iter().map(str::to_owned));
     }
     (constraints, must_not)
 }

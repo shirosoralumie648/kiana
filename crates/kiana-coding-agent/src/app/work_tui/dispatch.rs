@@ -178,11 +178,30 @@ pub(super) fn delivery_text(card: &Value) -> String {
                 strings(&task["checks"])
             ));
         }
-        parts.push(format!(
-            "交付物　{form}\n不做　{}\n{}",
-            strings(&plan["outOfScope"]),
-            plan["explanation"].as_str().unwrap_or_default()
-        ));
+        parts.push(format!("交付物　{form}"));
+        if let Some(exclusions) = plan["userExclusions"].as_array() {
+            parts.push(format!("你明确禁止　{}", strings(&plan["userExclusions"])));
+            let (protected, guidance): (Vec<_>, Vec<_>) = plan["outOfScope"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !exclusions.iter().any(|text| text.as_str() == Some(*item)))
+                .partition(|item| item.starts_with("protect-file:") || *item == "protect-tests:v1");
+            if !protected.is_empty() {
+                parts.push(format!(
+                    "额外文件保护（参与验收）　{}",
+                    protected.join("、")
+                ));
+            }
+            if !guidance.is_empty() {
+                parts.push(format!("管家补充（仅提示助手）　{}", guidance.join("、")));
+            }
+        } else {
+            parts.push(format!("不做　{}", strings(&plan["outOfScope"])));
+        }
+        parts.push(plan["explanation"].as_str().unwrap_or_default().into());
         if plan["sources"].as_array().is_some_and(|v| !v.is_empty()) {
             parts.push(format!(
                 "参考资料（不授予权限）　{}",
@@ -235,4 +254,27 @@ pub(super) fn coverage_text(item: &Value) -> String {
         ));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_keeps_user_scope_separate_from_guidance_and_file_protection() {
+        let mut card = serde_json::json!({"delivery": {
+            "deliverable":"代码", "userExclusions":["不要改测试文件"],
+            "outOfScope":["不要改测试文件","禁止提交代码","protect-file:settings.toml"],
+            "explanation":"直接执行"
+        }});
+        let text = delivery_text(&card);
+        assert!(text.contains("你明确禁止　不要改测试文件"));
+        assert_eq!(text.matches("不要改测试文件").count(), 1);
+        assert!(text.contains("管家补充（仅提示助手）　禁止提交代码"));
+        assert!(text.contains("额外文件保护（参与验收）　protect-file:settings.toml"));
+        card["delivery"]["userExclusions"] = Value::Null;
+        let legacy = delivery_text(&card);
+        assert!(legacy.contains("不做　不要改测试文件、禁止提交代码、protect-file:settings.toml"));
+        assert!(!legacy.contains("仅提示助手"));
+    }
 }

@@ -410,8 +410,11 @@ impl Ui {
                 "B 反馈使用问题   V 记录   A 收下   R 返工   T 细节   Esc 返回"
             }
             Some("accepted") => "V 记录   A 收下   R 返工   S 换人   T 细节   Esc 返回",
+            Some("needs_review") if handoff::offers_confirmation(t) => {
+                "D 核对并收下   V 记录   R 重试   S 换人   X 放弃   T 细节   Esc 返回"
+            }
             Some("needs_review") | Some("failed") => {
-                "V 记录   R 重试   S 换人   D 完成   X 放弃   T 细节   Esc 返回"
+                "V 记录   R 重试   S 换人   X 放弃   T 细节   Esc 返回"
             }
             _ => "V 记录   T 细节   F6 项目   Esc 返回",
         }
@@ -430,8 +433,9 @@ impl Ui {
             "x" if unresolved => {
                 self.acknowledge(id, state, "已放弃并收下，项目验收结论保持不变。")?
             }
+            "d" if handoff::offers_confirmation(&t) => self.review_desk_delivery(id).await?,
             "d" if unresolved => {
-                self.acknowledge(id, state, "已标成完成并收下，项目验收结论保持不变。")?
+                return Err("需先核对全部要求，检查失败或证据不足时不能收下。".into());
             }
             "r" if unresolved || state == "accepted" => {
                 if let Some(run) = t["assignment"]["run"].as_str() {
@@ -547,6 +551,7 @@ fn ready(t: &Value) -> bool {
 pub(super) fn status(state: &Value) -> &'static str {
     match state.as_str() {
         Some("accepted") => "已通过验收",
+        Some("accepted_manual") => "人工收下记录",
         Some("needs_review") => "需要核对",
         Some("failed") => "派工失败",
         _ => "状态已更新",

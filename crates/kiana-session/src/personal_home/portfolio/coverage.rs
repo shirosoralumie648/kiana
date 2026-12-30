@@ -10,6 +10,9 @@ mod matching;
 #[serde(rename_all = "snake_case")]
 enum Status {
     Pending,
+    Reported,
+    Manual,
+    UserConfirmed,
     Verified,
     Uncovered,
     Unavailable,
@@ -20,6 +23,9 @@ enum Status {
 impl Status {
     fn label(self) -> &'static str {
         match self {
+            Self::Reported => "本次检查通过，尚未验收",
+            Self::Manual => "请你核对",
+            Self::UserConfirmed => "由你确认",
             Self::Pending => "已有检查，待执行",
             Self::Verified => "已验证",
             Self::Uncovered => "未覆盖",
@@ -41,12 +47,15 @@ pub(super) struct Row {
     check_number: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) omitted_count: Option<usize>,
 }
 
 struct Evidence<'a> {
     preview: bool,
     stale: bool,
     accepted: bool,
+    manual_review: bool,
     leaves: &'a [CheckResult],
     findings: &'a [crate::work_d0::control::protection::Finding],
 }
@@ -69,6 +78,12 @@ impl Evidence<'_> {
             let (outcome, _, why) = f.outcome.result();
             match outcome {
                 "holds" if self.accepted && protected.is_some() => (Status::Verified, why),
+                "holds" if self.manual_review && protected.is_some() => (Status::Reported, why),
+                _ if self.manual_review
+                    && f.outcome == crate::work_d0::control::protection::Outcome::Manual =>
+                {
+                    (Status::Manual, why)
+                }
                 "failed" => (Status::Failed, why),
                 "holds" => (Status::Unavailable, reason(Status::Unavailable, text)),
                 _ => (Status::Unavailable, why),
@@ -84,6 +99,7 @@ impl Evidence<'_> {
                 || format!("禁止事项 · {text}"),
                 |p| format!("保护文件 · {p}"),
             ),
+            omitted_count: None,
             clause: Some(
                 finding
                     .map(|f| format!("{id} · 意图 v{}", f.intent))
@@ -112,6 +128,7 @@ impl Evidence<'_> {
         };
         match leaf.status {
             AcceptanceStatus::Passed if self.accepted => Verified,
+            AcceptanceStatus::Passed if self.manual_review => Reported,
             AcceptanceStatus::Failed => Failed,
             _ => Unavailable,
         }
@@ -138,6 +155,9 @@ fn reason(status: Status, requirement: &str) -> &'static str {
         Status::Unavailable => "检查不可用、版本不明、结果不完整或本次交付尚未独立验收。",
         Status::Stale => "项目或交付版本已变，更早的回执不能用于当前版本。",
         Status::Failed => "请核对所列条件、文件和本次执行记录。仅凭失败无法确定原因。",
+        Status::Reported => "本次执行记录显示该检查通过，项目尚未确认验收。",
+        Status::Manual => "这条约定需要人工复核。",
+        Status::UserConfirmed => "只在个人工作台收下，未通过项目验收。",
         Status::Pending => "派工后再查看本次执行的独立验收结果。",
         Status::Verified => "所列条件已通过，证据仅对应本次交付的记录版本。",
     }
@@ -197,6 +217,9 @@ fn compare(
         (c.file.is_none() && matching::implicit_field(c.text))
             || seen.insert((c.text.trim(), c.file))
     });
+    if let Some(items) = delivery.and_then(|plan| plan.user_exclusions.as_ref()) {
+        clauses.retain(|clause| !items.iter().any(|item| item == clause.text));
+    }
     // The charter and all prohibitions are frozen independently, including duplicates.
     let negative = |text| Clause {
         text,
@@ -212,10 +235,15 @@ fn compare(
         clauses.extend(c.must_not.iter().map(|s| negative(s)));
     }
     if let Some(d) = delivery {
-        clauses.extend(d.out_of_scope.iter().map(|s| negative(s)));
+        clauses.extend(d.frozen().into_iter().map(negative));
     }
     let mut clause_number = 0;
-    let omitted = clauses.len() > 32;
+    let omitted = clauses.len().saturating_sub(32);
+    if omitted > 0 {
+        // Preserve every frozen prohibition (at most 6 + 8 + 8). The sort
+        // must be stable: must-not-N follows the original contract order.
+        clauses.sort_by_key(|clause| !clause.negative);
+    }
     let mut rows: Vec<_> = clauses
         .into_iter()
         .take(32)
@@ -234,6 +262,7 @@ fn compare(
                 Row {
                     requirement: text.to_string(),
                     clause: None,
+                    omitted_count: None,
                     status,
                     label: status.label(),
                     reason: reason(status, text),
@@ -242,12 +271,13 @@ fn compare(
             },
         )
         .collect();
-    if omitted {
+    if omitted > 0 {
         rows.push(Row {
-            requirement: "其余要求".into(),
+            requirement: format!("另有 {omitted} 条要求未展示，请对照任务书逐项核对"),
+            omitted_count: Some(omitted),
             status: Status::Uncovered,
             label: Status::Uncovered.label(),
-            reason: "仅展示前 32 条，请对照任务书人工核对其余要求。",
+            reason: "最多展示 32 条，优先列出禁止事项。请对照任务书核对其余要求。",
             check_number: None,
             clause: None,
         });
@@ -272,6 +302,7 @@ pub(super) fn preview(
             preview: true,
             stale: false,
             accepted: false,
+            manual_review: false,
             leaves: &[],
             findings: &[],
         },
@@ -292,7 +323,7 @@ pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> 
         && super::dependencies::exact_revision(ticket).is_some()
         && receipt.is_some_and(|r| r.lifecycle == "accepted")
         && progress.is_some_and(|p| p.checks == Some(AcceptanceStatus::Passed));
-    compare(
+    let mut rows = compare(
         &ticket.objective,
         &ticket.origin,
         &ticket.acceptance_criteria,
@@ -305,10 +336,27 @@ pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> 
             preview: ticket.state.active(),
             stale: ticket.outdated || ticket.site_check.is_some_and(|site| site.observed_change()),
             accepted,
+            manual_review: ticket.manual_review(state).is_some(),
             leaves,
             findings: progress.map_or(&[], |p| p.prohibitions.as_slice()),
         },
-    )
+    );
+    if ticket.desk_confirmed(state) {
+        for row in rows.iter_mut().filter(|row| row.status == Status::Manual) {
+            row.status = Status::UserConfirmed;
+            row.label = row.status.label();
+            row.reason = reason(row.status, &row.requirement);
+        }
+    }
+    rows
+}
+
+pub(super) fn review_lines(state: &super::Portfolio, ticket: &Ticket) -> String {
+    for_ticket(state, ticket)
+        .into_iter()
+        .map(|row| format!("{} · {}", row.label, row.requirement))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Give PM a count only. This is never an input to grading or routing.
@@ -316,7 +364,8 @@ pub(super) fn outstanding(state: &super::Portfolio, ticket: &Ticket) -> usize {
     for_ticket(state, ticket)
         .iter()
         .filter(|r| r.status != Status::Verified)
-        .count()
+        .map(|r| r.omitted_count.unwrap_or(1))
+        .sum()
 }
 
 #[cfg(test)]
