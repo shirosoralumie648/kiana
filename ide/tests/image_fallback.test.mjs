@@ -739,6 +739,31 @@ test('switching to a vision model and back is session-scoped and keeps original 
   assert.equal(row().images.length, 2);
 });
 
+test('a new stream reads the same session model without waiting for the old stream', async (t) => {
+  const { project, hostState, state } = await openVision(t);
+  const gate = deferred();
+  hostState.modelGetGate = gate;
+  try {
+    await project.refresh();
+    await waitFor(() => hostState.gatedCalls === 1, 'old stream did not request the model');
+    const oldRead = project.modelRpcInflight.done;
+    hostState.modelGetGate = null;
+    hostState.currentModel = hostState.s2Model;
+    const reads = hostState.modelGetCalls;
+    project.host.resync();
+    await waitFor(
+      () => state().ready && state().sessionModelId === hostState.currentModel.id,
+      'new stream did not read the current model',
+    );
+    assert.equal(hostState.modelGetCalls, reads + 1);
+    gate.resolve();
+    await oldRead;
+    assert.equal(state().sessionModelId, hostState.currentModel.id);
+  } finally {
+    gate.resolve();
+  }
+});
+
 test('late model.get response from a previous session is discarded', async (t) => {
   const { project, hostState, state } = await openVision(t);
   const gate = deferred();

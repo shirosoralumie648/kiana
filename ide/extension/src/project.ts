@@ -62,6 +62,8 @@ import {
 
 // `entry` is the end of the conversation when the message was sent, `seq` the
 // Host's receipt. Together they tell whether the turn left any trace.
+type ModelRequest = { host: Host; version: number; sessionId: string; again: boolean; done: Promise<void> };
+
 type Waiting = { text: string; entry: string | undefined; seq?: number; tags?: ComposerTag[] };
 
 type CandidateItem = {
@@ -153,9 +155,7 @@ export class Project {
   private sessionModel: SessionModelInfo | undefined;
   private modelSessionId: string | undefined;
   private modelHost: Host | undefined;
-  private modelRpcInflight:
-    | { host: Host; sessionId: string; again: boolean; done: Promise<void> }
-    | undefined;
+  private modelRpcInflight: ModelRequest | undefined;
   private previousSessionModel: { provider: string; id: string } | undefined;
   private modelSwitchError = '';
   private modelSwitching = false;
@@ -191,7 +191,7 @@ export class Project {
   private sentHistory = new Map<string, string[]>();
   private composerNotices = new Map<string, string>();
   private modelChoices: { provider: string; id: string; label: string }[] = [];
-  private modelChoicesLoaded = false;
+  private modelChoicesSource: { host: Host; version: number } | undefined;
   private candidateCache: { at: number; paths: string[] } | undefined;
   private candidateRequest = 0;
   private candidateCancel: vscode.CancellationTokenSource | undefined;
@@ -352,6 +352,7 @@ export class Project {
       await host.stop();
       return;
     }
+    let verifyingStream = false;
     void host.watch(
       this.cursor,
       async (view) => {
@@ -388,17 +389,28 @@ export class Project {
         this.render();
       },
       (checking, lastSync) => {
+        if (this.host !== host || this.disposed) return;
         const initialized = this.status === '正在同步' && !checking;
+        const recovered = verifyingStream && !checking;
+        verifyingStream = checking;
         this.status = `${checking ? '正在核对' : '已连接'}，最后同步于 ${new Date(lastSync).toLocaleTimeString()}`;
         this.render();
         if (initialized) {
           const version = host.syncVersion;
           void this.restoreActive().then(() => {
             if (this.host !== host || !host.ready || host.syncVersion !== version || this.disposed) return;
+            // The initial snapshot is readable before the subscription is ready.
+            // Start model reads only after the first event and tab restoration.
+            this.syncSessionModel();
+            void this.loadModelChoices();
             void this.pollPlanning();
             void this.refreshEnvironment();
             if (!this.busy && !this.failure && !this.snapshot?.interruption) void this.advanceQueue();
           });
+        } else if (recovered && host.ready) {
+          // A silent stream that caught up has a new syncVersion but no new snapshot callback.
+          this.syncSessionModel();
+          void this.loadModelChoices();
         }
       },
     );
@@ -1639,10 +1651,16 @@ export class Project {
   }
 
   private async loadModelChoices(): Promise<void> {
-    if (this.modelChoicesLoaded || !this.host?.ready || this.disposed) return;
-    this.modelChoicesLoaded = true;
+    const host = this.host;
+    if (!host?.ready || this.disposed) return;
+    const version = host.syncVersion;
+    if (this.modelChoicesSource?.host === host && this.modelChoicesSource.version === version) return;
+    this.modelChoicesSource = { host, version };
+    const current = () =>
+      !this.disposed && this.host === host && host.ready && host.syncVersion === version;
     try {
-      const models = await this.host.models();
+      const models = await host.models();
+      if (!current()) return;
       this.modelChoices = models.map((model) => ({
         provider: model.provider,
         id: model.id,
@@ -1650,8 +1668,9 @@ export class Project {
       }));
       this.render();
     } catch {
+      if (!current()) return;
       this.modelChoices = [];
-      this.modelChoicesLoaded = false;
+      this.modelChoicesSource = undefined;
     }
   }
 
@@ -2077,44 +2096,35 @@ export class Project {
     if (this.disposed || !this.host?.ready || !this.modelSessionId) return;
     const host = this.host;
     const sessionId = this.modelSessionId;
-    if (this.modelRpcInflight) {
-      if (this.modelRpcInflight.host === host && this.modelRpcInflight.sessionId === sessionId) {
-        this.modelRpcInflight.again = true;
-        return;
-      }
-      // A previous session's slow request must not block the current session.
-      this.modelRpcInflight = undefined;
+    const version = host.syncVersion;
+    const pending = this.modelRpcInflight;
+    if (pending?.host === host && pending.version === version && pending.sessionId === sessionId) {
+      pending.again = true;
+      return;
     }
-    const entry: { host: Host; sessionId: string; again: boolean; done: Promise<void> } = {
-      host,
-      sessionId,
-      again: false,
-      done: Promise.resolve(),
-    };
-    entry.done = this.fetchSessionModelLoop(entry)
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.modelRpcInflight === entry) this.modelRpcInflight = undefined;
-      });
+    // A slow response from an earlier subscription must not block this one.
+    const entry = { host, version, sessionId, again: false, done: Promise.resolve() };
     this.modelRpcInflight = entry;
+    entry.done = this.fetchSessionModelLoop(entry).finally(() => {
+      if (this.modelRpcInflight === entry) this.modelRpcInflight = undefined;
+    });
   }
 
-  private async fetchSessionModelLoop(entry: {
-    host: Host;
-    sessionId: string;
-    again: boolean;
-  }): Promise<void> {
+  private async fetchSessionModelLoop(entry: ModelRequest): Promise<void> {
+    const current = () =>
+      !this.disposed &&
+      this.modelRpcInflight === entry &&
+      this.host === entry.host &&
+      entry.host.ready &&
+      entry.host.syncVersion === entry.version &&
+      this.modelSessionId === entry.sessionId &&
+      this.snapshot?.session_id === entry.sessionId;
     do {
       entry.again = false;
-      if (!entry.host.ready || this.disposed) break;
+      if (!current()) break;
       try {
         const res = await entry.host.sessionModel(entry.sessionId);
-        if (
-          !this.disposed &&
-          this.host === entry.host &&
-          this.modelSessionId === entry.sessionId &&
-          this.snapshot?.session_id === entry.sessionId
-        ) {
+        if (current() && !entry.again) {
           this.sessionModel = res;
           this.render();
           this.scheduleThumbnails();
@@ -2265,17 +2275,25 @@ export class Project {
   }
 
   private async switchToVisionModel(): Promise<void> {
-    if (this.modelSwitching || this.disposed) return;
-    if (!this.sessionModel && this.host?.ready && this.modelSessionId) {
-      const host = this.host;
-      const sid = this.modelSessionId;
+    const host = this.host;
+    const sid = this.modelSessionId;
+    if (this.modelSwitching || this.disposed || !host?.ready || !sid) return;
+    const version = host.syncVersion;
+    const current = () =>
+      this.selected &&
+      this.host === host &&
+      host.ready &&
+      host.syncVersion === version &&
+      this.modelSessionId === sid;
+    if (!this.sessionModel) {
       try {
         const res = await host.sessionModel(sid);
-        if (!this.disposed && this.host === host && this.modelSessionId === sid) this.sessionModel = res;
+        if (current()) this.sessionModel = res;
       } catch {
         // Fall through to candidates check below.
       }
     }
+    if (!current()) return;
     const candidates = this.sessionModel?.visionModels ?? [];
     if (candidates.length === 0) {
       this.modelSwitchError = '没有可用的图片模型，请先在设置中配置支持图片的模型。';
@@ -2293,7 +2311,7 @@ export class Project {
         })),
         { title: '换一个能看图的模型（仅当前会话）' },
       );
-      if (!picked || this.disposed) return;
+      if (!picked || !current()) return;
       target = candidates.find((m) => m.provider === picked.provider && m.id === picked.id) ?? {
         provider: picked.provider,
         id: picked.id,
@@ -2315,6 +2333,7 @@ export class Project {
     if (this.modelSwitching || !this.host?.ready || !this.modelSessionId || this.disposed) return;
     const host = this.host;
     const sessionId = this.modelSessionId;
+    const version = host.syncVersion;
     const before = this.sessionModel?.model
       ? { provider: this.sessionModel.model.provider, id: this.sessionModel.model.id }
       : undefined;
@@ -2344,6 +2363,11 @@ export class Project {
       this.modelSwitching = false;
     }
     if (this.disposed || this.host !== host || this.modelSessionId !== sessionId) return;
+    if (!host.ready || host.syncVersion !== version) {
+      this.scheduleSessionModelSync();
+      this.render();
+      return;
+    }
     if (switched) {
       this.previousSessionModel = isBack ? undefined : confirmedPrevious;
       if (confirmedModel)
