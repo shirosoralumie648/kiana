@@ -3,21 +3,24 @@
 
 用法：
   python3 scripts/precheck.py                 快档和编译档，推送前跑这条
-  python3 scripts/precheck.py --fast          只跑不用编译的，一分钟内（任务分支推送暂跑这档，至 2026-12-28）
+  python3 scripts/precheck.py --fast          只跑不用编译的，任务分支推送时只跑这档
   python3 scripts/precheck.py --plan          只列出会跑什么
   python3 scripts/precheck.py --install-hooks 装好推送和提交钩子，每个克隆装一次
 
-结果按“检查 + 文件内容”记在 .git 里。推送时文件没再变，就不用重跑。
+结果记在 .git 里。先暂存再跑快档，推送时命令和文件树都没变就不用重跑。
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import commit_record
@@ -42,23 +45,28 @@ def plan(files, checks):
     return picked
 
 
-def program_of(crate, test, root):
+def program_of(crate, test, root, tip=None):
     """The compiled program that holds tests/<test>.rs, and the test name prefix in it."""
+    if tip:
+        found = devloop.git("grep", "-l", f"^mod {test};", tip, "--", f"crates/{crate}/tests/suite*.rs",
+                            root=root, check=False).splitlines()
+        return (Path(found[0]).stem, test + "::") if found else (test, None)
     for entry in sorted((root / "crates" / crate / "tests").glob("suite*.rs")):
         if re.search(rf"^mod {test};", entry.read_text(encoding="utf-8"), re.M):
             return entry.stem, test + "::"
     return test, None
 
 
-def reading_tests(files, root):
+def reading_tests(files, root, tip=None):
     """Rust tests that name a changed document, workflow or script. Without this only CI would run them."""
     found = {}
+    revision = [tip] if tip else []
     for name in files:
         if name.endswith(".rs") or "/" not in name:
             continue
-        for line in devloop.git("grep", "-I", "-F", "-e", name, "--", "crates/*/tests/*.rs", root=root,
+        for line in devloop.git("grep", "-I", "-F", "-e", name, *revision, "--", "crates/*/tests/*.rs", root=root,
                                 check=False).splitlines():
-            path, _, text = line.partition(":")
+            path, _, text = line.removeprefix(f"{tip}:").partition(":")
             test = RUST_TEST.fullmatch(path)
             if test and not text.lstrip().startswith("//"):
                 tests, hit = found.setdefault(test[1], (set(), set()))
@@ -66,7 +74,7 @@ def reading_tests(files, root):
                 hit.add(name)
     picked = []
     for crate, (tests, hit) in sorted(found.items()):
-        programs = sorted({program_of(crate, t, root) for t in tests}, key=lambda p: (p[0], p[1] or ""))
+        programs = sorted({program_of(crate, t, root, tip) for t in tests}, key=lambda p: (p[0], p[1] or ""))
         # A filter applies to every program in the command, so programs that run whole get their own.
         for title, group in (("", [p for p in programs if not p[1]]), ("（入口里的）", [p for p in programs if p[1]])):
             if group:
@@ -77,8 +85,10 @@ def reading_tests(files, root):
     return picked
 
 
-def needed(files, root):
-    return plan(files, devloop.read_checks(root)) + reading_tests(files, root)
+def needed(files, root, tip=None):
+    checks = (json.loads(devloop.git("show", f"{tip}:{devloop.CHECKS}", root=root))["checks"]
+              if tip else devloop.read_checks(root))
+    return plan(files, checks) + reading_tests(files, root, tip)
 
 
 def command(item, files):
@@ -155,14 +165,31 @@ def load_receipts(root):
 def already_done(item, blobs, receipts):
     """The same command must have finished on exactly these file contents."""
     for old in receipts:
-        if (old["name"] == item["name"] and old["run"] == item["run"] and old["status"] != FAIL
+        if (old["name"] == item["name"] and old["run"] == item["run"] and old["status"] == PASS
                 and all(old["blobs"].get(f, "missing") == blob for f, blob in blobs.items())):
             return old
     return None
 
 
+def local_changes(root):
+    # Collapse build and dependency directories. Include ignored files beside tracked sources.
+    paths = devloop.git("ls-files", "-z", "--others", "--directory", root=root)
+    return (any(path and not path.endswith("/") for path in paths.split("\0"))
+            or bool(devloop.git("ls-files", "--modified", root=root)))
+
+
+def checked_tree(root):
+    """Only bind receipts to a tree when the checked files match the index."""
+    if local_changes(root):
+        return None
+    if not devloop.git("diff", "--cached", "--name-only", root=root):
+        return devloop.git("rev-parse", "HEAD^{tree}", root=root).strip()
+    return devloop.git("write-tree", root=root).strip()
+
+
 def execute(picked, root, say=print):
     """Independent fast checks share the CPU. Cargo commands run one after another."""
+    tree = checked_tree(root)
     blobs = worktree_blobs(sorted({f for _, files in picked for f in files}), root)
     results = []
 
@@ -186,6 +213,9 @@ def execute(picked, root, say=print):
         for item, files in picked:
             if item["tier"] == COMPILE:
                 note(item, files, run_one(item, files, root))
+    if tree and tree == checked_tree(root):
+        for result in results:
+            result["tree"] = tree
     save_receipt(results, root)
     return results
 
@@ -261,12 +291,44 @@ def pushed_commits(lines, remote, root):
             if not exclude:
                 base = _shared_base(remote, branch, root)
                 exclude = [f"^{base}"] if base else []
-            out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *exclude, root=root, check=False).split()
+            out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *exclude, root=root).split()
         else:
             # 任务分支从远端其它分支合进来的提交在那边推时查过，这里不重复算。
-            out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *known, "--not", f"--remotes={remote}",
-                              root=root, check=False).split()
+            args = ("rev-list", "--reverse", "--no-merges", tip)
+            exclude = ("--not", f"--remotes={remote}")
+            try:
+                out = devloop.git(*args, *known, *exclude, root=root).split()
+            except RuntimeError:
+                if not known or devloop.git("rev-parse", "--verify", "--quiet", f"{old}^{{commit}}", root=root, check=False):
+                    raise
+                # The remote moved since the last fetch. Still check every locally unpublished commit.
+                out = devloop.git(*args, *exclude, root=root).split()
+                if not out:
+                    raise
         yield branch, tip, out
+
+
+@contextmanager
+def check_root(root, tip):
+    """Use an independent index, refs and checkout only when the working copy differs."""
+    if (devloop.git("rev-parse", "HEAD", root=root).strip() == tip
+            and not local_changes(root) and not devloop.git("diff", "--cached", "--name-only", root=root)):
+        yield root
+        return
+    print(f"工作区与待推送的提交不同，在临时目录检查 {tip[:8]}。")
+    with tempfile.TemporaryDirectory(prefix="kiana-precheck-") as folder:
+        isolated = Path(folder)
+        objects = devloop.git("rev-parse", "--path-format=absolute", "--git-path", "objects", root=root).rstrip("\n")
+        devloop.git("init", "-q", "--template=", root=isolated)
+        (isolated / ".git/objects/info/alternates").write_text(objects + "\n", encoding="utf-8")
+        for branch in (devloop.NEXT, devloop.DEV):
+            ref = f"refs/remotes/origin/{branch}"
+            sha = devloop.git("rev-parse", "--verify", "--quiet", ref, root=root, check=False).strip()
+            if sha:
+                devloop.git("update-ref", ref, sha, root=isolated)
+        devloop.git("update-ref", "--no-deref", "HEAD", tip, root=isolated)
+        devloop.git("read-tree", "--reset", "-u", "HEAD", root=isolated)
+        yield isolated
 
 
 def hook(remote, root, lines):
@@ -286,18 +348,26 @@ def hook(remote, root, lines):
         # 用户不想在自己的电脑上编译（2026-12-26）。任务分支合进 next 或 dev 前，GitHub 上一定会编。
         defer_compile = not _is_shared(branch)
         todo, compile_todo, deferred, receipts = [], [], [], list(load_receipts(root))
-        for item, files in needed(names, root):
+        tree = devloop.git("rev-parse", f"{tip}^{{tree}}", root=root).strip()
+        verified = [r for r in receipts if r.get("tree") == tree]
+        for item, files in needed(names, root, tip):
             if defer_compile and item["tier"] == COMPILE:
                 deferred.append(item)
-            elif not already_done(item, commit_blobs(files, tip, root), receipts):
-                (todo if item["tier"] == FAST else compile_todo).append((item, files))
+                continue
+            fast = item["tier"] == FAST
+            if not already_done(item, commit_blobs(files, tip, root), verified if fast else receipts):
+                (todo if fast else compile_todo).append((item, files))
         if todo:
             print(f"推送前自查：{len(todo)} 项还没跑过，现在跑。")
-            touched = sorted({f for _, files in todo for f in files})
-            if worktree_blobs(touched, root) != commit_blobs(touched, tip, root):
-                print("注意：其中有文件在工作区里又改过。检查的是工作区里的版本，不是要推送的版本。")
-            if any(r["status"] == FAIL for r in execute(todo, root)):
+            with check_root(root, tip) as source:
+                results = execute(todo, source)
+            if any(r["status"] == FAIL for r in results):
                 problems.append("快档没通过，见上面。")
+            missing = [r["name"] for r in results if r["status"] == SKIPPED]
+            if missing:
+                problems.append("必跑的快档没跑：" + "、".join(missing) + "。请安装上面提示的工具后重试。")
+            if any(r.get("tree") != tree for r in results):
+                problems.append("自查期间文件发生变化，无法确认待推送的版本通过，请重新推送。")
         if compile_todo:
             problems.append("有要编译的检查，还没自查：" + "、".join(i["name"] for i, _ in compile_todo)
                             + "。先跑 python3 scripts/precheck.py，通过后再推送。")
@@ -321,7 +391,11 @@ def main():
     if args.install_hooks:
         return install_hooks(root)
     if args.hook:
-        return hook(args.hook, root, sys.stdin.read().splitlines())
+        try:
+            return hook(args.hook, root, sys.stdin.read().splitlines())
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"无法核对待推送的提交，已停止推送。请确认本地对象和检查清单完整后重试。{error}", file=sys.stderr)
+            return 1
 
     files = args.files or devloop.changed_files(root, args.base)
     picked = [p for p in needed(files, root) if not args.fast or p[0]["tier"] == FAST]
