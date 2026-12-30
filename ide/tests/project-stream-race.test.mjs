@@ -4,6 +4,7 @@ import Module, { createRequire } from 'node:module';
 import { test } from 'node:test';
 
 const require = createRequire(import.meta.url);
+const projectPath = require.resolve('../extension/src/project.ts');
 const ts = require('typescript');
 const load = Module._load;
 const extension = Module._extensions['.ts'];
@@ -40,11 +41,11 @@ class Empty {
 }
 Module._load = function (name, parent, ...args) {
   if (name === 'vscode') return { commands: { executeCommand() {} }, workspace: { isTrusted: true } };
-  if (parent?.filename.endsWith('/project.ts') && name === './host')
+  if (parent?.filename === projectPath && name === './host')
     return { Host: FakeHost, HostError: Error, withTurnUsage: (items) => items, asMessage: () => [] };
-  if (parent?.filename.endsWith('/project.ts') && name === './editor')
+  if (parent?.filename === projectPath && name === './editor')
     return { EditorReview: Empty, ApprovalTerminal: Empty };
-  if (parent?.filename.endsWith('/project.ts') && name === './work') return { Work: Empty };
+  if (parent?.filename === projectPath && name === './work') return { Work: Empty };
   return load.call(this, name, parent, ...args);
 };
 Module._extensions['.ts'] = (module, filename) => {
@@ -55,7 +56,7 @@ Module._extensions['.ts'] = (module, filename) => {
     filename,
   );
 };
-const { Project } = require('../extension/src/project.ts');
+const { Project } = require(projectPath);
 Module._load = load;
 Module._extensions['.ts'] = extension;
 
