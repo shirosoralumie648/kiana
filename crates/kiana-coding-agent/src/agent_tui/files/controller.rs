@@ -51,14 +51,8 @@ impl Ui {
             }
             return true;
         }
-        if p.job.as_ref().is_some_and(|job| job.is_finished()) {
-            p.page = Some(
-                p.job
-                    .take()
-                    .unwrap()
-                    .await
-                    .unwrap_or_else(|_| Err("预览失败。".into())),
-            );
+        if let Some(job) = p.job.take_if(|job| job.is_finished()) {
+            p.page = Some(job.await.unwrap_or_else(|_| Err("预览失败。".into())));
             p.cursor = p.cursor.min(p.len().saturating_sub(1));
             return true;
         }

@@ -70,8 +70,8 @@ impl Approvals {
         let Some(inbox) = self.inbox.clone() else {
             return false;
         };
-        if self.read.as_ref().is_some_and(JoinHandle::is_finished) {
-            let cards = self.read.take().unwrap().await.unwrap_or_default();
+        if let Some(read) = self.read.take_if(|read| read.is_finished()) {
+            let cards = read.await.unwrap_or_default();
             if cards != self.cards {
                 if self.auto {
                     self.unshown.extend(
