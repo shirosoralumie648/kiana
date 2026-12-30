@@ -1,0 +1,41 @@
+name: Windows workspace Clippy for 845 R5 3c7551ce
+
+on:
+  push:
+    branches: [diag/d30-win845-r5-3c7551ce]
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+
+jobs:
+  check-windows:
+    if: >-
+      github.repository == 'shirosoralumie648/kiana' &&
+      github.ref == 'refs/heads/diag/d30-win845-r5-3c7551ce' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha &&
+      github.run_number == 1 && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3c7551ce633ba47cbda2be0f4defb14d1d54e858
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: kiana-windows
+          save-if: "false"
+      - name: Run workspace clippy
+        run: cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
