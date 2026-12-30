@@ -72,6 +72,9 @@ def api(path, method="GET", data=None, raw=False, *, timeout=None):
                 print(f"gh api {path}: {done.stderr.strip()[:300]}", file=sys.stderr)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
+        # A lost reply may hide a successful write. Only reads can be replayed safely.
+        if method != "GET":
+            return None
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "gate-status"}
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
@@ -193,10 +196,21 @@ def failed_jobs(run_id, retried=None):
     return found
 
 
-def record_issue():
-    """The open issue that CI keeps for a red branch, or None."""
-    for issue in api(f"issues?labels={LABEL}&state=open&per_page=5") or []:
-        return issue
+def records(branch):
+    """Only the workflow's own issues. An incomplete lookup cannot prove absence."""
+    found = {}
+    for page in range(1, 11):
+        issues = api(f"issues?labels={LABEL}&state=open&per_page=100&page={page}")
+        if not isinstance(issues, list):
+            return None
+        for issue in issues:
+            body = issue.get("body") or ""
+            if ("pull_request" not in issue and (issue.get("user") or {}).get("login") == "github-actions[bot]"
+                    and body.startswith(f"`{branch}` 的检查是红的。")
+                    and re.search(r"^<!-- gate-red run=([0-9]+) -->$", body, re.M)):
+                found[issue["number"]] = issue
+        if len(issues) < 100:
+            return list(found.values())
     return None
 
 
@@ -204,26 +218,16 @@ def claim_issue(branch, state):
     """Find the sole open gate issue for this branch's current red run."""
     if state.get("state") != "红":
         return None, f"{branch} 当前不是红灯（{state.get('state', '未知')}），不写认领评论。"
-    issues = api(f"issues?labels={LABEL}&state=open&per_page=100")
+    issues = records(branch)
     if issues is None:
-        return None, "读不到未关闭的红灯记录，不写认领评论。"
-    if len(issues) >= 100:
-        return None, "未关闭的红灯记录过多，无法确认唯一匹配项，不写认领评论。"
-
-    matches = []
-    for issue in issues:
-        body = issue.get("body") or ""
-        branch_line = re.match(r"`([^`]+)` 的检查是红的。", body)
-        recent = re.search(r"^- 最近一次：`([0-9a-f]{8,40})`(?:，|$)", body, re.M)
-        if branch_line and branch_line[1] == branch and recent and state.get("sha", "").startswith(recent[1]):
-            matches.append(issue)
-    if len(matches) != 1:
-        return None, (
-            "没有与当前红灯分支和提交匹配的未关闭记录，不写认领评论。"
-            if not matches
-            else "有多条记录匹配当前红灯，无法确认唯一记录，不写认领评论。"
-        )
-    return matches[0], None
+        return None, "读不到完整的红灯记录，不写认领评论。"
+    if len(issues) > 1:
+        return None, "有多条红灯记录，无法确认唯一记录，不写认领评论。"
+    if issues:
+        recent = re.search(r"^- 最近一次：`([0-9a-f]{8,40})`(?:，|$)", issues[0]["body"], re.M)
+        if recent and state.get("sha", "").startswith(recent[1]):
+            return issues[0], None
+    return None, "没有与当前红灯分支和提交匹配的未关闭记录，不写认领评论。"
 
 
 def claim(issue):
@@ -243,12 +247,15 @@ def read(branch):
     return found[0]
 
 
-def read_workflow(branch, workflow):
+def read_workflow(branch, workflow, *, current_sha=None):
     """State of the newest finished run of one workflow, plus how long it has been red."""
     reply = api(f"actions/workflows/{workflow}/runs?branch={branch}&event=push&per_page=50")
     runs = reply and reply.get("workflow_runs")
     if not runs:
         return dict(state="未知", why=f"读不到 {workflow} 在 GitHub 的运行记录")
+    if current_sha and (runs[0].get("head_sha") != current_sha or runs[0].get("status") != "completed"
+                        or runs[0].get("conclusion") not in ("success", "failure", "timed_out")):
+        return dict(state="未知", why=f"{workflow} 尚无这个提交的完整结果")
     done = [r for r in runs if r["conclusion"] in ("success", "failure", "timed_out")]
     if not done:
         return dict(state="未知", why=f"{workflow} 还没有跑完的检查")
@@ -319,7 +326,8 @@ def push_problems(branch, commits, root=devloop.ROOT):
         return []
     if state["state"] == "绿":
         return []
-    jobs, issue = state["jobs"], record_issue()
+    jobs = state["jobs"]
+    issue, _ = claim_issue(branch, state)
     recorded = (issue["body"] or "") if issue else ""
     blocked = [c for c, text in texts.items() if not free(text)
                and not (FIXES.search(text) and names_real_failure(FIXES.search(text)[1], jobs, recorded))]
@@ -362,23 +370,56 @@ def issue_body(branch, state, jobs, first_seen):
     return "\n".join(lines) + "\n"
 
 
+def latest_push(branch, run_id, sha):
+    reply = api(f"actions/workflows/{WORKFLOW}/runs?branch={branch}&event=push&per_page=1")
+    runs = reply and reply.get("workflow_runs")
+    return bool(runs and runs[0].get("id") == run_id and runs[0].get("head_sha") == sha)
+
+
+def update_issue(number, changes):
+    saved = api(f"issues/{number}", "PATCH", changes)
+    if not saved or saved.get("number") != number or any(saved.get(k) != v for k, v in changes.items()):
+        print(f"::warning::未确认 #{number} 的更新结果，请到 GitHub 核实。")
+        return False
+    return True
+
+
 def report(run_id, run_number, sha, results):
     """Keep exactly one open issue while the branch is red. Runs may finish out of order."""
     branch = os.environ["GITHUB_REF_NAME"]
-    issue = record_issue()
+    existing = records(branch)
+    if existing is None or len(existing) > 1:
+        print("无法确认本分支的红灯记录，保持不变。")
+        return
+    issue = existing[0] if existing else None
     seen = re.search(r"<!-- gate-red run=(\d+) -->", issue["body"] or "") if issue else None
     if seen and int(seen[1]) > run_number:
         print("已经有更新的结果，这次不改记录。")
         return
+    # Reading job logs can take minutes. Compare immutable values again just before writing.
+    expected = [(i["number"], i["body"]) for i in existing]
+
+    def unchanged():
+        current = records(branch)
+        if (current is None or [(i["number"], i["body"]) for i in current] != expected
+                or not latest_push(branch, run_id, sha)):
+            print("推送或红灯记录已变，或无法核对，本次不写入。")
+            return False
+        return True
+
     bad = sorted(name for name, item in results.items() if item["result"] == "failure")
-    others = [state for state in (read_workflow(branch, name) for name in OTHERS) if state["state"] == "红"]
+    checks = [read_workflow(branch, name, current_sha=sha) for name in OTHERS]
+    others = [state for state in checks if state["state"] == "红"]
     if not bad and not others:
-        if any(item["result"] == "cancelled" for item in results.values()):
-            print("有任务被取消，不能算绿，记录保持不变。")
-        elif issue:
-            api(f"issues/{issue['number']}/comments", "POST", {"body": f"`{sha[:8]}` 变绿了，自动关闭。"})
-            api(f"issues/{issue['number']}", "PATCH", {"state": "closed", "state_reason": "completed"})
-            print(f"变绿，关闭 #{issue['number']}")
+        if (not results or any(item["result"] not in ("success", "skipped") for item in results.values())
+                or any(state["state"] != "绿" for state in checks)):
+            print("检查没有全部完成，记录保持不变。")
+        elif issue and unchanged():
+            number = issue["number"]
+            if update_issue(number, {"state": "closed", "state_reason": "completed"}):
+                print(f"变绿，关闭 #{number}")
+                if not api(f"issues/{number}/comments", "POST", {"body": f"`{sha[:8]}` 变绿了，自动关闭。"}):
+                    print(f"::warning::未确认 #{number} 的关闭评论是否写入。")
         return
     if bad:
         before = read_workflow(branch, WORKFLOW)
@@ -392,16 +433,30 @@ def report(run_id, run_number, sha, results):
     jobs = jobs + [job for other in others for job in other["jobs"]]
     body = issue_body(branch, state, jobs, run_number)
     if issue:
-        api(f"issues/{issue['number']}", "PATCH", {"body": body})
-        print(f"更新 #{issue['number']}")
+        if unchanged() and update_issue(issue["number"], {"body": body}):
+            print(f"更新 #{issue['number']}")
         return
-    api("labels", "POST", {"name": LABEL, "color": "b60205", "description": "共享分支的检查是红的"})
+    if not unchanged():
+        return
+    if not api(f"labels/{LABEL}"):
+        label = api("labels", "POST", {"name": LABEL, "color": "b60205", "description": "共享分支的检查是红的"})
+        if not label and not api(f"labels/{LABEL}"):
+            print("::warning::未确认红灯标签，暂不建单。")
+            return
+    if not unchanged():
+        return
     made = api("issues", "POST", {"title": f"{branch} 的检查红了，先修它", "body": body, "labels": [LABEL]})
-    # Two runs can finish together. The older issue wins.
-    twins = sorted(i["number"] for i in api(f"issues?labels={LABEL}&state=open&per_page=5") or [])
-    if made and twins and made["number"] != twins[0]:
-        api(f"issues/{made['number']}", "PATCH", {"state": "closed", "state_reason": "not_planned"})
-    print(f"新建 #{made['number']}" if made else "没能新建记录")
+    if not made or not made.get("number"):
+        print("::warning::未确认新建结果，请到 GitHub 核实。")
+        return
+    number = made["number"]
+    print(f"新建 #{number}")
+    # Only retire our own duplicate if it is still the record we just created.
+    twins = records(branch) or []
+    if (any(i["number"] < number for i in twins)
+            and any(i["number"] == number and i["body"] == body for i in twins)
+            and latest_push(branch, run_id, sha)):
+        update_issue(number, {"state": "closed", "state_reason": "not_planned"})
 
 
 def main():
@@ -440,7 +495,7 @@ def main():
     elif state["state"] == "绿":
         print(f"{args.branch}：绿（{state['sha'][:8]}）。" + (f"还有 {len(state['running'])} 次在跑。" if state["running"] else ""))
     else:
-        issue = record_issue()
+        issue, _ = claim_issue(args.branch, state)
         repair = repair_in_flight(state, devloop.ROOT)
         print(f"{args.branch}：红。从 {state['since'][:8]} 起连续 {state['streak']} 次，最近是 {state['sha'][:8]}。")
         print("\n".join(describe(state["jobs"])))
