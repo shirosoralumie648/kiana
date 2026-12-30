@@ -227,6 +227,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     fallback("KIANA_IDE_DIR", None),
     // Only the desktop supervisor opts the child Host into terminal approvals.
     EnvVarSpec::new("KIANA_IDE_PROJECT_APPROVALS", EnvClass::B).with_default("0"),
+    EnvVarSpec::new("KIANA_IDE_WORK_TARGET", EnvClass::Internal),
     fallback("KIANA_IMAGE_PROTOCOL", None),
     fallback("KIANA_INSTALLER_API_BASE", None),
     // The desk passes a digest of the reviewed ticket ID and limits to work take.
