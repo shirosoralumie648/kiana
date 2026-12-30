@@ -7,6 +7,10 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
+
+import check_architecture as architecture
+import rust_lex
 
 
 SCRIPT = Path(__file__).with_name("check_architecture.py")
@@ -22,6 +26,29 @@ METADATA_DOCS = (
     "docs/wiki/14-glossary.md",
     "docs/wiki/maintainer/code-reading-guide.md",
 )
+
+
+class RustScannerTests(unittest.TestCase):
+    def test_candidate_search_preserves_tokens_offsets_and_masks(self):
+        fragments = (
+            '普通 // 行尾\r\n/* 外部 /* " */ 注释 */ fn f() {}',
+            'br##"a"## cr#"x"# r"raw" b"byte" c"C" "plain"',
+            r"""'a 'static '💡' b'\x41' '\u{4E2D}' '\'' "a\\" "\\n" """,
+            'nameb"abc" 名cr#"xyz"# 值b\'x\' r#ident //\n',
+            'br#"one\r\ntwo"# "escaped\\\n  line" /*多\n行*/',
+            '/* nested /* unterminated */',
+            'r###"unterminated "##',
+            '"unterminated\\',
+            "'",
+        )
+        for source in (*fragments, "".join(fragments)):
+            with self.subTest(source=source):
+                with mock.patch.object(rust_lex, "_next_token", rust_lex.RUST_LITERAL_OR_COMMENT.search):
+                    _, expected = rust_lex.lex_rust(source)
+                mask = list(source)
+                for token in expected:
+                    mask[token.start:token.end] = rust_lex.NON_NEWLINES.sub(" ", source[token.start:token.end])
+                self.assertEqual(rust_lex.lex_rust(source), ("".join(mask), expected))
 
 
 class CheckArchitectureTests(unittest.TestCase):
@@ -308,6 +335,21 @@ class CheckArchitectureTests(unittest.TestCase):
 
         self.assertIn("example", errors)
         self.assertIn("Result<_, String>", errors)
+
+    def test_result_string_details_and_counts_share_one_pass_per_file(self):
+        self.write("crates/demo/src/a.rs", "pub fn a() -> Res/* gap */ult<(), Str ing> {}\n")
+        self.write("crates/demo/src/b.rs", "\npub fn b() -> Result<(), String> {}\n")
+        self.write("crates/demo/src/c.rs", "fn private() -> Result<(), String> {}\n")
+        self.write("crates/demo/src/d.rs", "pub fn no_return() {}\n")
+        files = architecture.rust_files(self.root, ("crates/*/src/**/*.rs",))
+        with mock.patch.object(architecture, "result_string_functions", wraps=architecture.result_string_functions) as scan:
+            result = architecture.check_result_string_ratchet(self.root, files, None)
+        self.assertEqual(scan.call_args_list, [mock.call(source) for source in files])
+        self.assertEqual(result["result_string_counts"], {"demo": 2})
+        self.assertEqual(result["errors"], [
+            "demo: 2 public Result<_, String> functions exceeds limit 0: "
+            "crates/demo/src/a.rs:1 a; crates/demo/src/b.rs:2 b"
+        ])
 
     def test_result_string_ratchet_counts_only_public_production_functions(self):
         self.write(
