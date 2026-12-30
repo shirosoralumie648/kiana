@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// checkpoint 错误。
 #[derive(Debug, thiserror::Error)]
@@ -62,9 +62,9 @@ pub enum CheckpointError {
     #[error("无法安全恢复 {path:?}：{reason}。被移出的文件保存在 {recovery:?}")]
     RestoreRecovery {
         /// Original destination.
-        path: PathBuf,
+        path: Box<Path>,
         /// Failure that prevented automatic recovery.
-        reason: String,
+        reason: Box<str>,
         /// Exact path of the retained file.
         recovery: PathBuf,
     },
