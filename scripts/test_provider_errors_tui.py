@@ -53,7 +53,8 @@ class Faults(agent.Model):
                 url = f"http://127.0.0.1:{self.server.server_port}/check{self.server.index}"
                 self.tool("bash", {"command": f"curl -s --max-time 3 {url}"})
             elif self.server.action == "mock_curl":
-                self.tool("bash", {"command": f"./curl https://{self.server.host}/fixture"})
+                self.tool("bash", {"command": f"./curl https://{self.server.host}/fixture"},
+                          call_id=f"network-{self.server.index}")
             elif self.server.action == "write":
                 self.tool("write", {"path": "same.txt", "content": f"revision{self.server.index}"})
             elif self.server.action == "path":
@@ -338,7 +339,9 @@ class NetworkApprovals(mouse.Mouse):
         data["defaultProjectTrust"] = "always"
         settings.write_text(json.dumps(data))
         fake_curl = self.project / "curl"
-        fake_curl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> network-invocations.txt\n')
+        fake_curl.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> network-invocations.txt && printf "RECORDED %s\\n" "$1"\n'
+        )
         fake_curl.chmod(0o700)
         super().launch_agent()
 
@@ -346,67 +349,84 @@ class NetworkApprovals(mouse.Mouse):
         path = self.project / "network-invocations.txt"
         return path.read_text().splitlines() if path.exists() else []
 
-    def idle_after(self, view, label):
-        if "描述任务" not in view.split(label, 1)[-1]:
-            self.expect("描述任务")
-
     def ask(self, prompt, host):
         self.server.host = host
-        view = self.send(prompt, "仅这一次")
-        self.assertIn(host, view)
-        self.assertIn("本会话允许", view)
-        self.assertIn("这个项目一直允许", view)
+        before = self.invocations()
+        view = self.send(prompt, "1 仅这一次")
+        self.assertIn(f"2 本会话允许 {host}", view)
+        self.assertIn(f"3 这个项目一直允许 {host}", view)
+        self.assertIn("4 拒绝并说明原因", view)
+        self.assertEqual(self.invocations(), before)
+
+    def finish(self, number, *, scope=None, prompt=None, reason=None):
+        before = self.invocations()
+        url = f"https://{self.server.host}/fixture"
+        label = f"处理完毕{number}"
+        if scope:
+            # Keep the approval cooldown, then confirm only the painted selection.
+            time.sleep(0.45)
+            self.key(scope[0], f"› {scope} {self.server.host}")
+            self.assertEqual(self.invocations(), before)
+        elif reason:
+            self.key("4", "填写拒绝理由")
+            self.key(reason, reason)
+        try:
+            view = self.send(prompt, label) if prompt else self.key("\r", label)
+        except AssertionError as failure:
+            # The raw PTY tail only shows the composer. Report fixture progress
+            # without dumping the provider's system prompt or request headers.
+            ids = [m["tool_call_id"] for m in self.requests[-1]["messages"] if m["role"] == "tool"]
+            raise AssertionError(
+                f"{failure}\nFixture calls: {self.invocations()!r}, results: {ids!r}, "
+                f"turn: {self.server.index}, screen: {[line.rstrip() for line in self.rows().values() if line.strip()]!r}"
+            ) from None
+        if "描述任务" not in view.split(label, 1)[-1]:
+            self.expect("描述任务")
+        _, results = agent.current_turn(self.requests[-1]["messages"])
+        self.assertEqual([m["tool_call_id"] for m in results], [f"network-{number}"])
+        self.assertIn(reason or f"RECORDED {url}", results[0]["content"])
+        self.assertEqual(self.invocations(), before if reason else before + [url])
+
+    def revoke(self, scope, host, notice):
+        # Five modes, continue-after-reject and two grants exceed the seven
+        # visible choices. Filter before clicking the scoped row.
+        self.send("/permissions", "本会话已允许 1 项")
+        row = f"撤销 · {scope}允许网站 · {host}"
+        self.key(f"\x1b[200~{host}\x1b[201~", f"› {row}")
+        self.point(row, notice)
+        self.key("\x1b", "描述任务")
 
     def test_scopes_rejection_and_revocation(self):
         alpha, beta = "alpha.example.invalid", "beta.example.invalid"
         self.ask("首次询问", alpha)
-        view = self.approve("2", "处理完毕1")
-        self.idle_after(view, "处理完毕1")
+        self.finish(1, scope="2 本会话允许")
         self.assertEqual(self.invocations(), [f"https://{alpha}/fixture"])
 
-        # A remembered session grant is reused, while a different site is asked.
-        view = self.send("同站再次请求", "处理完毕2")
-        self.idle_after(view, "处理完毕2")
+        self.finish(2, prompt="同站再次请求")
         self.assertEqual(len(self.invocations()), 2)
         self.ask("另一网站", beta)
-        self.key("4", "填写拒绝理由")
-        view = self.key("先不要访问\r", "处理完毕3")
-        self.idle_after(view, "处理完毕3")
-        _, results = agent.current_turn(self.requests[-1]["messages"])
-        self.assertIn("先不要访问", results[-1]["content"])
+        self.finish(3, reason="先不要访问")
         self.assertEqual(len(self.invocations()), 2)
 
-        # A refusal must not remember the site; project approval must persist.
         self.ask("重试另一网站", beta)
-        view = self.approve("3", "处理完毕4")
-        self.idle_after(view, "处理完毕4")
+        self.finish(4, scope="3 这个项目一直允许")
         local = self.project / ".kiana" / "settings.local.json"
         rules = json.loads(local.read_text())["permissions"]["rules"]
         self.assertTrue(any(rule.get("domain") == beta for rule in rules))
-        view = self.send("项目网站再次请求", "处理完毕5")
-        self.idle_after(view, "处理完毕5")
+        self.assertFalse(any(rule.get("domain") == alpha for rule in rules))
+        self.finish(5, prompt="项目网站再次请求")
         self.assertEqual(self.invocations(), [f"https://{alpha}/fixture"] * 2 + [f"https://{beta}/fixture"] * 2)
 
-        # The picker removes each selected scope, leaving the other intact.
-        self.send("/permissions", f"本项目允许网站 · {beta}")
-        self.point(f"本项目允许网站 · {beta}", "已撤销本项目的网站放行")
-        self.key("\x1b", "描述任务")
+        self.revoke("本项目", beta, f"已撤销本项目的网站放行：{beta}")
         rules = json.loads(local.read_text())["permissions"].get("rules", [])
         self.assertFalse(any(rule.get("domain") == beta for rule in rules))
         self.server.host = alpha
-        view = self.send("会话网站仍允许", "处理完毕6")
-        self.idle_after(view, "处理完毕6")
+        self.finish(6, prompt="会话网站仍允许")
         self.ask("已撤销项目网站", beta)
-        self.key("4", "填写拒绝理由")
-        view = self.key("保持拒绝\r", "处理完毕7")
-        self.idle_after(view, "处理完毕7")
-        self.send("/permissions", alpha)
-        self.point(alpha, "已撤销本会话授权")
-        self.key("\x1b", "描述任务")
+        self.finish(7, reason="保持拒绝")
+        self.revoke("本会话", alpha, "已撤销本会话授权")
         self.ask("已撤销会话网站", alpha)
-        self.key("4", "填写拒绝理由")
-        view = self.key("保持拒绝\r", "处理完毕8")
-        self.idle_after(view, "处理完毕8")
+        self.finish(8, reason="保持拒绝")
         self.assertEqual(len(self.invocations()), 5)
         self.quit()
 
