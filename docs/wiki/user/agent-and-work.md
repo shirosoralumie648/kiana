@@ -632,8 +632,11 @@ nodes:
 | `/flow run <name> [key=value ...]` | 只打印步骤和花费，不会开始；确认后加 `--yes` 才运行：`/flow run --yes <name> [key=value ...]` |
 | `/flow status [run]` | 看所有运行，或一次运行的每步进度和结果 |
 | `/flow approve <run>` | 批准停在人工确认的那一步，继续运行 |
-| `/flow resume <run>` | 失败后从失败节点接着跑，已完成的节点不重跑 |
+| `/flow resume <run>` | 核对已保存的结果，能继续时接着跑。仍停在同一处失败时，显示这次运行保存的流程步骤和失败信息 |
+| `/flow resume <run> --retry` | 核对后仍是原节点失败时，重跑该节点并继续下游，已完成的上游步骤不重跑 |
 | `/flow stop <run>` | 停止还在运行的流程（停止即终结，不能再 resume） |
+
+如果失败的操作可能已产生外部影响，`/flow resume <run>` 无法确认结果时会保留原操作编号。先按编号核对外部结果，确认需要重新执行后再加 `--retry`。
 
 同样的子命令可以从 shell 用 `kiana flow ...` 执行。`kiana flow --help` 会说明：`kiana flow run <name>` 默认只打印步骤和花费，确认后加 `--yes` 才运行；停在人工确认时会退出并打印 run id，用 `kiana flow approve <run>` 继续，不会自动批准。输入写成 `key=value`，值里有空格或要当字符串时用引号（如 `notes="fix bug"`，引号内用 `\"` 和 `\\` 转义）。
 

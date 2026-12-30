@@ -20,6 +20,17 @@ impl WorkEngine {
         run: &WorkflowRun,
         cancel: &CancellationToken,
     ) -> Result<WorkflowStatus, WorkEngineError> {
+        let (status, _) = self.advance_observing_cancel(run, cancel).await?;
+        Ok(status)
+    }
+
+    /// A stop from another host can cancel only the linked token while the
+    /// cursor still reports the original failure. Return both observations.
+    pub(super) async fn advance_observing_cancel(
+        &self,
+        run: &WorkflowRun,
+        cancel: &CancellationToken,
+    ) -> Result<(WorkflowStatus, bool), WorkEngineError> {
         self.ensure_execution()?;
         self.ensure_workflow_scope(run.allowed_scope())?;
         let linked = cancel.child_token();
@@ -45,6 +56,6 @@ impl WorkEngine {
         if let WorkflowStatus::Finished { outcome, .. } = &status {
             self.publish_command_receipts(run, *outcome).await?;
         }
-        Ok(status)
+        Ok((status, linked.is_cancelled()))
     }
 }
