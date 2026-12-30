@@ -27,6 +27,16 @@ pub(super) struct PendingFailedAssistant {
     pub(super) message: AgentMessage,
 }
 
+// The extra request has already consumed its allowance. Never retry it as a fresh
+// user turn, switch models, or resend tools after a failed continuation.
+fn is_text_continuation(message: &AssistantMessage) -> bool {
+    message.diagnostics.as_ref().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|item| item.kind == kiana_agent_core::agent_loop::TEXT_CONTINUATION)
+    })
+}
+
 impl Core {
     /// 把延迟的失败 assistant 写入会话文件并登记消息键；失败时记录持久化错误。
     pub(super) fn flush_pending_failed_assistant(&self) -> bool {
@@ -269,7 +279,7 @@ impl Core {
         let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
         for message in messages.iter().rev() {
             if let Some(assistant) = as_assistant(message) {
-                if assistant.is_model_refusal() {
+                if assistant.is_model_refusal() || is_text_continuation(assistant) {
                     return false;
                 }
                 if kiana_core::content_retry::classify_empty_reply(assistant).is_some() {
@@ -285,7 +295,16 @@ impl Core {
 
     pub(super) fn should_stop_post_run(&self) -> bool {
         let persistence_failed = lock(&self.persistence_error).is_some();
-        persistence_failed || self.finish_model_refusal()
+        if persistence_failed || self.finish_model_refusal() {
+            return true;
+        }
+        let mut last = lock(&self.last_assistant_message);
+        last.take_if(|message| {
+            is_text_continuation(message)
+                && (message.stop_reason != StopReason::Stop
+                    || kiana_core::content_retry::classify_empty_reply(message).is_some())
+        })
+        .is_some()
     }
 
     /// An explicit refusal ends this run before any recovery or settle hook can continue it.
@@ -348,6 +367,11 @@ impl Core {
         let Some(message) = message else {
             return Ok(self.agent.has_queued_messages());
         };
+        if is_text_continuation(&message) {
+            // Subsequent input runs its own context preflight. Do not start another
+            // request (including a paid compaction) just to settle the suffix.
+            return Ok(self.agent.has_queued_messages());
+        }
         // Explicit quota failures retain the existing switch to a different fallback model.
         let blocked_retry = self.blocked_rate_limit(&message);
         if let Some(hint) = blocked_retry.filter(|_| self.is_retryable_error(&message)) {

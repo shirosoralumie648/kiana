@@ -597,6 +597,8 @@ fn resolve_stream_fn(stream_fn: Option<StreamFn>) -> Result<StreamFn, AgentLoopE
     }
 }
 
+mod continuation;
+pub use continuation::TEXT_CONTINUATION;
 mod request;
 mod run_control;
 mod run_turns;

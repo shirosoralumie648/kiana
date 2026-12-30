@@ -174,12 +174,39 @@ impl Ui {
     }
 
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
+        self.send_prompt(rpc, text, false).await
+    }
+
+    fn allow_text_continuation(&self, id: &str, text: &str) {
+        if !self.work
+            && !self.session.is_work_session()
+            && !self.session.on_pm_home()
+            && self.session.structured_output_schema().is_none()
+            && self
+                .session
+                .model()
+                .is_some_and(|model| !kiana_session_core::virtual_models::is_virtual_model(&model))
+        {
+            let settings = self.session.settings_manager();
+            let retry = settings.get_retry_settings();
+            if retry.enabled && retry.max_retries >= 1.0 {
+                self.session
+                    .agent()
+                    .allow_text_continuation(id, text, move || {
+                        let retry = settings.get_retry_settings();
+                        retry.enabled && retry.max_retries >= 1.0
+                    });
+            }
+        }
+    }
+
+    fn check_prompt(&self, text: &str) -> Result<Option<bool>, String> {
         self.ensure_writable()?;
         if self.bash.running.is_some() {
             return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
         }
         if text.trim().is_empty() && self.images.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // The session resolves registered extension commands before model
         // preflight. A local command takes text only. Keep queued images for
@@ -202,6 +229,18 @@ impl Ui {
         if self.reclaim_paths && (files::has_inline_mention(text) || self.images.is_empty()) {
             return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
         }
+        Ok(Some(extension))
+    }
+
+    pub(super) async fn send_prompt(
+        &mut self,
+        rpc: &mut Rpc,
+        text: &str,
+        from_composer: bool,
+    ) -> Result<(), String> {
+        let Some(extension) = self.check_prompt(text)? else {
+            return Ok(());
+        };
         let busy = self.events.active();
         let id = Uuid::new_v4().to_string();
         let direct_images = if extension { &[][..] } else { &self.images };
@@ -235,6 +274,8 @@ impl Ui {
         let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
             request["streamingBehavior"] = json!("steer");
+        } else if from_composer && images.is_empty() && !text.trim_start().starts_with('/') {
+            self.allow_text_continuation(&id, &message);
         }
         rpc.send(&request).await.map_err(|e| e.to_string())?;
         self.idle.touch(Instant::now());

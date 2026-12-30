@@ -3,7 +3,7 @@
 //! in particular its matching of request IDs to actual tool arguments.
 mod display;
 mod preview;
-pub(crate) use display::loop_stop_summary;
+pub(crate) use display::{continued_from, loop_stop_summary};
 mod requests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +31,7 @@ pub(crate) struct Events {
     text: String,
     text_id: Option<String>,
     retry_reuse: Option<String>,
+    length_row: Option<String>,
     tools: BTreeMap<String, Tool>,
     announced: BTreeMap<String, Value>,
     pending: BTreeMap<String, Dialog>,
@@ -333,6 +334,14 @@ impl Events {
         if !self.active {
             return output;
         }
+        if kind == "message_end"
+            && !matches!(
+                event["message"]["role"].as_str(),
+                Some("assistant" | "system")
+            )
+        {
+            self.length_row = None;
+        }
         match kind {
             "response" if event["command"] == "prompt" => {
                 if event["success"] == false {
@@ -353,22 +362,7 @@ impl Events {
                 }
             }
             "message_end" if event["message"]["role"] == "assistant" => {
-                let message = &event["message"];
-                self.last_assistant = Some(message.clone());
-                let partial = !content(message).trim().is_empty();
-                let ended = self.end_message(&content(message), &mut output);
-                self.retry_reuse = (message["stopReason"] == "error" && partial)
-                    .then_some(ended)
-                    .flatten();
-                for call in message["content"].as_array().into_iter().flatten() {
-                    if call["type"] == "toolCall"
-                        && let Some(id) = call["id"].as_str()
-                    {
-                        self.announced.insert(id.to_owned(), call.clone());
-                    }
-                }
-                self.set_message_failure(message);
-                self.interrupted = message["stopReason"] == "aborted";
+                self.end_assistant(&event["message"], &mut output);
             }
             // The scheduler can reject unknown or invalid tools before
             // emitting execution events. Their real result is still a message.

@@ -77,6 +77,28 @@ fn length_keeps_the_partial_answer_and_warns_only_if_unresolved() {
 }
 
 #[test]
+fn adjacent_continuation_uses_the_same_row_and_retains_final_status() {
+    for (stop, status) in [
+        ("stop", "completed"),
+        ("length", "failed"),
+        ("aborted", "interrupted"),
+        ("error", "failed"),
+    ] {
+        let mut events = running();
+        let first = events.event(&json!({"type":"message_end","message":{
+            "role":"assistant","timestamp":12,"stopReason":"length","content":"前半"}}));
+        let next = events.event(&json!({"type":"message_end","message":{
+            "role":"assistant","timestamp":13,"stopReason":stop,"content":"后半",
+            "diagnostics":[{"type":"kiana_text_continuation","details":{"previousTimestamp":12}}]}}));
+        let item = &next.last().unwrap()["params"]["item"];
+        assert_eq!(item["id"], first.last().unwrap()["params"]["item"]["id"]);
+        assert_eq!(item["text"], "前半后半");
+        let settled = events.event(&json!({"type":"agent_settled"}));
+        assert_eq!(settled.last().unwrap()["params"]["turn"]["status"], status);
+    }
+}
+
+#[test]
 fn disconnected_partial_answer_reuses_one_item_when_retried() {
     let mut events = running();
     let started = events.event(

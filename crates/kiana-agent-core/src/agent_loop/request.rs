@@ -17,17 +17,36 @@ use crate::budget::BudgetStopReason;
 use crate::identity::default_agent_identity;
 use crate::types::{AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, StreamFn};
 
+pub(super) enum ResponseMode<'a> {
+    Regular(Option<BudgetStopReason>),
+    Continue(&'a AssistantMessage),
+}
+
 pub(super) async fn stream_assistant_response(
     context: &mut AgentContext,
     config: &AgentLoopConfig,
     control: &RunControl,
     emit: &AgentEventSink,
     stream_fn: &StreamFn,
-    final_turn: Option<BudgetStopReason>,
-    reminders: Vec<String>,
+    mode: ResponseMode<'_>,
+    mut reminders: Vec<String>,
 ) -> Result<AssistantMessage, AgentLoopError> {
+    let (final_turn, previous) = match mode {
+        ResponseMode::Regular(reason) => (reason, None),
+        ResponseMode::Continue(message) => {
+            reminders.push(super::continuation::REMINDER.to_owned());
+            (None, Some(message))
+        }
+    };
     let signal = control.signal.clone();
-    let llm_context = project_request_context(context, config, signal.clone(), reminders).await;
+    let llm_context = project_request_context(
+        context,
+        config,
+        signal.clone(),
+        reminders,
+        previous.is_some(),
+    )
+    .await;
     let mut draft = None;
     let result = match control
         .interruptible(open_stream(
@@ -36,17 +55,38 @@ pub(super) async fn stream_assistant_response(
             control,
             stream_fn,
             final_turn.is_some(),
+            previous,
         ))
         .await
     {
-        Ok(response) => read_stream(response?, context, control, emit, &mut draft).await?,
-        Err(reason) => Err(reason),
+        Ok(Ok(response)) => {
+            read_stream(
+                response,
+                context,
+                control,
+                emit,
+                &mut draft,
+                previous.is_some(),
+            )
+            .await
+        }
+        Ok(Err(error)) => Err(error),
+        Err(reason) => Ok(Err(reason)),
     };
     let started = draft.is_some();
     let mut message = match result {
-        Ok(message) => apply_stop_override(message, final_turn),
-        Err(reason) => interrupted_message(config, draft, reason),
+        Ok(Ok(message)) => apply_stop_override(message, final_turn),
+        Ok(Err(reason)) => interrupted_message(config, draft, reason),
+        Err(error) if previous.is_some() => {
+            let mut failed = interrupted_message(config, draft, StopReason::Error);
+            failed.error_message = Some(error.to_string());
+            failed
+        }
+        Err(error) => return Err(error),
     };
+    if let Some(previous) = previous {
+        super::continuation::finish(&mut message, previous);
+    }
     message.thinking_level = Some(
         config
             .options
@@ -87,8 +127,17 @@ async fn project_request_context(
     config: &AgentLoopConfig,
     signal: Option<CancellationToken>,
     reminders: Vec<String>,
+    text_only: bool,
 ) -> TranscriptContext {
     let mut messages = context.messages.clone();
+    if text_only {
+        for message in &mut messages {
+            if let AgentMessage::Standard(Message::System(system)) = message {
+                system.tools_added = None;
+                system.tools_removed = None;
+            }
+        }
+    }
     if !reminders.is_empty() {
         messages.push(reminder_message(reminders));
     }
@@ -110,7 +159,16 @@ async fn open_stream(
     control: &RunControl,
     stream_fn: &StreamFn,
     final_turn: bool,
+    previous: Option<&AssistantMessage>,
 ) -> Result<AssistantMessageEventStream, AgentLoopError> {
+    if let Some(previous) = previous
+        && !super::continuation::matches_request(previous, &config.model, &llm_context)
+    {
+        return Err(AgentLoopError::Ai(Box::new(kiana_ai::AiError::new(
+            kiana_ai::AiErrorKind::Other,
+            "续写上下文已变化，请手动输入“继续”。",
+        ))));
+    }
     let resolved_api_key = match &config.get_api_key {
         Some(get_api_key) => get_api_key(config.model.provider.clone())
             .await
@@ -126,7 +184,9 @@ async fn open_stream(
     ]);
     options.base.signal = control.signal.clone();
     options.base.retry_deadline = control.deadline;
-    if final_turn {
+    if previous.is_some() {
+        restrict_text_continuation(&mut options);
+    } else if final_turn {
         options.tool_choice = Some(ToolChoice::None);
     }
     stream_fn(config.model.clone(), llm_context, Some(options))
@@ -140,6 +200,7 @@ async fn read_stream(
     control: &RunControl,
     emit: &AgentEventSink,
     draft: &mut Option<AssistantMessage>,
+    buffer_text: bool,
 ) -> Result<Result<AssistantMessage, StopReason>, AgentLoopError> {
     let interruption = control.interruption();
     tokio::pin!(interruption);
@@ -176,6 +237,10 @@ async fn read_stream(
             Some(event) => {
                 if let Some(partial) = event.partial().filter(|_| draft.is_some()) {
                     *draft = Some(partial.clone());
+                    if buffer_text {
+                        // Do not display a repeated prefix until its overlap is known.
+                        continue;
+                    }
                     let message = AgentMessage::Standard(Message::Assistant(partial.clone()));
                     if let Some(last) = context.messages.last_mut() {
                         *last = message.clone();
@@ -225,4 +290,30 @@ fn apply_stop_override(
         message.raw_stop_reason = Some(reason.as_str().into());
     }
     message
+}
+
+fn restrict_text_continuation(options: &mut kiana_ai::types::SimpleStreamOptions) {
+    options.base.max_retries = Some(0);
+    options.base.extra.insert("webSearch".into(), false.into());
+    options.tool_choice = Some(ToolChoice::None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_only_options_apply_just_to_the_extra_request() {
+        let mut original = kiana_ai::types::SimpleStreamOptions::default();
+        original.base.max_retries = Some(3);
+        original.base.extra.insert("webSearch".into(), true.into());
+        let mut request = original.duplicate();
+        restrict_text_continuation(&mut request);
+        assert_eq!(request.base.max_retries, Some(0));
+        assert!(matches!(request.tool_choice, Some(ToolChoice::None)));
+        assert_eq!(request.base.extra["webSearch"], false);
+        assert_eq!(original.base.max_retries, Some(3));
+        assert!(original.tool_choice.is_none());
+        assert_eq!(original.base.extra["webSearch"], true);
+    }
 }

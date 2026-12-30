@@ -11,6 +11,8 @@
 
 mod cross_parameter;
 mod loop_display;
+mod response;
+type Continuation = (AssistantMessage, crate::agent::continuation::Guard);
 mod terminal;
 use loop_display::record_loop_diagnostic;
 mod edit_reminder;
@@ -23,7 +25,7 @@ use kiana_ai::types::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::request::{reminder_message, stream_assistant_response};
+use super::request::{ResponseMode, reminder_message, stream_assistant_response};
 use super::run_control::RunControl;
 use super::{
     AgentLoopError, LOOP_STOP_REASON, RunEventSink, RunInput, RunQueues, declare_tool_changes,
@@ -104,55 +106,13 @@ impl Run<'_> {
         (self.emit.event)(event)
     }
 
-    async fn turns(&mut self) -> Result<(), AgentLoopError> {
-        self.pending_messages = self.queues.poll_steering().await;
-        loop {
-            let NextTurn::Continue {
-                after_tools_or_steering,
-                explicit,
-            } = self.turn().await?
-            else {
-                break;
-            };
-            if after_tools_or_steering {
-                continue;
-            }
-            // A queued follow-up satisfies an explicit continuation if both are present.
-            self.pending_messages = self.queues.poll_follow_up().await;
-            if self.pending_messages.is_empty() && !explicit {
-                break;
-            }
-        }
-        self.flush_pending().await;
-        Ok(())
-    }
-
-    async fn turn(&mut self) -> Result<NextTurn, AgentLoopError> {
-        let mut reminders = Vec::new();
-        let final_turn = match self.begin_turn(&mut reminders).await {
-            Ok(final_turn) => final_turn,
-            Err(()) => return Ok(NextTurn::End),
-        };
-        if !self.prepare_turn(&mut reminders).await {
+    async fn turn(
+        &mut self,
+        mut continuation: Option<Continuation>,
+    ) -> Result<NextTurn, AgentLoopError> {
+        let Some((mut message, final_turn)) = self.next_response(&mut continuation).await? else {
             return Ok(NextTurn::End);
-        }
-        let mut message = stream_assistant_response(
-            &mut self.context,
-            &self.config,
-            &self.control,
-            &self.emit.event,
-            &self.stream_fn,
-            final_turn,
-            reminders,
-        )
-        .await?;
-        if let Some(budget) = &self.config.budget {
-            let mut usage = message.usage.clone();
-            if usage.cost.total == 0.0 && usage_token_count(&usage) > 0 {
-                calculate_cost(&self.config.model, &mut usage);
-            }
-            lock(budget).record_usage(&usage);
-        }
+        };
         self.new_messages
             .push(AgentMessage::Standard(Message::Assistant(message.clone())));
 
@@ -178,6 +138,14 @@ impl Run<'_> {
                     "Tool call was not executed: the model response was interrupted.",
                 )
                 .await,
+                true,
+                false,
+            )
+        } else if continuation.is_some() {
+            // Providers may ignore tool_choice. Never dispatch such a call.
+            (
+                self.skip_calls(&calls, "Text continuation cannot run tools.")
+                    .await,
                 true,
                 false,
             )
@@ -268,7 +236,11 @@ impl Run<'_> {
         Ok(decision.force_final)
     }
 
-    async fn prepare_turn(&mut self, reminders: &mut Vec<String>) -> bool {
+    async fn prepare_turn(
+        &mut self,
+        reminders: &mut Vec<String>,
+        continuation: &mut Option<Continuation>,
+    ) -> bool {
         let mut prepared_messages = Vec::new();
         if let Some(turn) = self.last_turn.take() {
             if let Some(prepare) = &self.config.prepare_next_turn
@@ -312,6 +284,10 @@ impl Run<'_> {
         {
             self.cross_parameter_failures.reset();
         }
+        if !self.pending_messages.is_empty() {
+            // Steering that arrived during preparation owns this request.
+            *continuation = None;
+        }
         prepared_messages.append(&mut self.pending_messages);
         declare_tool_changes(&self.context, &mut prepared_messages);
         self.append_messages(prepared_messages).await;
@@ -338,7 +314,7 @@ impl Run<'_> {
         }
         self.collect_reminders(reminders);
         // 提醒进入历史而不是只塞进这一次请求，后续请求在前一次后面纯追加。
-        if !reminders.is_empty() {
+        if continuation.is_none() && !reminders.is_empty() {
             self.append_messages(vec![reminder_message(std::mem::take(reminders)).into()])
                 .await;
         }
