@@ -528,7 +528,7 @@ class ImageInputTest(unittest.TestCase):
             PATH=path,
             HOME=str(root),
             USERPROFILE=str(root),
-            LANG="C.UTF-8",
+            LANG="C.UTF-8", KIANA_LANG="zh",
             KIANA_CODING_AGENT_DIR=str(self.agent),
             KIANA_CONTINUITY_DIR=str(self.state),
             KIANA_CODEX_BIN=str(root / "absent"),

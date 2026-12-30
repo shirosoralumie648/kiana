@@ -73,6 +73,30 @@ fn terminal_profile(
 }
 
 #[test]
+fn agent_composer_follows_system_language_without_explicit_preferences() {
+    for (language, prompt, actions) in [
+        ("en_US.UTF-8", "Describe a task", "Search commands or enter"),
+        ("zh_CN.UTF-8", "描述任务或提问", "搜索命令或直接输入"),
+        ("C", "Describe a task", "Search commands or enter"),
+    ] {
+        let fixture = Sandbox::new(UNUSED_PROVIDER);
+        let mut cmd = terminal_profile(&fixture, "xterm-256color", Some("truecolor"), false);
+        cmd.env_remove("KIANA_LANG").env("LANG", language);
+        let mut terminal = Terminal::spawn(cmd, 100, 30);
+        terminal.wait_for(prompt, |output| {
+            frames(output).any(|frame| frame.contains(MODEL) && frame.contains(prompt))
+        });
+        terminal.output.clear();
+        terminal.send("\x1bk");
+        terminal.wait_for_text(actions);
+        terminal.output.clear();
+        terminal.send("\x1b");
+        terminal.wait_for_text(prompt);
+        terminal.quit();
+    }
+}
+
+#[test]
 fn terminal_color_width_and_palette_matrix() {
     use ColorDepth::{Basic, Indexed, Mono, Rgb};
 

@@ -2,6 +2,12 @@
   "locale": "en",
   "strict": false,
   "strings": {
+    "device.pairing_code": "Device pairing code: {{code}}",
+    "device.confirm": "Confirm the device name and code in your browser: {{url}}",
+    "device.confirm_temporary": "Approve this temporary device at {{url}}",
+    "device.registered": "Device registered  {{name}}  {{id}}\nRun kiana devices list to view your account devices.",
+    "device.temporary_authorized": "Temporary device session authorized: {{id}}",
+    "device.preview_done": "Device-code preview: authorization succeeded. This command ends the temporary session and discards its credential.",
     "approval.reader_keys": "Up or Down chooses an action. Enter confirms. Esc rejects.",
     "approval.reader_danger_keys": "Up or Down chooses an action. Ctrl+Enter or uppercase Y confirms the selected action. Esc rejects.",
     "approval.reader_selected": "Selected {{number}}. {{label}}",

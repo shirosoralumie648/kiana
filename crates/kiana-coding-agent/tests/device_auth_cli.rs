@@ -181,10 +181,21 @@ impl Workspace {
     }
 
     async fn run(&self, args: &[&str], base: &str) -> ProcessOutput {
-        self.run_with_lang(args, base, None).await
+        self.run_with_lang(args, base, Some("zh")).await
     }
 
     async fn run_with_lang(&self, args: &[&str], base: &str, lang: Option<&str>) -> ProcessOutput {
+        self.run_with_environment(args, base, "KIANA_LANG", lang)
+            .await
+    }
+
+    async fn run_with_environment(
+        &self,
+        args: &[&str],
+        base: &str,
+        key: &str,
+        lang: Option<&str>,
+    ) -> ProcessOutput {
         let home = self.0.path().join("home");
         let agent = self.0.path().join("agent");
         let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
@@ -206,7 +217,7 @@ impl Workspace {
             .env("KIANA_TELEMETRY", "1")
             .kill_on_drop(true);
         if let Some(lang) = lang {
-            command.env("KIANA_LANG", lang);
+            command.env(key, lang);
         }
         timeout(Duration::from_secs(10), command.output())
             .await
@@ -488,9 +499,21 @@ async fn cli_pairs_over_loopback_without_printing_or_persisting_secrets() {
     };
     let server = MockServer::builder().listener(listener).start().await;
     let workspace = Workspace::new();
-    for args in [
-        &["auth", "device-code"][..],
-        &["login", "--ephemeral", "--device-code"],
+    for (args, language, approval, authorized, discarded) in [
+        (
+            &["auth", "device-code"][..],
+            "en",
+            "Approve this temporary device",
+            "Temporary device session authorized",
+            "discards its credential",
+        ),
+        (
+            &["login", "--ephemeral", "--device-code"],
+            "zh",
+            "请在浏览器确认临时设备",
+            "临时设备会话已授权",
+            "丢弃其凭据",
+        ),
     ] {
         Mock::given(method("POST"))
             .and(path(START))
@@ -506,12 +529,16 @@ async fn cli_pairs_over_loopback_without_printing_or_persisting_secrets() {
             .expect(1)
             .mount(&server)
             .await;
-        let output = workspace.run(args, &server.uri()).await;
+        let output = workspace
+            .run_with_lang(args, &server.uri(), Some(language))
+            .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{args:?} {stderr}");
         assert!(stdout.contains(SESSION_ID));
-        assert!(stderr.contains("discards its credential"), "{stderr}");
+        assert!(stdout.contains(approval), "{stdout}");
+        assert!(stdout.contains(authorized), "{stdout}");
+        assert!(stderr.contains(discarded), "{stderr}");
         for secret in [TOKEN, DEVICE_CODE] {
             assert!(!stderr.contains(secret));
             assert!(!stdout.contains(secret));
@@ -519,6 +546,77 @@ async fn cli_pairs_over_loopback_without_printing_or_persisting_secrets() {
         workspace.assert_unchanged();
         server.verify().await;
         server.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn persistent_pairing_follows_system_language() {
+    for (language, expected, absent) in [
+        (
+            "en_US.UTF-8",
+            [
+                "Device pairing code:",
+                "Confirm the device name and code",
+                "Device registered",
+            ],
+            "设备已登记",
+        ),
+        (
+            "zh_CN.UTF-8",
+            [
+                "设备配对码：",
+                "请在浏览器确认设备名称和验证码",
+                "设备已登记",
+            ],
+            "Device pairing code:",
+        ),
+        (
+            "C",
+            [
+                "Device pairing code:",
+                "Confirm the device name and code",
+                "Device registered",
+            ],
+            "设备已登记",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let workspace = Workspace::new();
+        Mock::given(method("POST"))
+            .and(path(START))
+            .respond_with(ResponseTemplate::new(200).set_body_string(stringify(&start())))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut token = grant(TOKEN);
+        token["account_id"] = json!(ACCOUNT_ID);
+        Mock::given(method("POST"))
+            .and(path(POLL))
+            .respond_with(ResponseTemplate::new(200).set_body_string(stringify(&token)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = workspace
+            .run_with_environment(
+                &["login", "--device-code", "--name", "test"],
+                &server.uri(),
+                "LANG",
+                Some(language),
+            )
+            .await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        for phrase in expected {
+            assert!(text.contains(phrase), "{language}: {text}");
+        }
+        assert!(!text.contains(absent), "{language}: {text}");
+        assert!(text.contains(&format!("{}/pair?user_code=KIAN-123456", server.uri())));
+        assert!(!text.contains(TOKEN));
+        assert!(!text.contains(DEVICE_CODE));
     }
 }
 

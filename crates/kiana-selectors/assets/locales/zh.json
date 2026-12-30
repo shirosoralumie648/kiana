@@ -2,6 +2,12 @@
   "locale": "zh",
   "strict": true,
   "strings": {
+    "device.pairing_code": "设备配对码：{{code}}",
+    "device.confirm": "请在浏览器确认设备名称和验证码  {{url}}",
+    "device.confirm_temporary": "请在浏览器确认临时设备  {{url}}",
+    "device.registered": "设备已登记  {{name}}  {{id}}\n运行 kiana devices list 查看账号设备。",
+    "device.temporary_authorized": "临时设备会话已授权：{{id}}",
+    "device.preview_done": "设备码预览：授权成功。本命令结束临时会话并丢弃其凭据。",
     "approval.reader_keys": "上下键选择操作，回车确认，Esc 拒绝。",
     "approval.reader_danger_keys": "上下键选择操作，Ctrl+Enter 或大写 Y 确认当前所选项，Esc 拒绝。",
     "approval.reader_selected": "当前选中第 {{number}} 项。{{label}}",

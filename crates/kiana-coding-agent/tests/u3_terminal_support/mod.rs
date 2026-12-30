@@ -67,6 +67,8 @@ impl Sandbox {
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("LANG", "en_US.UTF-8")
+            // The shared composer and command waits expect Chinese prompts.
+            .env("KIANA_LANG", "zh")
             .env("HOME", self.0.path())
             .env("KIANA_CODING_AGENT_DIR", self.0.path().join("agent"))
             .env(
