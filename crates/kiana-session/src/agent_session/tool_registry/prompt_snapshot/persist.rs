@@ -179,6 +179,15 @@ impl Core {
 
     pub(super) fn persist_prompt_snapshot(&self, snapshot: &PromptSnapshot) {
         if self.persist_snapshot_record(snapshot) {
+            // The first snapshot can be the first entry on an empty branch. Anchor
+            // to that entry before appending the compatibility copy.
+            let guard = scope::branch_guard(&self.branch());
+            {
+                let mut state = lock(&self.prompt_snapshot);
+                if state.revision == snapshot.revision {
+                    state.snapshot_guard = Some(guard);
+                }
+            }
             self.persist_legacy_snapshot(snapshot);
         }
     }
