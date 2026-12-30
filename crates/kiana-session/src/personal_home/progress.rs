@@ -106,11 +106,9 @@ fn project(t: &Value) -> Option<Item> {
     let mut state = t["delivery"].as_str()?.to_owned();
     let group = match status {
         "cancelled" => return None,
-        "accepted" => Group::Delivered,
-        "accepted_manual" => {
-            state = "由你确认，项目尚未验收".into();
-            Group::Delivered
-        }
+        // Only the ledger knows whether a manual receipt records who accepted it.
+        // Keep its delivery text verbatim, including any warning on older records.
+        "accepted" | "accepted_manual" => Group::Delivered,
         "needs_review" | "failed" if report.is_some_and(|r| r["read"] == true) => return None,
         "needs_review" | "failed" => Group::Action,
         "queued" if t["outdated"] == true => Group::Action,

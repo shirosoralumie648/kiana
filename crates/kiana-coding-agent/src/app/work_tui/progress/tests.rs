@@ -277,19 +277,33 @@ fn manual_acceptance_has_a_seven_day_display_window_and_no_project_verdict() {
     }))
     .unwrap();
     let now = chrono::Utc::now().timestamp_millis();
-    let ticket = |id: &str, at: i64| {
+    let ticket = |id: &str, at: i64, delivery: &str| {
         json!({
             "state":"accepted_manual", "id":id, "objective":"交付", "project":"P",
-            "updatedAtMs":at, "delivery":"原记录", "receipt":{"lifecycle":"submitted"}
+            "updatedAtMs":at, "delivery":delivery, "receipt":{"lifecycle":"submitted"}
         })
     };
-    let portfolio = json!({"tickets":[ticket("new",now),ticket("old",now - 8 * 86_400_000)]});
+    let current = "由你确认收下，项目尚未验收，后续依赖仍需等待";
+    let legacy = "旧的人工收下记录，无法核对项目验收";
+    let portfolio = json!({"tickets":[
+        ticket("new", now, current),
+        ticket("legacy", now - 86_400_000, legacy),
+        ticket("expired", now - 8 * 86_400_000, legacy)
+    ]});
     let projection = ViewState::default().overview(&board, &portfolio);
     assert!(unknown_tickets(&portfolio).is_empty());
-    assert_eq!(projection.items.len(), 1);
-    assert_eq!(projection.items[0].id, "new");
-    assert_eq!(projection.items[0].group, Group::Delivered);
-    assert_eq!(projection.items[0].detail, "由你确认，项目尚未验收");
+    assert_eq!(projection.items.len(), 2);
+    for (row, (id, detail)) in projection
+        .items
+        .iter()
+        .zip([("new", current), ("legacy", legacy)])
+    {
+        assert_eq!(row.id, id);
+        assert!(row.group == Group::Delivered);
+        assert_eq!(row.detail, detail);
+    }
+    assert_eq!(projection.action, 0);
+    assert_eq!(projection.working, 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
