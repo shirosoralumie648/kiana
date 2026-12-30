@@ -803,3 +803,9 @@ cargo run --locked --offline -p kiana-session-core --example switch_cost -- --co
 - 未覆盖的面以及从测试不能推导的结论。
 
 通道的接入测试不能证明模型语义正确。模拟 WebSocket 通过不能证明真实模型请求已接通。一个 Linux sandbox 后端通过不能证明 macOS/Windows 等效。
+
+## Work 固定交付验收（#499）
+
+固定样例（最后核对 2026-12-30）。`verify_gate::protection::fixed_deliveries_keep_test_stage_and_protected_test_separate` 用临时目录创建工单，保存合成的签名回执，再调用正式验收入口。五份交付都声称测试通过。没有测试记录时应保留待核对状态，准备中止和测试失败应分别说明失败阶段。测试通过时，样例还重新读取工单，确认保护文件未变时放行、被修改时拒绝。
+
+样例不执行回执里的命令，不调用模型。完整派工流程、真实六题交付、双人标注和误放误退统计仍待 #499、#495 验证。
