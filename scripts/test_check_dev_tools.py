@@ -171,6 +171,115 @@ class Hooks(Repo):
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("master 只能前进到 dev", blocked.stderr)
 
+    def test_push_checks_tip_despite_staged_unstaged_and_untracked_files(self):
+        self.write("a.txt", "错字")
+        self.commit()
+        self.write("a.txt", "已暂存")
+        self.run_git("add", "a.txt")
+        self.write("a.txt", "未暂存")
+        self.write("untracked", "保留")
+        before = self.run_git("status", "--porcelain").stdout
+        blocked = self.push(ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("快档没通过", blocked.stderr)
+        self.assertEqual(self.run_git("status", "--porcelain").stdout, before)
+        self.assertEqual(self.run_git("show", ":a.txt").stdout, "已暂存")
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "未暂存")
+        self.assertEqual((self.root / "untracked").read_text(encoding="utf-8"), "保留")
+
+    def test_push_uses_committed_plan_and_leaves_local_corrections_alone(self):
+        self.write("a.txt", "错字")
+        self.commit()
+        config = "scripts/precheck.json"
+        original = (self.root / config).read_text(encoding="utf-8")
+        self.write(config, '{"checks":[]}')
+        self.assertIn("快档没通过", self.push(ok=False).stderr)
+        self.write(config, original)
+        self.write("a.txt", "好")
+        self.commit()
+        self.write("a.txt", "错字")
+        self.push()
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "错字")
+
+    def test_fast_receipt_is_bound_to_the_checked_tree(self):
+        self.write("a.txt", "好")
+        self.write("dependency", "ok")
+        script = "import pathlib,sys;sys.exit(pathlib.Path('dependency').read_text() != 'ok')"
+        self.write("scripts/precheck.json", json.dumps({"提醒": [], "checks": [
+            {"name": "依赖", "tier": "快", "paths": ["*.txt"], "run": ["python3", "-c", script]}]}))
+        self.commit()
+        self.assertEqual(self.tool("precheck.py", "--fast", "a.txt").returncode, 0)
+        self.write("a.txt", "未暂存")
+        pushed = self.push()
+        self.assertNotIn("推送前自查", pushed.stdout)
+        self.assertNotIn("在临时目录检查", pushed.stdout)
+        self.write("a.txt", "好")
+        self.write("dependency", "bad")
+        self.commit()
+        self.write("a.txt", "other")
+        self.commit()
+        self.write("a.txt", "好")
+        self.commit()
+        self.assertIn("快档没通过", self.push(ok=False).stderr)
+
+    def test_non_head_tip_has_its_own_git_metadata_and_fork_point(self):
+        base = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.run_git("update-ref", "refs/remotes/origin/next", base)
+        self.write("a.txt", "错字")
+        self.commit()
+        tip = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.write("a.txt", "好")
+        self.commit()
+        with precheck.check_root(self.root, tip) as other:
+            self.assertNotEqual(other, self.root)
+            self.assertEqual(precheck.devloop.fork_point(other), base)
+            self.assertEqual(self.run_git("rev-parse", "HEAD", cwd=other).stdout.strip(), tip)
+        self.assertFalse(other.exists())
+        blocked = self.run_git("push", "origin", f"{tip}:refs/heads/task/test", ok=False)
+        self.assertIn("快档没通过", blocked.stderr)
+
+    def test_hooks_require_python(self):
+        git = shutil.which("git")
+        for hook, args in (("commit-msg", ["commit", "--allow-empty", "-qm", GOOD]),
+                           ("pre-push", ["push", "-q", "origin", "HEAD:refs/heads/task/x"])):
+            done = subprocess.run([git, *args], cwd=self.root,
+                                  env={**self.env, "PATH": ""}, capture_output=True, encoding="utf-8", check=False)
+            self.assertNotEqual(done.returncode, 0, hook)
+            self.assertIn("Python", done.stderr)
+            self.assertIn("PATH", done.stderr)
+
+    def test_push_cannot_use_ignored_local_dependency_or_its_receipt(self):
+        self.write(".gitignore", "local.dep\n")
+        self.write("a.txt", "好")
+        script = "import pathlib,sys;sys.exit(not pathlib.Path('local.dep').exists())"
+        self.write("scripts/precheck.json", json.dumps({"提醒": [], "checks": [
+            {"name": "依赖", "tier": "快", "paths": ["*.txt"], "run": ["python3", "-c", script]}]}))
+        self.commit()
+        self.write("local.dep", "临时")
+        self.assertEqual(self.tool("precheck.py", "--fast", "a.txt").returncode, 0)
+        self.assertIn("快档没通过", self.push(ok=False).stderr)
+        (self.root / "local.dep").unlink()
+        self.assertIn("快档没通过", self.push(ok=False).stderr)
+
+    def test_required_missing_tool_cannot_pass_or_supply_a_receipt(self):
+        self.write("a.txt", "好")
+        self.write("scripts/precheck.json", json.dumps({"提醒": [], "checks": [
+            {"name": "缺少工具", "tier": "快", "paths": ["*.txt"], "run": ["no-such-tool-here"]}]}))
+        self.commit()
+        for _ in range(2):
+            pushed = self.push(ok=False)
+            self.assertNotEqual(pushed.returncode, 0)
+            self.assertIn("没跑", pushed.stderr)
+
+    def test_unknown_remote_old_sha_cannot_hide_a_new_task_commit(self):
+        old = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.run_git("update-ref", "refs/remotes/origin/next", old)
+        self.write("a.txt", "错字")
+        self.commit()
+        tip = self.run_git("rev-parse", "HEAD").stdout.strip()
+        line = f"HEAD {tip} refs/heads/task/x {'d' * 40}"
+        self.assertEqual(list(precheck.pushed_commits([line], "origin", self.root)), [("task/x", tip, [tip])])
+
     def test_checks_leave_uncommitted_work_alone(self):
         self.write("a.txt", "好\n")
         self.commit()

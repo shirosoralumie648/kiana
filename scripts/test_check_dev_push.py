@@ -31,16 +31,20 @@ def run_hook_mock(branch, items, fast_status=precheck.PASS, done=None, commits=N
     lines = [f"refs/heads/{branch} {'b' * 40} refs/heads/{branch} {ZERO_SHA}"]
     results = []
 
+    def fake_git(command, *args, **kwargs):
+        return "d" * 40 if command == "rev-parse" else "crates/kiana-core/src/lib.rs\n"
+
     def fake_execute(picked, root):
         results.extend(item["tier"] for item, _ in picked)
-        return [{"status": fast_status, "name": p[0]["name"]} for p in picked]
+        return [{"status": fast_status, "tree": "d" * 40, "name": p[0]["name"]} for p in picked]
 
     stderr = io.StringIO()
     with mock.patch.object(precheck, "pushed_commits", return_value=[(branch, "b" * 40, commits)]), \
             mock.patch.object(precheck.gate_status, "stable_problems", return_value=[]), \
             mock.patch.object(precheck.gate_status, "push_problems", return_value=[]) as push_problems, \
             mock.patch.object(precheck.commit_record, "check_commit", return_value=[]), \
-            mock.patch.object(precheck.devloop, "git", return_value="crates/kiana-core/src/lib.rs\n"), \
+            mock.patch.object(precheck.devloop, "git", side_effect=fake_git), \
+            mock.patch.object(precheck, "check_root", return_value=contextlib.nullcontext(Path("/nonexistent"))), \
             mock.patch.object(precheck, "needed", return_value=[(it, ["crates/kiana-core/src/lib.rs"]) for it in items]), \
             mock.patch.object(precheck, "load_receipts", return_value=[]), \
             mock.patch.object(precheck, "already_done", side_effect=lambda item, blobs, receipts: done and done(item)), \
@@ -185,7 +189,8 @@ class RealBareRemotePush(unittest.TestCase):
 
         def fake_execute(picked, root):
             executed.extend(item["tier"] for item, _ in picked)
-            return [{"status": precheck.PASS, "name": item["name"]} for item, _ in picked]
+            tree = self.rev(f"{line.split()[1]}^{{tree}}")
+            return [{"status": precheck.PASS, "tree": tree, "name": item["name"]} for item, _ in picked]
 
         checks = needed or (lambda names, root: [
             (fast_item(), ["crates/kiana-core/src/lib.rs"]),
@@ -194,7 +199,7 @@ class RealBareRemotePush(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch.object(precheck.gate_status, "stable_problems", return_value=[]), \
                 mock.patch.object(precheck.gate_status, "push_problems", side_effect=lambda *a: pushed_calls.append(a) or []), \
-                mock.patch.object(precheck, "needed", side_effect=checks), \
+                mock.patch.object(precheck, "needed", side_effect=lambda names, root, tip: checks(names, root)), \
                 mock.patch.object(precheck, "load_receipts", return_value=[]), \
                 mock.patch.object(precheck, "already_done", return_value=None), \
                 mock.patch.object(precheck, "worktree_blobs", return_value={}), \
