@@ -63,6 +63,11 @@ async fn handle(req: Request<Incoming>, desk: Rc<Desk>) -> Result<Value, u16> {
         return Err(401);
     }
     let method = req.method().clone();
+    let history = match req.headers().get("x-kiana-pm-history-version") {
+        None => false,
+        Some(value) if value == "1" && method == Method::GET => true,
+        Some(_) => return Err(400),
+    };
     let data = tokio::time::timeout(Duration::from_secs(5), read(req.into_body()))
         .await
         .map_err(|_| 408u16)??;
@@ -75,6 +80,10 @@ async fn handle(req: Request<Incoming>, desk: Rc<Desk>) -> Result<Value, u16> {
         .redeem_pm_proof(&proof, body)
         .await
         .map_err(|_| 403u16)?;
+    if history {
+        let _guard = desk.gate.lock().await;
+        return Ok(desk.store.load().await.map_err(|_| 503u16)?.history_view());
+    }
     let request = body
         .map(serde_json::from_str)
         .transpose()

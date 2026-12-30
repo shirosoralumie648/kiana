@@ -181,10 +181,8 @@ if (page && main) {
   };
   const refresh = async () => {
     const token = ++generation;
-    if (!navigator.onLine) {
-      update(text('离线', 'Offline'));
-      return;
-    }
+    // A local origin can still respond when the browser reports no network.
+    if (!navigator.onLine) update(text('离线', 'Offline'));
     try {
       const result = await accountStatus();
       if (token !== generation) return;

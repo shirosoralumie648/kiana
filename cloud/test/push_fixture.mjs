@@ -31,8 +31,11 @@ export async function pushFixture(t, modelSetup){
       assert.ok(await subtle.verify({name:'ECDSA',hash:'SHA-256'},key.publicKey,
         Buffer.from(signature,'base64url'),Buffer.from(head+'.'+body)));
       messages.push(req.url);
-      if(bridge.status===201)await bridge.deliver?.();
-      res.writeHead(bridge.status).end();
+      const status=bridge.statusByPath?.[req.url]??bridge.status;
+      const delay=bridge.delayByPath?.[req.url]??0;
+      if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+      if(status===201)await bridge.deliver?.();
+      res.writeHead(status).end();
     }catch(e){errors.push(e.message);res.writeHead(400).end();}
   });
   mock.listen(0,'127.0.0.1');

@@ -112,6 +112,7 @@ impl Desk {
             return Err(Error::Invalid);
         }
         self.history_reset.insert(project.clone(), now);
+        self.exclude_history(&project);
         self.record(
             now,
             "pm",
@@ -540,6 +541,8 @@ impl Desk {
             ticket_id: None,
             approvals: Vec::new(),
             receipt: None,
+            receipt_received_at: None,
+            history_excluded: false,
             reason_code: None,
             reason: None,
             cancellation_requested_at: None,

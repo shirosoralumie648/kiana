@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod client;
 use super::gateway::local_control::local_approvals::worker_preview;
-pub use client::{decide, pending};
+pub use client::{ApprovalPresence, decide, pending, verify_pending};
 
 const STALE: &str = "审批已处理、过期或工单已改变，请刷新。";
 const UNAVAILABLE: &str = "暂时无法连接项目审批服务，请确认执行者仍在运行。";
@@ -31,6 +31,7 @@ type Reply = oneshot::Sender<bool>;
 pub(super) struct Gateway {
     cards: Arc<std::sync::Mutex<Vec<WorkApproval>>>,
     queue: mpsc::Sender<(ApprovalDecide, Option<WorkApproval>, Reply)>,
+    verify: mpsc::Sender<(WorkApproval, oneshot::Sender<ApprovalPresence>)>,
 }
 
 impl Gateway {
@@ -55,6 +56,32 @@ impl Gateway {
                 .map(|card| json!({"type":"approval.requested","data":card}))
                 .collect();
             return json_response(&json!({"events":events,"has_more":false}));
+        }
+        if request.method() == Method::POST && path == "/verify" {
+            if !control::json_content_type(&request) {
+                return text_response(StatusCode::BAD_REQUEST, "expected JSON");
+            }
+            let bytes =
+                match body::read_rpc_body(request.into_body(), &cancel, server.config.body_timeout)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(reply) => return *reply,
+                };
+            let Ok(card) = serde_json::from_slice::<WorkApproval>(&bytes) else {
+                return text_response(StatusCode::BAD_REQUEST, "invalid approval");
+            };
+            let (reply, done) = oneshot::channel();
+            if self.verify.try_send((card, reply)).is_err() {
+                return text_response(StatusCode::SERVICE_UNAVAILABLE, "busy");
+            }
+            return tokio::select! {
+                _ = cancel.cancelled() => text_response(StatusCode::REQUEST_TIMEOUT, "closed"),
+                result = done => match result {
+                    Ok(state) => json_response(&json!({"state":state})),
+                    Err(_) => text_response(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                },
+            };
         }
         if request.method() != Method::POST || path != "/rpc" {
             return text_response(StatusCode::NOT_FOUND, "not found");
@@ -237,6 +264,21 @@ impl Channel {
     }
 }
 
+fn classify_presence(
+    card: &WorkApproval,
+    current: Option<Option<WorkApproval>>,
+    now: u64,
+) -> ApprovalPresence {
+    match current {
+        None => ApprovalPresence::NotPending,
+        Some(None) => ApprovalPresence::Unknown,
+        Some(Some(current)) if current == *card && current.expires_at > now => {
+            ApprovalPresence::Pending
+        }
+        Some(Some(_)) => ApprovalPresence::NotPending,
+    }
+}
+
 /// The owner receives commands on the same LocalSet that owns the journal.
 struct Owner {
     session: AgentSession,
@@ -355,6 +397,7 @@ impl Owner {
     async fn drive(
         mut self,
         mut queue: mpsc::Receiver<(ApprovalDecide, Option<WorkApproval>, Reply)>,
+        mut verify: mpsc::Receiver<(WorkApproval, oneshot::Sender<ApprovalPresence>)>,
         changed: Arc<Notify>,
         stop: CancellationToken,
     ) {
@@ -369,6 +412,17 @@ impl Owner {
                         let applied = self.decide(decision, card).await;
                         self.refresh().await;
                         let _ = reply.send(applied);
+                    }
+                }
+                Some((card, reply)) = verify.recv() => {
+                    if !reply.is_closed() {
+                        let views = self.session.pending_approvals(false).await;
+                        let current = views.iter().find(|view| view.record.approval_id == card.request_id)
+                            .map(|view| self.owner.card(&self.session, view));
+                        let state = classify_presence(&card, current, now_ms());
+                        if reply.send(state).is_err() {
+                            continue;
+                        }
                     }
                 }
                 _ = changed.notified() => self.refresh().await,
@@ -432,9 +486,11 @@ async fn bind_channel(
     let port = listener.local_addr().map_err(|_| UNAVAILABLE)?.port();
     let mut server = DaemonServer::new(EventFeed::new(), config);
     let (sender, queue) = mpsc::channel(16);
+    let (verify_sender, verify_queue) = mpsc::channel(16);
     let gateway = Gateway {
         cards: Default::default(),
         queue: sender,
+        verify: verify_sender,
     };
     server.dispatch = Some(gateway.clone());
     let stop = server.shutdown.clone();
@@ -469,7 +525,7 @@ async fn bind_channel(
     };
     Ok(TicketApprovals {
         network: tokio::spawn(server.serve(listener)),
-        owner: tokio::task::spawn_local(owner.drive(queue, changed, stop.clone())),
+        owner: tokio::task::spawn_local(owner.drive(queue, verify_queue, changed, stop.clone())),
         stop,
         unsubscribe,
     })
@@ -548,3 +604,6 @@ mod reason_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod verify_tests;

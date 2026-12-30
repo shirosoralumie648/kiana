@@ -155,6 +155,34 @@ mod tests {
 }
 
 impl super::Desk {
+    pub(super) fn exclude_history(&mut self, project: &str) {
+        for ticket in &mut self.tickets {
+            if ticket.project.as_deref() == Some(project) {
+                ticket.history_excluded = true;
+            }
+        }
+    }
+
+    /// Versioned read-only view, separate from independent check outcomes.
+    pub fn history_view(&self) -> serde_json::Value {
+        let accepted: Vec<_> = self.tickets.iter().filter_map(|t| {
+            let review = t.manual_review.as_ref()?;
+            if review.decision != super::ReviewDecision::Accept { return None; }
+            Some(serde_json::json!({"project": t.project.as_ref()?, "device": t.device.as_ref()?}))
+        }).collect();
+        let unknown: Vec<_> = self.tickets.iter().filter_map(|t| {
+            if !matches!(t.state, super::State::NeedsReview | super::State::Failed | super::State::AcceptedManual | super::State::Reworked) { return None; }
+            if t.receipt.as_ref().is_some_and(|receipt| matches!(receipt["checks"].as_str(), Some("passed" | "failed"))) { return None; }
+            Some(serde_json::json!({"project": t.project.as_ref()?, "device": t.device.as_ref()?}))
+        }).collect();
+        let unscored_receipts: Vec<_> = self.tickets.iter().filter_map(|t| {
+            if !t.history_excluded && t.receipt_received_at.is_some() { return None; }
+            t.receipt.as_ref()?;
+            Some(serde_json::json!({"project": t.project.as_ref()?, "device": t.device.as_ref()?}))
+        }).collect();
+        serde_json::json!({"version": 1, "outcomes": self.outcomes(), "retainedManualAcceptances": accepted, "retainedUnknownChecks": unknown, "unscoredRetainedReceipts": unscored_receipts})
+    }
+
     /// Derive recommendations from current receipts each time. Replacing or
     /// deleting a receipt cannot leave a detached rating in a second database.
     pub fn outcomes(&self) -> Vec<Outcome> {
@@ -165,10 +193,9 @@ impl super::Desk {
                 let project = ticket.project.as_ref()?;
                 let device = ticket.device.as_ref()?;
                 let receipt = ticket.receipt.as_ref()?;
-                if self
-                    .history_reset
-                    .get(project)
-                    .is_some_and(|cutoff| ticket.updated_at <= *cutoff)
+                // Older snapshots have no trustworthy completion timestamp.
+                let received_at = ticket.receipt_received_at?;
+                if ticket.history_excluded
                     || receipt["workId"].as_i64().is_none_or(|id| id <= 0)
                     || !receipt["runId"]
                         .as_str()
@@ -178,12 +205,18 @@ impl super::Desk {
                 }
                 let passed = match (ticket.state, receipt["checks"].as_str()) {
                     (super::State::Accepted, Some("passed")) => true,
-                    (super::State::AcceptedManual, _) => true,
-                    (super::State::NeedsReview | super::State::Failed, Some("failed")) => false,
+                    (super::State::AcceptedManual | super::State::Reworked, Some("passed")) => true,
+                    (
+                        super::State::NeedsReview
+                        | super::State::Failed
+                        | super::State::AcceptedManual
+                        | super::State::Reworked,
+                        Some("failed"),
+                    ) => false,
                     _ => return None,
                 };
                 Some((
-                    ticket.updated_at,
+                    received_at,
                     Outcome {
                         project: project.clone(),
                         device: device.clone(),

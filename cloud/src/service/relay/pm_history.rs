@@ -18,7 +18,7 @@ fn json_text(value: &impl Serialize) -> String {
 }
 
 impl Account {
-    fn history_namespace(&self) -> String {
+    pub(super) fn history_namespace(&self) -> String {
         self.state.id().to_string()
     }
 
@@ -26,6 +26,7 @@ impl Account {
         let db = self.env.d1("DB")?;
         let desk = self.history_namespace();
         for (table, version) in [
+            ("pm_console_snapshots_v4", 4),
             ("pm_console_snapshots_v3", 3),
             ("pm_console_snapshots_v2", 2),
             ("pm_console_snapshots", 1),
@@ -35,9 +36,10 @@ impl Account {
                 if row["version"] != version {
                     return Err(Fault(503, "pm_history_version"));
                 }
-                let desk: Desk = serde_json::from_str(row["payload"].as_str().ok_or(INVALID)?)?;
+                let mut snapshot: Desk =
+                    serde_json::from_str(row["payload"].as_str().ok_or(INVALID)?)?;
                 if version < 3
-                    && desk.tickets.iter().any(|t| {
+                    && snapshot.tickets.iter().any(|t| {
                         !t.pending_approvals.is_empty()
                             || !t.uncertain_approvals.is_empty()
                             || !t.approval_receipts.is_empty()
@@ -45,15 +47,25 @@ impl Account {
                 {
                     return Err(Fault(503, "pm_history_version"));
                 }
-                return Ok(desk);
+                if version < 4 {
+                    for ticket in &mut snapshot.tickets {
+                        ticket.receipt_received_at = None;
+                        ticket.history_excluded = true;
+                    }
+                }
+                return Ok(snapshot);
             }
         }
         let value = self.state.storage().get::<String>(LEGACY).await?;
-        value
+        let mut snapshot: Desk = value
             .map(|text| serde_json::from_str(&text))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(Into::into)
+            .transpose()?
+            .unwrap_or_default();
+        for ticket in &mut snapshot.tickets {
+            ticket.receipt_received_at = None;
+            ticket.history_excluded = true;
+        }
+        Ok(snapshot)
     }
 
     /// Publish the snapshot and its history atomically in a single D1 batch.
@@ -71,7 +83,7 @@ impl Account {
         }
         let initialized = one::<Value>(
             &db,
-            "SELECT 1 AS present FROM pm_console_snapshots_v3 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
+            "SELECT 1 AS present FROM pm_console_snapshots_v4 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
             &[desk.as_str().into()],
         )
         .await?
@@ -79,13 +91,12 @@ impl Account {
         let mut batch = vec![stmt(
             &db,
             "INSERT INTO pm_console_snapshots SELECT ?1,1,?2,?3
-             WHERE NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1)
-               AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1)
+             WHERE NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1) AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1) AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v4 WHERE desk=?1)
              ON CONFLICT(desk) DO NOTHING",
             &[desk.as_str().into(), ms(before.revision), json_text(&before).into()],
         )?, stmt(
             &db,
-            "INSERT INTO pm_console_snapshots_v3 VALUES (?,3,?,?,?)
+            "INSERT INTO pm_console_snapshots_v4 VALUES (?,4,?,?,?)
             ON CONFLICT(desk) DO UPDATE SET version=excluded.version,revision=excluded.revision,payload=excluded.payload,legacy_revision=excluded.legacy_revision",
             &[
                 desk.as_str().into(),
@@ -122,7 +133,7 @@ impl Account {
         let visible = self.read_pm_snapshot().await?;
         if one::<Value>(
             &db,
-            "SELECT 1 AS present FROM pm_console_snapshots_v3 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
+            "SELECT 1 AS present FROM pm_console_snapshots_v4 WHERE desk=? UNION ALL SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1 UNION ALL SELECT 1 FROM pm_console_snapshots WHERE desk=?1 LIMIT 1",
             &[desk.as_str().into()],
         )
         .await?
@@ -149,14 +160,13 @@ impl Account {
             next.conversation.clear();
             db.batch(vec![
                 stmt(&db,"INSERT INTO pm_console_snapshots SELECT ?1,1,?2,?3
-                    WHERE NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1)
-               AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1)
+                    WHERE NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v2 WHERE desk=?1) AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v3 WHERE desk=?1) AND NOT EXISTS (SELECT 1 FROM pm_console_snapshots_v4 WHERE desk=?1)
                     ON CONFLICT(desk) DO NOTHING",
                     &[desk.as_str().into(),ms(previous_revision),json_text(&visible).into()])?,
                 stmt(&db,"DELETE FROM pm_console_messages WHERE desk=?",&[desk.as_str().into()])?,
                 stmt(&db,"UPDATE pm_console_plans SET status='stopped',updated=? WHERE desk=? AND status='planning'",
                     &[ms(now()),desk.as_str().into()])?,
-                stmt(&db,"INSERT INTO pm_console_snapshots_v3 VALUES (?,3,?,?,?)
+                stmt(&db,"INSERT INTO pm_console_snapshots_v4 VALUES (?,4,?,?,?)
                     ON CONFLICT(desk) DO UPDATE SET version=excluded.version,revision=excluded.revision,payload=excluded.payload,legacy_revision=excluded.legacy_revision",
                     &[desk.as_str().into(),ms(next.revision),json_text(&next).into(),ms(previous_revision)])?,
             ]).await?;
@@ -347,7 +357,7 @@ fn ticket_row(db: &D1Database, desk: &str, ticket: &Ticket) -> Api<worker::D1Pre
         nullable(ticket.device.as_deref()),nullable(state.as_str()),ticket.objective.as_str().into(),json_text(ticket).into()])
 }
 
-fn operation_id(id: &str) -> bool {
+pub(super) fn operation_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id

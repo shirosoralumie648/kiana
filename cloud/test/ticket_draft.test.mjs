@@ -455,6 +455,7 @@ test('网页人工验收：需复核工单可通过，提交后显示已验收�
   assert.deepEqual(post.body.action, {type: 'review', taskId: 't1', decision: 'accept', confirmed: true});
   await until(() => page.host.textContent.includes('已验收（人工）'), 'manual acceptance shown');
   assert.ok(page.host.textContent.includes('人工验收记录'));
+  assert.ok(page.host.textContent.includes('没有本次运行及产物的设备复查证据'));
   assert.equal(page.host.querySelectorAll('button').some(b => b.textContent === '确认通过'), false,
     'review buttons hidden after decision');
 });
@@ -491,7 +492,7 @@ test('网页人工验收：退回需附一句返工要求，提交后显示返�
   });
   await until(() => page.host.textContent.includes('已退回返工'), 'reworked state shown');
   const text = page.host.textContent;
-  assert.ok(text.includes('执行结果未在设备上复查'));
+  assert.ok(text.includes('没有本次运行及产物的设备复查证据'));
   assert.ok(text.includes('查看返工单'));
   assert.equal(page.host.querySelectorAll('button').some(b => b.textContent === '退回返工'), false);
 });
